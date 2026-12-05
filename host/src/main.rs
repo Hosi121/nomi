@@ -1,0 +1,53 @@
+mod compile;
+mod onnx;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use nomi::graph::Model;
+use prost::Message;
+use std::{env, fs, time::Instant};
+
+fn main() -> Result<()> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    match args.as_slice() {
+        [cmd, src, dst] if cmd == "compile" => {
+            let model = onnx::Model::decode(fs::read(src)?.as_slice()).context("decode ONNX")?;
+            fs::write(dst, compile::compile(model)?)?;
+        }
+        [cmd, path, input, dst] if cmd == "run" => {
+            let bytes = fs::read(path)?;
+            let model = Model::load(&bytes).map_err(|e| anyhow!("model: {e:?}"))?;
+            let mut arena = vec![0.; model.arena_elements()];
+            let data = fs::read(input)?;
+            let buf = model.input_mut(&mut arena).map_err(|e| anyhow!("{e:?}"))?;
+            ensure!(
+                data.len() == buf.len() * 4,
+                "input file must contain {} FP32 values",
+                buf.len()
+            );
+            for (o, b) in buf.iter_mut().zip(data.chunks_exact(4)) {
+                *o = f32::from_le_bytes(b.try_into()?);
+            }
+            let start = Instant::now();
+            model.run(&mut arena).map_err(|e| anyhow!("run: {e:?}"))?;
+            eprintln!(
+                "host inference {:.2?}; {} bytes arena",
+                start.elapsed(),
+                arena.len() * 4
+            );
+            let mut result = vec![];
+            for i in 0..model.output_count() {
+                let o = model
+                    .output(i)
+                    .and_then(|s| s.read(&arena))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                for v in o {
+                    result.extend(v.to_le_bytes());
+                }
+            }
+            fs::write(dst, result)?;
+        }
+        _ => bail!(
+            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32"
+        ),
+    }
+    Ok(())
+}

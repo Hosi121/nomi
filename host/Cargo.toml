@@ -1,0 +1,11 @@
+[package]
+name = "nomi-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nomi = { path = ".." }
+prost = "0.14"
+postcard = { version = "1", features = ["alloc"], default-features = false }
+anyhow = "1"

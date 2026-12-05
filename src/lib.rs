@@ -8,6 +8,7 @@ pub mod quant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidShape,
+    InvalidModel,
     SizeOverflow,
     Length,
     InvalidQuantization,
@@ -49,3 +50,5 @@ pub fn sigmoid(x: f32) -> f32 {
 pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
+
+pub mod graph;

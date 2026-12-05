@@ -1,0 +1,622 @@
+use crate::onnx::{self, Graph, Node, Tensor};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use nomi::graph::{MAGIC, Op, Span};
+use std::collections::{HashMap, HashSet};
+
+fn elements(d: &[u32]) -> Result<u32> {
+    d.iter().try_fold(1u32, |n, &v| {
+        ensure!(v > 0, "empty axis");
+        n.checked_mul(v)
+            .context("tensor exceeds 32-bit element count")
+    })
+}
+
+struct Layout {
+    spans: HashMap<String, Span>,
+    shapes: HashMap<String, Vec<u32>>,
+    peak: u32,
+}
+
+impl Layout {
+    fn build(g: &Graph, nodes: &[(Node, bool)]) -> Result<Self> {
+        ensure!(
+            g.inputs.len() == 1 && !g.outputs.is_empty(),
+            "one input and at least one output required"
+        );
+        let mut shapes = HashMap::new();
+        for v in g.inputs.iter().chain(&g.outputs).chain(&g.values) {
+            let t =
+                v.ty.as_ref()
+                    .and_then(|v| v.tensor.as_ref())
+                    .context("missing tensor type")?;
+            ensure!(t.elem == 1, "{} is not FP32", v.name);
+            let dims = t
+                .shape
+                .as_ref()
+                .context("missing shape")?
+                .dims
+                .iter()
+                .map(|x| {
+                    u32::try_from(x.size.context("static shape required")?)
+                        .context("invalid dimension")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            elements(&dims)?;
+            shapes.insert(v.name.clone(), dims);
+        }
+        let mut ends = HashMap::new();
+        for (step, (n, _)) in nodes.iter().enumerate() {
+            for name in &n.input {
+                ends.insert(name.as_str(), step);
+            }
+        }
+        for out in &g.outputs {
+            ends.insert(out.name.as_str(), nodes.len());
+        }
+        let input = &g.inputs[0].name;
+        let len = elements(&shapes[input])?;
+        let span = Span { start: 0, len };
+        let mut spans = HashMap::from([(input.clone(), span)]);
+        let mut live = vec![(span, *ends.get(input.as_str()).context("input not used")?)];
+        let mut peak = len;
+        for (step, (n, _)) in nodes.iter().enumerate() {
+            live.retain(|&(_, end)| end >= step);
+            for name in &n.output {
+                ensure!(!spans.contains_key(name), "duplicate output {name}");
+                let len = elements(shapes.get(name).with_context(|| {
+                    format!("missing static shape for {name}; run ONNX shape inference")
+                })?)?;
+                live.sort_by_key(|(s, _)| s.start);
+                let mut start = 0u32;
+                for (other, _) in &live {
+                    if other.start - start >= len {
+                        break;
+                    }
+                    start = other
+                        .start
+                        .checked_add(other.len)
+                        .context("arena too large")?;
+                }
+                let span = Span { start, len };
+                peak = peak.max(start.checked_add(len).context("arena too large")?);
+                live.push((span, *ends.get(name.as_str()).unwrap_or(&step)));
+                spans.insert(name.clone(), span);
+            }
+        }
+        Ok(Self {
+            shapes,
+            spans,
+            peak,
+        })
+    }
+}
+
+fn fused_nodes(g: &Graph) -> Vec<(Node, bool)> {
+    let mut uses = HashMap::new();
+    for n in &g.nodes {
+        for name in &n.input {
+            *uses.entry(name).or_insert(0) += 1;
+        }
+    }
+    for o in &g.outputs {
+        *uses.entry(&o.name).or_insert(0) += 1;
+    }
+    let mut nodes = vec![];
+    let mut i = 0;
+    while i < g.nodes.len() {
+        let mut n = g.nodes[i].clone();
+        let mut fused = false;
+        if let [sig, mul, ..] = &g.nodes[i + 1..]
+            && n.kind == "Conv"
+            && sig.kind == "Sigmoid"
+            && mul.kind == "Mul"
+            && n.domain.is_empty()
+            && sig.domain.is_empty()
+            && mul.domain.is_empty()
+            && sig.attrs.is_empty()
+            && mul.attrs.is_empty()
+            && n.output.len() == 1
+            && sig.input == n.output
+            && sig.output.len() == 1
+            && mul.output.len() == 1
+            && mul.input.len() == 2
+            && mul.input.contains(&sig.output[0])
+            && mul.input.contains(&n.output[0])
+            && uses.get(&n.output[0]) == Some(&2)
+            && uses.get(&sig.output[0]) == Some(&1)
+        {
+            n.output.clone_from(&mul.output);
+            fused = true;
+            i += 2;
+        }
+        nodes.push((n, fused));
+        i += 1;
+    }
+    nodes
+}
+
+struct Compiler<'a> {
+    layout: Layout,
+    constants: HashMap<&'a str, &'a Tensor>,
+    stored: HashMap<String, Span>,
+    weights: Vec<f32>,
+    ops: Vec<Op>,
+}
+
+impl Compiler<'_> {
+    fn weight(&mut self, name: &str) -> Result<Span> {
+        if let Some(s) = self.stored.get(name) {
+            return Ok(*s);
+        }
+        let values = self
+            .constants
+            .get(name)
+            .context("constant weights required")?
+            .f32s()?;
+        let span = Span {
+            start: self.weights.len().try_into()?,
+            len: values.len().try_into()?,
+        };
+        self.weights.extend(values);
+        self.stored.insert(name.to_string(), span);
+        Ok(span)
+    }
+
+    fn lower(&mut self, n: &Node, silu: bool) -> Result<()> {
+        ensure!(n.domain.is_empty(), "unsupported domain {}", n.domain);
+        let input = |i: usize| n.input.get(i).map(String::as_str).context("missing input");
+        let output = |i: usize| {
+            n.output
+                .get(i)
+                .map(String::as_str)
+                .context("missing output")
+        };
+        let span = |name: &str| {
+            self.layout
+                .spans
+                .get(name)
+                .copied()
+                .with_context(|| format!("missing activation {name}"))
+        };
+        let shape = |name: &str| {
+            self.layout
+                .shapes
+                .get(name)
+                .map(Vec::as_slice)
+                .context("missing shape")
+        };
+        let attr = |key: &str| n.attrs.iter().find(|a| a.name == key);
+        let int = |key: &str, default| attr(key).map_or(default, |a| a.int);
+        let vec = |key: &str, default: &[i64]| {
+            attr(key).map_or_else(|| default.to_vec(), |a| a.ints.clone())
+        };
+        let x = input(0)?;
+        let y = output(0)?;
+        let dst = span(y)?;
+        let attr_names: &[&str] = match n.kind.as_str() {
+            "Conv" => &[
+                "kernel_shape",
+                "pads",
+                "strides",
+                "group",
+                "dilations",
+                "auto_pad",
+            ],
+            "MaxPool" => &[
+                "kernel_shape",
+                "pads",
+                "strides",
+                "dilations",
+                "ceil_mode",
+                "auto_pad",
+                "storage_order",
+            ],
+            "Split" | "Concat" | "Softmax" => &["axis"],
+            "Transpose" => &["perm"],
+            "Resize" => &[
+                "mode",
+                "coordinate_transformation_mode",
+                "nearest_mode",
+                "cubic_coeff_a",
+            ],
+            _ => &[],
+        };
+        for a in &n.attrs {
+            ensure!(
+                attr_names.contains(&a.name.as_str()),
+                "unsupported attribute {}",
+                a.name
+            );
+        }
+        if n.kind != "Split" {
+            ensure!(n.output.len() == 1);
+        }
+        match n.kind.as_str() {
+            "Conv" | "MaxPool" => {
+                let s = shape(x)?;
+                ensure!(s.len() == 4 && s[0] == 1);
+                let chw = s[1..].try_into()?;
+                let pads = vec("pads", &[0; 4]);
+                let stride = vec("strides", &[1, 1]);
+                let kernel = vec("kernel_shape", &[]);
+                ensure!(
+                    pads.len() == 4
+                        && pads[..2] == pads[2..]
+                        && kernel.len() == 2
+                        && stride.len() == 2
+                );
+                ensure!(
+                    vec("dilations", &[1, 1]) == [1, 1]
+                        && attr("auto_pad").is_none_or(|a| a.string == b"NOTSET")
+                );
+                let pad = [pads[0].try_into()?, pads[1].try_into()?];
+                let stride = [stride[0].try_into()?, stride[1].try_into()?];
+                let kernel = [kernel[0].try_into()?, kernel[1].try_into()?];
+                let src = span(x)?;
+                let groups = u32::try_from(int("group", 1))?;
+                let out = shape(y)?;
+                ensure!(out.len() == 4 && out[0] == 1 && groups > 0);
+                let spec = nomi::conv::Conv2d::new(
+                    nomi::Image {
+                        channels: s[1] as usize,
+                        height: s[2] as usize,
+                        width: s[3] as usize,
+                    },
+                    out[1] as usize,
+                    kernel.map(|v: u32| v as usize),
+                    stride.map(|v: u32| v as usize),
+                    pad.map(|v: u32| v as usize),
+                    groups as usize,
+                )
+                .map_err(|e| anyhow!("{e:?}"))?;
+                ensure!(
+                    spec.output().height == out[2] as usize
+                        && spec.output().width == out[3] as usize
+                );
+                if n.kind == "Conv" {
+                    ensure!(
+                        n.input.len() == 3
+                            && self.constants.get(input(1)?).context("weights")?.dims
+                                == [
+                                    i64::from(out[1]),
+                                    i64::from(s[1] / groups),
+                                    i64::from(kernel[0]),
+                                    i64::from(kernel[1])
+                                ]
+                    );
+                    ensure!(
+                        self.constants.get(input(2)?).context("bias")?.dims == [i64::from(out[1])]
+                    );
+                    let weights = self.weight(input(1)?)?;
+                    let bias = self.weight(input(2)?)?;
+                    self.ops.push(Op::Conv {
+                        src,
+                        dst,
+                        weights,
+                        bias,
+                        chw,
+                        kernel,
+                        stride,
+                        pad,
+                        groups,
+                        silu,
+                    });
+                } else {
+                    ensure!(
+                        n.input.len() == 1
+                            && out[1] == s[1]
+                            && int("ceil_mode", 0) == 0
+                            && int("storage_order", 0) == 0
+                    );
+                    self.ops.push(Op::Pool {
+                        src,
+                        dst,
+                        chw,
+                        kernel,
+                        stride,
+                        pad,
+                    });
+                }
+            }
+            "Sigmoid" => {
+                ensure!(n.input.len() == 1 && shape(x)? == shape(y)?);
+                self.ops.push(Op::Sigmoid { src: span(x)?, dst });
+            }
+            "Add" | "Mul" => {
+                ensure!(n.input.len() == 2);
+                let b = input(1)?;
+                if let Some((val, other)) = [(x, b), (b, x)]
+                    .into_iter()
+                    .find(|(v, _)| self.constants.contains_key(v))
+                {
+                    ensure!(n.kind == "Mul" && shape(other)? == shape(y)?);
+                    let value = self.constants[val].f32s()?;
+                    ensure!(value.len() == 1);
+                    self.ops.push(Op::Scale {
+                        src: span(other)?,
+                        dst,
+                        value: value[0],
+                    });
+                } else {
+                    ensure!(
+                        shape(x)? == shape(b)? && shape(b)? == shape(y)?,
+                        "unsupported broadcast"
+                    );
+                    let (left, right) = (span(x)?, span(b)?);
+                    self.ops.push(if n.kind == "Add" {
+                        Op::Add { left, right, dst }
+                    } else {
+                        Op::Mul { left, right, dst }
+                    });
+                }
+            }
+            "Concat" | "Split" => {
+                let concat = n.kind == "Concat";
+                let (whole, parts) = if concat {
+                    (y, &n.input)
+                } else {
+                    (x, &n.output)
+                };
+                let d = shape(whole)?;
+                let axis = normalize_axis(int("axis", 0), d.len())?;
+                let block = elements(&d[axis..])?;
+                let mut offset = 0u32;
+                let mut sizes = vec![];
+                for name in parts {
+                    let p = shape(name)?;
+                    ensure!(
+                        p.len() == d.len()
+                            && p[..axis] == d[..axis]
+                            && p[axis + 1..] == d[axis + 1..]
+                    );
+                    sizes.push(i64::from(p[axis]));
+                    let count = elements(&p[axis..])?;
+                    self.ops.push(if concat {
+                        Op::CopyBlocks {
+                            src: span(name)?,
+                            dst,
+                            from_block: count,
+                            to_block: block,
+                            from: 0,
+                            to: offset,
+                            count,
+                        }
+                    } else {
+                        Op::CopyBlocks {
+                            src: span(x)?,
+                            dst: span(name)?,
+                            from_block: block,
+                            to_block: count,
+                            from: offset,
+                            to: 0,
+                            count,
+                        }
+                    });
+                    offset = offset.checked_add(count).context("span overflow")?;
+                }
+                ensure!(offset == block);
+                if !concat {
+                    ensure!(
+                        n.input.len() == 2
+                            && sizes
+                                == self
+                                    .constants
+                                    .get(input(1)?)
+                                    .context("constant split sizes")?
+                                    .i64s()?
+                    );
+                }
+            }
+            "Reshape" => {
+                ensure!(n.input.len() == 2);
+                let a = span(x)?;
+                ensure!(a.len == dst.len);
+                let requested = self
+                    .constants
+                    .get(input(1)?)
+                    .context("constant reshape shape")?
+                    .i64s()?;
+                let out = shape(y)?;
+                ensure!(requested.len() == out.len());
+                let mut inferred = false;
+                for (i, (&v, &actual)) in requested.iter().zip(out).enumerate() {
+                    match v {
+                        -1 => {
+                            ensure!(!inferred);
+                            inferred = true;
+                        }
+                        0 => ensure!(shape(x)?.get(i) == Some(&actual)),
+                        _ => ensure!(v == i64::from(actual)),
+                    }
+                }
+                self.ops.push(Op::CopyBlocks {
+                    src: a,
+                    dst,
+                    from_block: a.len,
+                    to_block: a.len,
+                    from: 0,
+                    to: 0,
+                    count: a.len,
+                });
+            }
+            "Transpose" => {
+                let a = shape(x)?;
+                ensure!(n.input.len() == 1 && a.len() >= 2);
+                let mut perm: Vec<_> = (0..a.len() as i64).collect();
+                let last = a.len() - 1;
+                perm.swap(last, last - 1);
+                ensure!(
+                    vec("perm", &[]) == perm
+                        && shape(y)? == perm.iter().map(|&i| a[i as usize]).collect::<Vec<_>>()
+                );
+                self.ops.push(Op::TransposeLast {
+                    src: span(x)?,
+                    dst,
+                    rows: a[last - 1],
+                    cols: a[last],
+                });
+            }
+            "MatMul" => {
+                ensure!(n.input.len() == 2);
+                let b = input(1)?;
+                let a = shape(x)?;
+                let bshape = shape(b)?;
+                let o = shape(y)?;
+                ensure!(a.len() >= 2 && a.len() == bshape.len() && o.len() == a.len());
+                let t = a.len() - 2;
+                ensure!(
+                    a[..t] == bshape[..t]
+                        && a[..t] == o[..t]
+                        && a[t + 1] == bshape[t]
+                        && o[t..] == [a[t], bshape[t + 1]]
+                );
+                self.ops.push(Op::MatMul {
+                    left: span(x)?,
+                    right: span(b)?,
+                    dst,
+                    m: a[t],
+                    k: a[t + 1],
+                    n: bshape[t + 1],
+                });
+            }
+            "Softmax" => {
+                let a = shape(x)?;
+                ensure!(
+                    n.input.len() == 1
+                        && a == shape(y)?
+                        && normalize_axis(int("axis", -1), a.len())? + 1 == a.len()
+                );
+                self.ops.push(Op::Softmax {
+                    src: span(x)?,
+                    dst,
+                    width: *a.last().context("scalar softmax")?,
+                });
+            }
+            "Resize" => {
+                ensure!(n.input.len() == 3 && input(1)?.is_empty());
+                for (key, want) in [
+                    ("mode", "nearest"),
+                    ("coordinate_transformation_mode", "asymmetric"),
+                    ("nearest_mode", "floor"),
+                ] {
+                    ensure!(attr(key).is_some_and(|a| a.string == want.as_bytes()));
+                }
+                ensure!(
+                    self.constants
+                        .get(input(2)?)
+                        .context("constant scales")?
+                        .f32s()?
+                        == [1., 1., 2., 2.]
+                );
+                let s = shape(x)?;
+                ensure!(
+                    s.len() == 4
+                        && s[0] == 1
+                        && shape(y)?
+                            == [
+                                1,
+                                s[1],
+                                s[2].checked_mul(2).context("height")?,
+                                s[3].checked_mul(2).context("width")?
+                            ]
+                );
+                self.ops.push(Op::Upsample2x {
+                    src: span(x)?,
+                    dst,
+                    chw: s[1..].try_into()?,
+                });
+            }
+            kind => bail!("unsupported operator {kind}"),
+        }
+        Ok(())
+    }
+}
+
+fn normalize_axis(axis: i64, rank: usize) -> Result<usize> {
+    let rank = i64::try_from(rank)?;
+    let n = if axis < 0 { axis + rank } else { axis };
+    ensure!((0..rank).contains(&n), "axis out of range");
+    Ok(n as usize)
+}
+
+pub fn compile(model: onnx::Model) -> Result<Vec<u8>> {
+    ensure!(
+        model
+            .opset
+            .iter()
+            .any(|o| o.domain.is_empty() && o.version == 13),
+        "requires ONNX opset 13"
+    );
+    let g = model.graph.context("missing graph")?;
+    let nodes = fused_nodes(&g);
+    let layout = Layout::build(&g, &nodes)?;
+    let constants = g
+        .initializers
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect::<HashMap<_, _>>();
+    let mut seen: HashSet<_> = g
+        .inputs
+        .iter()
+        .map(|v| v.name.as_str())
+        .chain(constants.keys().copied())
+        .collect();
+    for (n, _) in &nodes {
+        for i in &n.input {
+            ensure!(
+                i.is_empty() || seen.contains(i.as_str()),
+                "{} has unordered or missing input {i}",
+                n.name
+            );
+        }
+        for o in &n.output {
+            ensure!(seen.insert(o), "duplicate tensor {o}");
+        }
+    }
+    let mut c = Compiler {
+        layout,
+        constants,
+        stored: HashMap::new(),
+        weights: vec![],
+        ops: vec![],
+    };
+    for (n, fused) in &nodes {
+        c.lower(n, *fused)
+            .with_context(|| format!("{} ({})", n.name, n.kind))?;
+    }
+    let input = c.layout.spans[&g.inputs[0].name];
+    let mut plan = vec![];
+    for op in &c.ops {
+        plan.extend(postcard::to_allocvec(op)?);
+    }
+    let mut bytes = MAGIC.to_vec();
+    for v in [
+        c.layout.peak,
+        input.start,
+        input.len,
+        g.outputs.len().try_into()?,
+        plan.len().try_into()?,
+        c.weights.len().try_into()?,
+    ] {
+        bytes.extend(v.to_le_bytes());
+    }
+    for o in &g.outputs {
+        let s = c.layout.spans.get(&o.name).context("missing output")?;
+        bytes.extend(s.start.to_le_bytes());
+        bytes.extend(s.len.to_le_bytes());
+    }
+    bytes.extend(&plan);
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    for v in &c.weights {
+        bytes.extend(v.to_le_bytes());
+    }
+    eprintln!(
+        "{} graph nodes, {} execution operations, {} bytes plan, {} bytes weights, {} bytes FP32 arena",
+        g.nodes.len(),
+        c.ops.len(),
+        plan.len(),
+        c.weights.len() * 4,
+        u64::from(c.layout.peak) * 4
+    );
+    Ok(bytes)
+}
