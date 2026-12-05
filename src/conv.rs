@@ -142,6 +142,85 @@ pub struct Layer<'a, A: Arithmetic> {
 }
 
 impl<'a> Layer<'a, Fp32<'a>> {
+    /// Traverse adjacent output columns together, preserving the accumulation order
+    /// within each pixel. All temporary values live in the output tensor.
+    pub fn run(&self, input: &[f32], output: &mut [f32]) -> Result<(), Error> {
+        let s = self.shape;
+        if input.len() != s.input.elements()? || output.len() != s.output.elements()? {
+            return Err(Error::Length);
+        }
+        let ip = s.input.height * s.input.width;
+        let op = s.output.height * s.output.width;
+        let ic = s.input.channels / s.groups;
+        let oc = s.output.channels / s.groups;
+        let [kh, kw] = s.kernel;
+        let [sy, sx] = s.stride;
+        let [py, px] = s.padding;
+        for (channel, out) in output.chunks_exact_mut(op).enumerate() {
+            out.fill(self.math.bias[channel]);
+            let filters = &self.weights[channel * ic * kh * kw..][..ic * kh * kw];
+            let group = &input[(channel / oc) * ic * ip..][..ic * ip];
+            if s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0] {
+                for (&w, plane) in filters.iter().zip(group.chunks_exact(ip)) {
+                    for (o, &v) in out.iter_mut().zip(plane) {
+                        *o += w * v;
+                    }
+                }
+            } else {
+                for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip)) {
+                    for (ky, weights) in filter.chunks_exact(kw).enumerate() {
+                        let y0 = py.saturating_sub(ky).div_ceil(sy).min(s.output.height);
+                        let y1 = (s.input.height + py)
+                            .saturating_sub(ky)
+                            .div_ceil(sy)
+                            .min(s.output.height);
+                        for (kx, &w) in weights.iter().enumerate() {
+                            let x0 = px.saturating_sub(kx).div_ceil(sx).min(s.output.width);
+                            let x1 = (s.input.width + px)
+                                .saturating_sub(kx)
+                                .div_ceil(sx)
+                                .min(s.output.width);
+                            if x0 >= x1 {
+                                continue;
+                            }
+                            for y in y0..y1 {
+                                let left = (y * sy + ky - py) * s.input.width + (x0 * sx + kx - px);
+                                let row =
+                                    &mut out[y * s.output.width + x0..y * s.output.width + x1];
+                                let values = &plane[left..left + (x1 - x0 - 1) * sx + 1];
+                                match sx {
+                                    1 => {
+                                        for (o, &v) in row.iter_mut().zip(values) {
+                                            *o += w * v;
+                                        }
+                                    }
+                                    2 => {
+                                        for (o, &v) in row.iter_mut().zip(values.iter().step_by(2))
+                                        {
+                                            *o += w * v;
+                                        }
+                                    }
+                                    _ => {
+                                        for (o, &v) in row.iter_mut().zip(values.iter().step_by(sx))
+                                        {
+                                            *o += w * v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if self.math.use_silu {
+                for v in out {
+                    *v = silu(*v);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn fp32(
         shape: Conv2d,
         weights: &'a [f32],
@@ -153,6 +232,10 @@ impl<'a> Layer<'a, Fp32<'a>> {
 }
 
 impl<'a> Layer<'a, Int8<'a>> {
+    pub fn run(&self, input: &[i8], output: &mut [i8]) -> Result<(), Error> {
+        self.run_reference(input, output)
+    }
+
     /// Bias is expressed in accumulator units. Scales are right shifts per output channel.
     pub fn int8(
         shape: Conv2d,
@@ -195,7 +278,7 @@ impl<'a, A: Arithmetic> Layer<'a, A> {
         self.shape
     }
 
-    pub fn run(&self, input: &[A::Value], output: &mut [A::Value]) -> Result<(), Error> {
+    pub fn run_reference(&self, input: &[A::Value], output: &mut [A::Value]) -> Result<(), Error> {
         if input.len() != self.shape.input.elements()?
             || output.len() != self.shape.output.elements()?
         {

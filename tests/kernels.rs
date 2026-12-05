@@ -118,3 +118,27 @@ fn invalid_shapes_and_accumulators_are_rejected_at_preparation() {
         Err(Error::InvalidQuantization)
     ));
 }
+
+#[test]
+fn planar_kernel_keeps_fp32_results_for_padding_stride_and_groups() {
+    for (kernel, stride, pad, groups) in [
+        ([1, 1], [1, 1], [0, 0], 1),
+        ([3, 3], [2, 2], [1, 1], 1),
+        ([2, 3], [1, 3], [3, 2], 2),
+        ([3, 3], [1, 1], [1, 1], 4),
+    ] {
+        let s = Conv2d::new(image(4, 7, 9), 8, kernel, stride, pad, groups).unwrap();
+        let input = (0..s.input().elements().unwrap())
+            .map(|i| ((i * 7 % 179) as f32 - 50.) / 31.)
+            .collect::<Vec<_>>();
+        let w = (0..s.weight_elements())
+            .map(|i| ((i * 3 % 53) as f32 - 25.) / 17.)
+            .collect::<Vec<_>>();
+        let l = Layer::fp32(s, &w, &[0.13; 8], true).unwrap();
+        let mut actual = vec![0.; s.output().elements().unwrap()];
+        let mut expected = actual.clone();
+        l.run(&input, &mut actual).unwrap();
+        l.run_reference(&input, &mut expected).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
