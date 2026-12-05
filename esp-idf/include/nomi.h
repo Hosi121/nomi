@@ -98,6 +98,10 @@ int32_t nomi_lm_generate_batched(const nomi_lm_source_t *source, const nomi_lm_b
 int32_t nomi_bpe_encode(const uint8_t *model, size_t model_bytes, const uint8_t *text,
                         size_t text_len, uint32_t *ids, uint16_t *scratch,
                         size_t capacity, size_t *written);
+// Unified encoder. Qwen2 uses u32 merge IDs and caller-owned NFC workspace.
+// Checked buffer capacities are in u32 elements.
+int32_t nomi_text_encode(const uint8_t *mapping, size_t bytes, const uint8_t *text, size_t text_bytes,
+                         uint32_t *ids, size_t capacity, uint32_t *work, size_t work_words, size_t *written);
 // Decoded pieces are raw bytes. Concatenate them before interpreting as UTF-8.
 int32_t nomi_bpe_read_piece(const nomi_lm_source_t *source, uint32_t token,
                             uint8_t *dest, size_t capacity, size_t *written);

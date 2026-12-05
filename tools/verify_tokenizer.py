@@ -10,6 +10,7 @@ p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("hf_dir",type=Path)
 p.add_argument("pack",type=Path)
 p.add_argument("--parquet",type=Path,help="Additional UTF-8 rows in a text column")
+p.add_argument("--normalization",type=Path,help="Unicode NormalizationTest.txt conformance cases")
 p.add_argument("--binary",type=Path,default=Path("target/release/nomi-host"))
 args=p.parse_args()
 reference=Tokenizer.from_file(str(args.hf_dir/"tokenizer.json"))
@@ -22,6 +23,13 @@ texts.extend("".join(rng.choices(pieces,k=rng.randrange(1,80))) for _ in range(1
 if args.parquet:
     import pyarrow.parquet as pq
     texts.extend(pq.read_table(args.parquet,columns=["text"])["text"].to_pylist())
+if args.normalization:
+    for line in args.normalization.read_text().splitlines():
+        line=line.partition("#")[0].strip()
+        if not line or line.startswith("@"):
+            continue
+        for codes in line.split(";")[:5]:
+            texts.append("".join(chr(int(cp,16)) for cp in codes.split()))
 proc=subprocess.run([args.binary,"tokenize-jsonl",args.pack],input="".join(json.dumps(s)+"\n" for s in texts),
                     text=True,capture_output=True,check=True)
 lines=proc.stdout.splitlines()
@@ -40,7 +48,7 @@ print(f"exact token IDs on {len(texts)} strings, {total} tokens")
 import struct
 raw=args.pack.read_bytes()
 vocab,_,_,added,_,_=struct.unpack_from("<6I",raw,8)
-offset=32+512+4*((added+1)//2)
+offset=64 if raw[:8] == b"NOMIQT01" else 32+512+4*((added+1)//2)
 offsets=struct.unpack_from(f"<{vocab+1}I",raw,offset)
 pool=len(raw)-offsets[-1]
 anchor_id=reference.encode("A",add_special_tokens=False).ids[-1]

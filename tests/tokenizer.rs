@@ -85,3 +85,55 @@ fn invalid_sections_are_rejected_before_access() {
     let v = StoredVocab::open(&mut r, n).unwrap();
     assert!(v.read_piece(&mut r, 0, &mut [0; 8]).is_err());
 }
+
+#[test]
+fn qwen_normalization_and_sparse_output_ids_are_reusable_on_streamed_media() {
+    use nomi::tokenizer::{Encoder, qwen};
+    let mut raw = qwen::MAGIC.to_vec();
+    // Every byte is its own base token. ID 256 denotes the literal end marker.
+    for n in [257u32, 260, 0, 1, 0, 2, 1, 2, 1, 259, 256, 0, 0, 0] {
+        raw.extend(n.to_le_bytes());
+    }
+    for off in (0..=256u32).chain([259]) {
+        raw.extend(off.to_le_bytes());
+    }
+    for b in 0..256u32 {
+        raw.extend(b.to_le_bytes());
+    }
+    for word in [
+        (0x0300u32 << 8) | 230,
+        (0x0315 << 8) | 232,
+        0x00c0,
+        2 << 24,
+        0x41,
+        0x300,
+        0x41,
+        0x300,
+        0xc0,
+    ] {
+        raw.extend(word.to_le_bytes());
+    }
+    raw.extend(0..=255);
+    raw.extend(b"<e>");
+    let enc = Encoder::load(&raw).unwrap();
+    let input = "A\u{315}\u{300}<e>\u{1100}\u{1161}\u{11a8}";
+    let (capacity, words) = enc.capacity(input).unwrap();
+    let mut out = vec![0u32; capacity];
+    let n = enc.encode(input, &mut out, &mut vec![0; words]).unwrap();
+    let mut expected = "À\u{315}"
+        .as_bytes()
+        .iter()
+        .map(|&v| u32::from(v))
+        .collect::<Vec<_>>();
+    expected.push(256);
+    expected.extend("각".as_bytes().iter().map(|&v| u32::from(v)));
+    assert_eq!(&out[..n], expected);
+    let mut file = Media(&raw);
+    let stored = StoredVocab::open(&mut file, raw.len() as u64).unwrap();
+    for id in [0, 192, 256, 259] {
+        let mut buf = [0; 8];
+        let n = stored.read_piece(&mut file, id, &mut buf).unwrap();
+        assert_eq!(&buf[..n], enc.piece(id).unwrap());
+    }
+    assert!(enc.piece(260).is_err());
+}

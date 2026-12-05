@@ -1,5 +1,6 @@
 //! Flash-backed ByteLevel and SentencePiece BPE tokenizer profiles.
 use crate::Error;
+pub mod qwen;
 
 pub const MAGIC: &[u8; 8] = b"NOMIBP01";
 pub const SENTENCEPIECE_MAGIC: &[u8; 8] = b"NOMISP01";
@@ -319,11 +320,54 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
+/// Load any supported text profile, preserving the compact tables for small models.
+pub enum Encoder<'a> {
+    Compact(Tokenizer<'a>),
+    Qwen(qwen::Qwen<'a>),
+}
+impl<'a> Encoder<'a> {
+    pub fn load(data: &'a [u8]) -> Result<Self, Error> {
+        if data.starts_with(qwen::MAGIC) {
+            qwen::Qwen::load(data).map(Self::Qwen)
+        } else {
+            Tokenizer::load(data).map(Self::Compact)
+        }
+    }
+    pub fn capacity(&self, text: &str) -> Result<(usize, usize), Error> {
+        match self {
+            Self::Compact(_) => {
+                let n = text.len().checked_add(2).ok_or(Error::SizeOverflow)?;
+                Ok((n, n.div_ceil(2)))
+            }
+            Self::Qwen(q) => q.capacity(text),
+        }
+    }
+    pub fn encode(&self, text: &str, ids: &mut [u32], work: &mut [u32]) -> Result<usize, Error> {
+        match self {
+            Self::Compact(t) => t.encode(text, ids, bytemuck::cast_slice_mut(work)),
+            Self::Qwen(q) => q.encode(text, ids, work),
+        }
+    }
+    pub fn piece(&self, id: u32) -> Result<&'a [u8], Error> {
+        match self {
+            Self::Compact(t) => t.piece(id),
+            Self::Qwen(t) => t.piece(id),
+        }
+    }
+    pub fn eos(&self) -> u32 {
+        match self {
+            Self::Compact(t) => t.eos(),
+            Self::Qwen(t) => t.eos(),
+        }
+    }
+}
+
 /// Read individual output pieces from external storage after releasing the
 /// mapped encoding dictionary. Only the requested piece is copied into RAM.
 #[derive(Debug, Copy, Clone)]
 pub struct StoredVocab {
     vocab: u32,
+    limit: u32,
     offsets: u64,
     pool: u64,
     bytes: u32,
@@ -342,6 +386,32 @@ impl StoredVocab {
             field(24),
             field(28),
         );
+        if &h[..8] == qwen::MAGIC {
+            let mut rest = [0u8; qwen::HEADER - HEADER];
+            r.read_at(HEADER as u64, &mut rest)?;
+            let word = |i| u32::from_le_bytes(rest[i..i + 4].try_into().unwrap());
+            let vocab = field(8);
+            let limit = field(12);
+            let bytes = word(12);
+            let offsets = qwen::HEADER as u64;
+            let pool = file_bytes
+                .checked_sub(u64::from(bytes))
+                .ok_or(Error::Length)?;
+            if vocab == 0
+                || vocab > limit
+                || word(16) >= vocab
+                || offsets + 4 * (u64::from(vocab) + 1) > pool
+            {
+                return Err(Error::InvalidModel);
+            }
+            return Ok(Self {
+                vocab,
+                limit,
+                offsets,
+                pool,
+                bytes,
+            });
+        }
         if (&h[..8] != MAGIC && &h[..8] != SENTENCEPIECE_MAGIC)
             || !(1..=65535).contains(&n)
             || merges > 65536
@@ -358,6 +428,7 @@ impl StoredVocab {
         }
         Ok(Self {
             vocab: n,
+            limit: n,
             offsets,
             pool,
             bytes,
@@ -370,8 +441,11 @@ impl StoredVocab {
         id: u32,
         dest: &mut [u8],
     ) -> Result<usize, Error> {
-        if id >= self.vocab {
+        if id >= self.limit {
             return Err(Error::Length);
+        }
+        if id >= self.vocab {
+            return Ok(0);
         }
         let mut span = [0u8; 8];
         r.read_at(self.offsets + u64::from(id) * 4, &mut span)?;

@@ -1,3 +1,4 @@
+mod qwen;
 use anyhow::{Context, Result, anyhow, ensure};
 use nomi::tokenizer::{LETTER, MAGIC, NUMBER, SENTENCEPIECE_MAGIC, SPACE, Tokenizer};
 use serde_json::{Value, json};
@@ -59,6 +60,9 @@ fn classes() -> Vec<u32> {
 pub fn pack(root: &Path, dest: &Path) -> Result<()> {
     let j: Value = serde_json::from_slice(&fs::read(root.join("tokenizer.json"))?)?;
     let c: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    if c["model_type"] == "qwen2" {
+        return qwen::pack(&j, &c, dest);
+    }
     let m = &j["model"];
     let sp = m["byte_fallback"] == true;
     ensure!(
@@ -247,17 +251,17 @@ pub fn pack(root: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn ids(t: &Tokenizer<'_>, text: &str) -> Result<Vec<u32>> {
-    let capacity = text.len().checked_add(2).context("text too long")?;
+pub fn ids(t: &nomi::tokenizer::Encoder<'_>, text: &str) -> Result<Vec<u32>> {
+    let (capacity, scratch) = t.capacity(text).map_err(error)?;
     let mut ids = vec![0; capacity];
-    let mut work = vec![0; capacity];
+    let mut work = vec![0; scratch];
     let n = t.encode(text, &mut ids, &mut work).map_err(error)?;
     ids.truncate(n);
     Ok(ids)
 }
 pub fn tokenize(path: &str, text: Option<&str>) -> Result<()> {
     let bytes = fs::read(path)?;
-    let t = Tokenizer::load(&bytes).map_err(error)?;
+    let t = nomi::tokenizer::Encoder::load(&bytes).map_err(error)?;
     if let Some(text) = text {
         let ids = ids(&t, text)?;
         println!(

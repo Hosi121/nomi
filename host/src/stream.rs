@@ -385,7 +385,7 @@ pub fn text(
     batch: usize,
 ) -> Result<()> {
     let bytes = fs::read(tokenizer)?;
-    let t = nomi::tokenizer::Tokenizer::load(&bytes).map_err(error)?;
+    let t = nomi::tokenizer::Encoder::load(&bytes).map_err(error)?;
     let ids = crate::tokenizer::ids(&t, prompt)?;
     ensure!(!ids.is_empty(), "prompt must have at least one token");
     let mut stdout = io::stdout().lock();

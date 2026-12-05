@@ -1,8 +1,9 @@
-// SmolLM2-135M-Instruct, with original BF16 weights on an SD card.
+// Stream Llama and Qwen2 inference weights from an SD card.
 #include "nomi.h"
 #include "driver/sdmmc_host.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,8 +21,11 @@ static const uint32_t default_ids[] = {504, 3575, 282, 4649, 314}; // The capita
 static const uint32_t expected[] = {7042, 30, 7042, 314, 260}; // Paris. Paris is the
 #define COUNT(a) (sizeof(a)/sizeof((a)[0]))
 
-struct sd_reader { FILE *file; uint64_t pos, total, next_yield; };
+struct sd_reader { FILE *file; uint64_t pos, total, reads, next_yield; };
 struct result {
+    struct sd_reader *model;
+    uint64_t previous_bytes, previous_reads;
+    int64_t step_start;
     size_t step, mismatches, checked, text_bytes;
     FILE *reference;
     bool has_ids;
@@ -34,7 +38,6 @@ struct result {
 struct prompt {
     uint8_t text[512];
     uint32_t ids[512];
-    uint16_t work[512];
     size_t count;
     bool custom;
 };
@@ -47,6 +50,7 @@ static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) 
     if (fread(dest, 1, bytes, s->file) != bytes) return -1;
     s->pos = offset + bytes;
     s->total += bytes;
+    ++s->reads;
     if (s->total >= s->next_yield) {
         vTaskDelay(1);
         s->next_yield = s->total + 1024*1024;
@@ -94,8 +98,12 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
     size_t size = (size_t)meta.st_size;
     uint8_t *mapped = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!mapped) return false;
-    bool ok = !read_at(tok, 0, mapped, size) &&
-              !nomi_bpe_encode(mapped, size, prompt.text, n, prompt.ids, prompt.work, COUNT(prompt.ids), &prompt.count);
+    // Canonical decomposition fits at most four Unicode scalars per input scalar.
+    size_t work_words = 4 * n + 2;
+    uint32_t *work = heap_caps_calloc(work_words, sizeof(*work), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool ok = work && !read_at(tok, 0, mapped, size) &&
+              !nomi_text_encode(mapped, size, prompt.text, n, prompt.ids, COUNT(prompt.ids), work, work_words, &prompt.count);
+    free(work);
     free(mapped);
     if (!ok || !prompt.count) return false;
     if (!prompt.custom && (prompt.count != COUNT(default_ids) || memcmp(default_ids, prompt.ids, sizeof(default_ids)))) return false;
@@ -107,7 +115,11 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
 
 static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab) {
     struct result *r = ctx;
-    ESP_LOGI("nomi", "step=%u token=%" PRIu32, (unsigned)r->step, token);
+    ESP_LOGI("nomi", "step=%u token=%" PRIu32 " model_bytes=%" PRIu64 " reads=%" PRIu64 " elapsed_us=%" PRId64,
+             (unsigned)r->step, token, r->model->total-r->previous_bytes, r->model->reads-r->previous_reads,
+             esp_timer_get_time()-r->step_start);
+    r->previous_bytes = r->model->total;
+    r->previous_reads = r->model->reads;
     bool have_default = r->default_prompt && !r->has_ids && r->step<COUNT(expected);
     uint32_t target = have_default ? expected[r->step] : 0;
     ++r->step;
@@ -135,6 +147,7 @@ static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab
         }
         r->text_bytes += n;
     }
+    r->step_start = esp_timer_get_time();
     return 0;
 }
 
@@ -169,6 +182,7 @@ void app_main(void) {
     } else if (errno!=ENOENT) { ESP_LOGE("nomi", "cannot open TOKENS.U32"); goto done; }
     if (!prepare_prompt(&tok,&vocab)) { ESP_LOGE("nomi", "invalid prompt or tokenizer on SD"); goto done; }
     result.default_prompt = !prompt.custom;
+    if (batch.tokens > prompt.count) batch.tokens = prompt.count;
 #ifdef CONFIG_NOMI_KV_BF16
     const uint32_t kv = NOMI_KV_BF16;
 #else
@@ -195,6 +209,10 @@ void app_main(void) {
         .new_tokens=CONFIG_NOMI_GENERATE_TOKENS, .user=&result, .emit=emit };
     ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u", info.file_bytes,
              (unsigned)(b.arena_floats*sizeof(float)),(unsigned)b.io_bytes,(unsigned)(scratch_floats*sizeof(float)));
+    result.model = &source;
+    result.previous_bytes = source.total;
+    result.previous_reads = source.reads;
+    result.step_start = esp_timer_get_time();
     int err = nomi_lm_generate_with_kv(&file,&b,&request,batch.tokens>1 ? &batch : NULL,kv);
     if (result.tokenizer) {
         fputs("Generated: ",stdout);

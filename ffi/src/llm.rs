@@ -536,3 +536,50 @@ pub unsafe extern "C" fn nomi_bpe_encode(
         Err(e) => status(e),
     }
 }
+
+/// Encode compact and wide vocabularies with caller-owned word buffers.
+/// # Safety
+/// The mapping and text must remain readable. The exclusive IDs, work and
+/// written buffers must be aligned, initialized and disjoint from all inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_text_encode(
+    mapping: *const u8,
+    len: usize,
+    text: *const u8,
+    text_len: usize,
+    ids: *mut u32,
+    capacity: usize,
+    work: *mut u32,
+    work_words: usize,
+    written: *mut usize,
+) -> i32 {
+    if text.is_null()
+        || text_len > isize::MAX as usize
+        || ids.is_null()
+        || !ids.is_aligned()
+        || work.is_null()
+        || !work.is_aligned()
+        || written.is_null()
+        || !written.is_aligned()
+        || capacity > isize::MAX as usize / 4
+        || work_words > isize::MAX as usize / 4
+    {
+        return -1;
+    }
+    let mapping = match unsafe { bytes(mapping, len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let Ok(text) = core::str::from_utf8(unsafe { slice::from_raw_parts(text, text_len) }) else {
+        return -2;
+    };
+    let ids = unsafe { slice::from_raw_parts_mut(ids, capacity) };
+    let work = unsafe { slice::from_raw_parts_mut(work, work_words) };
+    match nomi::tokenizer::Encoder::load(mapping).and_then(|t| t.encode(text, ids, work)) {
+        Ok(n) => {
+            unsafe { written.write(n) };
+            0
+        }
+        Err(e) => status(e),
+    }
+}
