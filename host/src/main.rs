@@ -1,6 +1,7 @@
 mod arena;
 mod compile;
 mod detect;
+mod llm;
 mod onnx;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::graph::Model;
@@ -50,8 +51,12 @@ fn main() -> Result<()> {
         [cmd, model, width, height, rgb] if cmd == "detect" => {
             detect::run(model, width.parse()?, height.parse()?, rgb)?;
         }
+        [cmd, model, tokenizer, prompt, count] if cmd == "generate" => {
+            llm::generate(model, tokenizer, prompt, count.parse()?)?
+        }
+        [cmd, model, tokens, dest] if cmd == "logits" => llm::logits(model, tokens, dest)?,
         _ => bail!(
-            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb"
+            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32"
         ),
     }
     Ok(())

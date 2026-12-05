@@ -62,3 +62,18 @@ python3 tools/check_qemu.py target/yolo-esp32s3 --psram-mib 8 --marker 'nomi: YO
 ESP-IDF v5.5.2 と S3 QEMU で、固定入力の 302,400 値が個別に `abs(error) <= 1e-4 + 1e-5 * abs(reference)` を満たした。最大絶対誤差は 0.0001297。モデルファイルは 10,469,704 バイト、検証用 S3 アプリ本体は 187,776 バイト。数値は別々のパーティションを指す。実機の速度・消費電力は未測定。
 
 ESP32-P4 rev 1.3 も、ESP-EMU v1.4.0・rev0 ROM・32 MiB PSRAM の構成で同じ 302,400 値が許容誤差内に収まった。検証用 P4 アプリ本体は 201,056 バイト。P4 のビルドで PSRAM を使うときは、ESP-IDF の整数補助ルーチンも同じ ilp32f ABI の libgcc とリンクする。
+
+## LLM の FP32 生成
+
+`nomi::llm::Llama::load_v0` は llama2.c v0 形式の重みを読取専用で借りる。文脈長を選んで KV キャッシュと作業領域を一度確保する。プロンプトの最後のトークンだけ語彙への射影を実行し、decode では過去の K/V を再利用する。文脈の超過はセッションを変更する前にエラーとして返す。
+
+```sh
+base=https://huggingface.co/karpathy/tinyllamas/resolve/0bd21da7698eaf29a0d7de3992de8a46ef624add/stories260K
+curl -fL "$base/stories260K.bin" -o target/fixtures/stories260K.bin
+curl -fL "$base/tok512.bin" -o target/fixtures/tok512.bin
+target/release/nomi-host generate target/fixtures/stories260K.bin target/fixtures/tok512.bin 'Once upon a time' 32
+curl -fL https://raw.githubusercontent.com/karpathy/llama2.c/350e04fe35433e6d2941dce5a1f53308f87058eb/run.c -o target/fixtures/run.c
+python3 tools/verify_llm.py target/fixtures/stories260K.bin target/fixtures/run.c
+```
+
+ホストで stories260K の 7 トークン・全 3,584 logits を llama2.c と比較し、最大絶対誤差 0.0000153、全位置の argmax が一致した。`Once upon a time` に続く 32 トークンの greedy 生成では、重み 1,056,540 バイト、文脈容量 36、arena 50,704 バイト（うち KV 46,080 バイト）。

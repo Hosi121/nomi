@@ -1,0 +1,42 @@
+use nomi::{Error, llm::Llama};
+
+fn fixture(shared: bool) -> Vec<u32> {
+    // D=4, FF=6, one layer, two Q heads sharing one KV head, 5 vocab rows.
+    let mut words = vec![4, 6, 1, 2, 1, if shared { 5 } else { (-5i32) as u32 }, 8];
+    let n = 20 + 4 + 16 + 8 + 8 + 16 + 4 + 24 + 24 + 24 + 4 + 16 + if shared { 0 } else { 20 };
+    for i in 0..n {
+        words.push((((i * 17 % 37) as f32 - 12.) / 19.).to_bits());
+    }
+    words
+}
+#[test]
+fn prefill_matches_steps_and_validates_before_mutating_kv() {
+    for shared in [true, false] {
+        let words = fixture(shared);
+        let model = Llama::load_v0(bytemuck::cast_slice(&words)).unwrap();
+        let elems = model.config().arena_elements(4).unwrap();
+        let mut a = vec![f32::NAN; elems];
+        let mut b = a.clone();
+        let mut s = model.session(4, &mut a).unwrap();
+        let mut reference = model.session(4, &mut b).unwrap();
+        let ids = [1, 4, 2];
+        for id in &ids[..2] {
+            reference.step(*id).unwrap();
+        }
+        assert_eq!(s.prefill(&ids).unwrap(), reference.step(2).unwrap());
+        assert_eq!(s.prefill(&[1, 2]), Err(Error::ContextFull));
+        assert_eq!(s.step(5), Err(Error::InvalidShape));
+        assert_eq!(s.position(), 3);
+        assert_eq!(s.step(3).unwrap(), reference.step(3).unwrap());
+        s.reset();
+        reference.reset();
+        assert_eq!(s.step(0).unwrap(), reference.step(0).unwrap());
+        assert!(model.session(4, &mut b[..elems - 1]).is_err());
+    }
+}
+#[test]
+fn truncated_checkpoint_fails_before_allocating() {
+    let w = fixture(true);
+    assert!(Llama::load_v0(bytemuck::cast_slice(&w[..w.len() - 1])).is_err());
+    assert!(Llama::load_v0(&[]).is_err());
+}

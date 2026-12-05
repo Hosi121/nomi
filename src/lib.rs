@@ -10,6 +10,7 @@ pub mod quant;
 pub enum Error {
     InvalidShape,
     InvalidModel,
+    ContextFull,
     SizeOverflow,
     Length,
     InvalidQuantization,
@@ -53,3 +54,4 @@ pub fn silu(x: f32) -> f32 {
 }
 
 pub mod graph;
+pub mod llm;
