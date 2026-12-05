@@ -18,7 +18,11 @@ struct Layout {
 }
 
 impl Layout {
-    fn build(g: &Graph, nodes: &[(Node, bool)]) -> Result<Self> {
+    fn build(
+        g: &Graph,
+        nodes: &[(Node, bool)],
+        joins: &HashMap<String, Vec<String>>,
+    ) -> Result<Self> {
         ensure!(
             g.inputs.len() == 1 && !g.outputs.is_empty(),
             "one input and at least one output required"
@@ -48,6 +52,11 @@ impl Layout {
         for (step, (n, _)) in nodes.iter().enumerate() {
             for name in &n.input {
                 ends.insert(name.as_str(), step);
+                if let Some(parts) = joins.get(name) {
+                    for part in parts {
+                        ends.insert(part.as_str(), step);
+                    }
+                }
             }
         }
         for out in &g.outputs {
@@ -69,6 +78,9 @@ impl Layout {
             })?)?;
             let last = *ends.get(name.as_str()).unwrap_or(&first);
             ensure!(last >= first, "unordered tensor {name}");
+            // A fused concat is a logical shape only. Its input spans are read
+            // directly by the following pointwise convolution.
+            let len = if joins.contains_key(name) { 0 } else { len };
             lifetimes.push(crate::arena::Lifetime { first, last, len });
         }
         let (peak, assigned) = crate::arena::plan(&lifetimes)?;
@@ -129,8 +141,53 @@ fn fused_nodes(g: &Graph) -> Vec<(Node, bool)> {
     nodes
 }
 
+fn pointwise_joins(g: &Graph, nodes: &[(Node, bool)]) -> HashMap<String, Vec<String>> {
+    let mut uses = HashMap::new();
+    for (n, _) in nodes {
+        for name in &n.input {
+            *uses.entry(name.as_str()).or_insert(0) += 1;
+        }
+    }
+    for o in &g.outputs {
+        *uses.entry(o.name.as_str()).or_insert(0) += 1;
+    }
+    let mut joins = HashMap::new();
+    for pair in nodes.windows(2) {
+        let (a, b) = (&pair[0].0, &pair[1].0);
+        let single_use = a.output.len() == 1
+            && b.input.first() == a.output.first()
+            && uses.get(a.output[0].as_str()) == Some(&1);
+        let attr = |n: &Node, k: &str, default: i64| {
+            n.attrs
+                .iter()
+                .find(|a| a.name == k)
+                .map_or(default, |a| a.int)
+        };
+        let vector = |k: &str, want: &[i64], required: bool| {
+            b.attrs
+                .iter()
+                .find(|a| a.name == k)
+                .map_or(!required, |a| a.ints == want)
+        };
+        if single_use
+            && a.kind == "Concat"
+            && a.input.len() >= 2
+            && matches!(attr(a, "axis", 0), 1 | -3)
+            && b.kind == "Conv"
+            && attr(b, "group", 1) == 1
+            && vector("kernel_shape", &[1, 1], true)
+            && vector("strides", &[1, 1], false)
+            && vector("pads", &[0; 4], false)
+        {
+            joins.insert(a.output[0].clone(), a.input.clone());
+        }
+    }
+    joins
+}
+
 struct Compiler<'a> {
     layout: Layout,
+    joins: HashMap<String, Vec<String>>,
     constants: HashMap<&'a str, &'a Tensor>,
     stored: HashMap<String, Span>,
     weights: Vec<f32>,
@@ -281,8 +338,34 @@ impl Compiler<'_> {
                     ensure!(
                         self.constants.get(input(2)?).context("bias")?.dims == [i64::from(out[1])]
                     );
+                    let mut parts = Vec::new();
+                    if let Some(inputs) = self.joins.get(x) {
+                        let mut first = 0u32;
+                        let plane = elements(&s[2..])?;
+                        for name in inputs {
+                            let p = shape(name)?;
+                            ensure!(p.len() == 4 && p[0] == 1 && p[2..] == s[2..]);
+                            parts.push((span(name)?, first, plane));
+                            first = first.checked_add(p[1]).context("channel sum")?;
+                        }
+                        ensure!(first == s[1]);
+                    }
                     let weights = self.weight(input(1)?)?;
                     let bias = self.weight(input(2)?)?;
+                    if !parts.is_empty() {
+                        for (src, first_channel, plane) in parts {
+                            self.ops.push(Op::PointwisePart {
+                                src,
+                                dst,
+                                weights,
+                                bias,
+                                first_channel,
+                                plane,
+                                silu,
+                            });
+                        }
+                        return Ok(());
+                    }
                     self.ops.push(Op::Conv {
                         src,
                         dst,
@@ -365,27 +448,29 @@ impl Compiler<'_> {
                     );
                     sizes.push(i64::from(p[axis]));
                     let count = elements(&p[axis..])?;
-                    self.ops.push(if concat {
-                        Op::CopyBlocks {
-                            src: span(name)?,
-                            dst,
-                            from_block: count,
-                            to_block: block,
-                            from: 0,
-                            to: offset,
-                            count,
-                        }
-                    } else {
-                        Op::CopyBlocks {
-                            src: span(x)?,
-                            dst: span(name)?,
-                            from_block: block,
-                            to_block: count,
-                            from: offset,
-                            to: 0,
-                            count,
-                        }
-                    });
+                    if !self.joins.contains_key(y) {
+                        self.ops.push(if concat {
+                            Op::CopyBlocks {
+                                src: span(name)?,
+                                dst,
+                                from_block: count,
+                                to_block: block,
+                                from: 0,
+                                to: offset,
+                                count,
+                            }
+                        } else {
+                            Op::CopyBlocks {
+                                src: span(x)?,
+                                dst: span(name)?,
+                                from_block: block,
+                                to_block: count,
+                                from: offset,
+                                to: 0,
+                                count,
+                            }
+                        });
+                    }
                     offset = offset.checked_add(count).context("span overflow")?;
                 }
                 ensure!(offset == block);
@@ -543,7 +628,8 @@ pub fn compile(model: onnx::Model) -> Result<Vec<u8>> {
     );
     let g = model.graph.context("missing graph")?;
     let nodes = fused_nodes(&g);
-    let layout = Layout::build(&g, &nodes)?;
+    let joins = pointwise_joins(&g, &nodes);
+    let layout = Layout::build(&g, &nodes, &joins)?;
     let constants = g
         .initializers
         .iter()
@@ -569,6 +655,7 @@ pub fn compile(model: onnx::Model) -> Result<Vec<u8>> {
     }
     let mut c = Compiler {
         layout,
+        joins,
         constants,
         stored: HashMap::new(),
         weights: vec![],

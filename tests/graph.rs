@@ -52,3 +52,21 @@ fn aliasing_and_overflowing_dimensions_are_rejected() {
     };
     assert_eq!(op.execute(&[], &mut arena), Err(Error::InvalidShape));
 }
+
+#[test]
+fn segmented_pointwise_accumulates_in_channel_order() {
+    let mut arena = [2., 3., 4., 5., 6., 7., 0., 0., 0., 0.];
+    let weights = [2., -1., 3., 4., 5., -6., 1., -2.];
+    let part = |src, first| Op::PointwisePart {
+        src,
+        dst: span(6, 4),
+        weights: span(0, 6),
+        bias: span(6, 2),
+        first_channel: first,
+        plane: 2,
+        silu: false,
+    };
+    part(span(0, 4), 0).execute(&weights, &mut arena).unwrap();
+    part(span(4, 2), 2).execute(&weights, &mut arena).unwrap();
+    assert_eq!(&arena[6..], &[19., 23., -10., -7.]);
+}

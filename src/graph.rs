@@ -103,6 +103,17 @@ pub enum Op {
         dst: Span,
         width: u32,
     },
+    /// Accumulate contiguous source channels into a 1x1 convolution. The first
+    /// segment initializes bias and the last segment applies the activation.
+    PointwisePart {
+        src: Span,
+        dst: Span,
+        weights: Span,
+        bias: Span,
+        first_channel: u32,
+        plane: u32,
+        silu: bool,
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -181,6 +192,56 @@ impl Op {
                 )?;
                 Layer::fp32(s, w.read(weights)?, bias.read(weights)?, silu)?
                     .run(inputs.get(src)?, out)?;
+            }
+            PointwisePart {
+                src,
+                dst,
+                weights: w,
+                bias,
+                first_channel,
+                plane,
+                silu,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let source = inputs.get(src)?;
+                let (weights, bias) = (w.read(weights)?, bias.read(weights)?);
+                let plane = plane as usize;
+                let first = first_channel as usize;
+                if plane == 0
+                    || bias.is_empty()
+                    || source.is_empty()
+                    || !source.len().is_multiple_of(plane)
+                    || bias.len().checked_mul(plane) != Some(out.len())
+                    || !weights.len().is_multiple_of(bias.len())
+                {
+                    return Err(Error::InvalidShape);
+                }
+                let channels = weights.len() / bias.len();
+                let end = first
+                    .checked_add(source.len() / plane)
+                    .ok_or(Error::SizeOverflow)?;
+                if end > channels {
+                    return Err(Error::InvalidShape);
+                }
+                for ((o, row), &b) in out
+                    .chunks_exact_mut(plane)
+                    .zip(weights.chunks_exact(channels))
+                    .zip(bias)
+                {
+                    if first == 0 {
+                        o.fill(b);
+                    }
+                    for (&w, values) in row[first..end].iter().zip(source.chunks_exact(plane)) {
+                        for (o, &v) in o.iter_mut().zip(values) {
+                            *o += w * v;
+                        }
+                    }
+                    if end == channels && silu {
+                        for v in o {
+                            *v = crate::silu(*v);
+                        }
+                    }
+                }
             }
             Add { left, right, dst } | Mul { left, right, dst } => {
                 let (inputs, out) = separate(arena, dst)?;
