@@ -151,3 +151,20 @@ SmolLM2-135M-Instruct の元の BF16 重みを使い、ホストで「The capita
 Concat の出力が直後の 1×1 畳み込みだけに渡るとき、コンパイラは各入力のチャネルを元の領域から順番に積和する。YOLO11n の最大の結合コピーが消え、演算列 4,451 バイト、モデル 10,469,460 バイト、arena は 3,584,000 から 2,867,200 バイトになった。モデルと固定入力を揃えたホスト実行では全 302,400 個の FP32 データが結合コピーのある版とビット単位で一致した。
 
 `nomi-host compile-small MODEL.onnx MODEL.nomi` は、隣接する畳み込み間のテンソルを 1 チャネルずつ受け渡す配置も探索する。各候補の生存期間を再計算し、arena の削減に寄与するペアを残す。YOLO11n では 2 ペアが選ばれ、arena はさらに **2,355,200 バイト**、モデルは 10,469,416 バイトになった。S3 と P4 の検証ファームはそれぞれ 192,400 バイトと 206,496 バイト。両エミュレータで 302,400 値すべてが FP32 参照の許容誤差内に入り、ホストでは従来の出力とビット単位で一致した。
+
+### SD カードから ESP-IDF ファームで SmolLM2 を生成する
+
+`examples/llm-sd` は SDMMC の FAT ボリュームから `MODEL.LM` を読み、固定の英文プロンプトで greedy 生成する。カードに `LOGITS.F32` があれば、各生成ステップで全 49,152 logits も比較する。モデルをファームウェアに含める必要はない。サンプルは ESP-IDF の標準 SDMMC ピン設定を使う。実機に載せる際はボードの SD 配線と電源を確認する。
+
+```sh
+# mtools、dosfstools を使って新しいエミュレータ用 FAT イメージを準備する
+python3 tools/verify_stream_llm.py target/smollm target/smollm.lm --emit-reference target/LOGITS.F32
+truncate -s 384M target/smollm-sd.img
+mkfs.fat -F 16 -s 16 target/smollm-sd.img
+mcopy -i target/smollm-sd.img target/smollm.lm ::/MODEL.LM
+mcopy -i target/smollm-sd.img target/LOGITS.F32 ::/LOGITS.F32
+idf.py -C examples/llm-sd -B "$PWD/target/llm-sd-s3" -D SDKCONFIG="$PWD/target/llm-sd-s3/sdkconfig" -D IDF_TARGET=esp32s3 build merge-bin
+python3 tools/check_qemu.py target/llm-sd-s3 --esp-emu esp-emu --chip esp32s3 --psram-mib 8 --sd target/smollm-sd.img --marker 'nomi: LLM PASS' --timeout 4200
+```
+
+P4 はビルドターゲットを `esp32p4` に設定する。ESP-IDF v5.5.2 の rev 0.x/1.x 用ファームを使う場合、ESP-EMU に rev0 ROM と同じ世代の eFuse を指定する。C API の `nomi_lm_info` は文脈長から必要な領域を返し、`nomi_lm_generate` は呼出し元の読み出し関数から重みを取得する。`emit` でトークンと logits を受け取り、EOS 等の条件で生成を終了できる。

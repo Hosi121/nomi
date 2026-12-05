@@ -1,0 +1,196 @@
+//! Bounded-memory decoder API. All application-owned buffers live for the call.
+use super::{bytes, status};
+use core::{ffi::c_void, slice};
+use nomi::{
+    Error,
+    llm::{Config, Decoder, Llama, Weights},
+    stream::{HEADER_BYTES, Header, Layout, ReadAt, StreamWeights},
+};
+
+#[repr(C)]
+pub struct LmInfo {
+    file_bytes: u64,
+    arena_floats: u32,
+    kv_floats: u32,
+    vocab: u32,
+}
+#[repr(C)]
+pub struct LmSource {
+    file_bytes: u64,
+    user: *mut c_void,
+    read_at: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i32>,
+}
+#[repr(C)]
+pub struct LmBuffers {
+    arena: *mut f32,
+    arena_floats: usize,
+    io: *mut u8,
+    io_bytes: usize,
+}
+#[repr(C)]
+pub struct Generation {
+    prompt: *const u32,
+    prompt_tokens: usize,
+    new_tokens: usize,
+    user: *mut c_void,
+    emit: Option<unsafe extern "C" fn(*mut c_void, u32, *const f32, usize) -> i32>,
+}
+
+unsafe fn info(c: Config, size: u64, context: u32, dest: *mut LmInfo) -> Result<(), i32> {
+    if dest.is_null() || !dest.is_aligned() {
+        return Err(-1);
+    }
+    let n = c.arena_elements(context as usize).map_err(status)?;
+    let kv = c.kv_elements(context as usize).map_err(status)?;
+    let value = LmInfo {
+        file_bytes: size,
+        arena_floats: n.try_into().map_err(|_| -4)?,
+        kv_floats: kv.try_into().map_err(|_| -4)?,
+        vocab: c.vocab.try_into().map_err(|_| -4)?,
+    };
+    unsafe { dest.write(value) };
+    Ok(())
+}
+
+/// # Safety
+/// Header points to at least 64 readable bytes. Output is writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_info(header: *const u8, context: u32, dest: *mut LmInfo) -> i32 {
+    if header.is_null() {
+        return -1;
+    }
+    let header = unsafe { &*header.cast::<[u8; HEADER_BYTES]>() };
+    let layout = match Header::decode(header).and_then(Layout::new) {
+        Ok(l) => l,
+        Err(e) => return status(e),
+    };
+    unsafe { info(layout.header().config, layout.size(), context, dest) }.map_or_else(|e| e, |_| 0)
+}
+
+/// # Safety
+/// The entire aligned checkpoint is readable and output is writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_v0_info(
+    ptr: *const u8,
+    len: usize,
+    context: u32,
+    dest: *mut LmInfo,
+) -> i32 {
+    let data = match unsafe { bytes(ptr, len) } {
+        Ok(data) => data,
+        Err(e) => return e,
+    };
+    let m = match Llama::load_v0(data) {
+        Ok(m) => m,
+        Err(e) => return status(e),
+    };
+    unsafe { info(m.config(), len as u64, context, dest) }.map_or_else(|e| e, |_| 0)
+}
+
+impl ReadAt for &LmSource {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
+        let read = self.read_at.ok_or(Error::ReadFailed)?;
+        let end = offset
+            .checked_add(dst.len() as u64)
+            .ok_or(Error::SizeOverflow)?;
+        if end > self.file_bytes {
+            return Err(Error::Length);
+        }
+        if unsafe { read(self.user, offset, dst.as_mut_ptr(), dst.len()) } != 0 {
+            return Err(Error::ReadFailed);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn generate(w: impl Weights, b: &LmBuffers, g: &Generation) -> Result<(), i32> {
+    if b.arena.is_null()
+        || !b.arena.is_aligned()
+        || b.arena_floats > isize::MAX as usize / 4
+        || g.prompt.is_null()
+        || !g.prompt.is_aligned()
+        || g.prompt_tokens == 0
+        || g.prompt_tokens > isize::MAX as usize / 4
+        || g.new_tokens == 0
+    {
+        return Err(-1);
+    }
+    let emit = g.emit.ok_or(-1)?;
+    let context = g.prompt_tokens.checked_add(g.new_tokens - 1).ok_or(-4)?;
+    let arena = unsafe { slice::from_raw_parts_mut(b.arena, b.arena_floats) };
+    let prompt = unsafe { slice::from_raw_parts(g.prompt, g.prompt_tokens) };
+    let mut decoder = Decoder::new(w, context, arena).map_err(status)?;
+    let mut logits = decoder.prefill(prompt).map_err(status)?;
+    for i in 0..g.new_tokens {
+        let mut best = 0;
+        for j in 1..logits.len() {
+            if logits[j] > logits[best] {
+                best = j;
+            }
+        }
+        if unsafe { emit(g.user, best as u32, logits.as_ptr(), logits.len()) } != 0
+            || i + 1 == g.new_tokens
+        {
+            break;
+        }
+        logits = decoder.step(best as u32).map_err(status)?;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// All three structs and the prompt must be readable. Arena and I/O memory
+/// must be initialized, exclusive and disjoint from all input data. read_at
+/// fills exactly the requested bytes on success. emit only borrows the logits
+/// during the callback. Both callbacks preserve all borrowed memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_generate(
+    source: *const LmSource,
+    b: *const LmBuffers,
+    g: *const Generation,
+) -> i32 {
+    if source.is_null()
+        || !source.is_aligned()
+        || b.is_null()
+        || !b.is_aligned()
+        || g.is_null()
+        || !g.is_aligned()
+    {
+        return -1;
+    }
+    let (source, b, g) = unsafe { (&*source, &*b, &*g) };
+    if b.io.is_null() || b.io_bytes > isize::MAX as usize || source.read_at.is_none() {
+        return -1;
+    }
+    let w = match StreamWeights::open(source, source.file_bytes, unsafe {
+        slice::from_raw_parts_mut(b.io, b.io_bytes)
+    }) {
+        Ok(w) => w,
+        Err(e) => return status(e),
+    };
+    unsafe { generate(w, b, g) }.map_or_else(|e| e, |_| 0)
+}
+
+/// # Safety
+/// The aligned checkpoint is readable and the input structs, arena, prompt and
+/// emit callback follow nomi_lm_generate's requirements. The I/O buffer is unused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_v0_generate(
+    ptr: *const u8,
+    len: usize,
+    b: *const LmBuffers,
+    g: *const Generation,
+) -> i32 {
+    if b.is_null() || !b.is_aligned() || g.is_null() || !g.is_aligned() {
+        return -1;
+    }
+    let data = match unsafe { bytes(ptr, len) } {
+        Ok(data) => data,
+        Err(e) => return e,
+    };
+    let m = match Llama::load_v0(data) {
+        Ok(m) => m,
+        Err(e) => return status(e),
+    };
+    unsafe { generate(&m, &*b, &*g) }.map_or_else(|e| e, |_| 0)
+}

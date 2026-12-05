@@ -59,7 +59,7 @@ try:
                     raise SystemExit(0)
                 if "nomi:" in line:
                     print(line, flush=True)
-                if (line.startswith("E (") and "nomi:" in line) or "nomi: FAIL" in line or "YOLO FAIL" in line or "Guru Meditation" in line:
+                if (line.startswith("E (") and "nomi:" in line) or "nomi: FAIL" in line or "YOLO FAIL" in line or "LLM FAIL" in line or "Guru Meditation" in line:
                     raise SystemExit(f"verification failed, see {log.name}")
         raise SystemExit(f"QEMU timed out; see {log.name}")
 finally:

@@ -35,6 +35,36 @@ int32_t nomi_i8_output(const uint8_t *model, size_t bytes, uint32_t index,
 int32_t nomi_i8_run(const uint8_t *model, size_t bytes, int8_t *arena,
                     size_t arena_bytes, void (*after_op)(void));
 
+// Greedy generation for external NOMILM01 files and mapped llama2.c v0 models.
+typedef struct {
+    uint64_t file_bytes;
+    uint32_t arena_floats, kv_floats, vocab;
+} nomi_lm_info_t;
+typedef struct {
+    uint64_t file_bytes;
+    void *user;
+    int32_t (*read_at)(void *user, uint64_t offset, uint8_t *dest, size_t bytes);
+} nomi_lm_source_t;
+typedef struct {
+    float *arena;
+    size_t arena_floats;
+    uint8_t *io;
+    size_t io_bytes;
+} nomi_lm_buffers_t;
+typedef struct {
+    const uint32_t *prompt;
+    size_t prompt_tokens, new_tokens;
+    void *user;
+    // Logits are borrowed for this call only. Return nonzero to stop generation.
+    int32_t (*emit)(void *user, uint32_t token, const float *logits, size_t vocab);
+} nomi_generation_t;
+int32_t nomi_lm_info(const uint8_t header[64], uint32_t context, nomi_lm_info_t *info);
+int32_t nomi_lm_generate(const nomi_lm_source_t *source, const nomi_lm_buffers_t *buffers,
+                         const nomi_generation_t *request);
+int32_t nomi_v0_info(const uint8_t *model, size_t bytes, uint32_t context, nomi_lm_info_t *info);
+int32_t nomi_v0_generate(const uint8_t *model, size_t bytes, const nomi_lm_buffers_t *buffers,
+                         const nomi_generation_t *request);
+
 #ifdef __cplusplus
 }
 #endif
