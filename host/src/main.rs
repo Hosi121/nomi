@@ -1,4 +1,5 @@
 mod compile;
+mod detect;
 mod onnx;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::graph::Model;
@@ -45,8 +46,11 @@ fn main() -> Result<()> {
             }
             fs::write(dst, result)?;
         }
+        [cmd, model, width, height, rgb] if cmd == "detect" => {
+            detect::run(model, width.parse()?, height.parse()?, rgb)?;
+        }
         _ => bail!(
-            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32"
+            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb"
         ),
     }
     Ok(())

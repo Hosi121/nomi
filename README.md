@@ -22,3 +22,5 @@ python3 tools/verify_yolo.py target/fixtures/yolo11n_320.onnx
 4 バイト境界のモデル領域を `nomi::graph::Model::load` に渡し、`arena_elements()` 個の FP32 を一度確保する。`input_mut` に入力を書き、`run` の後で `output(i)?.read(&arena)` から出力を借りる。次の推論で同じ領域を再利用できる。モデル領域は読取専用。モデルの取得元、メモリ配置、起動とクロックの設定はアプリ側で決める。
 
 `nomi::conv` は FP32 と INT8 の単層・タイル実行も提供する。INT8 のバイアスは累積値と同じ単位で渡し、シフトと丸めを出力チャネルごとに設定する。タイル作業領域のサイズは `tile_elements` で取得する。
+
+RGB888 画像の検出は `nomi-host detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb` で実行できる。ヘッダなし RGB888 を letterbox で 320×320 に変換し、DFL による距離復元とクラス横断 NMS を行う。出力は 1 枠につき `COCOクラスID スコア 左 上 右 下`。デバイス側でも同じ前後処理を利用でき、NMS は返す枠数に応じた領域を使う。
