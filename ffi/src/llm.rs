@@ -4,7 +4,7 @@ use core::{ffi::c_void, slice};
 use nomi::{
     Error,
     llm::{Config, Decoder, KvPrecision, Llama, Weights},
-    stream::{HEADER_BYTES, Header, Layout, ReadAt, StreamWeights},
+    stream::{HEADER_BYTES, Header, Layout, MappedWeights, ReadAt, StreamWeights},
 };
 
 #[repr(C)]
@@ -300,6 +300,41 @@ pub unsafe extern "C" fn nomi_lm_generate_with_kv(
         Err(e) => return status(e),
     };
     unsafe { generate(w, b, g, batch.as_ref(), precision) }.map_or_else(|e| e, |_| 0)
+}
+
+/// # Safety
+/// The mapped checkpoint remains readable. The other pointers and callbacks
+/// follow nomi_lm_generate_with_kv; buffers.io is unused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_generate_mapped(
+    ptr: *const u8,
+    len: usize,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+) -> i32 {
+    if b.is_null()
+        || !b.is_aligned()
+        || g.is_null()
+        || !g.is_aligned()
+        || (!batch.is_null() && !batch.is_aligned())
+    {
+        return -1;
+    }
+    let mapping = match unsafe { bytes(ptr, len) } {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let precision = match kv_precision(kv) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let m = match MappedWeights::mapped(mapping) {
+        Ok(m) => m,
+        Err(e) => return status(e),
+    };
+    unsafe { generate(m, &*b, &*g, batch.as_ref(), precision) }.map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety

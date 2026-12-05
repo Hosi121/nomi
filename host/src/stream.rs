@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::{
     Error,
-    llm::{Config, Decoder, KvPrecision, Tensor, Weights},
+    llm::{Config, Decoder, KvPrecision, Llama, Tensor, Weights},
     stream::{Header, Layout, Precision, ReadAt, StreamWeights, layer_tensors},
 };
 use serde_json::Value;
@@ -139,6 +139,67 @@ fn write_quantized(
     Ok(())
 }
 
+fn packed_tensors(h: Header) -> Vec<Tensor> {
+    let mut tensors = vec![Tensor::Embedding];
+    for l in 0..h.config.layers {
+        tensors.extend(layer_tensors(l));
+    }
+    tensors.push(Tensor::FinalNorm);
+    if !h.tied {
+        tensors.push(Tensor::Classifier);
+    }
+    tensors
+}
+
+pub fn pack_v0(source: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
+    let bytes = fs::read(source)?;
+    let m = Llama::load_v0(&bytes).map_err(error)?;
+    let precision = match mode {
+        None | Some("f32") => Precision::F32,
+        Some("w4") => Precision::W4,
+        Some("w8") => Precision::W8,
+        _ => bail!("expected f32, w4 or w8"),
+    };
+    let h = Header {
+        config: m.config(),
+        precision,
+        tied: m.tied(),
+        split_rope: false,
+        theta: 10000.,
+        epsilon: 1e-5,
+    };
+    let layout = Layout::new(h).map_err(error)?;
+    let mut tmp = NamedTempFile::new_in(
+        dest.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    {
+        let mut out = BufWriter::new(tmp.as_file_mut());
+        out.write_all(&h.encode().map_err(error)?)?;
+        for t in packed_tensors(h) {
+            let r = layout.region(t).map_err(error)?;
+            let data = m.tensor(t).map_err(error)?;
+            let mut raw = bytemuck::cast_slice::<f32, u8>(data);
+            let dst = h.precision.tensor(t);
+            if dst == Precision::F32 {
+                out.write_all(raw)?;
+            } else {
+                write_quantized(&mut raw, &mut out, r.rows, r.cols, Precision::F32, dst)?;
+            }
+        }
+        out.flush()?;
+    }
+    ensure!(tmp.as_file().metadata()?.len() == layout.size());
+    tmp.persist(dest)?;
+    eprintln!(
+        "{precision:?} weights, {} bytes, tied embeddings={}",
+        layout.size(),
+        h.tied
+    );
+    Ok(())
+}
+
 /// Pack a single Hugging Face safetensors shard. Transfer original tensor payload bytes.
 pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
     let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
@@ -168,16 +229,8 @@ pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
     }
 
     let layout = Layout::new(h).map_err(error)?;
-    let mut tensors = vec![Tensor::Embedding];
-    for l in 0..h.config.layers {
-        tensors.extend(layer_tensors(l));
-    }
-    tensors.push(Tensor::FinalNorm);
-    if !h.tied {
-        tensors.push(Tensor::Classifier);
-    }
     let mut ranges = vec![];
-    for t in tensors {
+    for t in packed_tensors(h) {
         let r = layout.region(t).map_err(error)?;
         let name = hf_name(t);
         let value = index

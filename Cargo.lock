@@ -147,6 +147,7 @@ name = "nomi-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "nomi",
  "postcard",
  "prost",

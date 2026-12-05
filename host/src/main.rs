@@ -79,6 +79,10 @@ fn main() -> Result<()> {
         [cmd, chip, src, dst] if cmd == "compile-espdl" => {
             fs::write(dst, espdl::compile(&fs::read(src)?, chip)?)?;
         }
+        [cmd, src, dst] if cmd == "pack-v0" => stream::pack_v0(src.as_ref(), dst.as_ref(), None)?,
+        [cmd, src, dst, mode] if cmd == "pack-v0" => {
+            stream::pack_v0(src.as_ref(), dst.as_ref(), Some(mode))?
+        }
         [cmd, root, dst] if cmd == "pack-llm" => stream::pack(root.as_ref(), dst.as_ref(), None)?,
         [cmd, root, dst, mode] if cmd == "pack-llm" => {
             stream::pack(root.as_ref(), dst.as_ref(), Some(mode))?
@@ -133,7 +137,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())

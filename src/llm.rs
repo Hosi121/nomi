@@ -186,6 +186,31 @@ impl<'a> Llama<'a> {
         self.config
     }
 
+    pub fn tied(&self) -> bool {
+        core::ptr::eq(self.embed, self.head)
+    }
+
+    /// Borrow one contiguous tensor directly from the validated v0 mapping.
+    pub fn tensor(&self, t: Tensor) -> Result<&'a [f32], Error> {
+        let (bank, l) = match t {
+            Tensor::Embedding => return Ok(self.embed),
+            Tensor::Classifier => return Ok(self.head),
+            Tensor::FinalNorm => return Ok(self.final_norm),
+            Tensor::AttentionNorm(l) => (self.att_norm, l),
+            Tensor::Query(l) => (self.wq, l),
+            Tensor::Key(l) => (self.wk, l),
+            Tensor::Value(l) => (self.wv, l),
+            Tensor::AttentionOut(l) => (self.wo, l),
+            Tensor::FfnNorm(l) => (self.ffn_norm, l),
+            Tensor::Gate(l) => (self.gate, l),
+            Tensor::Up(l) => (self.up, l),
+            Tensor::Down(l) => (self.down, l),
+        };
+        bank.chunks_exact(bank.len() / self.config.layers)
+            .nth(l)
+            .ok_or(Error::Length)
+    }
+
     pub fn session<'m, 's>(
         &'m self,
         context: usize,
@@ -268,17 +293,13 @@ impl Weights for &Llama<'_> {
     }
     fn rms(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
         let d = self.config.dim;
-        let (weights, index) = match tensor {
-            Tensor::AttentionNorm(l) => (self.att_norm, l),
-            Tensor::FfnNorm(l) => (self.ffn_norm, l),
-            Tensor::FinalNorm => (self.final_norm, 0),
-            _ => return Err(Error::InvalidModel),
-        };
-        let offset = index.checked_mul(d).ok_or(Error::SizeOverflow)?;
-        let w = weights
-            .get(offset..)
-            .and_then(|v| v.get(..d))
-            .ok_or(Error::Length)?;
+        if !matches!(
+            tensor,
+            Tensor::AttentionNorm(_) | Tensor::FfnNorm(_) | Tensor::FinalNorm
+        ) {
+            return Err(Error::InvalidModel);
+        }
+        let w = self.tensor(tensor)?;
         if x.len() != d || out.len() != d {
             return Err(Error::Length);
         }
@@ -286,26 +307,16 @@ impl Weights for &Llama<'_> {
         Ok(())
     }
     fn project(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
-        let (weights, layer) = match tensor {
-            Tensor::Query(l) => (self.wq, l),
-            Tensor::Key(l) => (self.wk, l),
-            Tensor::Value(l) => (self.wv, l),
-            Tensor::AttentionOut(l) => (self.wo, l),
-            Tensor::Gate(l) => (self.gate, l),
-            Tensor::Up(l) => (self.up, l),
-            Tensor::Down(l) => (self.down, l),
-            Tensor::Classifier => (self.head, 0),
-            _ => return Err(Error::InvalidModel),
-        };
-        if x.is_empty() || out.is_empty() {
-            return Err(Error::InvalidShape);
+        if matches!(
+            tensor,
+            Tensor::AttentionNorm(_) | Tensor::FfnNorm(_) | Tensor::FinalNorm | Tensor::Embedding
+        ) {
+            return Err(Error::InvalidModel);
         }
-        let size = product(&[x.len(), out.len()])?;
-        let offset = layer.checked_mul(size).ok_or(Error::SizeOverflow)?;
-        let w = weights
-            .get(offset..)
-            .and_then(|v| v.get(..size))
-            .ok_or(Error::Length)?;
+        let w = self.tensor(tensor)?;
+        if x.is_empty() || out.is_empty() || x.len().checked_mul(out.len()) != Some(w.len()) {
+            return Err(Error::Length);
+        }
         linear(w, x, out);
         Ok(())
     }

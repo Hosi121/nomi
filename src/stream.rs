@@ -246,10 +246,42 @@ pub trait ReadAt {
     fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error>;
 }
 
+enum Storage<'a, R> {
+    Stream { reader: R, buffer: &'a mut [u8] },
+    Mapped(&'a [u8]),
+}
+
+impl ReadAt for &[u8] {
+    fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error> {
+        let start = usize::try_from(offset).map_err(|_| Error::SizeOverflow)?;
+        let data = self
+            .get(start..)
+            .and_then(|r| r.get(..dest.len()))
+            .ok_or(Error::Length)?;
+        dest.copy_from_slice(data);
+        Ok(())
+    }
+}
+
 pub struct StreamWeights<'a, R> {
     layout: Layout,
-    reader: R,
-    buffer: &'a mut [u8],
+    storage: Storage<'a, R>,
+}
+
+/// Access packed flash/ROM weights in place, with no read buffer.
+pub type MappedWeights<'a> = StreamWeights<'a, &'a [u8]>;
+impl<'a> MappedWeights<'a> {
+    pub fn mapped(data: &'a [u8]) -> Result<Self, Error> {
+        let h = data.first_chunk::<HEADER_BYTES>().ok_or(Error::Length)?;
+        let layout = Layout::new(Header::decode(h)?)?;
+        if layout.size() != data.len() as u64 {
+            return Err(Error::Length);
+        }
+        Ok(Self {
+            layout,
+            storage: Storage::Mapped(data),
+        })
+    }
 }
 
 impl<'a, R: ReadAt> StreamWeights<'a, R> {
@@ -266,8 +298,7 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         }
         Ok(Self {
             layout,
-            reader,
-            buffer,
+            storage: Storage::Stream { reader, buffer },
         })
     }
     fn chunks(
@@ -277,14 +308,26 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         unit: usize,
         mut f: impl FnMut(&[u8]),
     ) -> Result<(), Error> {
-        let capacity = self.buffer.len() / unit * unit;
+        let (reader, buffer) = match &mut self.storage {
+            Storage::Mapped(data) => {
+                let off = usize::try_from(offset).map_err(|_| Error::SizeOverflow)?;
+                let n = usize::try_from(bytes).map_err(|_| Error::SizeOverflow)?;
+                f(data
+                    .get(off..)
+                    .and_then(|r| r.get(..n))
+                    .ok_or(Error::Length)?);
+                return Ok(());
+            }
+            Storage::Stream { reader, buffer } => (reader, buffer),
+        };
+        let capacity = buffer.len() / unit * unit;
         if capacity == 0 {
             return Err(Error::ScratchTooSmall { required: unit });
         }
         while bytes > 0 {
             let n = bytes.min(capacity as u64) as usize;
-            let buf = &mut self.buffer[..n];
-            self.reader.read_at(offset, buf)?;
+            let buf = &mut buffer[..n];
+            reader.read_at(offset, buf)?;
             f(buf);
             offset += n as u64;
             bytes -= n as u64;
