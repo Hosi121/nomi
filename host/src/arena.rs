@@ -1,0 +1,93 @@
+//! Assign reusable float ranges to inclusive lifetimes. Inputs stay live through
+//! the operation producing their consumers' outputs.
+use anyhow::{Context, Result};
+use nomi::graph::Span;
+use std::cmp::Reverse;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Lifetime {
+    pub first: usize,
+    pub last: usize,
+    pub len: u32,
+}
+
+impl Lifetime {
+    fn overlaps(self, other: Self) -> bool {
+        self.first <= other.last && other.first <= self.last
+    }
+}
+
+fn pack(values: &[Lifetime], order: &[usize]) -> Result<(u32, Vec<Span>)> {
+    let mut peak = 0;
+    let mut placed: Vec<usize> = Vec::with_capacity(values.len());
+    let mut spans = vec![Span { start: 0, len: 0 }; values.len()];
+    let mut occupied = Vec::new();
+    for &i in order {
+        let item = values[i];
+        occupied.clear();
+        occupied.extend(
+            placed
+                .iter()
+                .copied()
+                .filter(|&j| item.overlaps(values[j]))
+                .map(|j| spans[j]),
+        );
+        occupied.sort_unstable_by_key(|s| s.start);
+        let mut start = 0;
+        for s in &occupied {
+            if s.start.saturating_sub(start) >= item.len {
+                break;
+            }
+            start = start.max(s.start + s.len);
+        }
+        peak = peak.max(
+            start
+                .checked_add(item.len)
+                .context("arena exceeds u32 elements")?,
+        );
+        spans[i] = Span {
+            start,
+            len: item.len,
+        };
+        placed.push(i);
+    }
+    Ok((peak, spans))
+}
+
+pub fn plan(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
+    let mut order: Vec<_> = (0..values.len()).collect();
+    let sequential = pack(values, &order)?;
+    order.sort_by_key(|&i| (Reverse(values[i].len), values[i].first, i));
+    let largest_first = pack(values, &order)?;
+    Ok(if largest_first.0 < sequential.0 {
+        largest_first
+    } else {
+        sequential
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_lived_small_value_does_not_fragment_large_slots() {
+        let vals = [
+            (0, 1, 3),
+            (0, 2, 4),
+            (1, 1, 2),
+            (2, 3, 8),
+            (3, 4, 4),
+            (4, 5, 3),
+        ]
+        .map(|(first, last, len)| Lifetime { first, last, len });
+        let (peak, spans) = plan(&vals).unwrap();
+        for (i, &s) in spans.iter().enumerate() {
+            assert!(s.start + s.len <= peak);
+            for (j, &t) in spans[..i].iter().enumerate() {
+                if vals[i].overlaps(vals[j]) {
+                    assert!(s.start + s.len <= t.start || t.start + t.len <= s.start);
+                }
+            }
+        }
+    }
+}

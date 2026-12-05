@@ -54,35 +54,29 @@ impl Layout {
             ends.insert(out.name.as_str(), nodes.len());
         }
         let input = &g.inputs[0].name;
-        let len = elements(&shapes[input])?;
-        let span = Span { start: 0, len };
-        let mut spans = HashMap::from([(input.clone(), span)]);
-        let mut live = vec![(span, *ends.get(input.as_str()).context("input not used")?)];
-        let mut peak = len;
-        for (step, (n, _)) in nodes.iter().enumerate() {
-            live.retain(|&(_, end)| end >= step);
-            for name in &n.output {
-                ensure!(!spans.contains_key(name), "duplicate output {name}");
-                let len = elements(shapes.get(name).with_context(|| {
-                    format!("missing static shape for {name}; run ONNX shape inference")
-                })?)?;
-                live.sort_by_key(|(s, _)| s.start);
-                let mut start = 0u32;
-                for (other, _) in &live {
-                    if other.start - start >= len {
-                        break;
-                    }
-                    start = other
-                        .start
-                        .checked_add(other.len)
-                        .context("arena too large")?;
-                }
-                let span = Span { start, len };
-                peak = peak.max(start.checked_add(len).context("arena too large")?);
-                live.push((span, *ends.get(name.as_str()).unwrap_or(&step)));
-                spans.insert(name.clone(), span);
-            }
+        let names = std::iter::once((input, 0))
+            .chain(
+                nodes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(step, (n, _))| n.output.iter().map(move |name| (name, step))),
+            )
+            .collect::<Vec<_>>();
+        let mut lifetimes = Vec::with_capacity(names.len());
+        for &(name, first) in &names {
+            let len = elements(shapes.get(name).with_context(|| {
+                format!("missing static shape for {name}; run ONNX shape inference")
+            })?)?;
+            let last = *ends.get(name.as_str()).unwrap_or(&first);
+            ensure!(last >= first, "unordered tensor {name}");
+            lifetimes.push(crate::arena::Lifetime { first, last, len });
         }
+        let (peak, assigned) = crate::arena::plan(&lifetimes)?;
+        let spans = names
+            .into_iter()
+            .map(|(name, _)| name.clone())
+            .zip(assigned)
+            .collect();
         Ok(Self {
             shapes,
             spans,

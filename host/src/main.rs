@@ -1,3 +1,4 @@
+mod arena;
 mod compile;
 mod detect;
 mod onnx;
