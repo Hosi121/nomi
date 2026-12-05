@@ -93,3 +93,25 @@ python3 tools/verify_llm.py target/fixtures/stories260K.bin target/fixtures/run.
 python3 tools/evaluate_coco.py target/fixtures/yolo11n_320.onnx target/fixtures/yolo11n_320.nomi \
     /data/instances_val2017.json /data/val2017.zip target/coco-fp32
 ```
+
+## YOLO11n の INT8 モード
+
+公式の対称 INT8 モデルを PC 上で変換し、ブロック化した畳み込み、Swish のルックアップテーブル、ターゲット別の丸めを実行する。RGB888 は INT8 の NHWC 入力に直接変換し、検出時は必要な候補の分布だけを FP32 に戻す。
+
+```sh
+base=https://raw.githubusercontent.com/espressif/esp-dl/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models/coco_detect/models
+for chip in s3 p4; do
+    curl -fL "$base/$chip/coco_detect_yolo11n_320_s8_v1.espdl" -o "target/fixtures/$chip.espdl"
+    python3 tools/verify_int8.py "$chip" "target/fixtures/$chip.espdl" target/int8
+done
+target/release/nomi-host detect target/int8/s3.q8 810 1080 target/fixtures/bus.rgb
+```
+
+各機種向けの固定入力に対する 6 ヘッドを、同じモデルを実行した公式 ESP-DL v3.3.16 の出力と照合した。S3 と P4 の各 302,400 バイトが一致した。比較順は box0, score0, box1, score1, box2, score2。P4 の参照ファームは ESP-IDF v5.5.2 の `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n` と ESP-EMU v1.4.0 の内蔵 rev3 ROM、S3 の参照ファームは S3 エミュレータで実行した。
+
+| YOLO11n 320 の構成 | モデルファイル | 推論 arena | S3 検証アプリ | P4 検証アプリ |
+|---|---:|---:|---:|---:|
+| FP32 | 10,469,704 B | 3,584,000 B | 187,776 B | 201,056 B |
+| INT8 | 2,681,468 B | 896,000 B | 188,352 B | 201,696 B |
+
+INT8 の S3・P4 両ファームも、エミュレータ上で全出力バイトが参照値と一致した。先の ESP-IDF ビルド例で `NOMI_YOLO_PACK` に機種別の `.q8`、`NOMI_YOLO_REFERENCE` に同じ機種の `*-verified.i8` を指定する。アプリの大きさには IDF の起動処理や検証処理を含む。静的モデルは別パーティションに置く。

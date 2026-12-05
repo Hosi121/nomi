@@ -1,12 +1,22 @@
 //! Power-of-two requantization for symmetric INT8 convolutions.
 use crate::Error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Rounding {
     /// Ties go towards positive infinity (ESP32-S3).
     HalfUp,
     /// Ties go to the nearest even integer (ESP32-P4).
     HalfEven,
+}
+
+impl Rounding {
+    /// Round to the target convention and saturate to the signed byte range.
+    pub fn to_i8(self, value: f32) -> i8 {
+        match self {
+            Self::HalfUp => libm::floorf(value + 0.5) as i8,
+            Self::HalfEven => libm::rintf(value) as i8,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

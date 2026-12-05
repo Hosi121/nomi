@@ -1,0 +1,474 @@
+//! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
+mod reader;
+mod shape;
+use crate::arena::{self, Lifetime};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use nomi::{
+    graph::Span,
+    qgraph::{MAGIC, Op},
+    quant::{Requant, Rounding},
+};
+use reader::{Graph, Node};
+use shape::{axis, elems, geometry, strides};
+use std::collections::HashMap;
+
+struct Step<'a> {
+    n: &'a Node,
+    fused: Option<&'a Node>,
+}
+impl Step<'_> {
+    fn outputs(&self) -> &[String] {
+        &self.fused.unwrap_or(self.n).outs
+    }
+}
+
+fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
+    let mut uses = HashMap::new();
+    for n in &g.nodes {
+        for v in &n.ins {
+            *uses.entry(v.as_str()).or_insert(0) += 1;
+        }
+    }
+    for v in &g.outputs {
+        *uses.entry(v.as_str()).or_insert(0) += 1;
+    }
+    let mut steps = vec![];
+    let mut i = 0;
+    while i < g.nodes.len() {
+        let n = &g.nodes[i];
+        let f = g.nodes.get(i + 1).filter(|f| {
+            n.outs.len() == 1
+                && uses.get(n.outs[0].as_str()) == Some(&1)
+                && f.ins.first() == n.outs.first()
+                && matches!(
+                    (n.op.as_str(), f.op.as_str()),
+                    ("Conv", "Swish") | ("Softmax", "QuantizeLinear")
+                )
+        });
+        steps.push(Step { n, fused: f });
+        i += 1 + usize::from(f.is_some());
+    }
+    steps
+}
+
+struct Compiler<'a> {
+    g: Graph<'a>,
+    shapes: HashMap<String, Vec<usize>>,
+    spans: HashMap<String, Span>,
+    weights: Vec<u8>,
+    rounding: Rounding,
+}
+impl Compiler<'_> {
+    fn store(&mut self, data: &[u8], align: usize) -> Result<Span> {
+        self.weights.resize(
+            self.weights
+                .len()
+                .checked_next_multiple_of(align)
+                .context("bank size")?,
+            0,
+        );
+        let s = Span {
+            start: self.weights.len().try_into()?,
+            len: data.len().try_into()?,
+        };
+        self.weights.extend_from_slice(data);
+        Ok(s)
+    }
+    fn exp(&self, name: &str) -> Result<i32> {
+        if let Some(v) = self.g.vals.get(name) {
+            return Ok(v.exp);
+        }
+        match self.g.constants.get(name).map(|v| v.exp.as_slice()) {
+            Some([e]) => Ok(*e),
+            _ => bail!("missing exponent for {name}"),
+        }
+    }
+    fn add_copy(
+        &self,
+        ops: &mut Vec<Op>,
+        names: (&str, &str),
+        dims: &[usize],
+        read: &[usize],
+        write: &[usize],
+        offset: (usize, usize),
+    ) -> Result<()> {
+        ensure!(dims.len() <= 5 && read.len() == dims.len() && write.len() == dims.len());
+        let array = |v: &[usize], fill: u32| -> Result<[u32; 5]> {
+            let mut a = [fill; 5];
+            for (o, &n) in a[5 - v.len()..].iter_mut().zip(v) {
+                *o = n.try_into()?;
+            }
+            Ok(a)
+        };
+        ops.push(Op::Copy {
+            src: self.spans[names.0],
+            dst: self.spans[names.1],
+            dims: array(dims, 1)?,
+            read: array(read, 0)?,
+            write: array(write, 0)?,
+            from: offset.0.try_into()?,
+            to: offset.1.try_into()?,
+        });
+        Ok(())
+    }
+
+    fn lower(&mut self, n: &Node, fused: Option<&Node>) -> Result<Vec<Op>> {
+        let x = n.ins.first().context("input")?;
+        let y = fused.unwrap_or(n).outs.first().context("output")?;
+        let (src, dst) = (self.spans[x], self.spans[y]);
+        let shape = self.shapes[x].clone();
+        let mut ops = vec![];
+        let conv_hw = || -> Result<[u32; 3]> {
+            ensure!(shape.len() == 4 && shape[0] == 1);
+            Ok([
+                shape[1].try_into()?,
+                shape[2].try_into()?,
+                shape[3].try_into()?,
+            ])
+        };
+        let scale = |shift: i32, mode| -> Result<Requant> {
+            Requant::new(shift.try_into()?, mode).map_err(|e| anyhow!("{e:?}"))
+        };
+        let table = |f: &dyn Fn(i8) -> i8| -> Vec<u8> {
+            (-128i16..=127).map(|v| f(v as i8) as u8).collect()
+        };
+        if matches!(n.op.as_str(), "Reshape" | "Transpose" | "Slice") {
+            ensure!(
+                self.exp(x)? == self.exp(y)?,
+                "layout operation changes scale"
+            );
+        }
+        match n.op.as_str() {
+            "Conv" => {
+                ensure!(n.ins.len() == 3 && n.text("activation")? == "Linear");
+                let (kernel, stride, pad) = geometry(n)?;
+                let [kh, kw] = kernel;
+                let hwc = conv_hw()?;
+                let groups = usize::try_from(n.int("group")?)?;
+                let out = self.shapes[y][3];
+                let ic = shape[3];
+                ensure!(groups == 1 || (groups == ic && out == ic));
+                let input_exp = self.exp(x)?;
+                let output_exp = self.exp(&n.outs[0])?;
+                let w = &self.g.constants[&n.ins[1]];
+                let b = &self.g.constants[&n.ins[2]];
+                ensure!(
+                    w.dtype == 3
+                        && b.dtype == 6
+                        && b.dims == [out]
+                        && (w.exp.len() == 1 || w.exp.len() == out)
+                        && (b.exp.len() == 1 || b.exp.len() == out)
+                );
+                let ig = ic / groups;
+                ensure!(
+                    w.dims
+                        == if groups == 1 {
+                            vec![kh, kw, ig, out]
+                        } else {
+                            vec![kh, kw, out, 1]
+                        }
+                );
+                let mut shifts = Vec::with_capacity(out);
+                for j in 0..out {
+                    let e = w.exp[j % w.exp.len()]
+                        .checked_add(input_exp)
+                        .context("weight exponent")?;
+                    ensure!(e == b.exp[j % b.exp.len()], "unsupported bias exponent");
+                    let shift = output_exp.checked_sub(e).context("output exponent")?;
+                    scale(shift, self.rounding)?;
+                    shifts.push((shift as i8) as u8);
+                }
+                let taps = elems(&[kh, kw, ig])?;
+                let mut packed = w.raw.to_vec();
+                let tail = out % 16;
+                if tail != 0 && groups == 1 {
+                    let base = (out - tail) * taps;
+                    for j in 0..tail {
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                for i in 0..ig {
+                                    let tap = (ky * kw + kx) * ig + i;
+                                    packed[base + tap * tail + j] = w.raw[base + j * taps + tap];
+                                }
+                            }
+                        }
+                    }
+                }
+                let b = b.raw;
+                let biases = self.store(b, 4)?;
+                let weights = self.store(&packed, 16)?;
+                let shifts = self.store(&shifts, 1)?;
+                let lut = if let Some(f) = fused {
+                    let t = &self.g.constants[f.text("lut")?];
+                    ensure!(t.dtype == 3 && t.raw.len() == 256);
+                    let bytes = t.raw;
+                    Some(self.store(bytes, 1)?)
+                } else {
+                    None
+                };
+                ops.push(Op::Conv {
+                    src,
+                    dst,
+                    weights,
+                    bias: biases,
+                    shifts,
+                    hwc,
+                    kernel: kernel.map(|n| n as u32),
+                    stride: stride.map(|n| n as u32),
+                    pad: pad.map(|n| n as u32),
+                    groups: groups.try_into()?,
+                    lut,
+                });
+            }
+            "Swish" => {
+                let t = &self.g.constants[n.text("lut")?];
+                ensure!(t.dtype == 3 && t.raw.len() == 256);
+                let bytes = t.raw;
+                ops.push(Op::Lut {
+                    src,
+                    dst,
+                    table: self.store(bytes, 1)?,
+                });
+            }
+            "RequantizeLinear" | "Mul" => {
+                let mut shift = self.exp(y)? - self.exp(x)?;
+                let mut factor = 1i32;
+                if n.op == "Mul" {
+                    let t = &self.g.constants[&n.ins[1]];
+                    ensure!(t.raw.len() == 1 && t.dtype == 3);
+                    factor = i32::from(t.raw[0] as i8);
+                    shift -= self.exp(&n.ins[1])?;
+                }
+                let q = scale(shift, self.rounding)?;
+                let bytes = table(&|v| q.apply(i32::from(v) * factor));
+                ops.push(Op::Lut {
+                    src,
+                    dst,
+                    table: self.store(&bytes, 1)?,
+                });
+            }
+            "Add" => {
+                ensure!(self.exp(x)? == self.exp(y)? && self.exp(&n.ins[1])? == self.exp(y)?);
+                ops.push(Op::Add {
+                    left: src,
+                    right: self.spans[&n.ins[1]],
+                    dst,
+                });
+            }
+            "Concat" | "Split" => {
+                let concat = n.op == "Concat";
+                let (whole, parts) = if concat { (y, &n.ins) } else { (x, &n.outs) };
+                let s = &self.shapes[whole];
+                let a = axis(n.int("axis")?, s.len())?;
+                let block = elems(&s[a..])?;
+                let outer = elems(&s[..a])?;
+                let mut offset = 0;
+                for part in parts {
+                    ensure!(self.exp(part)? == self.exp(whole)?);
+                    let len = elems(&self.shapes[part][a..])?;
+                    if concat {
+                        self.add_copy(
+                            &mut ops,
+                            (part, whole),
+                            &[outer, len],
+                            &[len, 1],
+                            &[block, 1],
+                            (0, offset),
+                        )?;
+                    } else {
+                        self.add_copy(
+                            &mut ops,
+                            (whole, part),
+                            &[outer, len],
+                            &[block, 1],
+                            &[len, 1],
+                            (offset, 0),
+                        )?;
+                    }
+                    offset += len;
+                }
+            }
+            "Reshape" => self.add_copy(&mut ops, (x, y), &[elems(&shape)?], &[1], &[1], (0, 0))?,
+            "Transpose" => {
+                let s = strides(&shape)?;
+                let p = n
+                    .ints("perm")?
+                    .iter()
+                    .map(|&i| axis(i, s.len()).map(|i| s[i]))
+                    .collect::<Result<Vec<_>>>()?;
+                let d = &self.shapes[y];
+                self.add_copy(&mut ops, (x, y), d, &p, &strides(d)?, (0, 0))?;
+            }
+            "Slice" => {
+                let starts = self.g.constants[&n.ins[1]].ints()?;
+                let axes = self.g.constants[&n.ins[3]].ints()?;
+                let s = strides(&shape)?;
+                let mut offset = 0;
+                for (start, ax) in starts.into_iter().zip(axes) {
+                    offset += usize::try_from(start)? * s[axis(ax, shape.len())?];
+                }
+                let d = &self.shapes[y];
+                self.add_copy(&mut ops, (x, y), d, &s, &strides(d)?, (offset, 0))?;
+            }
+            "MaxPool" => {
+                ensure!(n.int("ceil_mode")? == 0 && self.exp(x)? == self.exp(y)?);
+                let (kernel, stride, pad) = geometry(n)?;
+                ops.push(Op::Pool {
+                    src,
+                    dst,
+                    hwc: conv_hw()?,
+                    kernel: kernel.map(|x| x as u32),
+                    stride: stride.map(|x| x as u32),
+                    pad: pad.map(|x| x as u32),
+                });
+            }
+            "Resize" => {
+                ensure!(self.exp(x)? == self.exp(y)?);
+                ops.push(Op::Upsample2x {
+                    src,
+                    dst,
+                    hwc: conv_hw()?,
+                });
+            }
+            "MatMul" => {
+                let b = &n.ins[1];
+                let br = &self.shapes[b];
+                let k = shape[shape.len() - 1];
+                let m = shape[shape.len() - 2];
+                let cols = br[br.len() - 1];
+                let shift = self.exp(y)? - self.exp(x)? - self.exp(b)?;
+                scale(shift, self.rounding)?;
+                let layout = n
+                    .attrs
+                    .get("input1_layout")
+                    .map(|_| n.text("input1_layout"))
+                    .transpose()?
+                    .unwrap_or("packed");
+                ensure!(
+                    matches!(layout, "packed" | "native_kn") && n.text("activation")? == "Linear"
+                );
+                ops.push(Op::MatMul {
+                    left: src,
+                    right: self.spans[b],
+                    dst,
+                    m: m.try_into()?,
+                    k: k.try_into()?,
+                    n: cols.try_into()?,
+                    shift: shift.try_into()?,
+                    packed: layout == "packed",
+                });
+            }
+            "Softmax" => {
+                ensure!(fused.is_some(), "softmax must feed a single QuantizeLinear");
+                ensure!(axis(n.int("axis")?, shape.len())? + 1 == shape.len());
+                let input_scale = 2f32.powi(self.exp(x)?);
+                let mut bytes = Vec::new();
+                for i in 0..256 {
+                    bytes.extend((-(i as f32) * input_scale).exp().to_le_bytes());
+                }
+                ops.push(Op::Softmax {
+                    src,
+                    dst,
+                    width: shape[shape.len() - 1].try_into()?,
+                    exp_table: self.store(&bytes, 4)?,
+                    inv_output_scale: 2f32.powi(-self.exp(y)?),
+                });
+            }
+            op => bail!("unsupported {op}"),
+        }
+        Ok(ops)
+    }
+}
+
+pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
+    let rounding = match chip {
+        "s3" => Rounding::HalfUp,
+        "p4" => Rounding::HalfEven,
+        _ => bail!("target must be s3 or p4"),
+    };
+    let g = reader::parse(data)?;
+    let shapes = shape::infer(&g)?;
+    let steps = steps(&g);
+    // Own node descriptions so placement and lowering can mutate the weight bank.
+    let scheduled: Vec<_> = steps
+        .iter()
+        .map(|s| (s.n.clone(), s.fused.cloned()))
+        .collect();
+    let mut ends = HashMap::new();
+    for (i, s) in steps.iter().enumerate() {
+        for v in &s.n.ins {
+            ends.insert(v, i);
+        }
+    }
+    for v in &g.outputs {
+        ends.insert(v, steps.len());
+    }
+    let mut names = vec![g.input.clone()];
+    let mut life = vec![Lifetime {
+        first: 0,
+        last: *ends.get(&g.input).context("unused input")?,
+        len: elems(&shapes[&g.input])?.try_into()?,
+    }];
+    for (i, s) in steps.iter().enumerate() {
+        for v in s.outputs() {
+            names.push(v.clone());
+            life.push(Lifetime {
+                first: i,
+                last: *ends.get(v).unwrap_or(&i),
+                len: elems(&shapes[v])?.try_into()?,
+            });
+        }
+    }
+    let (peak, spans) = arena::plan(&life)?;
+    let mut c = Compiler {
+        g,
+        shapes,
+        spans: names.into_iter().zip(spans).collect(),
+        weights: vec![],
+        rounding,
+    };
+    let mut ops = vec![];
+    for (n, f) in &scheduled {
+        for op in c
+            .lower(n, f.as_ref())
+            .with_context(|| format!("{} ({})", n.name, n.op))?
+        {
+            ops.extend(postcard::to_allocvec(&op)?);
+        }
+    }
+    let mut outs = c.g.outputs.clone();
+    let det = ["box0", "score0", "box1", "score1", "box2", "score2"];
+    if outs.len() == 6 && det.iter().all(|s| outs.iter().any(|v| v == s)) {
+        outs = det.iter().map(|s| s.to_string()).collect();
+    }
+    let input = c.spans[&c.g.input];
+    let mut blob = MAGIC.to_vec();
+    for v in [
+        peak,
+        input.start,
+        input.len,
+        c.exp(&c.g.input)? as u32,
+        outs.len().try_into()?,
+        ops.len().try_into()?,
+        c.weights.len().try_into()?,
+        u32::from(chip == "p4"),
+    ] {
+        blob.extend(v.to_le_bytes());
+    }
+    for name in &outs {
+        let s = c.spans[name];
+        for v in [s.start, s.len, c.exp(name)? as u32] {
+            blob.extend(v.to_le_bytes());
+        }
+    }
+    blob.extend(&ops);
+    blob.resize(blob.len().next_multiple_of(4), 0);
+    blob.extend(&c.weights);
+    eprintln!(
+        "{chip}: {} operations before fusion; {} bytes plan, {} bytes parameters, {peak} bytes INT8 arena",
+        c.g.nodes.len(),
+        ops.len(),
+        c.weights.len()
+    );
+    Ok(blob)
+}

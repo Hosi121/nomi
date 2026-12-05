@@ -19,7 +19,7 @@ static void after_op(void) { vTaskDelay(1); }
 void app_main(void) {
     const void *model = NULL, *ref = NULL;
     esp_partition_mmap_handle_t model_map, reference_map;
-    nomi_model_info_t info;
+
     if (map_data("model", MODEL_BYTES, &model, &model_map) != ESP_OK) {
         ESP_LOGE("nomi", "cannot map model partition");
         return;
@@ -30,44 +30,75 @@ void app_main(void) {
         return;
     }
 
-    float *arena = NULL;
-    if (nomi_model_info(model, MODEL_BYTES, &info) || info.input_floats != 3*320*320 ||
-        info.outputs != 6 || info.arena_floats > SIZE_MAX / sizeof(float)) {
+#ifdef NOMI_INT8
+    typedef int8_t value_t;
+    nomi_i8_info_t info;
+    int err = nomi_i8_info(model, MODEL_BYTES, &info);
+    uint32_t input_count = err ? 0 : info.input_bytes;
+    uint32_t capacity = err ? 0 : info.arena_bytes;
+#else
+    typedef float value_t;
+    nomi_model_info_t info;
+    int err = nomi_model_info(model, MODEL_BYTES, &info);
+    uint32_t input_count = err ? 0 : info.input_floats;
+    uint32_t capacity = err ? 0 : info.arena_floats;
+#endif
+    value_t *arena = NULL;
+    if (err || input_count != 3*320*320 || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
         ESP_LOGE("nomi", "unexpected model");
         goto done;
     }
-    arena = heap_caps_calloc(info.arena_floats, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    arena = heap_caps_calloc(capacity, sizeof(value_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!arena) {
-        ESP_LOGE("nomi", "cannot allocate %" PRIu32 " FP32 values in PSRAM", info.arena_floats);
+        ESP_LOGE("nomi", "cannot allocate inference arena");
         goto done;
     }
-    float *input = arena + info.input_offset;
-    for (size_t i = 0; i < info.input_floats; ++i) input[i] = (float)((i*37)%251) / 250.f;
-    ESP_LOGI("nomi", "YOLO start model=%u arena=%" PRIu32, MODEL_BYTES, info.arena_floats*4);
+    value_t *input = arena + info.input_offset;
+    for (size_t i = 0; i < input_count; ++i) {
+#ifdef NOMI_INT8
+        input[i] = (int8_t)((i*37)%65);
+#else
+        input[i] = (float)((i*37)%251) / 250.f;
+#endif
+    }
+    ESP_LOGI("nomi", "YOLO start model=%u arena=%u", MODEL_BYTES, (unsigned)(capacity*sizeof(value_t)));
     int64_t start = esp_timer_get_time();
-    int err = nomi_run_with_yield(model, MODEL_BYTES, arena, info.arena_floats, after_op);
+#ifdef NOMI_INT8
+    err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, after_op);
+#else
+    err = nomi_run_with_yield(model, MODEL_BYTES, arena, capacity, after_op);
+#endif
     int64_t elapsed = esp_timer_get_time() - start;
     if (err) {
         ESP_LOGE("nomi", "execution failed (%d)", err);
         goto done;
     }
-    const float *expected = ref;
+    const value_t *expected = ref;
     size_t pos = 0, failures = 0;
     float worst = 0.f;
     for (uint32_t i = 0; i < info.outputs; ++i) {
         uint32_t offset, n;
-        if (nomi_output_span(model, MODEL_BYTES, i, &offset, &n) ||
-            n > REFERENCE_BYTES/sizeof(float) - pos) {
+#ifdef NOMI_INT8
+        int32_t exponent;
+        err = nomi_i8_output(model, MODEL_BYTES, i, &offset, &n, &exponent);
+#else
+        err = nomi_output_span(model, MODEL_BYTES, i, &offset, &n);
+#endif
+        if (err || n > REFERENCE_BYTES/sizeof(value_t) - pos) {
             ESP_LOGE("nomi", "invalid output span");
             goto done;
         }
         for (uint32_t j = 0; j < n; ++j, ++pos) {
             float diff = fabsf(arena[offset+j]-expected[pos]);
             worst = fmaxf(worst, diff);
+#ifdef NOMI_INT8
+            if (diff != 0.f) ++failures;
+#else
             if (!(diff <= 1e-4f + 1e-5f*fabsf(expected[pos]))) ++failures;
+#endif
         }
     }
-    if (pos != REFERENCE_BYTES/sizeof(float)) ++failures;
+    if (pos != REFERENCE_BYTES/sizeof(value_t)) ++failures;
     ESP_LOGI("nomi", "YOLO %s values=%u failures=%u max_abs=%.7f elapsed_us=%" PRId64,
              failures ? "FAIL" : "PASS", (unsigned)pos, (unsigned)failures, worst, elapsed);
 done:

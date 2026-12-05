@@ -42,3 +42,35 @@ fn greedy_nms_suppresses_same_box_across_classes_and_clips_to_source() {
     assert_eq!(result[0].xyxy, [0, 0, 19, 9]);
     assert!((result[0].score - 0.95257413).abs() < 1e-6);
 }
+
+#[test]
+fn quantized_nhwc_uses_tensor_scale_and_dfl_bins_in_cell_order() {
+    use nomi::detect::{QuantHead, detect_i8};
+    use nomi::quant::Rounding;
+    let t = Letterbox::new(2, 1, 2).unwrap();
+    let mut input = [0; 12];
+    t.prepare_i8(&[255, 0, 4, 0, 255, 7], &mut input, -6, Rounding::HalfEven)
+        .unwrap();
+    assert_eq!(input, [64, 0, 1, 0, 64, 2, 29, 29, 29, 29, 29, 29]);
+    let t = Letterbox::new(32, 32, 32).unwrap();
+    let mut b = vec![-64i8; 4 * 64];
+    for pixel in b.chunks_exact_mut(64) {
+        for side in pixel.chunks_exact_mut(16) {
+            side[1] = 64;
+        }
+    }
+    let scores = [-50, -50, -50, -50, -50, 8, -50, -50];
+    let h = QuantHead {
+        boxes: &b,
+        scores: &scores,
+        box_scale: 0.25,
+        score_scale: 0.5,
+        width: 2,
+        height: 2,
+        stride: 16,
+    };
+    let mut result = [Detection::default(); 2];
+    assert_eq!(detect_i8(&[h], t, 0.25, 0.7, &mut result).unwrap(), 1);
+    assert_eq!((result[0].class, result[0].xyxy), (1, [0, 8, 24, 31]));
+    assert!((result[0].score - 0.9820138).abs() < 1e-6);
+}

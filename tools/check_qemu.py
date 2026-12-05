@@ -1,4 +1,4 @@
-"""Run an ESP-IDF QEMU app until it prints a success marker or reaches a timeout."""
+"""Run an ESP-IDF app in QEMU or esp-emu until it prints a success marker or reaches a timeout."""
 import argparse
 from pathlib import Path
 import selectors
@@ -12,12 +12,29 @@ p.add_argument("build", type=Path)
 p.add_argument("--marker", default="nomi: PASS")
 p.add_argument("--timeout", type=float, default=600)
 p.add_argument("--psram-mib", type=int, choices=[2, 4, 8, 16, 32])
+p.add_argument("--esp-emu", metavar="EXECUTABLE", help="Use esp-emu with a merged-binary.bin from idf.py merge-bin")
+p.add_argument("--chip", choices=["esp32s3","esp32p4"])
+p.add_argument("--rom", type=Path)
+p.add_argument("--efuse", type=Path)
+p.add_argument("--sd", type=Path, help="Mount a read-only raw SD card image in esp-emu")
 args = p.parse_args()
 build = args.build.resolve()
 project = Path(__file__).resolve().parents[1] / "examples/esp-idf"
-cmd = ["idf.py", "-C", str(project), "-B", str(build), "qemu"]
-if args.psram_mib:
-    cmd.append(f"--qemu-extra-args=-m {args.psram_mib}M")
+if args.esp_emu:
+    if not args.chip:
+        p.error("--esp-emu requires --chip")
+    cmd = [args.esp_emu, "--chip", args.chip, "--firmware", str(build / "merged-binary.bin")]
+    for flag, val in [("--rom",args.rom),("--efuse",args.efuse),("--sd",str(args.sd)+",ro" if args.sd else None)]:
+        if val:
+            cmd.extend([flag,str(val)])
+    if args.psram_mib:
+        cmd.extend(["--psram-size",f"{args.psram_mib}M"])
+else:
+    if args.chip or args.rom or args.efuse or args.sd:
+        p.error("--chip, --rom, --efuse and --sd require --esp-emu")
+    cmd = ["idf.py", "-C", str(project), "-B", str(build), "qemu"]
+    if args.psram_mib:
+        cmd.append(f"--qemu-extra-args=-m {args.psram_mib}M")
 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 deadline = time.monotonic() + args.timeout
 pending = b""

@@ -1,0 +1,53 @@
+use nomi::{Error, graph::Span, qgraph::Op, quant::Rounding};
+
+fn span(start: u32, len: u32) -> Span {
+    Span { start, len }
+}
+
+#[test]
+fn packed_conv_requantizes_each_channel_and_applies_lut_after_rounding() {
+    let mut data = [0u32; 68];
+    let data = bytemuck::cast_slice_mut::<_, u8>(&mut data);
+    data[8..12].copy_from_slice(&[1, 1, 0, 0]);
+    data[12..14].copy_from_slice(&[1, 1]);
+    for v in -128i16..=127 {
+        data[16 + (128 + v) as usize] = v.saturating_add(1).min(127) as i8 as u8;
+    }
+    let op = Op::Conv {
+        src: span(0, 4),
+        dst: span(4, 4),
+        weights: span(8, 4),
+        bias: span(0, 8),
+        shifts: span(12, 2),
+        hwc: [1, 2, 2],
+        kernel: [1, 1],
+        stride: [1, 1],
+        pad: [0, 0],
+        groups: 1,
+        lut: Some(span(16, 256)),
+    };
+    let mut arena = [1, 0, -3, 0, 0, 0, 0, 0];
+    op.execute(data, Rounding::HalfEven, &mut arena).unwrap();
+    assert_eq!(&arena[4..], &[1, 1, -1, -1]);
+    op.execute(data, Rounding::HalfUp, &mut arena).unwrap();
+    assert_eq!(&arena[4..], &[2, 2, 0, 0]);
+}
+
+#[test]
+fn strided_copy_checks_both_endpoints_before_writing() {
+    let op = Op::Copy {
+        src: span(0, 4),
+        dst: span(4, 4),
+        dims: [1, 1, 1, 2, 2],
+        read: [0, 0, 0, 1, 2],
+        write: [0, 0, 0, 2, 1],
+        from: 1,
+        to: 0,
+    };
+    let mut a = [3i8; 8];
+    assert_eq!(
+        op.execute(&[], Rounding::HalfUp, &mut a),
+        Err(Error::Length)
+    );
+    assert_eq!(a, [3; 8]);
+}

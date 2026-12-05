@@ -1,0 +1,543 @@
+//! Compact symmetric INT8 execution plans. Activations use the layout of the
+//! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
+use crate::{
+    Error, Image,
+    conv::Conv2d,
+    graph::{Span, separate},
+    quant::{Requant, Rounding},
+};
+use serde::{Deserialize, Serialize};
+pub const MAGIC: &[u8; 8] = b"NOMIQ801";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Op {
+    Conv {
+        src: Span,
+        dst: Span,
+        weights: Span,
+        bias: Span,
+        shifts: Span,
+        hwc: [u32; 3],
+        kernel: [u32; 2],
+        stride: [u32; 2],
+        pad: [u32; 2],
+        groups: u32,
+        lut: Option<Span>,
+    },
+    Lut {
+        src: Span,
+        dst: Span,
+        table: Span,
+    },
+    Add {
+        left: Span,
+        right: Span,
+        dst: Span,
+    },
+    /// Map dense intervals along an arbitrary permutation or slice. Strides use elements.
+    Copy {
+        src: Span,
+        dst: Span,
+        dims: [u32; 5],
+        read: [u32; 5],
+        write: [u32; 5],
+        from: u32,
+        to: u32,
+    },
+    Pool {
+        src: Span,
+        dst: Span,
+        hwc: [u32; 3],
+        kernel: [u32; 2],
+        stride: [u32; 2],
+        pad: [u32; 2],
+    },
+    Upsample2x {
+        src: Span,
+        dst: Span,
+        hwc: [u32; 3],
+    },
+    MatMul {
+        left: Span,
+        right: Span,
+        dst: Span,
+        m: u32,
+        k: u32,
+        n: u32,
+        shift: i8,
+        packed: bool,
+    },
+    Softmax {
+        src: Span,
+        dst: Span,
+        width: u32,
+        exp_table: Span,
+        inv_output_scale: f32,
+    },
+}
+
+fn product(shape: &[usize]) -> Result<usize, Error> {
+    shape.iter().try_fold(1usize, |n, &v| {
+        if v == 0 {
+            Err(Error::InvalidShape)
+        } else {
+            n.checked_mul(v).ok_or(Error::SizeOverflow)
+        }
+    })
+}
+fn as_i8(bytes: &[u8]) -> &[i8] {
+    bytemuck::cast_slice(bytes)
+}
+fn copy_bounds(
+    dims: &[usize; 5],
+    strides: &[usize; 5],
+    start: usize,
+    len: usize,
+) -> Result<(), Error> {
+    let mut last = start;
+    for (&d, &s) in dims.iter().zip(strides) {
+        if d == 0 {
+            return Err(Error::InvalidShape);
+        }
+        last = last
+            .checked_add((d - 1).checked_mul(s).ok_or(Error::SizeOverflow)?)
+            .ok_or(Error::SizeOverflow)?;
+    }
+    if last >= len {
+        Err(Error::Length)
+    } else {
+        Ok(())
+    }
+}
+
+fn strided_copy(
+    input: &[i8],
+    out: &mut [i8],
+    dims: [usize; 5],
+    read: [usize; 5],
+    write: [usize; 5],
+    from: usize,
+    to: usize,
+) -> Result<(), Error> {
+    copy_bounds(&dims, &read, from, input.len())?;
+    copy_bounds(&dims, &write, to, out.len())?;
+    for a in 0..dims[0] {
+        for b in 0..dims[1] {
+            for c in 0..dims[2] {
+                for d in 0..dims[3] {
+                    let r = from + a * read[0] + b * read[1] + c * read[2] + d * read[3];
+                    let w = to + a * write[0] + b * write[1] + c * write[2] + d * write[3];
+                    if read[4] == 1 && write[4] == 1 {
+                        out[w..w + dims[4]].copy_from_slice(&input[r..r + dims[4]]);
+                    } else {
+                        for e in 0..dims[4] {
+                            out[w + e * write[4]] = input[r + e * read[4]];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Op {
+    pub fn execute(&self, data: &[u8], rounding: Rounding, arena: &mut [i8]) -> Result<(), Error> {
+        use Op::*;
+        match *self {
+            Conv {
+                src,
+                dst,
+                weights,
+                bias,
+                shifts,
+                hwc,
+                kernel,
+                stride,
+                pad,
+                groups,
+                lut,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let weights = as_i8(weights.read(data)?);
+                let bias: &[i32] =
+                    bytemuck::try_cast_slice(bias.read(data)?).map_err(|_| Error::InvalidModel)?;
+                let shifts = as_i8(shifts.read(data)?);
+                let lut = lut.map(|s| s.read(data)).transpose()?;
+                let [h, w, ic] = hwc.map(|v| v as usize);
+                let oc = bias.len();
+                let groups = groups as usize;
+                let [kh, kw] = kernel.map(|v| v as usize);
+                let [sy, sx] = stride.map(|v| v as usize);
+                let [py, px] = pad.map(|v| v as usize);
+                let spec = Conv2d::new(
+                    Image {
+                        channels: ic,
+                        height: h,
+                        width: w,
+                    },
+                    oc,
+                    [kh, kw],
+                    [sy, sx],
+                    [py, px],
+                    groups,
+                )?;
+                let o = spec.output();
+                if x.len() != spec.input().elements()?
+                    || out.len() != o.elements()?
+                    || weights.len() != spec.weight_elements()
+                    || shifts.len() != oc
+                    || lut.is_some_and(|t| t.len() != 256)
+                    || (groups != 1 && (groups != ic || ic != oc))
+                {
+                    return Err(Error::InvalidShape);
+                }
+                let ig = ic / groups;
+                let taps = kh * kw * ig;
+                for (block, biases) in bias.chunks(16).enumerate() {
+                    let base = block * 16;
+                    let lanes = biases.len();
+                    let mut scales = [Requant::new(0, rounding)?; 16];
+                    for (j, &b) in biases.iter().enumerate() {
+                        if i64::from(b).abs() + taps as i64 * 16384 > i64::from(i32::MAX) {
+                            return Err(Error::InvalidQuantization);
+                        }
+                        scales[j] = Requant::new(shifts[base + j], rounding)?;
+                    }
+                    let block_weights = &weights[base * taps..][..lanes * taps];
+                    for y in 0..o.height {
+                        let ky0 = py.saturating_sub(y * sy).min(kh);
+                        let ky1 = (h + py).saturating_sub(y * sy).min(kh);
+                        for col in 0..o.width {
+                            let kx0 = px.saturating_sub(col * sx).min(kw);
+                            let kx1 = (w + px).saturating_sub(col * sx).min(kw);
+                            let mut sums = [0i32; 16];
+                            sums[..lanes].copy_from_slice(biases);
+                            for ky in ky0..ky1 {
+                                for kx in kx0..kx1 {
+                                    let pixel = ((y * sy + ky - py) * w + col * sx + kx - px) * ic;
+                                    let filter =
+                                        &block_weights[(ky * kw + kx) * ig * lanes..][..ig * lanes];
+                                    if groups == 1 {
+                                        for (&a, f) in
+                                            x[pixel..][..ic].iter().zip(filter.chunks_exact(lanes))
+                                        {
+                                            for (s, &b) in sums.iter_mut().zip(f) {
+                                                *s += i32::from(a) * i32::from(b);
+                                            }
+                                        }
+                                    } else {
+                                        for ((s, &a), &b) in sums
+                                            .iter_mut()
+                                            .zip(&x[pixel + base..][..lanes])
+                                            .zip(filter)
+                                        {
+                                            *s += i32::from(a) * i32::from(b);
+                                        }
+                                    }
+                                }
+                            }
+                            let index = (y * o.width + col) * oc + base;
+                            for j in 0..lanes {
+                                let v = scales[j].apply(sums[j]);
+                                out[index + j] =
+                                    lut.map_or(v, |t| t[(i16::from(v) + 128) as usize] as i8);
+                            }
+                        }
+                    }
+                }
+            }
+            Lut { src, dst, table } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let t = as_i8(table.read(data)?);
+                if x.len() != out.len() || t.len() != 256 {
+                    return Err(Error::Length);
+                }
+                for (o, &v) in out.iter_mut().zip(x) {
+                    *o = t[(i16::from(v) + 128) as usize];
+                }
+            }
+            Add { left, right, dst } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let a = inputs.get(left)?;
+                let b = inputs.get(right)?;
+                if a.len() != out.len() || b.len() != out.len() {
+                    return Err(Error::Length);
+                }
+                for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                    *o = a.saturating_add(b);
+                }
+            }
+            Copy {
+                src,
+                dst,
+                dims,
+                read,
+                write,
+                from,
+                to,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                strided_copy(
+                    inputs.get(src)?,
+                    out,
+                    dims.map(|v| v as usize),
+                    read.map(|v| v as usize),
+                    write.map(|v| v as usize),
+                    from as usize,
+                    to as usize,
+                )?;
+            }
+            Pool {
+                src,
+                dst,
+                hwc,
+                kernel,
+                stride,
+                pad,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let [h, w, c] = hwc.map(|v| v as usize);
+                let [kh, kw] = kernel.map(|v| v as usize);
+                let [sy, sx] = stride.map(|v| v as usize);
+                let [py, px] = pad.map(|v| v as usize);
+                let s = Conv2d::new(
+                    Image {
+                        channels: c,
+                        height: h,
+                        width: w,
+                    },
+                    c,
+                    [kh, kw],
+                    [sy, sx],
+                    [py, px],
+                    c,
+                )?;
+                if x.len() != s.input().elements()? || out.len() != s.output().elements()? {
+                    return Err(Error::Length);
+                }
+                for (i, cell) in out.chunks_exact_mut(c).enumerate() {
+                    let top = i / s.output().width * sy;
+                    let left = i % s.output().width * sx;
+                    cell.fill(i8::MIN);
+                    for iy in top.saturating_sub(py)..(top + kh).saturating_sub(py).min(h) {
+                        for ix in left.saturating_sub(px)..(left + kw).saturating_sub(px).min(w) {
+                            for (v, &s) in cell.iter_mut().zip(&x[(iy * w + ix) * c..][..c]) {
+                                *v = (*v).max(s);
+                            }
+                        }
+                    }
+                }
+            }
+            Upsample2x { src, dst, hwc } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let [h, w, c] = hwc.map(|v| v as usize);
+                if x.len() != product(&[h, w, c])? || x.len().checked_mul(4) != Some(out.len()) {
+                    return Err(Error::Length);
+                }
+                for (row, rows) in x.chunks_exact(w * c).zip(out.chunks_exact_mut(4 * w * c)) {
+                    let (top, bottom) = rows.split_at_mut(2 * w * c);
+                    for (i, o) in row.chunks_exact(c).zip(top.chunks_exact_mut(2 * c)) {
+                        o[..c].copy_from_slice(i);
+                        o[c..].copy_from_slice(i);
+                    }
+                    bottom.copy_from_slice(top);
+                }
+            }
+            MatMul {
+                left,
+                right,
+                dst,
+                m,
+                k,
+                n,
+                shift,
+                packed,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let a = inputs.get(left)?;
+                let b = inputs.get(right)?;
+                let [m, k, n] = [m, k, n].map(|v| v as usize);
+                let (na, nb, no) = (product(&[m, k])?, product(&[k, n])?, product(&[m, n])?);
+                if !out.len().is_multiple_of(no)
+                    || (out.len() / no).checked_mul(na) != Some(a.len())
+                    || (out.len() / no).checked_mul(nb) != Some(b.len())
+                    || k > i32::MAX as usize / 16384
+                {
+                    return Err(Error::Length);
+                }
+                let scale = Requant::new(shift, rounding)?;
+                let aligned = n / 16 * 16;
+                for ((a, b), o) in a
+                    .chunks_exact(na)
+                    .zip(b.chunks_exact(nb))
+                    .zip(out.chunks_exact_mut(no))
+                {
+                    for (a, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
+                        for (j, value) in row.iter_mut().enumerate() {
+                            let mut sum = 0;
+                            for (i, &v) in a.iter().enumerate() {
+                                let idx = if !packed {
+                                    i * n + j
+                                } else if j < aligned {
+                                    (j / 16 * k + i) * 16 + j % 16
+                                } else {
+                                    j * k + i
+                                };
+                                sum += i32::from(v) * i32::from(b[idx]);
+                            }
+                            *value = scale.apply(sum);
+                        }
+                    }
+                }
+            }
+            Softmax {
+                src,
+                dst,
+                width,
+                exp_table,
+                inv_output_scale,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let width = width as usize;
+                let table: &[f32] = bytemuck::try_cast_slice(exp_table.read(data)?)
+                    .map_err(|_| Error::InvalidModel)?;
+                if width == 0
+                    || x.len() != out.len()
+                    || !x.len().is_multiple_of(width)
+                    || table.len() != 256
+                    || !inv_output_scale.is_finite()
+                {
+                    return Err(Error::Length);
+                }
+                for (row, o) in x.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
+                    let max = i16::from(*row.iter().max().unwrap());
+                    let e = |v| table[(max - i16::from(v)) as usize];
+                    let inv = 1. / row.iter().map(|&v| e(v)).sum::<f32>();
+                    for (v, &x) in o.iter_mut().zip(row) {
+                        let y = e(x) * inv * inv_output_scale;
+                        *v = rounding.to_i8(y);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Little-endian header words after magic: arena bytes, input start/len/exponent,
+// output count, operation bytes, weight bytes, target rounding (0 S3, 1 P4).
+pub struct Model<'a> {
+    words: &'a [u32],
+    ops: &'a [u8],
+    weights: &'a [u8],
+    rounding: Rounding,
+}
+impl<'a> Model<'a> {
+    pub fn load(bytes: &'a [u8]) -> Result<Self, Error> {
+        if !cfg!(target_endian = "little") || bytes.get(..8) != Some(MAGIC) {
+            return Err(Error::InvalidModel);
+        }
+        let prefix: &[u32] = bytemuck::try_cast_slice(bytes.get(8..40).ok_or(Error::Length)?)
+            .map_err(|_| Error::InvalidModel)?;
+        let n = prefix[4] as usize;
+        let end = 40usize
+            .checked_add(n.checked_mul(12).ok_or(Error::SizeOverflow)?)
+            .ok_or(Error::SizeOverflow)?;
+        let words = bytemuck::try_cast_slice(bytes.get(8..end).ok_or(Error::Length)?)
+            .map_err(|_| Error::InvalidModel)?;
+        let op_end = end
+            .checked_add(prefix[5] as usize)
+            .ok_or(Error::SizeOverflow)?;
+        let ops = bytes.get(end..op_end).ok_or(Error::Length)?;
+        let weights = bytes
+            .get(
+                op_end
+                    .checked_next_multiple_of(4)
+                    .ok_or(Error::SizeOverflow)?..,
+            )
+            .ok_or(Error::Length)?;
+        let rounding = match prefix[7] {
+            0 => Rounding::HalfUp,
+            1 => Rounding::HalfEven,
+            _ => return Err(Error::InvalidModel),
+        };
+        let model = Self {
+            words,
+            ops,
+            weights,
+            rounding,
+        };
+        if weights.len() != prefix[6] as usize
+            || !(-126..=126).contains(&model.input().1)
+            || model.input().0.range()?.end > model.arena_bytes()
+        {
+            return Err(Error::InvalidModel);
+        }
+        for i in 0..n {
+            let (span, exponent) = model.output(i)?;
+            if !(-126..=126).contains(&exponent) || span.range()?.end > model.arena_bytes() {
+                return Err(Error::InvalidModel);
+            }
+        }
+        Ok(model)
+    }
+    pub fn rounding(&self) -> Rounding {
+        self.rounding
+    }
+    pub fn arena_bytes(&self) -> usize {
+        self.words[0] as usize
+    }
+    pub fn input(&self) -> (Span, i32) {
+        (
+            Span {
+                start: self.words[1],
+                len: self.words[2],
+            },
+            self.words[3] as i32,
+        )
+    }
+    pub fn output_count(&self) -> usize {
+        self.words[4] as usize
+    }
+    pub fn output(&self, i: usize) -> Result<(Span, i32), Error> {
+        if i >= self.output_count() {
+            return Err(Error::Length);
+        }
+        let j = 8 + i * 3;
+        Ok((
+            Span {
+                start: self.words[j],
+                len: self.words[j + 1],
+            },
+            self.words[j + 2] as i32,
+        ))
+    }
+    pub fn input_mut<'b>(&self, arena: &'b mut [i8]) -> Result<&'b mut [i8], Error> {
+        arena.get_mut(self.input().0.range()?).ok_or(Error::Length)
+    }
+    pub fn run(&self, arena: &mut [i8]) -> Result<(), Error> {
+        self.run_with(arena, || {})
+    }
+    pub fn run_with(&self, arena: &mut [i8], mut completed: impl FnMut()) -> Result<(), Error> {
+        let arena = arena
+            .get_mut(..self.arena_bytes())
+            .ok_or(Error::ScratchTooSmall {
+                required: self.arena_bytes(),
+            })?;
+        let mut rest = self.ops;
+        while !rest.is_empty() {
+            let (op, tail) =
+                postcard::take_from_bytes::<Op>(rest).map_err(|_| Error::InvalidModel)?;
+            op.execute(self.weights, self.rounding, arena)?;
+            completed();
+            rest = tail;
+        }
+        Ok(())
+    }
+}

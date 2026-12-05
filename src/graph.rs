@@ -16,14 +16,14 @@ pub struct Span {
 }
 
 impl Span {
-    fn range(self) -> Result<core::ops::Range<usize>, Error> {
+    pub(crate) fn range(self) -> Result<core::ops::Range<usize>, Error> {
         let start = self.start as usize;
         Ok(start
             ..start
                 .checked_add(self.len as usize)
                 .ok_or(Error::SizeOverflow)?)
     }
-    pub fn read(self, data: &[f32]) -> Result<&[f32], Error> {
+    pub fn read<T>(self, data: &[T]) -> Result<&[T], Error> {
         data.get(self.range()?).ok_or(Error::Length)
     }
 }
@@ -105,13 +105,13 @@ pub enum Op {
     },
 }
 
-struct Sources<'a> {
-    before: &'a [f32],
-    after: &'a [f32],
+pub(crate) struct Sources<'a, T> {
+    before: &'a [T],
+    after: &'a [T],
     end: usize,
 }
-impl Sources<'_> {
-    fn get(&self, span: Span) -> Result<&[f32], Error> {
+impl<T> Sources<'_, T> {
+    pub(crate) fn get(&self, span: Span) -> Result<&[T], Error> {
         let r = span.range()?;
         if r.end <= self.before.len() {
             Ok(&self.before[r])
@@ -125,7 +125,7 @@ impl Sources<'_> {
     }
 }
 
-fn separate(arena: &mut [f32], dst: Span) -> Result<(Sources<'_>, &mut [f32]), Error> {
+pub(crate) fn separate<T>(arena: &mut [T], dst: Span) -> Result<(Sources<'_, T>, &mut [T]), Error> {
     let r = dst.range()?;
     if r.end > arena.len() {
         return Err(Error::Length);

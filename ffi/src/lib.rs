@@ -1,4 +1,4 @@
-//! C interface for mapped FP32 model data in ESP-IDF.
+//! C interface for mapped model data in ESP-IDF.
 #![cfg_attr(target_os = "none", no_std)]
 use core::slice;
 use nomi::{
@@ -31,13 +31,16 @@ fn status(err: Error) -> i32 {
 }
 
 // The caller owns the model mapping and keeps it alive for the entire call.
-unsafe fn mapped<'a>(ptr: *const u8, len: usize) -> Result<Model<'a>, i32> {
+unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], i32> {
     if ptr.is_null() || !ptr.cast::<u32>().is_aligned() || len > isize::MAX as usize {
         return Err(-1);
     }
     // SAFETY: caller guarantees a readable mapping of len bytes.
-    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
-    Model::load(bytes).map_err(status)
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn mapped<'a>(ptr: *const u8, len: usize) -> Result<Model<'a>, i32> {
+    Model::load(unsafe { bytes(ptr, len) }?).map_err(status)
 }
 
 /// # Safety
@@ -131,4 +134,111 @@ pub unsafe extern "C" fn nomi_run_with_yield(
             }
         })
         .map_or_else(status, |_| 0)
+}
+
+#[repr(C)]
+pub struct QuantModelInfo {
+    arena_bytes: u32,
+    input_offset: u32,
+    input_bytes: u32,
+    input_exponent: i32,
+    outputs: u32,
+}
+
+unsafe fn quantized<'a>(ptr: *const u8, len: usize) -> Result<nomi::qgraph::Model<'a>, i32> {
+    nomi::qgraph::Model::load(unsafe { bytes(ptr, len) }?).map_err(status)
+}
+
+/// # Safety
+/// The model mapping must remain readable. The info pointer must be writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_info(
+    ptr: *const u8,
+    len: usize,
+    info: *mut QuantModelInfo,
+) -> i32 {
+    if info.is_null() || !info.is_aligned() {
+        return -1;
+    }
+    let m = match unsafe { quantized(ptr, len) } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let (s, e) = m.input();
+    unsafe {
+        info.write(QuantModelInfo {
+            arena_bytes: m.arena_bytes() as u32,
+            input_offset: s.start,
+            input_bytes: s.len,
+            input_exponent: e,
+            outputs: m.output_count() as u32,
+        })
+    };
+    0
+}
+
+/// # Safety
+/// The mapping must remain readable. All three output pointers must be writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_output(
+    ptr: *const u8,
+    len: usize,
+    index: u32,
+    offset: *mut u32,
+    count: *mut u32,
+    exponent: *mut i32,
+) -> i32 {
+    if offset.is_null()
+        || !offset.is_aligned()
+        || count.is_null()
+        || !count.is_aligned()
+        || exponent.is_null()
+        || !exponent.is_aligned()
+    {
+        return -1;
+    }
+    let m = match unsafe { quantized(ptr, len) } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    match m.output(index as usize) {
+        Ok((s, e)) => {
+            unsafe {
+                offset.write(s.start);
+                count.write(s.len);
+                exponent.write(e);
+            }
+            0
+        }
+        Err(e) => status(e),
+    }
+}
+
+/// # Safety
+/// The model mapping must remain readable. Arena must reference exclusive initialized bytes
+/// disjoint from the mapping. The optional callback must preserve these conditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_run(
+    ptr: *const u8,
+    len: usize,
+    arena: *mut i8,
+    arena_bytes: usize,
+    after_op: Option<extern "C" fn()>,
+) -> i32 {
+    if arena.is_null() || arena_bytes > isize::MAX as usize {
+        return -1;
+    }
+    let m = match unsafe { quantized(ptr, len) } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    m.run_with(
+        unsafe { slice::from_raw_parts_mut(arena, arena_bytes) },
+        || {
+            if let Some(f) = after_op {
+                f();
+            }
+        },
+    )
+    .map_or_else(status, |_| 0)
 }

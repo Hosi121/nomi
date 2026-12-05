@@ -1,5 +1,5 @@
 //! RGB888 preprocessing and distributional YOLO11 detection heads.
-use crate::{Error, sigmoid};
+use crate::{Error, quant::Rounding, sigmoid};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Letterbox {
@@ -39,6 +39,43 @@ impl Letterbox {
 
     /// Resize with bilinear half-pixel centers. Fill padding with RGB value 114.
     pub fn prepare(self, rgb: &[u8], output: &mut [f32]) -> Result<(), Error> {
+        let plane = self
+            .side
+            .checked_mul(self.side)
+            .ok_or(Error::SizeOverflow)?;
+        if plane.checked_mul(3) != Some(output.len()) {
+            return Err(Error::Length);
+        }
+        output.fill(114. / 255.);
+        self.resize(rgb, |pixel, c, v| output[c * plane + pixel] = v)
+    }
+
+    /// Write normalized, symmetrically quantized RGB directly in NHWC order.
+    pub fn prepare_i8(
+        self,
+        rgb: &[u8],
+        output: &mut [i8],
+        exponent: i32,
+        rounding: Rounding,
+    ) -> Result<(), Error> {
+        if self
+            .side
+            .checked_mul(self.side)
+            .and_then(|v| v.checked_mul(3))
+            != Some(output.len())
+        {
+            return Err(Error::Length);
+        }
+        if !(-126..=126).contains(&exponent) {
+            return Err(Error::InvalidQuantization);
+        }
+        let scale = libm::scalbnf(1., -exponent);
+        let encode = |v: f32| rounding.to_i8(v * scale);
+        output.fill(encode(114. / 255.));
+        self.resize(rgb, |pixel, c, v| output[pixel * 3 + c] = encode(v))
+    }
+
+    fn resize(self, rgb: &[u8], mut write: impl FnMut(usize, usize, f32)) -> Result<(), Error> {
         let Self {
             width,
             height,
@@ -48,13 +85,9 @@ impl Letterbox {
             left,
             top,
         } = self;
-        if width.checked_mul(height).and_then(|v| v.checked_mul(3)) != Some(rgb.len())
-            || side.checked_mul(side).and_then(|v| v.checked_mul(3)) != Some(output.len())
-        {
+        if width.checked_mul(height).and_then(|v| v.checked_mul(3)) != Some(rgb.len()) {
             return Err(Error::Length);
         }
-        let plane = side * side;
-        output.fill(114. / 255.);
         let coord = |i: usize, src: usize, dst: usize| {
             let f =
                 ((i as f32 + 0.5) * (src as f32 / dst as f32) - 0.5).clamp(0., (src - 1) as f32);
@@ -69,8 +102,11 @@ impl Letterbox {
                 for c in 0..3 {
                     let a = at(y0, x0, c) * (1. - dx) + at(y0, x1, c) * dx;
                     let b = at(y1, x0, c) * (1. - dx) + at(y1, x1, c) * dx;
-                    output[c * plane + (top + y) * side + left + x] =
-                        (a * (1. - dy) + b * dy) / 255.;
+                    write(
+                        (top + y) * side + left + x,
+                        c,
+                        (a * (1. - dy) + b * dy) / 255.,
+                    );
                 }
             }
         }
@@ -119,14 +155,59 @@ fn overlap(a: [i32; 4], b: [i32; 4]) -> f32 {
     intersection / (area(a) + area(b) - intersection)
 }
 
-fn dfl(data: &[f32], plane: usize, point: usize) -> f32 {
-    let max = data
-        .chunks_exact(plane)
-        .map(|c| c[point])
-        .fold(f32::NEG_INFINITY, f32::max);
+/// Quantized detection head in HWC order. Scales are 2 raised to the
+/// corresponding output tensor exponent. Boxes contain 4 groups of 16 bins.
+#[derive(Clone, Copy)]
+pub struct QuantHead<'a> {
+    pub boxes: &'a [i8],
+    pub scores: &'a [i8],
+    pub box_scale: f32,
+    pub score_scale: f32,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+}
+
+trait ReadHead {
+    fn geometry(&self) -> (usize, usize, usize);
+    fn lengths(&self) -> (usize, usize);
+    fn score(&self, point: usize, class: usize, plane: usize, classes: usize) -> f32;
+    fn bin(&self, point: usize, channel: usize, plane: usize) -> f32;
+}
+impl ReadHead for Head<'_> {
+    fn geometry(&self) -> (usize, usize, usize) {
+        (self.width, self.height, self.stride)
+    }
+    fn lengths(&self) -> (usize, usize) {
+        (self.boxes.len(), self.scores.len())
+    }
+    fn score(&self, point: usize, class: usize, plane: usize, _: usize) -> f32 {
+        self.scores[class * plane + point]
+    }
+    fn bin(&self, point: usize, channel: usize, plane: usize) -> f32 {
+        self.boxes[channel * plane + point]
+    }
+}
+impl ReadHead for QuantHead<'_> {
+    fn geometry(&self) -> (usize, usize, usize) {
+        (self.width, self.height, self.stride)
+    }
+    fn lengths(&self) -> (usize, usize) {
+        (self.boxes.len(), self.scores.len())
+    }
+    fn score(&self, point: usize, class: usize, _: usize, classes: usize) -> f32 {
+        f32::from(self.scores[point * classes + class]) * self.score_scale
+    }
+    fn bin(&self, point: usize, channel: usize, _: usize) -> f32 {
+        f32::from(self.boxes[point * 64 + channel]) * self.box_scale
+    }
+}
+fn dfl(head: &impl ReadHead, side: usize, plane: usize, point: usize) -> f32 {
+    let bin = |i| head.bin(point, side * 16 + i, plane);
+    let max = (0..16).map(bin).fold(f32::NEG_INFINITY, f32::max);
     let (mut sum, mut weighted) = (0., 0.);
-    for (i, c) in data.chunks_exact(plane).enumerate() {
-        let p = libm::expf(c[point] - max);
+    for i in 0..16 {
+        let p = libm::expf(bin(i) - max);
         sum += p;
         weighted += i as f32 * p;
     }
@@ -142,6 +223,34 @@ pub fn detect(
     iou_threshold: f32,
     result: &mut [Detection],
 ) -> Result<usize, Error> {
+    decode(heads, transform, score_threshold, iou_threshold, result)
+}
+
+/// Decode quantized HWC heads directly from the activation arena.
+pub fn detect_i8(
+    heads: &[QuantHead<'_>],
+    transform: Letterbox,
+    score_threshold: f32,
+    iou_threshold: f32,
+    result: &mut [Detection],
+) -> Result<usize, Error> {
+    if heads.iter().any(|h| {
+        [h.box_scale, h.score_scale]
+            .into_iter()
+            .any(|s| !s.is_finite() || s <= 0.)
+    }) {
+        return Err(Error::InvalidQuantization);
+    }
+    decode(heads, transform, score_threshold, iou_threshold, result)
+}
+
+fn decode(
+    heads: &[impl ReadHead],
+    transform: Letterbox,
+    score_threshold: f32,
+    iou_threshold: f32,
+    result: &mut [Detection],
+) -> Result<usize, Error> {
     if !(0.0..1.0).contains(&score_threshold)
         || score_threshold == 0.0
         || !(0.0..1.0).contains(&iou_threshold)
@@ -150,14 +259,16 @@ pub fn detect(
     }
     let threshold = libm::logf(score_threshold / (1. - score_threshold));
     for h in heads {
-        let plane = h.width.checked_mul(h.height).ok_or(Error::SizeOverflow)?;
+        let (width, height, stride) = h.geometry();
+        let (nbox, nscore) = h.lengths();
+        let plane = width.checked_mul(height).ok_or(Error::SizeOverflow)?;
         if plane == 0
-            || h.stride == 0
-            || h.width.checked_mul(h.stride) != Some(transform.side)
-            || h.height.checked_mul(h.stride) != Some(transform.side)
-            || plane.checked_mul(64) != Some(h.boxes.len())
-            || h.scores.is_empty()
-            || !h.scores.len().is_multiple_of(plane)
+            || stride == 0
+            || width.checked_mul(stride) != Some(transform.side)
+            || height.checked_mul(stride) != Some(transform.side)
+            || plane.checked_mul(64) != Some(nbox)
+            || nscore == 0
+            || !nscore.is_multiple_of(plane)
         {
             return Err(Error::InvalidShape);
         }
@@ -167,23 +278,26 @@ pub fn detect(
         let mut best = None;
         let mut max = threshold;
         for h in heads {
-            let plane = h.width * h.height;
+            let (width, height, stride) = h.geometry();
+            let plane = width * height;
+            let classes = h.lengths().1 / plane;
             for point in 0..plane {
                 let mut value = max;
                 let mut category = None;
-                for (class, c) in h.scores.chunks_exact(plane).enumerate() {
-                    if c[point] > value {
-                        value = c[point];
+                for class in 0..classes {
+                    let logit = h.score(point, class, plane, classes);
+                    if logit > value {
+                        value = logit;
                         category = Some(class);
                     }
                 }
                 let Some(class) = category else { continue };
-                let stride = h.stride as f32;
-                let cx = (point % h.width) as f32 + 0.5;
-                let cy = (point / h.width) as f32 + 0.5;
+                let stride = stride as f32;
+                let cx = (point % width) as f32 + 0.5;
+                let cy = (point / width) as f32 + 0.5;
                 let mut sides = [0.; 4];
-                for (s, data) in sides.iter_mut().zip(h.boxes.chunks_exact(16 * plane)) {
-                    *s = dfl(data, plane, point);
+                for (side, s) in sides.iter_mut().enumerate() {
+                    *s = dfl(h, side, plane, point);
                 }
                 let xyxy = transform.unpad([
                     (cx - sides[0]) * stride,

@@ -4,6 +4,7 @@
 
 pub mod conv;
 pub mod detect;
+pub mod qgraph;
 pub mod quant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

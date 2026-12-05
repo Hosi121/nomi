@@ -1,6 +1,7 @@
 mod arena;
 mod compile;
 mod detect;
+mod espdl;
 mod llm;
 mod onnx;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -55,8 +56,37 @@ fn main() -> Result<()> {
             llm::generate(model, tokenizer, prompt, count.parse()?)?
         }
         [cmd, model, tokens, dest] if cmd == "logits" => llm::logits(model, tokens, dest)?,
+        [cmd, chip, src, dst] if cmd == "compile-espdl" => {
+            fs::write(dst, espdl::compile(&fs::read(src)?, chip)?)?;
+        }
+        [cmd, path, input, dst] if cmd == "run-i8" => {
+            let bytes = fs::read(path)?;
+            let model = nomi::qgraph::Model::load(&bytes).map_err(|e| anyhow!("load: {e:?}"))?;
+            let mut arena = vec![0; model.arena_bytes()];
+            let data = fs::read(input)?;
+            let x = model.input_mut(&mut arena).map_err(|e| anyhow!("{e:?}"))?;
+            ensure!(x.len() == data.len(), "input extent");
+            for (v, b) in x.iter_mut().zip(data) {
+                *v = b as i8;
+            }
+            let start = Instant::now();
+            model.run(&mut arena).map_err(|e| anyhow!("run: {e:?}"))?;
+            eprintln!(
+                "host INT8 inference {:.2?}, {} bytes arena",
+                start.elapsed(),
+                arena.len()
+            );
+            let mut output = vec![];
+            for i in 0..model.output_count() {
+                let (s, _) = model.output(i).map_err(|e| anyhow!("{e:?}"))?;
+                for &x in s.read(&arena).map_err(|e| anyhow!("{e:?}"))? {
+                    output.push(x as u8);
+                }
+            }
+            fs::write(dst, output)?;
+        }
         _ => bail!(
-            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32"
+            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8"
         ),
     }
     Ok(())
