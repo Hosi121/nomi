@@ -22,6 +22,9 @@ int32_t nomi_run(const uint8_t *model, size_t bytes, float *arena, size_t arena_
 
 int32_t nomi_run_with_yield(const uint8_t *model, size_t bytes, float *arena,
                             size_t arena_floats, void (*after_op)(void));
+/* Optional checkpoints inside expensive FP32 operators. Both hooks execute on the inference task. */
+int32_t nomi_run_with_callbacks(const uint8_t *model, size_t bytes, float *arena, size_t arena_floats,
+                                void (*after_op)(void), void (*checkpoint)(void));
 
 // INT8 spans are measured in bytes. Scales are 2^exponent.
 typedef struct {

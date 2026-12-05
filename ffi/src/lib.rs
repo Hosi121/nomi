@@ -119,6 +119,20 @@ pub unsafe extern "C" fn nomi_run_with_yield(
     arena_floats: usize,
     after_op: Option<extern "C" fn()>,
 ) -> i32 {
+    unsafe { nomi_run_with_callbacks(ptr, len, arena, arena_floats, after_op, None) }
+}
+
+/// # Safety
+/// Same buffer and callback requirements as nomi_run_with_yield.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_run_with_callbacks(
+    ptr: *const u8,
+    len: usize,
+    arena: *mut f32,
+    arena_floats: usize,
+    after_op: Option<extern "C" fn()>,
+    checkpoint: Option<extern "C" fn()>,
+) -> i32 {
     if arena.is_null() || !arena.is_aligned() || arena_floats > (isize::MAX as usize) / 4 {
         return -1;
     }
@@ -128,11 +142,19 @@ pub unsafe extern "C" fn nomi_run_with_yield(
     };
     let arena = unsafe { slice::from_raw_parts_mut(arena, arena_floats) };
     model
-        .run_with(arena, || {
-            if let Some(f) = after_op {
-                f()
-            }
-        })
+        .run_with_callbacks(
+            arena,
+            || {
+                if let Some(f) = after_op {
+                    f()
+                }
+            },
+            || {
+                if let Some(f) = checkpoint {
+                    f()
+                }
+            },
+        )
         .map_or_else(status, |_| 0)
 }
 

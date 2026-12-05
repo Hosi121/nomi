@@ -19,11 +19,28 @@ static esp_err_t map_data(const char *name, size_t size, const void **data, esp_
 // RTOS yield is excluded. ESP-IDF runs the main task pinned to core 0 by default.
 static uint32_t op_start;
 static uint64_t active_cycles;
+#if defined(CONFIG_NOMI_PROFILE_OPS) && defined(NOMI_INT8)
+static unsigned op_index;
+#endif
 static void after_op(void) {
-    active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
+    uint32_t delta = esp_cpu_get_cycle_count()-op_start;
+    active_cycles += delta;
+#if defined(CONFIG_NOMI_PROFILE_OPS) && defined(NOMI_INT8)
+    ESP_LOGI("nomi", "op=%u cycles=%" PRIu32, op_index++, delta);
+#endif
     vTaskDelay(1);
     op_start = esp_cpu_get_cycle_count();
 }
+
+#ifndef NOMI_INT8
+static int64_t last_yield_us;
+static void checkpoint(void) {
+    if (esp_timer_get_time() - last_yield_us >= 100000) {
+        after_op();
+        last_yield_us = esp_timer_get_time();
+    }
+}
+#endif
 
 void app_main(void) {
     const void *model = NULL, *ref = NULL;
@@ -53,7 +70,7 @@ void app_main(void) {
     uint32_t capacity = err ? 0 : info.arena_floats;
 #endif
     value_t *arena = NULL;
-    if (err || input_count != 3*320*320 || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
+    if (err || !input_count || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
         ESP_LOGE("nomi", "unexpected model");
         goto done;
     }
@@ -76,7 +93,8 @@ void app_main(void) {
 #ifdef NOMI_INT8
     err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, after_op);
 #else
-    err = nomi_run_with_yield(model, MODEL_BYTES, arena, capacity, after_op);
+    last_yield_us = start;
+    err = nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, checkpoint, checkpoint);
 #endif
     active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
     int64_t elapsed = esp_timer_get_time() - start;

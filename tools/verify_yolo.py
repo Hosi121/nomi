@@ -14,6 +14,7 @@ import onnxruntime as ort
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("model", type=Path)
 parser.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
+parser.add_argument("--compact", action="store_true", help="test the row-tiled compact plan")
 args = parser.parse_args()
 
 options = ort.SessionOptions()
@@ -27,7 +28,7 @@ expected = session.run(None, {image.name: sample})
 with tempfile.TemporaryDirectory(prefix="nomi-verify-") as temp:
     root = Path(temp)
     pack, src, dst = [root / x for x in ("model.nomi", "input.f32", "output.f32")]
-    subprocess.run([args.binary, "compile", args.model, pack], check=True)
+    subprocess.run([args.binary, "compile-small" if args.compact else "compile", args.model, pack], check=True)
     sample.astype("<f4", copy=False).tofile(src)
     subprocess.run([args.binary, "run", pack, src, dst], check=True)
     got = np.fromfile(dst, dtype="<f4")

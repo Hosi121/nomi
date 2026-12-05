@@ -6,19 +6,34 @@ use nomi::{
 };
 use std::fs;
 
-const SIDE: usize = 320;
 const STRIDES: [usize; 3] = [8, 16, 32];
 
 fn error(e: nomi::Error) -> anyhow::Error {
     anyhow!("{e:?}")
 }
 
-fn fp32(bytes: &[u8], rgb: &[u8], transform: Letterbox, result: &mut [Detection]) -> Result<usize> {
-    let model = Model::load(bytes).map_err(error)?;
+fn input_side(len: u32, outputs: usize) -> Result<usize> {
+    let side = ((len as usize) / 3).isqrt();
     ensure!(
-        model.input().len == (3 * SIDE * SIDE) as u32 && model.output_count() == 6,
-        "expected YOLO11n 320 raw detection heads"
+        outputs == 6
+            && side > 0
+            && side.is_multiple_of(32)
+            && (len as u64) == 3 * (side as u64).pow(2),
+        "expected square RGB input and six YOLO raw detection heads"
     );
+    Ok(side)
+}
+
+fn fp32(
+    bytes: &[u8],
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    result: &mut [Detection],
+) -> Result<usize> {
+    let model = Model::load(bytes).map_err(error)?;
+    let input_side = input_side(model.input().len, model.output_count())?;
+    let transform = Letterbox::new(width, height, input_side).map_err(error)?;
     let mut arena = vec![0.; model.arena_elements()];
     transform
         .prepare(rgb, model.input_mut(&mut arena).map_err(error)?)
@@ -27,7 +42,7 @@ fn fp32(bytes: &[u8], rgb: &[u8], transform: Letterbox, result: &mut [Detection]
     let out = |i| model.output(i).and_then(|s| s.read(&arena)).map_err(error);
     let mut heads = vec![];
     for (i, stride) in STRIDES.into_iter().enumerate() {
-        let side = SIDE / stride;
+        let side = input_side / stride;
         let boxes = out(i * 2)?;
         let scores = out(i * 2 + 1)?;
         ensure!(scores.len() == side * side * 80, "expected 80 classes");
@@ -42,13 +57,17 @@ fn fp32(bytes: &[u8], rgb: &[u8], transform: Letterbox, result: &mut [Detection]
     detect(&heads, transform, 0.25, 0.7, result).map_err(error)
 }
 
-fn int8(bytes: &[u8], rgb: &[u8], transform: Letterbox, result: &mut [Detection]) -> Result<usize> {
+fn int8(
+    bytes: &[u8],
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    result: &mut [Detection],
+) -> Result<usize> {
     let model = qgraph::Model::load(bytes).map_err(error)?;
     let (input, exponent) = model.input();
-    ensure!(
-        input.len == (3 * SIDE * SIDE) as u32 && model.output_count() == 6,
-        "expected YOLO11n 320 raw detection heads"
-    );
+    let input_side = input_side(input.len, model.output_count())?;
+    let transform = Letterbox::new(width, height, input_side).map_err(error)?;
     let mut arena = vec![0; model.arena_bytes()];
     transform
         .prepare_i8(
@@ -65,7 +84,7 @@ fn int8(bytes: &[u8], rgb: &[u8], transform: Letterbox, result: &mut [Detection]
     };
     let mut heads = vec![];
     for (i, stride) in STRIDES.into_iter().enumerate() {
-        let side = SIDE / stride;
+        let side = input_side / stride;
         let (boxes, box_scale) = out(i * 2)?;
         let (scores, score_scale) = out(i * 2 + 1)?;
         ensure!(scores.len() == side * side * 80, "expected 80 classes");
@@ -86,12 +105,11 @@ fn int8(bytes: &[u8], rgb: &[u8], transform: Letterbox, result: &mut [Detection]
 pub fn run(model_path: &str, width: usize, height: usize, rgb_path: &str) -> Result<()> {
     let bytes = fs::read(model_path)?;
     let rgb = fs::read(rgb_path)?;
-    let transform = Letterbox::new(width, height, SIDE).map_err(error)?;
     let mut boxes = [Detection::default(); 10];
     let n = if bytes.starts_with(qgraph::MAGIC) {
-        int8(&bytes, &rgb, transform, &mut boxes)?
+        int8(&bytes, &rgb, width, height, &mut boxes)?
     } else {
-        fp32(&bytes, &rgb, transform, &mut boxes)?
+        fp32(&bytes, &rgb, width, height, &mut boxes)?
     };
     for d in &boxes[..n] {
         println!(

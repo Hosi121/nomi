@@ -1,7 +1,7 @@
 //! A compact FP32 execution plan with offline buffer assignment and borrowed weights.
 use crate::{
     Error, Image,
-    conv::{Conv2d, Fp32, Layer, run_channel_pair},
+    conv::{Conv2d, Fp32, Layer, channel_pair_scratch, channel_pair_with},
     sigmoid,
 };
 use serde::{Deserialize, Serialize};
@@ -151,6 +151,25 @@ pub enum Op {
         first: ConvParams,
         next: ConvParams,
     },
+    /// Read one channel segment straight from a nearest-neighbor 2x source.
+    PointwiseUpsamplePart {
+        src: Span,
+        dst: Span,
+        weights: Span,
+        bias: Span,
+        first_channel: u32,
+        plane: u32,
+        silu: bool,
+        width: u32,
+    },
+    ConvPairRows {
+        sources: [Span; 4],
+        dst: Span,
+        chw: [u32; 3],
+        first: ConvParams,
+        next: ConvParams,
+        rows: u32,
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -204,6 +223,15 @@ fn pair(x: [u32; 2]) -> [usize; 2] {
 
 impl Op {
     pub fn execute(&self, weights: &[f32], arena: &mut [f32]) -> Result<(), Error> {
+        self.execute_with(weights, arena, || {})
+    }
+
+    fn execute_with(
+        &self,
+        weights: &[f32],
+        arena: &mut [f32],
+        mut checkpoint: impl FnMut(),
+    ) -> Result<(), Error> {
         use Op::*;
         match *self {
             Conv {
@@ -227,10 +255,21 @@ impl Op {
                     pair(pad),
                     groups as usize,
                 )?;
-                Layer::fp32(s, w.read(weights)?, bias.read(weights)?, silu)?
-                    .run(inputs.get(src)?, out)?;
+                Layer::fp32(s, w.read(weights)?, bias.read(weights)?, silu)?.run_with(
+                    inputs.get(src)?,
+                    out,
+                    &mut checkpoint,
+                )?;
             }
-            ConvPair {
+            ConvPairRows {
+                sources,
+                dst,
+                chw,
+                first,
+                next,
+                ..
+            }
+            | ConvPair {
                 sources,
                 dst,
                 chw,
@@ -240,10 +279,16 @@ impl Op {
                 let a = first.layer(image(chw), weights)?;
                 let mid = a.shape().output();
                 let b = next.layer(mid, weights)?;
-                let plane = mid
-                    .height
-                    .checked_mul(mid.width)
-                    .ok_or(Error::SizeOverflow)?;
+                let rows = match *self {
+                    ConvPairRows { rows, .. } => rows as usize,
+                    _ => b.shape().output().height,
+                };
+                let plane = channel_pair_scratch(
+                    mid,
+                    next.kernel[0] as usize,
+                    next.stride[0] as usize,
+                    rows.min(b.shape().output().height),
+                )?;
                 let full = Span {
                     start: dst.start,
                     len: dst
@@ -259,9 +304,19 @@ impl Op {
                     }
                 }
                 let (out, scratch) = work.split_at_mut(dst.len as usize);
-                run_channel_pair(&a, &b, &slices, out, scratch)?;
+                channel_pair_with(&a, &b, &slices, out, rows, scratch, &mut checkpoint)?;
             }
-            PointwisePart {
+            PointwiseUpsamplePart {
+                src,
+                dst,
+                weights: w,
+                bias,
+                first_channel,
+                plane,
+                silu,
+                ..
+            }
+            | PointwisePart {
                 src,
                 dst,
                 weights: w,
@@ -274,11 +329,23 @@ impl Op {
                 let source = inputs.get(src)?;
                 let (weights, bias) = (w.read(weights)?, bias.read(weights)?);
                 let plane = plane as usize;
+                let width = match *self {
+                    PointwiseUpsamplePart { width, .. } => Some(width as usize),
+                    _ => None,
+                };
+                let source_plane = if let Some(w) = width {
+                    if w == 0 || !plane.is_multiple_of(4) || !(plane / 4).is_multiple_of(w) {
+                        return Err(Error::InvalidShape);
+                    }
+                    plane / 4
+                } else {
+                    plane
+                };
                 let first = first_channel as usize;
                 if plane == 0
                     || bias.is_empty()
                     || source.is_empty()
-                    || !source.len().is_multiple_of(plane)
+                    || !source.len().is_multiple_of(source_plane)
                     || bias.len().checked_mul(plane) != Some(out.len())
                     || !weights.len().is_multiple_of(bias.len())
                 {
@@ -286,7 +353,7 @@ impl Op {
                 }
                 let channels = weights.len() / bias.len();
                 let end = first
-                    .checked_add(source.len() / plane)
+                    .checked_add(source.len() / source_plane)
                     .ok_or(Error::SizeOverflow)?;
                 if end > channels {
                     return Err(Error::InvalidShape);
@@ -296,12 +363,31 @@ impl Op {
                     .zip(weights.chunks_exact(channels))
                     .zip(bias)
                 {
+                    checkpoint();
                     if first == 0 {
                         o.fill(b);
                     }
-                    for (&w, values) in row[first..end].iter().zip(source.chunks_exact(plane)) {
-                        for (o, &v) in o.iter_mut().zip(values) {
-                            *o += w * v;
+                    for (&w, values) in row[first..end]
+                        .iter()
+                        .zip(source.chunks_exact(source_plane))
+                    {
+                        if let Some(width) = width {
+                            for (twice, src_row) in o
+                                .chunks_exact_mut(4 * width)
+                                .zip(values.chunks_exact(width))
+                            {
+                                for row in twice.chunks_exact_mut(2 * width) {
+                                    for (pair, &v) in row.chunks_exact_mut(2).zip(src_row) {
+                                        let product = w * v;
+                                        pair[0] += product;
+                                        pair[1] += product;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (o, &v) in o.iter_mut().zip(values) {
+                                *o += w * v;
+                            }
                         }
                     }
                     if end == channels && silu {
@@ -399,6 +485,7 @@ impl Op {
                     .chunks_exact(i.height * i.width)
                     .zip(out.chunks_exact_mut(o.height * o.width))
                 {
+                    checkpoint();
                     for (y, row) in out_plane.chunks_exact_mut(o.width).enumerate() {
                         let y0 = (y * sy).saturating_sub(py).min(i.height);
                         let y1 = (y * sy + kh).saturating_sub(py).min(i.height);
@@ -480,6 +567,7 @@ impl Op {
                     .zip(out.chunks_exact_mut(no))
                 {
                     for (a, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
+                        checkpoint();
                         row.fill(0.0);
                         for (&v, br) in a.iter().zip(b.chunks_exact(n)) {
                             for (sum, &w) in row.iter_mut().zip(br) {
@@ -600,7 +688,18 @@ impl<'a> Model<'a> {
     }
 
     /// Notify the caller after each operation, e.g. to yield to the RTOS.
-    pub fn run_with(&self, arena: &mut [f32], mut completed: impl FnMut()) -> Result<(), Error> {
+    pub fn run_with(&self, arena: &mut [f32], completed: impl FnMut()) -> Result<(), Error> {
+        self.run_with_callbacks(arena, completed, || {})
+    }
+
+    /// The completed hook runs once per operation. The checkpoint hook also runs
+    /// within expensive operations, allowing a caller to yield on a time budget.
+    pub fn run_with_callbacks(
+        &self,
+        arena: &mut [f32],
+        mut completed: impl FnMut(),
+        mut checkpoint: impl FnMut(),
+    ) -> Result<(), Error> {
         let arena = arena
             .get_mut(..self.arena_elements())
             .ok_or(Error::ScratchTooSmall {
@@ -610,7 +709,7 @@ impl<'a> Model<'a> {
         while !remaining.is_empty() {
             let (op, rest) =
                 postcard::take_from_bytes::<Op>(remaining).map_err(|_| Error::InvalidModel)?;
-            op.execute(self.weights, arena)?;
+            op.execute_with(self.weights, arena, &mut checkpoint)?;
             completed();
             remaining = rest;
         }

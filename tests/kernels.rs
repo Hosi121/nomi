@@ -145,7 +145,7 @@ fn planar_kernel_keeps_fp32_results_for_padding_stride_and_groups() {
 
 #[test]
 fn channel_streaming_matches_two_full_convolutions_across_group_and_source_boundaries() {
-    use nomi::conv::run_channel_pair;
+    use nomi::conv::{channel_pair_scratch, run_channel_pair, run_channel_pair_rows};
     for (g1, g2) in [(1, 1), (2, 3), (4, 6)] {
         let mid_channels = if g1 == 4 { 12 } else { 6 };
         let a = Conv2d::new(image(4, 7, 9), mid_channels, [3, 3], [2, 1], [1, 1], g1).unwrap();
@@ -176,6 +176,24 @@ fn channel_streaming_matches_two_full_convolutions_across_group_and_source_bound
         let input = [&x[..63], &x[63..189], &x[189..]];
         run_channel_pair(&la, &lb, &input, &mut actual, &mut scratch).unwrap();
         assert_eq!(actual, expected);
+        for rows in [1, 2, 3, 11] {
+            let required =
+                channel_pair_scratch(a.output(), 3, 1, rows.min(b.output().height)).unwrap();
+            let mut strip = vec![f32::NAN; required];
+            run_channel_pair_rows(&la, &lb, &input, &mut actual, rows, &mut strip).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                run_channel_pair_rows(
+                    &la,
+                    &lb,
+                    &input,
+                    &mut actual,
+                    rows,
+                    &mut strip[..required - 1]
+                ),
+                Err(Error::ScratchTooSmall { required })
+            );
+        }
         assert_eq!(
             run_channel_pair(&la, &lb, &input, &mut actual, &mut scratch[..plane - 1]),
             Err(Error::ScratchTooSmall { required: plane })

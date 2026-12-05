@@ -19,11 +19,11 @@ from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
 
 
-def letterbox(rgb):
+def letterbox(rgb, side):
     h, w = rgb.shape[:2]
     long = max(h, w)
-    nw, nh = [max(1, (d * 320 + long // 2) // long) for d in (w, h)]
-    left, top = (320 - nw) // 2, (320 - nh) // 2
+    nw, nh = [max(1, (d * side + long // 2) // long) for d in (w, h)]
+    left, top = (side - nw) // 2, (side - nh) // 2
 
     def grid(src, dst):
         pos = ((np.arange(dst, dtype=np.float32) + .5) * np.float32(src / dst) - .5).clip(0, src - 1)
@@ -36,7 +36,7 @@ def letterbox(rgb):
     dy = dy[:, None, None]
     upper = rgb[y0[:, None], x0] * (1 - dx) + rgb[y0[:, None], x1] * dx
     lower = rgb[y1[:, None], x0] * (1 - dx) + rgb[y1[:, None], x1] * dx
-    canvas = np.full((320, 320, 3), 114, np.float32)
+    canvas = np.full((side, side, 3), 114, np.float32)
     canvas[top:top + nh, left:left + nw] = upper * (1 - dy) + lower * dy
     return np.ascontiguousarray(canvas.transpose(2, 0, 1)[None] / 255), (w, h, nw, nh, left, top)
 
@@ -96,6 +96,9 @@ def main():
     options.intra_op_num_threads = options.inter_op_num_threads = 1
     session = ort.InferenceSession(str(args.onnx), options, providers=["CPUExecutionProvider"])
     (image,) = session.get_inputs()
+    _, channels, height, side = image.shape
+    if channels != 3 or height != side or side <= 0 or side % 32:
+        raise ValueError(f"expected square RGB input, got {image.shape}")
     signature = {}
     for path in (args.onnx, args.pack, args.binary, args.annotations, Path(__file__)):
         with path.open("rb") as f:
@@ -119,7 +122,7 @@ def main():
             info = coco.imgs[image_id]
             rgb = np.asarray(Image.open(io.BytesIO(images.read("val2017/" + info["file_name"]))).convert("RGB"))
             h, w = rgb.shape[:2]
-            tensor, transform = letterbox(rgb)
+            tensor, transform = letterbox(rgb, side)
             ref = reference_detections(session.run(None, {image.name:tensor}), transform)
             rgb.tofile(raw)
             proc = subprocess.run([args.binary, "detect", args.pack, str(w), str(h), raw], check=True, capture_output=True, text=True)

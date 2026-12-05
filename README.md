@@ -239,3 +239,16 @@ idf.py -C examples/esp-idf -B "$PWD/target/flash15m-s3" -D IDF_TARGET=esp32s3 \
 Llama の辞書は 812,161 バイト。日本語・制御文字・追加トークンを含む 5,369 件で Hugging Face と全 415,582 トークン ID が一致し、全 32,000 語彙のデコードも照合した。SmolLM2 の ByteLevel でも全 49,152 語彙のデコードが一致した。
 
 フラッシュ推論の既定は語彙を 256 行ずつ射影する。32,000 語彙の全 logits を同じ順序で計算し、タイルごとに結果を渡す。語彙出力に使う RAM は 128,000 バイトから 1,024 バイトになった。コンテキスト 20 の TinyStories 15M W4 では推論 arena が **288,528 バイト**で収まり、S3 と P4 の内部 RAM だけで 16 トークンを生成した。両機種で全 512,000 logits を独立の llama2.c 参照と照合し、最大絶対誤差は 0.0000315。 `CONFIG_NOMI_LOGIT_ROWS=0` で全語彙の一括取得もできる。
+
+### FP32 YOLO11n を 640×640 で動かす
+
+固定版 320 モデルの学習済み重みをそのまま使い、入力、出力、注意層の空間形状を変換する。PC 側で融合する演算を選び、最近傍拡大は次の 1×1 畳み込みから元の画素を直接読む。連続する畳み込みは、次段の出力 16 行に必要な中間行を 1 チャネルずつ計算する。640 の FP32 arena は 9,420,800 から **8,234,240 バイト**になった。モデルファイルは 10,469,584 バイト。16 MiB Flash・8 MiB PSRAM の S3 QEMU で、6 ヘッドの全 1,209,600 値を ONNX Runtime と照合し、全要素が 320 と同じ許容誤差内に収まった（最大絶対誤差 0.0001335）。
+
+```sh
+python3 tools/resize_yolo.py target/fixtures/yolo11n_320.onnx 640 target/yolo640.onnx
+target/release/nomi-host compile-small target/yolo640.onnx target/yolo640.nomi
+python3 tools/verify_yolo.py target/yolo640.onnx --compact
+python3 tools/yolo_reference.py target/yolo640.onnx target/yolo640-reference.f32
+```
+
+デバイス用のビルドは上の FP32 用コマンドで `NOMI_YOLO_PACK` と `NOMI_YOLO_REFERENCE` をこの 2 ファイルに置き換える。大きい演算の途中でタスクを譲るサンプルは、`nomi_run_with_callbacks` に渡したフックで経過時間を確認する。COCO val2017 の 320 全 5,000 枚では、以前の compact FP32 と結合入力の INT8（S3 / P4）の各候補が、対応する融合前の実装と全検出枠・スコアまで一致した。

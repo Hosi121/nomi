@@ -11,6 +11,8 @@ fn elements(d: &[u32]) -> Result<u32> {
     })
 }
 
+const PAIR_ROWS: u32 = 16;
+
 struct Layout {
     spans: HashMap<String, Span>,
     shapes: HashMap<String, Vec<u32>>,
@@ -22,6 +24,7 @@ impl Layout {
         g: &Graph,
         nodes: &[(Node, bool)],
         joins: &HashMap<String, Vec<String>>,
+        resizes: &HashMap<String, String>,
         pairs: &HashSet<usize>,
     ) -> Result<Self> {
         ensure!(
@@ -56,7 +59,7 @@ impl Layout {
                 ends.insert(name.as_str(), step);
                 if let Some(parts) = joins.get(name) {
                     for part in parts {
-                        ends.insert(part.as_str(), step);
+                        ends.insert(resizes.get(part).unwrap_or(part).as_str(), step);
                     }
                 }
             }
@@ -82,7 +85,10 @@ impl Layout {
             ensure!(last >= first, "unordered tensor {name}");
             // A fused concat is a logical shape only. Its input spans are read
             // directly by the following pointwise convolution.
-            let len = if joins.contains_key(name) || (name != input && pairs.contains(&first)) {
+            let len = if resizes.contains_key(name)
+                || joins.contains_key(name)
+                || (name != input && pairs.contains(&first))
+            {
                 0
             } else if name != input
                 && first
@@ -91,8 +97,29 @@ impl Layout {
             {
                 let middle = &nodes[first - 1].0.output[0];
                 let mid = shapes.get(middle).context("intermediate shape")?;
-                ensure!(mid.len() == 4);
-                len.checked_add(elements(&mid[2..])?)
+                ensure!(mid.len() == 4 && shapes[name].len() == 4);
+                let consumer = &nodes[first].0;
+                let vertical = |key: &str, default: u32| -> Result<usize> {
+                    consumer.attrs.iter().find(|a| a.name == key).map_or(
+                        Ok(default as usize),
+                        |a| {
+                            usize::try_from(*a.ints.first().context("convolution attribute")?)
+                                .context("invalid convolution attribute")
+                        },
+                    )
+                };
+                let scratch = nomi::conv::channel_pair_scratch(
+                    nomi::Image {
+                        channels: mid[1] as usize,
+                        height: mid[2] as usize,
+                        width: mid[3] as usize,
+                    },
+                    vertical("kernel_shape", 1)?,
+                    vertical("strides", 1)?,
+                    PAIR_ROWS.min(shapes[name][2]) as usize,
+                )
+                .map_err(|e| anyhow!("{e:?}"))?;
+                len.checked_add(scratch.try_into()?)
                     .context("pair scratch size")?
             } else {
                 len
@@ -205,9 +232,36 @@ fn pointwise_joins(g: &Graph, nodes: &[(Node, bool)]) -> HashMap<String, Vec<Str
     joins
 }
 
+/// A resize can disappear when its only reader is a virtual pointwise concat.
+fn joined_resizes(
+    g: &Graph,
+    nodes: &[(Node, bool)],
+    joins: &HashMap<String, Vec<String>>,
+) -> HashMap<String, String> {
+    let mut uses = HashMap::new();
+    for name in nodes
+        .iter()
+        .flat_map(|(n, _)| &n.input)
+        .chain(g.outputs.iter().map(|o| &o.name))
+    {
+        *uses.entry(name).or_insert(0) += 1;
+    }
+    let parts: HashSet<_> = joins.values().flatten().collect();
+    nodes
+        .iter()
+        .filter_map(|(n, _)| {
+            let output = n.output.first()?;
+            let input = n.input.first()?;
+            (n.kind == "Resize" && parts.contains(output) && uses.get(output) == Some(&1))
+                .then(|| (output.clone(), input.clone()))
+        })
+        .collect()
+}
+
 struct Compiler<'a> {
     layout: Layout,
     joins: HashMap<String, Vec<String>>,
+    resizes: HashMap<String, String>,
     constants: HashMap<&'a str, &'a Tensor>,
     stored: HashMap<String, Span>,
     weights: Vec<f32>,
@@ -365,7 +419,9 @@ impl Compiler<'_> {
                         for name in inputs {
                             let p = shape(name)?;
                             ensure!(p.len() == 4 && p[0] == 1 && p[2..] == s[2..]);
-                            parts.push((span(name)?, first, plane));
+                            let original = self.resizes.get(name);
+                            let source = original.unwrap_or(name);
+                            parts.push((span(source)?, first, plane, original.map(|_| p[3] / 2)));
                             first = first.checked_add(p[1]).context("channel sum")?;
                         }
                         ensure!(first == s[1]);
@@ -373,15 +429,28 @@ impl Compiler<'_> {
                     let weights = self.weight(input(1)?)?;
                     let bias = self.weight(input(2)?)?;
                     if !parts.is_empty() {
-                        for (src, first_channel, plane) in parts {
-                            self.ops.push(Op::PointwisePart {
-                                src,
-                                dst,
-                                weights,
-                                bias,
-                                first_channel,
-                                plane,
-                                silu,
+                        for (src, first_channel, plane, upsample_width) in parts {
+                            self.ops.push(if let Some(width) = upsample_width {
+                                Op::PointwiseUpsamplePart {
+                                    src,
+                                    dst,
+                                    weights,
+                                    bias,
+                                    first_channel,
+                                    plane,
+                                    silu,
+                                    width,
+                                }
+                            } else {
+                                Op::PointwisePart {
+                                    src,
+                                    dst,
+                                    weights,
+                                    bias,
+                                    first_channel,
+                                    plane,
+                                    silu,
+                                }
                             });
                         }
                         return Ok(());
@@ -619,6 +688,9 @@ impl Compiler<'_> {
                                 s[3].checked_mul(2).context("width")?
                             ]
                 );
+                if self.resizes.contains_key(y) {
+                    return Ok(());
+                }
                 self.ops.push(Op::Upsample2x {
                     src: span(x)?,
                     dst,
@@ -642,6 +714,7 @@ fn compact_layout(
     g: &Graph,
     nodes: &[(Node, bool)],
     joins: &HashMap<String, Vec<String>>,
+    resizes: &HashMap<String, String>,
     base: Layout,
 ) -> Result<(Layout, HashSet<usize>)> {
     use std::cmp::Reverse;
@@ -663,7 +736,9 @@ fn compact_layout(
             && !a.input.is_empty()
             && b.input.first() == a.output.first()
             && uses.get(a.output[0].as_str()) == Some(&1)
-            && joins.get(&a.input[0]).is_none_or(|v| v.len() <= 4)
+            && joins
+                .get(&a.input[0])
+                .is_none_or(|v| v.len() <= 4 && v.iter().all(|name| !resizes.contains_key(name)))
         {
             let size = base
                 .spans
@@ -680,12 +755,12 @@ fn compact_layout(
             pairs.insert(i);
         }
     }
-    let mut best = Layout::build(g, nodes, joins, &pairs)?;
+    let mut best = Layout::build(g, nodes, joins, resizes, &pairs)?;
     // Drop fused pairs which do not help the high-water mark. This keeps the
     // ordinary contiguous kernel on the rest of the graph.
     for &(_, i) in candidates.iter().rev() {
         if pairs.remove(&i) {
-            let trial = Layout::build(g, nodes, joins, &pairs)?;
+            let trial = Layout::build(g, nodes, joins, resizes, &pairs)?;
             if trial.peak <= best.peak {
                 best = trial;
             } else {
@@ -760,7 +835,8 @@ fn pair_op(operations: &[Op], chw: [u32; 3]) -> Result<Op> {
     for (slot, op) in sources.iter_mut().zip(first_ops) {
         *slot = fields(op)?.0;
     }
-    Ok(Op::ConvPair {
+    Ok(Op::ConvPairRows {
+        rows: PAIR_ROWS,
         sources,
         dst,
         chw,
@@ -780,9 +856,10 @@ pub fn compile(model: onnx::Model, compact: bool) -> Result<Vec<u8>> {
     let g = model.graph.context("missing graph")?;
     let nodes = fused_nodes(&g);
     let joins = pointwise_joins(&g, &nodes);
-    let layout = Layout::build(&g, &nodes, &joins, &HashSet::new())?;
+    let resizes = joined_resizes(&g, &nodes, &joins);
+    let layout = Layout::build(&g, &nodes, &joins, &resizes, &HashSet::new())?;
     let (layout, pairs) = if compact {
-        compact_layout(&g, &nodes, &joins, layout)?
+        compact_layout(&g, &nodes, &joins, &resizes, layout)?
     } else {
         (layout, HashSet::new())
     };
@@ -812,6 +889,7 @@ pub fn compile(model: onnx::Model, compact: bool) -> Result<Vec<u8>> {
     let mut c = Compiler {
         layout,
         joins,
+        resizes,
         constants,
         stored: HashMap::new(),
         weights: vec![],

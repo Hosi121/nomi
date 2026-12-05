@@ -1,6 +1,9 @@
-menu "nomi flash LLM example"
+menu "nomi inference example"
 config NOMI_LOGIT_ROWS
     int "Vocabulary rows per output tile (0 for full logits)"
     range 0 32000
     default 256
+config NOMI_PROFILE_OPS
+    bool "Print guest cycle counts per INT8 graph operation"
+    default n
 endmenu
