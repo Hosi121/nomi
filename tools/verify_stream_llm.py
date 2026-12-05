@@ -13,6 +13,7 @@ p.add_argument("pack", type=Path)
 p.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
 p.add_argument("--prompt", default="The capital of France is")
 p.add_argument("--quant", choices=["w4","w8"], help="Apply matching symmetric weight blocks to the PyTorch reference")
+p.add_argument("--prefill-batch", type=int, default=1)
 p.add_argument("--new-tokens", type=int, default=5)
 p.add_argument("--emit-reference", type=Path, help="Write logits for each generated token to a file for firmware verification")
 args = p.parse_args()
@@ -42,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
     actual = np.fromfile(out, dtype="<f4").reshape(expected.shape)
     np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=5e-5)
     np.testing.assert_array_equal(actual.argmax(1), expected.argmax(1))
-    process = subprocess.run([args.binary,"stream-generate",args.pack,csv,str(args.new_tokens)],
+    process = subprocess.run([args.binary,"stream-generate",args.pack,csv,str(args.new_tokens),str(args.prefill_batch)],
                              check=True, stdout=subprocess.PIPE, text=True)
     generated = list(map(int,process.stdout.splitlines()))
     if generated != all_ids[len(ids):]:

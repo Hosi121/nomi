@@ -51,6 +51,18 @@ impl Config {
         }
         product(&[2, self.layers, context, self.kv()])
     }
+    /// Extra scratch for a layer-major prefill tile, in FP32 elements.
+    pub fn batch_elements(self, batch: usize) -> Result<usize, Error> {
+        self.validate()?;
+        if batch == 0 || batch > self.max_context {
+            return Err(Error::InvalidShape);
+        }
+        let per = product(&[4, self.dim])?
+            .checked_add(product(&[2, self.hidden])?)
+            .and_then(|v| v.checked_add(self.head()))
+            .ok_or(Error::SizeOverflow)?;
+        product(&[batch, per])
+    }
     pub fn arena_elements(self, context: usize) -> Result<usize, Error> {
         let cache = self.kv_elements(context)?;
         [
@@ -184,6 +196,27 @@ pub trait Weights {
     fn embedding(&mut self, token: usize, out: &mut [f32]) -> Result<(), Error>;
     fn rms(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
     fn project(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
+    fn project_many(
+        &mut self,
+        tensor: Tensor,
+        x: &[f32],
+        out: &mut [f32],
+        batch: usize,
+    ) -> Result<(), Error> {
+        if batch == 0
+            || x.len() < batch
+            || out.len() < batch
+            || !x.len().is_multiple_of(batch)
+            || !out.len().is_multiple_of(batch)
+        {
+            return Err(Error::InvalidShape);
+        }
+        let (nx, ny) = (x.len() / batch, out.len() / batch);
+        for (a, b) in x.chunks_exact(nx).zip(out.chunks_exact_mut(ny)) {
+            self.project(tensor, a, b)?;
+        }
+        Ok(())
+    }
 }
 
 impl Weights for &Llama<'_> {
@@ -258,19 +291,53 @@ impl Weights for &Llama<'_> {
 pub type Session<'m, 'a, 's> = Decoder<'s, &'m Llama<'a>>;
 pub struct Decoder<'s, W> {
     model: W,
-    capacity: usize,
     position: usize,
-    x: &'s mut [f32],
-    norm: &'s mut [f32],
-    q: &'s mut [f32],
-    context_vec: &'s mut [f32],
-    gate: &'s mut [f32],
-    up: &'s mut [f32],
-    trig: &'s mut [f32],
-    scores: &'s mut [f32],
+    work: Work<'s>,
+    history: History<'s>,
     logits: &'s mut [f32],
-    keys: &'s mut [f32],
-    values: &'s mut [f32],
+}
+
+struct Work<'a> {
+    x: &'a mut [f32],
+    norm: &'a mut [f32],
+    q: &'a mut [f32],
+    context_vec: &'a mut [f32],
+    gate: &'a mut [f32],
+    up: &'a mut [f32],
+    trig: &'a mut [f32],
+}
+impl<'a> Work<'a> {
+    fn take(c: Config, batch: usize, arena: &'a mut [f32]) -> Result<(Self, &'a mut [f32]), Error> {
+        let required = c.batch_elements(batch)?;
+        if arena.len() < required {
+            return Err(Error::ScratchTooSmall { required });
+        }
+        let (x, rest) = arena.split_at_mut(c.dim * batch);
+        let (norm, rest) = rest.split_at_mut(x.len());
+        let (q, rest) = rest.split_at_mut(x.len());
+        let (context_vec, rest) = rest.split_at_mut(x.len());
+        let (gate, rest) = rest.split_at_mut(c.hidden * batch);
+        let (up, rest) = rest.split_at_mut(gate.len());
+        let (trig, rest) = rest.split_at_mut(c.head() * batch);
+        Ok((
+            Self {
+                x,
+                norm,
+                q,
+                context_vec,
+                gate,
+                up,
+                trig,
+            },
+            rest,
+        ))
+    }
+}
+struct History<'a> {
+    capacity: usize,
+    keys: &'a mut [f32],
+    values: &'a mut [f32],
+    scores: &'a mut [f32],
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -314,13 +381,7 @@ impl<'s, W: Weights> Decoder<'s, W> {
         if arena.len() < required {
             return Err(Error::ScratchTooSmall { required });
         }
-        let (x, rest) = arena.split_at_mut(c.dim);
-        let (norm, rest) = rest.split_at_mut(c.dim);
-        let (q, rest) = rest.split_at_mut(c.dim);
-        let (context_vec, rest) = rest.split_at_mut(c.dim);
-        let (gate, rest) = rest.split_at_mut(c.hidden);
-        let (up, rest) = rest.split_at_mut(c.hidden);
-        let (trig, rest) = rest.split_at_mut(c.head());
+        let (work, rest) = Work::take(c, 1, arena)?;
         let (scores, rest) = rest.split_at_mut(context);
         let (logits, rest) = rest.split_at_mut(c.vocab);
         let cache = c.kv_elements(context)? / 2;
@@ -328,19 +389,15 @@ impl<'s, W: Weights> Decoder<'s, W> {
         let values = &mut rest[..cache];
         Ok(Self {
             model,
-            capacity: context,
             position: 0,
-            x,
-            norm,
-            q,
-            context_vec,
-            gate,
-            up,
-            trig,
-            scores,
+            work,
+            history: History {
+                capacity: context,
+                keys,
+                values,
+                scores,
+            },
             logits,
-            keys,
-            values,
         })
     }
 
@@ -357,27 +414,62 @@ impl<'s, W: Weights> Decoder<'s, W> {
     /// Consume a prompt in order. Only the last token requires a vocabulary projection.
     /// Validation precedes all state changes, including when the context is full.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32], Error> {
-        if tokens.is_empty()
-            || tokens
-                .iter()
-                .any(|&v| v as usize >= self.model.config().vocab)
-        {
+        self.prefill_inner(tokens, None)
+    }
+
+    /// Sweep each layer's matrices once per tile of prompt tokens. A short
+    /// scratch slice is rejected before changing the KV cursor.
+    pub fn prefill_batched(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        scratch: &mut [f32],
+    ) -> Result<&[f32], Error> {
+        if batch == 0 {
             return Err(Error::InvalidShape);
         }
-        if tokens.len() > self.capacity - self.position {
+        if batch == 1 {
+            return self.prefill(tokens);
+        }
+        self.prefill_inner(tokens, Some((batch, scratch)))
+    }
+
+    fn prefill_inner(
+        &mut self,
+        tokens: &[u32],
+        mut batching: Option<(usize, &mut [f32])>,
+    ) -> Result<&[f32], Error> {
+        let c = self.model.config();
+        if tokens.is_empty() || tokens.iter().any(|&v| v as usize >= c.vocab) {
+            return Err(Error::InvalidShape);
+        }
+        if tokens.len() > self.history.capacity - self.position {
             return Err(Error::ContextFull);
         }
-        // Only rows at or after the original position are written. An I/O error
-        // can roll back the cursor and the next attempt overwrites those rows.
+        let batch = batching.as_ref().map_or(1, |(b, _)| (*b).min(tokens.len()));
+        // Only new cache rows are written. Restoring the cursor makes a failed
+        // file read retryable even after several successful tiles.
         let initial = self.position;
         let result = (|| {
-            for &token in tokens {
-                self.block(token as usize)?;
-                self.position += 1;
+            for tile in tokens.chunks(batch) {
+                if tile.len() == 1 {
+                    self.history
+                        .block(&mut self.model, &mut self.work, tile, self.position)?;
+                } else {
+                    let scratch = &mut *batching.as_mut().ok_or(Error::InvalidShape)?.1;
+                    let (mut work, _) = Work::take(c, tile.len(), scratch)?;
+                    self.history
+                        .block(&mut self.model, &mut work, tile, self.position)?;
+                    self.work
+                        .x
+                        .copy_from_slice(&work.x[(tile.len() - 1) * c.dim..]);
+                }
+                self.position += tile.len();
             }
-            self.model.rms(Tensor::FinalNorm, self.x, self.norm)?;
             self.model
-                .project(Tensor::Classifier, self.norm, self.logits)
+                .rms(Tensor::FinalNorm, self.work.x, self.work.norm)?;
+            self.model
+                .project(Tensor::Classifier, self.work.norm, self.logits)
         })();
         if let Err(e) = result {
             self.position = initial;
@@ -385,65 +477,110 @@ impl<'s, W: Weights> Decoder<'s, W> {
         }
         Ok(self.logits)
     }
+}
 
-    fn block(&mut self, token: usize) -> Result<(), Error> {
-        let model = &mut self.model;
+impl History<'_> {
+    fn block(
+        &mut self,
+        model: &mut impl Weights,
+        w: &mut Work<'_>,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<(), Error> {
         let c = model.config();
-        let (kv, head) = (c.kv(), c.head());
-        model.embedding(token, self.x)?;
-        for (i, cs) in self.trig.chunks_exact_mut(2).enumerate() {
-            let angle =
-                self.position as f32 / libm::powf(model.rope_theta(), (2 * i) as f32 / head as f32);
-            (cs[0], cs[1]) = (libm::cosf(angle), libm::sinf(angle));
+        let (kv, head, batch) = (c.kv(), c.head(), tokens.len());
+        let limit = start + batch;
+        for (j, (&token, (x, trig))) in tokens
+            .iter()
+            .zip(
+                w.x.chunks_exact_mut(c.dim)
+                    .zip(w.trig.chunks_exact_mut(head)),
+            )
+            .enumerate()
+        {
+            model.embedding(token as usize, x)?;
+            for (i, cs) in trig.chunks_exact_mut(2).enumerate() {
+                let angle = (start + j) as f32
+                    / libm::powf(model.rope_theta(), (2 * i) as f32 / head as f32);
+                (cs[0], cs[1]) = (libm::cosf(angle), libm::sinf(angle));
+            }
         }
         for l in 0..c.layers {
-            model.rms(Tensor::AttentionNorm(l), self.x, self.norm)?;
-            model.project(Tensor::Query(l), self.norm, self.q)?;
-            let base = l * self.capacity * kv;
-            let t = self.position;
-            let keys = &mut self.keys[base..base + (t + 1) * kv];
-            let values = &mut self.values[base..base + (t + 1) * kv];
-            model.project(Tensor::Key(l), self.norm, &mut keys[t * kv..])?;
-            model.project(Tensor::Value(l), self.norm, &mut values[t * kv..])?;
-            rope(self.q, self.trig, model.split_rope());
-            rope(&mut keys[t * kv..], self.trig, model.split_rope());
-            for (i, (q, weighted)) in self
-                .q
-                .chunks_exact(head)
-                .zip(self.context_vec.chunks_exact_mut(head))
-                .enumerate()
-            {
-                let offset = i / (c.heads / c.kv_heads) * head;
-                let scores = &mut self.scores[..=t];
-                let mut max = f32::NEG_INFINITY;
-                for (score, k) in scores.iter_mut().zip(keys.chunks_exact(kv)) {
-                    *score = dot(q, &k[offset..][..head]) / libm::sqrtf(head as f32);
-                    max = max.max(*score);
-                }
-                let mut sum = 0.;
-                for s in &mut *scores {
-                    *s = libm::expf(*s - max);
-                    sum += *s;
-                }
-                weighted.fill(0.);
-                for (&s, v) in scores.iter().zip(values.chunks_exact(kv)) {
-                    let a = s / sum;
-                    for (o, &v) in weighted.iter_mut().zip(&v[offset..][..head]) {
-                        *o += a * v;
-                    }
-                }
+            for (x, n) in w.x.chunks_exact(c.dim).zip(w.norm.chunks_exact_mut(c.dim)) {
+                model.rms(Tensor::AttentionNorm(l), x, n)?;
             }
-            model.project(Tensor::AttentionOut(l), self.context_vec, self.norm)?;
-            add(self.x, self.norm);
-            model.rms(Tensor::FfnNorm(l), self.x, self.norm)?;
-            model.project(Tensor::Gate(l), self.norm, self.gate)?;
-            model.project(Tensor::Up(l), self.norm, self.up)?;
-            for (g, &u) in self.gate.iter_mut().zip(self.up.iter()) {
+            model.project_many(Tensor::Query(l), w.norm, w.q, batch)?;
+            let base = l * self.capacity * kv;
+            let keys = &mut self.keys[base..base + limit * kv];
+            let values = &mut self.values[base..base + limit * kv];
+            model.project_many(Tensor::Key(l), w.norm, &mut keys[start * kv..], batch)?;
+            model.project_many(Tensor::Value(l), w.norm, &mut values[start * kv..], batch)?;
+            for (j, ((q, context_vec), trig)) in
+                w.q.chunks_exact_mut(c.dim)
+                    .zip(w.context_vec.chunks_exact_mut(c.dim))
+                    .zip(w.trig.chunks_exact(head))
+                    .enumerate()
+            {
+                let t = start + j;
+                rope(q, trig, model.split_rope());
+                rope(&mut keys[t * kv..(t + 1) * kv], trig, model.split_rope());
+                attention(
+                    c,
+                    q,
+                    context_vec,
+                    &keys[..(t + 1) * kv],
+                    &values[..(t + 1) * kv],
+                    &mut self.scores[..=t],
+                );
+            }
+            model.project_many(Tensor::AttentionOut(l), w.context_vec, w.norm, batch)?;
+            add(w.x, w.norm);
+            for (x, n) in w.x.chunks_exact(c.dim).zip(w.norm.chunks_exact_mut(c.dim)) {
+                model.rms(Tensor::FfnNorm(l), x, n)?;
+            }
+            model.project_many(Tensor::Gate(l), w.norm, w.gate, batch)?;
+            model.project_many(Tensor::Up(l), w.norm, w.up, batch)?;
+            for (g, &u) in w.gate.iter_mut().zip(w.up.iter()) {
                 *g = silu(*g) * u;
             }
-            model.project(Tensor::Down(l), self.gate, self.norm)?;
-            add(self.x, self.norm);
+            model.project_many(Tensor::Down(l), w.gate, w.norm, batch)?;
+            add(w.x, w.norm);
         }
         Ok(())
+    }
+}
+
+fn attention(
+    c: Config,
+    queries: &[f32],
+    context_vec: &mut [f32],
+    keys: &[f32],
+    values: &[f32],
+    scores: &mut [f32],
+) {
+    let (kv, head) = (c.kv(), c.head());
+    for (i, (q, weighted)) in queries
+        .chunks_exact(head)
+        .zip(context_vec.chunks_exact_mut(head))
+        .enumerate()
+    {
+        let offset = i / (c.heads / c.kv_heads) * head;
+        let mut max = f32::NEG_INFINITY;
+        for (score, k) in scores.iter_mut().zip(keys.chunks_exact(kv)) {
+            *score = dot(q, &k[offset..][..head]) / libm::sqrtf(head as f32);
+            max = max.max(*score);
+        }
+        let mut sum = 0.;
+        for s in &mut *scores {
+            *s = libm::expf(*s - max);
+            sum += *s;
+        }
+        weighted.fill(0.);
+        for (&s, v) in scores.iter().zip(values.chunks_exact(kv)) {
+            let a = s / sum;
+            for (o, &v) in weighted.iter_mut().zip(&v[offset..][..head]) {
+                *o += a * v;
+            }
+        }
     }
 }

@@ -443,4 +443,75 @@ impl<R: ReadAt> Weights for StreamWeights<'_, R> {
             p @ (Precision::W4 | Precision::W8) => self.quantized_matrix(r, x, out, p),
         }
     }
+    fn project_many(
+        &mut self,
+        t: Tensor,
+        x: &[f32],
+        out: &mut [f32],
+        batch: usize,
+    ) -> Result<(), Error> {
+        if batch == 1 {
+            return self.project(t, x, out);
+        }
+        let r = self.layout.region(t)?;
+        if batch == 0
+            || r.cols.checked_mul(batch) != Some(x.len())
+            || r.rows.checked_mul(batch) != Some(out.len())
+        {
+            return Err(Error::Length);
+        }
+        let dtype = self.layout.header.precision;
+        let (values_per_unit, unit) = dtype.block();
+        let quant = values_per_unit > 1;
+        let nbytes = r.rows as u64 * dtype.row_bytes(r.cols)?;
+        let (mut row, mut col) = (0, 0);
+        out.fill(0.);
+        self.chunks(r.offset, nbytes, unit, |mut bytes| {
+            while !bytes.is_empty() {
+                let n = (r.cols - col)
+                    .min(32)
+                    .min(if quant { 32 } else { bytes.len() / unit });
+                let used = if quant { unit } else { n * unit };
+                let (raw, rest) = bytes.split_at(used);
+                let mut w = [0.; 32];
+                let scale = match dtype {
+                    Precision::W4 | Precision::W8 => {
+                        for (i, v) in w[..n].iter_mut().enumerate() {
+                            *v = f32::from(quant_value(&raw[2..], i, dtype));
+                        }
+                        bf16([raw[0], raw[1]])
+                    }
+                    Precision::F32 => {
+                        for (v, b) in w.iter_mut().zip(raw.as_chunks::<4>().0) {
+                            *v = f32::from_le_bytes(*b);
+                        }
+                        1.
+                    }
+                    Precision::Bf16 => {
+                        for (v, b) in w.iter_mut().zip(raw.as_chunks::<2>().0) {
+                            *v = bf16(*b);
+                        }
+                        1.
+                    }
+                };
+                for (a, y) in x.chunks_exact(r.cols).zip(out.chunks_exact_mut(r.rows)) {
+                    let mut sum = if quant { 0. } else { y[row] };
+                    for (&w, &a) in w[..n].iter().zip(&a[col..col + n]) {
+                        sum += w * a;
+                    }
+                    if quant {
+                        y[row] += sum * scale;
+                    } else {
+                        y[row] = sum;
+                    }
+                }
+                col += n;
+                if col == r.cols {
+                    row += 1;
+                    col = 0;
+                }
+                bytes = rest;
+            }
+        })
+    }
 }

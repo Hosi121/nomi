@@ -67,9 +67,14 @@ fn main() -> Result<()> {
         [cmd, path, ids, window, start, end] if cmd == "stream-score" => {
             stream::score(path, ids, window.parse()?, start.parse()?, end.parse()?)?
         }
-        [cmd, path, ids, dest] if cmd == "stream-logits" => stream::run(path, ids, Some(dest), 0)?,
+        [cmd, path, ids, dest] if cmd == "stream-logits" => {
+            stream::run(path, ids, Some(dest), 0, 1)?
+        }
         [cmd, path, ids, count] if cmd == "stream-generate" => {
-            stream::run(path, ids, None, count.parse()?)?
+            stream::run(path, ids, None, count.parse()?, 1)?
+        }
+        [cmd, path, ids, count, batch] if cmd == "stream-generate" => {
+            stream::run(path, ids, None, count.parse()?, batch.parse()?)?
         }
         [cmd, path, input, dst] if cmd == "run-i8" => {
             let bytes = fs::read(path)?;
@@ -98,7 +103,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT"
+            "usage: nomi-host compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH]"
         ),
     }
     Ok(())

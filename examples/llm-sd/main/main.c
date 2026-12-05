@@ -37,13 +37,14 @@ static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) 
 static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab) {
     struct result *r = ctx;
     ESP_LOGI("nomi", "step=%u token=%" PRIu32, (unsigned)r->step, token);
-    if (token != expected[r->step++]) { ++r->mismatches; return 1; }
+    uint32_t target = expected[r->step++];
     if (r->reference) {
-        float sample[64];
+        float sample[64], best = -INFINITY;
         for (size_t offset=0; offset<vocab;) {
             size_t n = vocab-offset < COUNT(sample) ? vocab-offset : COUNT(sample);
             if (fread(sample, sizeof(float), n, r->reference) != n) { ++r->mismatches; return 1; }
             for (size_t i=0; i<n; ++i) {
+                if (sample[i] > best) { best=sample[i]; target=offset+i; }
                 float err = fabsf(values[offset+i]-sample[i]);
                 if (!(err <= 1e-3f + 5e-5f*fabsf(sample[i]))) ++r->mismatches;
                 r->max_error = fmaxf(r->max_error, err);
@@ -52,6 +53,7 @@ static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab
             r->checked += n;
         }
     }
+    if (token!=target) { ++r->mismatches; return 1; }
     return 0;
 }
 
@@ -73,11 +75,14 @@ void app_main(void) {
     struct stat st;
     nomi_lm_info_t info;
     nomi_lm_buffers_t b = {0};
+    nomi_lm_batch_t batch = { .tokens=CONFIG_NOMI_PREFILL_BATCH };
+    uint32_t scratch_floats=0;
     const size_t context = COUNT(prompt) + COUNT(expected) - 1;
     if (!source.file || stat("/sd/MODEL.LM",&st) || st.st_size < 0 ||
         read_at(&source,0,header,sizeof(header)) || nomi_lm_info(header,context,&info) ||
         (uint64_t)st.st_size != info.file_bytes || info.vocab != 49152 ||
-        info.arena_floats > SIZE_MAX/sizeof(float)) {
+        info.arena_floats > SIZE_MAX/sizeof(float) || nomi_lm_prefill_space(header,batch.tokens,&scratch_floats) ||
+        scratch_floats > SIZE_MAX/sizeof(float)) {
         ESP_LOGE("nomi", "expected the packed SmolLM2-135M checkpoint at /sd/MODEL.LM");
         goto done;
     }
@@ -85,18 +90,21 @@ void app_main(void) {
     b.arena = heap_caps_calloc(b.arena_floats,sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     b.io_bytes = 8192;
     b.io = heap_caps_calloc(1,b.io_bytes,MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!b.arena || !b.io) { ESP_LOGE("nomi", "insufficient memory"); goto done; }
+    batch.scratch_floats=scratch_floats;
+    if (scratch_floats) batch.scratch=heap_caps_calloc(scratch_floats,sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b.arena || !b.io || (scratch_floats && !batch.scratch)) { ESP_LOGE("nomi", "insufficient memory"); goto done; }
     nomi_lm_source_t file = { .file_bytes=info.file_bytes, .user=&source, .read_at=read_at };
     nomi_generation_t request = { .prompt=prompt, .prompt_tokens=COUNT(prompt),
         .new_tokens=COUNT(expected), .user=&result, .emit=emit };
-    ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u", info.file_bytes,
-             (unsigned)(b.arena_floats*sizeof(float)),(unsigned)b.io_bytes);
-    int err = nomi_lm_generate(&file,&b,&request);
+    ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u", info.file_bytes,
+             (unsigned)(b.arena_floats*sizeof(float)),(unsigned)b.io_bytes,(unsigned)(scratch_floats*sizeof(float)));
+    int err = nomi_lm_generate_batched(&file,&b,&request,batch.tokens>1 ? &batch : NULL);
     if (result.reference && fgetc(result.reference)!=EOF) ++result.mismatches;
     ESP_LOGI("nomi", "LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f status=%d",
              err || result.step!=COUNT(expected) || result.mismatches ? "FAIL" : "PASS",
              (unsigned)result.step,(unsigned)result.checked,(unsigned)result.mismatches,result.max_error,err);
 done:
+    free(batch.scratch);
     free(b.arena);
     free(b.io);
     if (result.reference) fclose(result.reference);

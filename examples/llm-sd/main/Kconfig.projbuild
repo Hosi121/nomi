@@ -1,0 +1,9 @@
+menu "nomi LLM example"
+config NOMI_PREFILL_BATCH
+    int "Tokens per prompt tile"
+    range 1 5
+    default 5
+    help
+        Process up to this many prompt tokens per weight read. A tile of one
+        needs no extra workspace. The example prompt has five tokens.
+endmenu

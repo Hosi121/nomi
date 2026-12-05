@@ -277,7 +277,7 @@ impl ReadAt for &mut Reader {
     }
 }
 
-pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize) -> Result<()> {
+pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize, batch: usize) -> Result<()> {
     let ids = csv
         .split(',')
         .map(str::parse::<u32>)
@@ -297,6 +297,13 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize) -> Result
         .checked_add(tokens.saturating_sub(1))
         .context("context size")?;
     let mut arena = vec![0.; c.arena_elements(capacity).map_err(error)?];
+    ensure!(batch > 0, "expected a positive prefill tile");
+    let actual_batch = batch.min(ids.len());
+    let mut scratch = if actual_batch > 1 {
+        vec![0.; c.batch_elements(actual_batch).map_err(error)?]
+    } else {
+        vec![]
+    };
     let mut s = Decoder::new(m, capacity, &mut arena).map_err(error)?;
     if let Some(output) = output {
         let mut f = BufWriter::new(File::create(output)?);
@@ -308,7 +315,9 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize) -> Result
         f.flush()?;
     } else {
         ensure!(tokens > 0, "expected a positive token count");
-        let mut logits = s.prefill(&ids).map_err(error)?;
+        let mut logits = s
+            .prefill_batched(&ids, actual_batch, &mut scratch)
+            .map_err(error)?;
         for i in 0..tokens {
             let mut best = 0;
             for j in 1..logits.len() {
@@ -323,11 +332,12 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize) -> Result
         }
     }
     eprintln!(
-        "{} B checkpoint, {} B inference arena ({} B KV), {} B I/O buffer, {} B in {} reads",
+        "{} B checkpoint, {} B inference arena ({} B KV), {} B I/O buffer, {} B prefill scratch, {} B in {} reads",
         size,
         arena.len() * 4,
         c.kv_elements(capacity).map_err(error)? * 4,
         io_buffer.len(),
+        scratch.len() * 4,
         reader.count,
         reader.reads
     );

@@ -94,6 +94,24 @@ fn nonaligned_reads_match_mapped_decoder_and_io_failure_can_be_retried() {
         assert_eq!(a.position(), 1);
         assert_eq!(a.prefill(&[3, 2]).unwrap(), b.prefill(&[3, 2]).unwrap());
         assert_eq!(a.step(0).unwrap(), b.step(0).unwrap());
+        for tile in [2, 3, 4] {
+            a.reset();
+            b.reset();
+            let mut tmp = vec![f32::NAN; c.batch_elements(tile).unwrap()];
+            assert!(a.prefill_batched(&[4, 2, 1], tile, &mut []).is_err());
+            assert_eq!(a.position(), 0);
+            count.set(Some(7));
+            assert_eq!(
+                a.prefill_batched(&[4, 2, 1], tile, &mut tmp),
+                Err(Error::ReadFailed)
+            );
+            assert_eq!(a.position(), 0);
+            assert_eq!(
+                a.prefill_batched(&[4, 2, 1], tile, &mut tmp).unwrap(),
+                b.prefill(&[4, 2, 1]).unwrap()
+            );
+            assert_eq!(a.step(3).unwrap(), b.step(3).unwrap());
+        }
     }
 }
 
@@ -148,6 +166,17 @@ fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
         let x = [1.; 34];
         let mut out = [0.; 3];
         w.project(Tensor::Classifier, &x, &mut out).unwrap();
+        let input = (0..34 * 3)
+            .map(|i| ((i * 11 % 13) as f32 - 5.) / 7.)
+            .collect::<Vec<_>>();
+        let mut tiled = [0.; 9];
+        w.project_many(Tensor::Classifier, &input, &mut tiled, 3)
+            .unwrap();
+        for (a, b) in input.chunks_exact(34).zip(tiled.chunks_exact(3)) {
+            let mut single = [0.; 3];
+            w.project(Tensor::Classifier, a, &mut single).unwrap();
+            assert_eq!(single, b);
+        }
         for (i, &v) in out.iter().enumerate() {
             let mut decoded = [0.; 34];
             w.embedding(i, &mut decoded).unwrap();

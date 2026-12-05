@@ -28,6 +28,36 @@ pub struct LmBuffers {
     io_bytes: usize,
 }
 #[repr(C)]
+pub struct LmBatch {
+    tokens: usize,
+    scratch: *mut f32,
+    scratch_floats: usize,
+}
+
+/// # Safety
+/// Header contains 64 readable bytes and dest is writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_prefill_space(
+    header: *const u8,
+    tokens: u32,
+    dest: *mut u32,
+) -> i32 {
+    if header.is_null() || dest.is_null() || !dest.is_aligned() {
+        return -1;
+    }
+    let header = unsafe { &*header.cast::<[u8; HEADER_BYTES]>() };
+    let n = match Header::decode(header).and_then(|h| h.config.batch_elements(tokens as usize)) {
+        Ok(n) => n,
+        Err(e) => return status(e),
+    };
+    let Ok(n) = u32::try_from(if tokens == 1 { 0 } else { n }) else {
+        return -4;
+    };
+    unsafe { dest.write(n) };
+    0
+}
+
+#[repr(C)]
 pub struct Generation {
     prompt: *const u32,
     prompt_tokens: usize,
@@ -103,7 +133,12 @@ impl ReadAt for &LmSource {
     }
 }
 
-unsafe fn generate(w: impl Weights, b: &LmBuffers, g: &Generation) -> Result<(), i32> {
+unsafe fn generate(
+    w: impl Weights,
+    b: &LmBuffers,
+    g: &Generation,
+    batch: Option<&LmBatch>,
+) -> Result<(), i32> {
     if b.arena.is_null()
         || !b.arena.is_aligned()
         || b.arena_floats > isize::MAX as usize / 4
@@ -120,7 +155,20 @@ unsafe fn generate(w: impl Weights, b: &LmBuffers, g: &Generation) -> Result<(),
     let arena = unsafe { slice::from_raw_parts_mut(b.arena, b.arena_floats) };
     let prompt = unsafe { slice::from_raw_parts(g.prompt, g.prompt_tokens) };
     let mut decoder = Decoder::new(w, context, arena).map_err(status)?;
-    let mut logits = decoder.prefill(prompt).map_err(status)?;
+    let mut logits = if let Some(batch) = batch {
+        if batch.tokens < 2
+            || batch.scratch.is_null()
+            || !batch.scratch.is_aligned()
+            || batch.scratch_floats > isize::MAX as usize / 4
+        {
+            return Err(-1);
+        }
+        let scratch = unsafe { slice::from_raw_parts_mut(batch.scratch, batch.scratch_floats) };
+        decoder.prefill_batched(prompt, batch.tokens, scratch)
+    } else {
+        decoder.prefill(prompt)
+    }
+    .map_err(status)?;
     for i in 0..g.new_tokens {
         let mut best = 0;
         for j in 1..logits.len() {
@@ -149,6 +197,22 @@ pub unsafe extern "C" fn nomi_lm_generate(
     b: *const LmBuffers,
     g: *const Generation,
 ) -> i32 {
+    unsafe { nomi_lm_generate_batched(source, b, g, core::ptr::null()) }
+}
+
+/// # Safety
+/// All nomi_lm_generate pointer requirements apply. A non-null batch must
+/// describe a disjoint, initialized scratch slice with exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_generate_batched(
+    source: *const LmSource,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+) -> i32 {
+    if !batch.is_null() && !batch.is_aligned() {
+        return -1;
+    }
     if source.is_null()
         || !source.is_aligned()
         || b.is_null()
@@ -168,7 +232,7 @@ pub unsafe extern "C" fn nomi_lm_generate(
         Ok(w) => w,
         Err(e) => return status(e),
     };
-    unsafe { generate(w, b, g) }.map_or_else(|e| e, |_| 0)
+    unsafe { generate(w, b, g, batch.as_ref()) }.map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety
@@ -192,5 +256,5 @@ pub unsafe extern "C" fn nomi_v0_generate(
         Ok(m) => m,
         Err(e) => return status(e),
     };
-    unsafe { generate(&m, &*b, &*g) }.map_or_else(|e| e, |_| 0)
+    unsafe { generate(&m, &*b, &*g, None) }.map_or_else(|e| e, |_| 0)
 }

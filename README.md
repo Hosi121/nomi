@@ -168,3 +168,7 @@ python3 tools/check_qemu.py target/llm-sd-s3 --esp-emu esp-emu --chip esp32s3 --
 ```
 
 P4 はビルドターゲットを `esp32p4` に設定する。ESP-IDF v5.5.2 の rev 0.x/1.x 用ファームを使う場合、ESP-EMU に rev0 ROM と同じ世代の eFuse を指定する。C API の `nomi_lm_info` は文脈長から必要な領域を返し、`nomi_lm_generate` は呼出し元の読み出し関数から重みを取得する。`emit` でトークンと logits を受け取り、EOS 等の条件で生成を終了できる。
+
+### プロンプトをまとめて読み込む
+
+最後の引数で prefill のタイル幅を指定できる。例として `stream-generate target/smollm.lm 504,3575,282,4649,314 5 5` は、5 個のプロンプトトークンで層の重みを共有する。SmolLM2 の BF16 で 108,800 バイトの追加作業領域を使い、同じ 5 生成トークンまでの重み読出しを 2,194,783,552 から 1,345,436,992 バイトに削減した。W4 は 618,362,020 から 379,483,300 バイト、W8 は 1,166,900,932 から 715,685,572 バイト。3 形式とも生成トークンは逐次 prefill と一致した。Rust API は `Decoder::prefill_batched`。ESP-IDF 例の `CONFIG_NOMI_PREFILL_BATCH` を 1 にすると、追加領域を使わず逐次処理する。
