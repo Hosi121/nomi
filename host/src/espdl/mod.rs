@@ -10,7 +10,7 @@ use nomi::{
 };
 use reader::{Graph, Node};
 use shape::{axis, elems, geometry, strides};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct Step<'a> {
     n: &'a Node,
@@ -51,12 +51,80 @@ fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
     steps
 }
 
+struct Joined {
+    parts: Vec<String>,
+    upsample: u8,
+}
+
+fn joined_inputs(
+    g: &Graph<'_>,
+    shapes: &HashMap<String, Vec<usize>>,
+) -> Result<(HashMap<String, Joined>, HashSet<String>)> {
+    let mut producers = HashMap::new();
+    let mut uses = HashMap::new();
+    for n in &g.nodes {
+        for v in &n.outs {
+            producers.insert(v, n);
+        }
+        for v in &n.ins {
+            *uses.entry(v).or_insert(0) += 1;
+        }
+    }
+    for v in &g.outputs {
+        *uses.entry(v).or_insert(0) += 1;
+    }
+    let mut joined = HashMap::new();
+    let mut skip = HashSet::new();
+    for conv in g.nodes.iter().filter(|n| n.op == "Conv") {
+        let x = &conv.ins[0];
+        let Some(cat) = producers.get(x) else {
+            continue;
+        };
+        if cat.op != "Concat"
+            || uses[x] != 1
+            || !(2..=4).contains(&cat.ins.len())
+            || shapes[x].len() != 4
+            || axis(cat.int("axis")?, 4)? != 3
+            || conv.int("group")? != 1
+            || geometry(conv)? != ([1, 1], [1, 1], [0, 0])
+        {
+            continue;
+        }
+        let mut parts = vec![];
+        let mut upsample = 0;
+        for (i, name) in cat.ins.iter().enumerate() {
+            // Split and resize are exact only at an unchanged activation scale.
+            let exp = |v: &String| g.vals.get(v).map(|t| t.exp);
+            ensure!(
+                exp(x).is_some() && exp(x) == exp(name),
+                "concat changes activation scale"
+            );
+            if let Some(resize) = producers
+                .get(name)
+                .filter(|p| p.op == "Resize" && uses[name] == 1)
+            {
+                let src = &resize.ins[0];
+                ensure!(exp(src) == exp(name), "resize changes activation scale");
+                upsample |= 1 << i;
+                skip.insert(name.clone());
+                parts.push(src.clone());
+            } else {
+                parts.push(name.clone());
+            }
+        }
+        skip.insert(x.clone());
+        joined.insert(x.clone(), Joined { parts, upsample });
+    }
+    Ok((joined, skip))
+}
+
 struct Compiler<'a> {
     g: Graph<'a>,
     shapes: HashMap<String, Vec<usize>>,
     spans: HashMap<String, Span>,
     weights: Vec<u8>,
     rounding: Rounding,
+    joined: HashMap<String, Joined>,
 }
 impl Compiler<'_> {
     fn store(&mut self, data: &[u8], align: usize) -> Result<Span> {
@@ -115,7 +183,12 @@ impl Compiler<'_> {
     fn lower(&mut self, n: &Node, fused: Option<&Node>) -> Result<Vec<Op>> {
         let x = n.ins.first().context("input")?;
         let y = fused.unwrap_or(n).outs.first().context("output")?;
-        let (src, dst) = (self.spans[x], self.spans[y]);
+        let src = if self.joined.contains_key(x) {
+            Span { start: 0, len: 0 }
+        } else {
+            self.spans[x]
+        };
+        let dst = self.spans[y];
         let shape = self.shapes[x].clone();
         let mut ops = vec![];
         let conv_hw = || -> Result<[u32; 3]> {
@@ -206,19 +279,39 @@ impl Compiler<'_> {
                 } else {
                     None
                 };
-                ops.push(Op::Conv {
-                    src,
-                    dst,
-                    weights,
-                    bias: biases,
-                    shifts,
-                    hwc,
-                    kernel: kernel.map(|n| n as u32),
-                    stride: stride.map(|n| n as u32),
-                    pad: pad.map(|n| n as u32),
-                    groups: groups.try_into()?,
-                    lut,
-                });
+                if let Some(joined) = self.joined.get(x) {
+                    let mut sources = [Span { start: 0, len: 0 }; 4];
+                    let mut channels = [0; 4];
+                    for (i, name) in joined.parts.iter().enumerate() {
+                        sources[i] = self.spans[name];
+                        channels[i] = self.shapes[name][3].try_into()?;
+                    }
+                    ops.push(Op::JoinedPointwise {
+                        sources,
+                        channels,
+                        upsample: joined.upsample,
+                        spatial: [hwc[0], hwc[1]],
+                        dst,
+                        weights,
+                        bias: biases,
+                        shifts,
+                        lut,
+                    });
+                } else {
+                    ops.push(Op::Conv {
+                        src,
+                        dst,
+                        weights,
+                        bias: biases,
+                        shifts,
+                        hwc,
+                        kernel: kernel.map(|n| n as u32),
+                        stride: stride.map(|n| n as u32),
+                        pad: pad.map(|n| n as u32),
+                        groups: groups.try_into()?,
+                        lut,
+                    });
+                }
             }
             "Swish" => {
                 let t = &self.g.constants[n.text("lut")?];
@@ -388,7 +481,11 @@ pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
     };
     let g = reader::parse(data)?;
     let shapes = shape::infer(&g)?;
-    let steps = steps(&g);
+    let (joined, skip) = joined_inputs(&g, &shapes)?;
+    let steps: Vec<_> = steps(&g)
+        .into_iter()
+        .filter(|s| !skip.contains(&s.n.outs[0]))
+        .collect();
     // Own node descriptions so placement and lowering can mutate the weight bank.
     let scheduled: Vec<_> = steps
         .iter()
@@ -397,11 +494,17 @@ pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
     let mut ends = HashMap::new();
     for (i, s) in steps.iter().enumerate() {
         for v in &s.n.ins {
-            ends.insert(v, i);
+            if let Some(parts) = joined.get(v) {
+                for p in &parts.parts {
+                    ends.insert(p.clone(), i);
+                }
+            } else {
+                ends.insert(v.clone(), i);
+            }
         }
     }
     for v in &g.outputs {
-        ends.insert(v, steps.len());
+        ends.insert(v.clone(), steps.len());
     }
     let mut names = vec![g.input.clone()];
     let mut life = vec![Lifetime {
@@ -426,6 +529,7 @@ pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
         spans: names.into_iter().zip(spans).collect(),
         weights: vec![],
         rounding,
+        joined,
     };
     let mut ops = vec![];
     for (n, f) in &scheduled {

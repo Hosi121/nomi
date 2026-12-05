@@ -51,3 +51,24 @@ fn strided_copy_checks_both_endpoints_before_writing() {
     );
     assert_eq!(a, [3; 8]);
 }
+
+#[test]
+fn pointwise_reads_nearest_and_dense_parts_then_requantizes_once() {
+    let mut constants = [0u32; 2];
+    let raw = bytemuck::cast_slice_mut::<_, u8>(&mut constants);
+    raw[4..8].copy_from_slice(&[1, 1, 1, 1]);
+    let op = Op::JoinedPointwise {
+        sources: [span(0, 2), span(2, 4), span(0, 0), span(0, 0)],
+        channels: [2, 1, 0, 0],
+        upsample: 1,
+        spatial: [2, 2],
+        dst: span(6, 4),
+        weights: span(4, 3),
+        bias: span(0, 4),
+        shifts: span(7, 1),
+        lut: None,
+    };
+    let mut arena = [126, 127, -127, -126, 0, 1, 0, 0, 0, 0];
+    op.execute(raw, Rounding::HalfEven, &mut arena).unwrap();
+    assert_eq!(&arena[6..], &[63, 64, 126, 127]);
+}

@@ -74,6 +74,19 @@ pub enum Op {
         exp_table: Span,
         inv_output_scale: f32,
     },
+    /// Fuse up to four NHWC channel ranges into a single pointwise dot product.
+    /// Each bit in upsample selects 2x nearest sampling for that operand.
+    JoinedPointwise {
+        sources: [Span; 4],
+        channels: [u32; 4],
+        upsample: u8,
+        spatial: [u32; 2],
+        dst: Span,
+        weights: Span,
+        bias: Span,
+        shifts: Span,
+        lut: Option<Span>,
+    },
 }
 
 fn product(shape: &[usize]) -> Result<usize, Error> {
@@ -141,6 +154,39 @@ fn strided_copy(
     Ok(())
 }
 
+fn scales(
+    biases: &[i32],
+    shifts: &[i8],
+    taps: usize,
+    rounding: Rounding,
+) -> Result<[Requant; 16], Error> {
+    let mut v = [Requant::new(0, rounding)?; 16];
+    for (j, &b) in biases.iter().enumerate() {
+        if taps > ((i64::from(i32::MAX) - i64::from(b).abs()) / 16384).max(0) as usize {
+            return Err(Error::InvalidQuantization);
+        }
+        v[j] = Requant::new(shifts[j], rounding)?;
+    }
+    Ok(v)
+}
+
+#[inline]
+fn dot_block(sums: &mut [i32; 16], x: &[i8], weights: &[i8], lanes: usize) {
+    for (&a, f) in x.iter().zip(weights.chunks_exact(lanes)) {
+        for (s, &b) in sums.iter_mut().zip(f) {
+            *s += i32::from(a) * i32::from(b);
+        }
+    }
+}
+
+#[inline]
+fn finish_block(out: &mut [i8], sums: &[i32; 16], scales: &[Requant; 16], lut: Option<&[u8]>) {
+    for (j, o) in out.iter_mut().enumerate() {
+        let v = scales[j].apply(sums[j]);
+        *o = lut.map_or(v, |t| t[(i16::from(v) + 128) as usize] as i8);
+    }
+}
+
 impl Op {
     pub fn execute(&self, data: &[u8], rounding: Rounding, arena: &mut [i8]) -> Result<(), Error> {
         use Op::*;
@@ -198,13 +244,7 @@ impl Op {
                 for (block, biases) in bias.chunks(16).enumerate() {
                     let base = block * 16;
                     let lanes = biases.len();
-                    let mut scales = [Requant::new(0, rounding)?; 16];
-                    for (j, &b) in biases.iter().enumerate() {
-                        if i64::from(b).abs() + taps as i64 * 16384 > i64::from(i32::MAX) {
-                            return Err(Error::InvalidQuantization);
-                        }
-                        scales[j] = Requant::new(shifts[base + j], rounding)?;
-                    }
+                    let scales = scales(biases, &shifts[base..], taps, rounding)?;
                     let block_weights = &weights[base * taps..][..lanes * taps];
                     for y in 0..o.height {
                         let ky0 = py.saturating_sub(y * sy).min(kh);
@@ -220,13 +260,7 @@ impl Op {
                                     let filter =
                                         &block_weights[(ky * kw + kx) * ig * lanes..][..ig * lanes];
                                     if groups == 1 {
-                                        for (&a, f) in
-                                            x[pixel..][..ic].iter().zip(filter.chunks_exact(lanes))
-                                        {
-                                            for (s, &b) in sums.iter_mut().zip(f) {
-                                                *s += i32::from(a) * i32::from(b);
-                                            }
-                                        }
+                                        dot_block(&mut sums, &x[pixel..][..ic], filter, lanes);
                                     } else {
                                         for ((s, &a), &b) in sums
                                             .iter_mut()
@@ -239,11 +273,93 @@ impl Op {
                                 }
                             }
                             let index = (y * o.width + col) * oc + base;
-                            for j in 0..lanes {
-                                let v = scales[j].apply(sums[j]);
-                                out[index + j] =
-                                    lut.map_or(v, |t| t[(i16::from(v) + 128) as usize] as i8);
+                            finish_block(&mut out[index..][..lanes], &sums, &scales, lut);
+                        }
+                    }
+                }
+            }
+            JoinedPointwise {
+                sources,
+                channels,
+                upsample,
+                spatial,
+                dst,
+                weights,
+                bias,
+                shifts,
+                lut,
+            } => {
+                let (input, out) = separate(arena, dst)?;
+                let [h, w] = spatial.map(|d| d as usize);
+                let pixels = product(&[h, w])?;
+                let channels = channels.map(|n| n as usize);
+                let count = channels.iter().position(|&c| c == 0).unwrap_or(4);
+                if count < 2
+                    || channels[count..].iter().any(|&c| c != 0)
+                    || upsample >> count != 0
+                    || (upsample != 0 && (h % 2 != 0 || w % 2 != 0))
+                {
+                    return Err(Error::InvalidShape);
+                }
+                let mut views: [&[i8]; 4] = [&[]; 4];
+                let mut taps = 0usize;
+                for i in 0..count {
+                    taps = taps.checked_add(channels[i]).ok_or(Error::SizeOverflow)?;
+                    views[i] = input.get(sources[i])?;
+                    let num = if upsample & (1 << i) != 0 {
+                        pixels / 4
+                    } else {
+                        pixels
+                    };
+                    if product(&[num, channels[i]])? != views[i].len() {
+                        return Err(Error::Length);
+                    }
+                }
+                let weights = as_i8(weights.read(data)?);
+                let biases: &[i32] =
+                    bytemuck::try_cast_slice(bias.read(data)?).map_err(|_| Error::InvalidModel)?;
+                let oc = biases.len();
+                let shifts = as_i8(shifts.read(data)?);
+                let lut = lut.map(|s| s.read(data)).transpose()?;
+                if weights.len() != product(&[taps, oc])?
+                    || out.len() != product(&[pixels, oc])?
+                    || shifts.len() != oc
+                    || lut.is_some_and(|t| t.len() != 256)
+                {
+                    return Err(Error::Length);
+                }
+                for (block, bs) in biases.chunks(16).enumerate() {
+                    let base = block * 16;
+                    let lanes = bs.len();
+                    let scales = scales(bs, &shifts[base..], taps, rounding)?;
+                    let filter = &weights[base * taps..][..lanes * taps];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let cell = y * w + x;
+                            let mut sums = [0i32; 16];
+                            sums[..lanes].copy_from_slice(bs);
+                            let mut start = 0;
+                            for i in 0..count {
+                                let p = if upsample & (1 << i) != 0 {
+                                    y / 2 * (w / 2) + x / 2
+                                } else {
+                                    cell
+                                };
+                                let c = channels[i];
+                                dot_block(
+                                    &mut sums,
+                                    &views[i][p * c..][..c],
+                                    &filter[start..][..c * lanes],
+                                    lanes,
+                                );
+                                start += c * lanes;
                             }
+                            finish_block(
+                                &mut out[cell * oc + base..][..lanes],
+                                &sums,
+                                &scales,
+                                lut,
+                            );
                         }
                     }
                 }
