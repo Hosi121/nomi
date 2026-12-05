@@ -1,0 +1,29 @@
+idf_component_register(INCLUDE_DIRS "include")
+
+if(IDF_TARGET STREQUAL "esp32s3")
+    set(target_triple xtensa-esp32s3-none-elf)
+    set(NOMI_XTENSA_TOOLCHAIN esp CACHE STRING "Espressif rustup toolchain name")
+    set(cargo_toolchain "+${NOMI_XTENSA_TOOLCHAIN}")
+    set(build_std -Zbuild-std=core)
+elseif(IDF_TARGET STREQUAL "esp32p4")
+    set(target_triple riscv32imafc-unknown-none-elf)
+else()
+    message(FATAL_ERROR "nomi supports ESP32-S3 and ESP32-P4")
+endif()
+
+get_filename_component(nomi_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(cargo_dir "${CMAKE_BINARY_DIR}/nomi-cargo")
+set(archive "${cargo_dir}/${target_triple}/release/libnomi_ffi.a")
+file(GLOB rust_sources CONFIGURE_DEPENDS "${nomi_root}/src/*.rs" "${nomi_root}/ffi/src/*.rs")
+add_custom_command(
+    OUTPUT "${archive}"
+    COMMAND cargo ${cargo_toolchain} build --locked --release ${build_std}
+            --manifest-path "${nomi_root}/ffi/Cargo.toml" --target ${target_triple}
+            --target-dir "${cargo_dir}"
+    DEPENDS ${rust_sources} "${nomi_root}/Cargo.toml" "${nomi_root}/ffi/Cargo.toml"
+            "${nomi_root}/Cargo.lock"
+    VERBATIM)
+add_custom_target(nomi_rust_build DEPENDS "${archive}")
+add_prebuilt_library(nomi_rust "${archive}")
+add_dependencies(nomi_rust nomi_rust_build)
+target_link_libraries(${COMPONENT_LIB} INTERFACE nomi_rust)

@@ -73,6 +73,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nomi-ffi"
+version = "0.1.0"
+dependencies = [
+ "nomi",
+]
+
+[[package]]
 name = "nomi-host"
 version = "0.1.0"
 dependencies = [

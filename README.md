@@ -24,3 +24,16 @@ python3 tools/verify_yolo.py target/fixtures/yolo11n_320.onnx
 `nomi::conv` は FP32 と INT8 の単層・タイル実行も提供する。INT8 のバイアスは累積値と同じ単位で渡し、シフトと丸めを出力チャネルごとに設定する。タイル作業領域のサイズは `tile_elements` で取得する。
 
 RGB888 画像の検出は `nomi-host detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb` で実行できる。ヘッダなし RGB888 を letterbox で 320×320 に変換し、DFL による距離復元とクラス横断 NMS を行う。出力は 1 枠につき `COCOクラスID スコア 左 上 右 下`。デバイス側でも同じ前後処理を利用でき、NMS は返す枠数に応じた領域を使う。
+
+## ESP-IDF の C/C++ アプリから使う
+
+`esp-idf/` をアプリの `EXTRA_COMPONENT_DIRS` に追加する。アプリは `nomi.h` を include し、4 バイト境界にあるモデルから `nomi_model_info` で必要な領域を取得する。`arena_floats` 個の初期化済み float を確保し、入力を書き、`nomi_run`、`nomi_output_span` の順に呼ぶ。重みをアプリ本体にリンクする必要はなく、マップした読取専用データパーティションを渡せる。
+
+ESP-IDF の環境を有効化し、P4 用に `rustup target add riscv32imafc-unknown-none-elf`、S3 用に Espressif の Rust ツールチェーン（rustup 名 `esp`、rust-src を含む）を用意する。付属の小型動作確認アプリは 48 バイトのモデルを内蔵する。
+
+```sh
+idf.py -C examples/esp-idf -B "$PWD/target/idf-s3" -D SDKCONFIG="$PWD/target/idf-s3/sdkconfig" -D IDF_TARGET=esp32s3 build
+idf.py -C examples/esp-idf -B "$PWD/target/idf-p4" -D SDKCONFIG="$PWD/target/idf-p4/sdkconfig" -D IDF_TARGET=esp32p4 build
+```
+
+Espressif QEMU の S3 マシンでは同じビルドディレクトリに対して `idf.py -C examples/esp-idf -B "$PWD/target/idf-s3" qemu` を実行すると、3 要素の推論と期待値の照合が通った時点で `nomi: PASS` が出る。
