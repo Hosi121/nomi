@@ -11,15 +11,33 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 
-static const uint32_t prompt[] = {504, 3575, 282, 4649, 314}; // The capital of France is
+static const uint32_t default_ids[] = {504, 3575, 282, 4649, 314}; // The capital of France is
 static const uint32_t expected[] = {7042, 30, 7042, 314, 260}; // Paris. Paris is the
 #define COUNT(a) (sizeof(a)/sizeof((a)[0]))
 
 struct sd_reader { FILE *file; uint64_t pos, total, next_yield; };
-struct result { size_t step, mismatches, checked; FILE *reference; float max_error; };
+struct result {
+    size_t step, mismatches, checked, text_bytes;
+    FILE *reference;
+    const nomi_lm_source_t *tokenizer;
+    bool default_prompt;
+    float max_error;
+    uint8_t text[2048];
+};
+struct prompt {
+    uint8_t text[512];
+    uint32_t ids[512];
+    uint16_t work[512];
+    size_t count;
+    bool custom;
+};
+static struct prompt prompt;
+static struct result result;
 
 static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) {
     struct sd_reader *s = ctx;
@@ -32,6 +50,43 @@ static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) 
         s->next_yield = s->total + 1024*1024;
     }
     return 0;
+}
+
+// TOKEN.TOK is needed for user-supplied UTF-8. Release its encoding tables
+// before reserving the inference arena. Decoding later reads only each piece.
+static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
+    static const char example[] = "The capital of France is";
+    size_t n = sizeof(example)-1;
+    memcpy(prompt.text, example, n);
+    FILE *input = fopen("/sd/PROMPT.TXT", "rb");
+    if (input) {
+        n = fread(prompt.text, 1, sizeof(prompt.text), input);
+        bool ok = !ferror(input) && n && fgetc(input)==EOF;
+        fclose(input);
+        if (!ok) return false;
+        prompt.custom = true;
+    } else if (errno != ENOENT) return false;
+    tok->file = fopen("/sd/TOKEN.TOK", "rb");
+    if (!tok->file) {
+        if (errno != ENOENT || prompt.custom) return false;
+        memcpy(prompt.ids, default_ids, sizeof(default_ids));
+        prompt.count = COUNT(default_ids);
+        return true;
+    }
+    struct stat meta;
+    if (stat("/sd/TOKEN.TOK", &meta) || meta.st_size <= 0 || (uint64_t)meta.st_size > SIZE_MAX) return false;
+    size_t size = (size_t)meta.st_size;
+    uint8_t *mapped = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mapped) return false;
+    bool ok = !read_at(tok, 0, mapped, size) &&
+              !nomi_bpe_encode(mapped, size, prompt.text, n, prompt.ids, prompt.work, COUNT(prompt.ids), &prompt.count);
+    free(mapped);
+    if (!ok || !prompt.count) return false;
+    if (!prompt.custom && (prompt.count != COUNT(default_ids) || memcmp(default_ids, prompt.ids, sizeof(default_ids)))) return false;
+    *vocab = (nomi_lm_source_t){ .file_bytes=size, .user=tok, .read_at=read_at };
+    result.tokenizer = vocab;
+    ESP_LOGI("nomi", "UTF-8 prompt: %u bytes, %u tokens", (unsigned)n, (unsigned)prompt.count);
+    return true;
 }
 
 static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab) {
@@ -53,7 +108,14 @@ static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab
             r->checked += n;
         }
     }
-    if (token!=target) { ++r->mismatches; return 1; }
+    if ((r->reference || r->default_prompt) && token!=target) { ++r->mismatches; return 1; }
+    if (r->tokenizer) {
+        size_t n;
+        if (nomi_bpe_read_piece(r->tokenizer,token,r->text+r->text_bytes,sizeof(r->text)-r->text_bytes,&n)) {
+            ++r->mismatches; return 1;
+        }
+        r->text_bytes += n;
+    }
     return 0;
 }
 
@@ -62,7 +124,7 @@ void app_main(void) {
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4;
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-    esp_vfs_fat_sdmmc_mount_config_t mount = { .format_if_mount_failed=false, .max_files=2 };
+    esp_vfs_fat_sdmmc_mount_config_t mount = { .format_if_mount_failed=false, .max_files=4 };
     sdmmc_card_t *card;
     esp_err_t rc = esp_vfs_fat_sdmmc_mount("/sd", &host, &slot, &mount, &card);
     if (rc != ESP_OK) {
@@ -70,14 +132,18 @@ void app_main(void) {
         return;
     }
     struct sd_reader source = { .file=fopen("/sd/MODEL.LM","rb") };
-    struct result result = { .reference=fopen("/sd/LOGITS.F32","rb") };
+    struct sd_reader tok = {0};
+    nomi_lm_source_t vocab = {0};
+    result.reference = fopen("/sd/LOGITS.F32","rb");
     uint8_t header[64];
     struct stat st;
     nomi_lm_info_t info;
     nomi_lm_buffers_t b = {0};
     nomi_lm_batch_t batch = { .tokens=CONFIG_NOMI_PREFILL_BATCH };
     uint32_t scratch_floats=0;
-    const size_t context = COUNT(prompt) + COUNT(expected) - 1;
+    if (!prepare_prompt(&tok,&vocab)) { ESP_LOGE("nomi", "invalid prompt or tokenizer on SD"); goto done; }
+    result.default_prompt = !prompt.custom;
+    const size_t context = prompt.count + COUNT(expected) - 1;
     if (!source.file || stat("/sd/MODEL.LM",&st) || st.st_size < 0 ||
         read_at(&source,0,header,sizeof(header)) || nomi_lm_info(header,context,&info) ||
         (uint64_t)st.st_size != info.file_bytes || info.vocab != 49152 ||
@@ -94,11 +160,16 @@ void app_main(void) {
     if (scratch_floats) batch.scratch=heap_caps_calloc(scratch_floats,sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!b.arena || !b.io || (scratch_floats && !batch.scratch)) { ESP_LOGE("nomi", "insufficient memory"); goto done; }
     nomi_lm_source_t file = { .file_bytes=info.file_bytes, .user=&source, .read_at=read_at };
-    nomi_generation_t request = { .prompt=prompt, .prompt_tokens=COUNT(prompt),
+    nomi_generation_t request = { .prompt=prompt.ids, .prompt_tokens=prompt.count,
         .new_tokens=COUNT(expected), .user=&result, .emit=emit };
     ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u", info.file_bytes,
              (unsigned)(b.arena_floats*sizeof(float)),(unsigned)b.io_bytes,(unsigned)(scratch_floats*sizeof(float)));
     int err = nomi_lm_generate_batched(&file,&b,&request,batch.tokens>1 ? &batch : NULL);
+    if (result.tokenizer) {
+        fputs("Generated: ",stdout);
+        fwrite(result.text,1,result.text_bytes,stdout);
+        putchar('\n');
+    }
     if (result.reference && fgetc(result.reference)!=EOF) ++result.mismatches;
     ESP_LOGI("nomi", "LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f status=%d",
              err || result.step!=COUNT(expected) || result.mismatches ? "FAIL" : "PASS",
@@ -109,5 +180,6 @@ done:
     free(b.io);
     if (result.reference) fclose(result.reference);
     if (source.file) fclose(source.file);
+    if (tok.file) fclose(tok.file);
     esp_vfs_fat_sdcard_unmount("/sd",card);
 }

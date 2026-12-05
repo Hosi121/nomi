@@ -172,3 +172,16 @@ P4 はビルドターゲットを `esp32p4` に設定する。ESP-IDF v5.5.2 の
 ### プロンプトをまとめて読み込む
 
 最後の引数で prefill のタイル幅を指定できる。例として `stream-generate target/smollm.lm 504,3575,282,4649,314 5 5` は、5 個のプロンプトトークンで層の重みを共有する。SmolLM2 の BF16 で 108,800 バイトの追加作業領域を使い、同じ 5 生成トークンまでの重み読出しを 2,194,783,552 から 1,345,436,992 バイトに削減した。W4 は 618,362,020 から 379,483,300 バイト、W8 は 1,166,900,932 から 715,685,572 バイト。3 形式とも生成トークンは逐次 prefill と一致した。Rust API は `Decoder::prefill_batched`。ESP-IDF 例の `CONFIG_NOMI_PREFILL_BATCH` を 1 にすると、追加領域を使わず逐次処理する。
+
+### UTF-8 のプロンプトで生成する
+
+`pack-tokenizer` は SmolLM2 の ByteLevel BPE 辞書・マージ順位・文字種を 927,211 バイトのファイルに格納する。エンコードとデコードは組み込み向け Rust で動く。Hugging Face tokenizers と、WikiText-2 のテスト全行、日本語、絵文字、制御文字、特殊トークンを含む 5,369 入力を比較し、延べ 366,765 個のトークン ID がすべて一致した。
+
+```sh
+target/release/nomi-host pack-tokenizer target/smollm target/smollm.tok
+target/release/nomi-host stream-text target/smollm.lm target/smollm.tok "The capital of France is" 5 5
+python3 tools/verify_tokenizer.py target/smollm target/smollm.tok --parquet /data/wikitext-test.parquet
+mcopy -i target/smollm-sd.img target/smollm.tok ::/TOKEN.TOK
+```
+
+SD サンプルは `TOKEN.TOK` があると英文をデバイス側でトークン化し、生成した文字列を UART に出す。エンコード用の辞書を解放してからモデルの arena を確保し、生成中はカードから該当トークンのバイト列だけを読む。独自の入力にはカードに UTF-8 の `PROMPT.TXT`（1～512 バイト）を置く。`LOGITS.F32` を併用する場合は同じモデル・同じプロンプトの参照値を使う。サンプルは入力末尾の改行もそのまま読む。

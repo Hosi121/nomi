@@ -258,3 +258,82 @@ pub unsafe extern "C" fn nomi_v0_generate(
     };
     unsafe { generate(&m, &*b, &*g, None) }.map_or_else(|e| e, |_| 0)
 }
+
+/// # Safety
+/// Source describes readable storage. dest is writable, initialized and disjoint,
+/// and written is a separate writable size_t.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_bpe_read_piece(
+    source: *const LmSource,
+    token: u32,
+    dest: *mut u8,
+    capacity: usize,
+    written: *mut usize,
+) -> i32 {
+    if source.is_null()
+        || !source.is_aligned()
+        || dest.is_null()
+        || capacity > isize::MAX as usize
+        || written.is_null()
+        || !written.is_aligned()
+    {
+        return -1;
+    }
+    let mut r = unsafe { &*source };
+    let buf = unsafe { slice::from_raw_parts_mut(dest, capacity) };
+    let size = r.file_bytes;
+    match nomi::tokenizer::StoredVocab::open(&mut r, size)
+        .and_then(|v| v.read_piece(&mut r, token, buf))
+    {
+        Ok(n) => {
+            unsafe { written.write(n) };
+            0
+        }
+        Err(e) => status(e),
+    }
+}
+
+/// # Safety
+/// mapping is readable and four-byte aligned. text is a readable UTF-8 buffer
+/// of text_len bytes. ids and scratch are initialized and writable to capacity
+/// elements each. All writable pointers are mutually disjoint from other inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_bpe_encode(
+    mapping: *const u8,
+    len: usize,
+    text: *const u8,
+    text_len: usize,
+    ids: *mut u32,
+    scratch: *mut u16,
+    capacity: usize,
+    written: *mut usize,
+) -> i32 {
+    if text.is_null()
+        || text_len > isize::MAX as usize
+        || ids.is_null()
+        || !ids.is_aligned()
+        || scratch.is_null()
+        || !scratch.is_aligned()
+        || capacity > isize::MAX as usize / 4
+        || written.is_null()
+        || !written.is_aligned()
+    {
+        return -1;
+    }
+    let mapping = match unsafe { bytes(mapping, len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let Ok(text) = core::str::from_utf8(unsafe { slice::from_raw_parts(text, text_len) }) else {
+        return -2;
+    };
+    let out = unsafe { slice::from_raw_parts_mut(ids, capacity) };
+    let work = unsafe { slice::from_raw_parts_mut(scratch, capacity) };
+    match nomi::tokenizer::Tokenizer::load(mapping).and_then(|t| t.encode(text, out, work)) {
+        Ok(n) => {
+            unsafe { written.write(n) };
+            0
+        }
+        Err(e) => status(e),
+    }
+}

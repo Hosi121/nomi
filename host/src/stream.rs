@@ -282,6 +282,39 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize, batch: us
         .split(',')
         .map(str::parse::<u32>)
         .collect::<Result<Vec<_>, _>>()?;
+    run_ids(path, &ids, output, tokens, batch, |id| {
+        println!("{id}");
+        Ok(true)
+    })
+}
+
+pub fn text(path: &str, tokenizer: &str, prompt: &str, tokens: usize, batch: usize) -> Result<()> {
+    let bytes = fs::read(tokenizer)?;
+    let t = nomi::tokenizer::Tokenizer::load(&bytes).map_err(error)?;
+    let ids = crate::tokenizer::ids(&t, prompt)?;
+    ensure!(!ids.is_empty(), "prompt must have at least one token");
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(prompt.as_bytes())?;
+    run_ids(path, &ids, None, tokens, batch, |id| {
+        if id == t.eos() {
+            return Ok(false);
+        }
+        stdout.write_all(t.piece(id).map_err(error)?)?;
+        stdout.flush()?;
+        Ok(true)
+    })?;
+    writeln!(stdout)?;
+    Ok(())
+}
+
+fn run_ids(
+    path: &str,
+    ids: &[u32],
+    output: Option<&str>,
+    tokens: usize,
+    batch: usize,
+    mut emit: impl FnMut(u32) -> Result<bool>,
+) -> Result<()> {
     let mut reader = Reader {
         file: File::open(path)?,
         pos: 0,
@@ -307,7 +340,7 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize, batch: us
     let mut s = Decoder::new(m, capacity, &mut arena).map_err(error)?;
     if let Some(output) = output {
         let mut f = BufWriter::new(File::create(output)?);
-        for id in ids {
+        for &id in ids {
             for &v in s.step(id).map_err(error)? {
                 f.write_all(&v.to_le_bytes())?;
             }
@@ -316,7 +349,7 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize, batch: us
     } else {
         ensure!(tokens > 0, "expected a positive token count");
         let mut logits = s
-            .prefill_batched(&ids, actual_batch, &mut scratch)
+            .prefill_batched(ids, actual_batch, &mut scratch)
             .map_err(error)?;
         for i in 0..tokens {
             let mut best = 0;
@@ -325,7 +358,9 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize, batch: us
                     best = j;
                 }
             }
-            println!("{best}");
+            if !emit(best as u32)? {
+                break;
+            }
             if i + 1 < tokens {
                 logits = s.step(best as u32).map_err(error)?;
             }

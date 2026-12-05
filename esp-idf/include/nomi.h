@@ -69,6 +69,13 @@ typedef struct {
 int32_t nomi_lm_prefill_space(const uint8_t header[64], uint32_t tokens, uint32_t *scratch_floats);
 int32_t nomi_lm_generate_batched(const nomi_lm_source_t *source, const nomi_lm_buffers_t *buffers,
                                  const nomi_generation_t *request, const nomi_lm_batch_t *batch);
+// Both ID and scratch arrays have capacity elements. text_len is a byte count.
+int32_t nomi_bpe_encode(const uint8_t *model, size_t model_bytes, const uint8_t *text,
+                        size_t text_len, uint32_t *ids, uint16_t *scratch,
+                        size_t capacity, size_t *written);
+// Decoded pieces are raw bytes. Concatenate them before interpreting as UTF-8.
+int32_t nomi_bpe_read_piece(const nomi_lm_source_t *source, uint32_t token,
+                            uint8_t *dest, size_t capacity, size_t *written);
 int32_t nomi_v0_info(const uint8_t *model, size_t bytes, uint32_t context, nomi_lm_info_t *info);
 int32_t nomi_v0_generate(const uint8_t *model, size_t bytes, const nomi_lm_buffers_t *buffers,
                          const nomi_generation_t *request);

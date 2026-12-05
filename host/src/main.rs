@@ -6,6 +6,7 @@ mod llm;
 mod onnx;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 mod stream;
+mod tokenizer;
 use nomi::graph::Model;
 use prost::Message;
 use std::{env, fs, time::Instant};
@@ -76,6 +77,17 @@ fn main() -> Result<()> {
         [cmd, path, ids, count, batch] if cmd == "stream-generate" => {
             stream::run(path, ids, None, count.parse()?, batch.parse()?)?
         }
+        [cmd, path, tok, prompt, count, batch] if cmd == "stream-text" => {
+            stream::text(path, tok, prompt, count.parse()?, batch.parse()?)?
+        }
+        [cmd, path, tok, prompt, count] if cmd == "stream-text" => {
+            stream::text(path, tok, prompt, count.parse()?, 1)?
+        }
+        [cmd, root, dst] if cmd == "pack-tokenizer" => {
+            tokenizer::pack(root.as_ref(), dst.as_ref())?
+        }
+        [cmd, path, text] if cmd == "tokenize" => tokenizer::tokenize(path, Some(text))?,
+        [cmd, path] if cmd == "tokenize-jsonl" => tokenizer::tokenize(path, None)?,
         [cmd, path, input, dst] if cmd == "run-i8" => {
             let bytes = fs::read(path)?;
             let model = nomi::qgraph::Model::load(&bytes).map_err(|e| anyhow!("load: {e:?}"))?;
@@ -103,7 +115,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH]"
+            "usage: nomi-host compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())
