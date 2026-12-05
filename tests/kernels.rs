@@ -1,0 +1,120 @@
+use nomi::{
+    Error, Image,
+    conv::{Conv2d, Layer, run_pointwise_pair, tile_elements},
+    quant::{Requant, Rounding},
+};
+
+fn image(c: usize, h: usize, w: usize) -> Image {
+    Image {
+        channels: c,
+        height: h,
+        width: w,
+    }
+}
+
+#[test]
+fn rounding_including_negative_ties_and_saturation() {
+    for (mode, expected) in [
+        (Rounding::HalfEven, [-2, -2, 0, 0, 2, 2]),
+        (Rounding::HalfUp, [-2, -1, 0, 1, 2, 3]),
+    ] {
+        let q = Requant::new(1, mode).unwrap();
+        assert_eq!([-5, -3, -1, 1, 3, 5].map(|x| q.apply(x)), expected);
+        for shift in [-31, -1, 0, 1, 7, 16, 31] {
+            let q = Requant::new(shift, mode).unwrap();
+            for n in [i32::MIN, -10001, -127, 0, 127, 10001, i32::MAX] {
+                let scaled = f64::from(n) * 2.0_f64.powi(-i32::from(shift));
+                let expected = match mode {
+                    Rounding::HalfEven => scaled.round_ties_even(),
+                    Rounding::HalfUp => (scaled + 0.5).floor(),
+                };
+                assert_eq!(q.apply(n), expected.clamp(-128., 127.) as i8);
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_convolution_matches_independent_padded_sum() {
+    let shape = Conv2d::new(image(4, 5, 6), 6, [2, 3], [2, 1], [2, 1], 2).unwrap();
+    let i = (0..120)
+        .map(|i| ((i * 11) % 17) as f32 - 8.)
+        .collect::<Vec<_>>();
+    let w = (0..shape.weight_elements())
+        .map(|j| ((j * 13) % 5) as f32 - 2.)
+        .collect::<Vec<_>>();
+    let bias = [1., 2., 3., 4., 5., 6.];
+    let mut out = vec![0.; shape.output().elements().unwrap()];
+    Layer::fp32(shape, &w, &bias, false)
+        .unwrap()
+        .run(&i, &mut out)
+        .unwrap();
+    let h = shape.output().height;
+    let width = shape.output().width;
+    for c in 0..6 {
+        for y in 0..h {
+            for x in 0..width {
+                let mut expect = bias[c];
+                for z in 0..2 {
+                    for dy in 0..2 {
+                        for dx in 0..3 {
+                            let iy = (y * 2 + dy) as isize - 2;
+                            let ix = (x + dx) as isize - 1;
+                            if (0..5).contains(&iy) && (0..6).contains(&ix) {
+                                expect += w[((c * 2 + z) * 2 + dy) * 3 + dx]
+                                    * i[((c / 3 * 2 + z) * 5 + iy as usize) * 6 + ix as usize];
+                            }
+                        }
+                    }
+                }
+                assert_eq!(out[(c * h + y) * width + x], expect);
+            }
+        }
+    }
+}
+
+#[test]
+fn strip_sizes_keep_quantization_and_lut_boundaries() {
+    let a = Conv2d::new(image(2, 7, 5), 4, [3, 3], [1, 1], [1, 1], 1).unwrap();
+    let b = Conv2d::new(a.output(), 6, [1, 1], [1, 1], [0, 0], 2).unwrap();
+    let input = (0..70).map(|i| (i * 79) as i8).collect::<Vec<_>>();
+    let w1 = (0..a.weight_elements())
+        .map(|i| (i % 11) as i8 - 5)
+        .collect::<Vec<_>>();
+    let w2 = (0..b.weight_elements())
+        .map(|i| (i % 7) as i8 - 3)
+        .collect::<Vec<_>>();
+    let lut = core::array::from_fn(|i| (i as i16 - 128).max(-5) as i8);
+    let q1 = [Requant::new(4, Rounding::HalfEven).unwrap(); 4];
+    let q2 = [Requant::new(2, Rounding::HalfUp).unwrap(); 6];
+    let first = Layer::int8(a, &w1, &[0; 4], &q1, Some(&lut)).unwrap();
+    let next = Layer::int8(b, &w2, &[0; 6], &q2, None).unwrap();
+    let mut full = vec![0; a.output().elements().unwrap()];
+    let mut expected = vec![0; b.output().elements().unwrap()];
+    first.run(&input, &mut full).unwrap();
+    next.run(&full, &mut expected).unwrap();
+    for rows in [1, 2, 3, 7, 19, usize::MAX] {
+        let n = tile_elements(a.output(), rows).unwrap();
+        let mut scratch = vec![0; n];
+        let mut out = vec![0; expected.len()];
+        assert_eq!(
+            run_pointwise_pair(&first, &next, &input, &mut out, rows, &mut scratch[..n - 1]),
+            Err(Error::ScratchTooSmall { required: n })
+        );
+        assert!(out.iter().all(|&v| v == 0));
+        run_pointwise_pair(&first, &next, &input, &mut out, rows, &mut scratch).unwrap();
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn invalid_shapes_and_accumulators_are_rejected_at_preparation() {
+    assert!(Conv2d::new(image(2, 4, 4), 3, [3, 3], [1, 1], [0, 0], 2).is_err());
+    assert!(Conv2d::new(image(1, 1, usize::MAX), 1, [1, 1], [1, 1], [1, 1], 1).is_err());
+    let shape = Conv2d::new(image(1, 1, 1), 1, [1, 1], [1, 1], [0, 0], 1).unwrap();
+    let q = [Requant::new(1, Rounding::HalfEven).unwrap()];
+    assert!(matches!(
+        Layer::int8(shape, &[1], &[i32::MAX], &q, None),
+        Err(Error::InvalidQuantization)
+    ));
+}

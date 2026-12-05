@@ -1,0 +1,316 @@
+//! Direct grouped convolution and row-tiled composition. Weights use OIHW order.
+use crate::{Error, Image, quant::Requant, silu};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Conv2d {
+    input: Image,
+    output: Image,
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+    groups: usize,
+    weight_len: usize,
+}
+
+impl Conv2d {
+    pub fn new(
+        input: Image,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+    ) -> Result<Self, Error> {
+        input.elements()?;
+        if groups == 0
+            || !input.channels.is_multiple_of(groups)
+            || !out_channels.is_multiple_of(groups)
+        {
+            return Err(Error::InvalidShape);
+        }
+        fn extent(input: usize, k: usize, s: usize, p: usize) -> Result<usize, Error> {
+            if k == 0 || s == 0 {
+                return Err(Error::InvalidShape);
+            }
+            let padded = input
+                .checked_add(p)
+                .and_then(|n| n.checked_add(p))
+                .ok_or(Error::SizeOverflow)?;
+            Ok(padded.checked_sub(k).ok_or(Error::InvalidShape)? / s + 1)
+        }
+        let output = Image {
+            channels: out_channels,
+            height: extent(input.height, kernel[0], stride[0], padding[0])?,
+            width: extent(input.width, kernel[1], stride[1], padding[1])?,
+        };
+        output.elements()?;
+        let weight_len = out_channels
+            .checked_mul(input.channels / groups)
+            .and_then(|n| n.checked_mul(kernel[0]))
+            .and_then(|n| n.checked_mul(kernel[1]))
+            .ok_or(Error::SizeOverflow)?;
+        Ok(Self {
+            input,
+            output,
+            kernel,
+            stride,
+            padding,
+            groups,
+            weight_len,
+        })
+    }
+
+    pub fn input(self) -> Image {
+        self.input
+    }
+    pub fn output(self) -> Image {
+        self.output
+    }
+    pub fn weight_elements(self) -> usize {
+        self.weight_len
+    }
+}
+
+pub trait Arithmetic {
+    type Value: Copy;
+    type Sum: Copy;
+    fn channels(&self) -> usize;
+    fn initial(&self, channel: usize) -> Self::Sum;
+    fn mac(sum: &mut Self::Sum, a: Self::Value, b: Self::Value);
+    fn finish(&self, channel: usize, sum: Self::Sum) -> Self::Value;
+}
+
+#[derive(Clone, Copy)]
+pub struct Fp32<'a> {
+    pub bias: &'a [f32],
+    pub use_silu: bool,
+}
+
+impl Arithmetic for Fp32<'_> {
+    type Value = f32;
+    type Sum = f32;
+    fn channels(&self) -> usize {
+        self.bias.len()
+    }
+    #[inline(always)]
+    fn initial(&self, channel: usize) -> f32 {
+        self.bias[channel]
+    }
+    #[inline(always)]
+    fn mac(sum: &mut f32, a: f32, b: f32) {
+        *sum += a * b;
+    }
+    #[inline(always)]
+    fn finish(&self, _: usize, sum: f32) -> f32 {
+        if self.use_silu { silu(sum) } else { sum }
+    }
+}
+
+pub struct Int8<'a> {
+    bias: &'a [i32],
+    scales: &'a [Requant],
+    lut: Option<&'a [i8; 256]>,
+}
+
+impl Arithmetic for Int8<'_> {
+    type Value = i8;
+    type Sum = i32;
+    fn channels(&self) -> usize {
+        self.bias.len()
+    }
+    #[inline(always)]
+    fn initial(&self, channel: usize) -> i32 {
+        self.bias[channel]
+    }
+    #[inline(always)]
+    fn mac(sum: &mut i32, a: i8, b: i8) {
+        *sum += i32::from(a) * i32::from(b);
+    }
+    #[inline(always)]
+    fn finish(&self, channel: usize, sum: i32) -> i8 {
+        let v = self.scales[channel].apply(sum);
+        self.lut
+            .map_or(v, |table| table[(i16::from(v) + 128) as usize])
+    }
+}
+
+/// A validated layer. Parameters can borrow mapped flash for the duration of inference.
+pub struct Layer<'a, A: Arithmetic> {
+    shape: Conv2d,
+    weights: &'a [A::Value],
+    math: A,
+}
+
+impl<'a> Layer<'a, Fp32<'a>> {
+    pub fn fp32(
+        shape: Conv2d,
+        weights: &'a [f32],
+        bias: &'a [f32],
+        use_silu: bool,
+    ) -> Result<Self, Error> {
+        Self::build(shape, weights, Fp32 { bias, use_silu })
+    }
+}
+
+impl<'a> Layer<'a, Int8<'a>> {
+    /// Bias is expressed in accumulator units. Scales are right shifts per output channel.
+    pub fn int8(
+        shape: Conv2d,
+        weights: &'a [i8],
+        bias: &'a [i32],
+        scales: &'a [Requant],
+        lut: Option<&'a [i8; 256]>,
+    ) -> Result<Self, Error> {
+        if scales.len() != shape.output.channels {
+            return Err(Error::Length);
+        }
+        let layer = Self::build(shape, weights, Int8 { bias, scales, lut })?;
+        let per_channel = shape.weight_len / shape.output.channels;
+        // Bound every partial sum for every possible input. Do this once at preparation.
+        for (&b, row) in bias.iter().zip(weights.chunks_exact(per_channel)) {
+            let bound: i64 = row.iter().map(|&w| i64::from(w).abs() * 128).sum();
+            if i64::from(b) - bound < i64::from(i32::MIN)
+                || i64::from(b) + bound > i64::from(i32::MAX)
+            {
+                return Err(Error::InvalidQuantization);
+            }
+        }
+        Ok(layer)
+    }
+}
+
+impl<'a, A: Arithmetic> Layer<'a, A> {
+    fn build(shape: Conv2d, weights: &'a [A::Value], math: A) -> Result<Self, Error> {
+        if weights.len() != shape.weight_len || math.channels() != shape.output.channels {
+            return Err(Error::Length);
+        }
+        Ok(Self {
+            shape,
+            weights,
+            math,
+        })
+    }
+
+    pub fn shape(&self) -> Conv2d {
+        self.shape
+    }
+
+    pub fn run(&self, input: &[A::Value], output: &mut [A::Value]) -> Result<(), Error> {
+        if input.len() != self.shape.input.elements()?
+            || output.len() != self.shape.output.elements()?
+        {
+            return Err(Error::Length);
+        }
+        self.rows(
+            input,
+            self.shape.input.height,
+            0,
+            self.shape.output.height,
+            output,
+        );
+        Ok(())
+    }
+
+    // Input is planar with input_height stored rows. The output packs just the requested rows.
+    fn rows(
+        &self,
+        input: &[A::Value],
+        input_height: usize,
+        y_start: usize,
+        count: usize,
+        output: &mut [A::Value],
+    ) {
+        let s = self.shape;
+        let in_per_group = s.input.channels / s.groups;
+        let out_per_group = s.output.channels / s.groups;
+        let [kh, kw] = s.kernel;
+        let [sy, sx] = s.stride;
+        let [py, px] = s.padding;
+        let plane = input_height * s.input.width;
+        for (oc, out_plane) in output.chunks_exact_mut(count * s.output.width).enumerate() {
+            let channel_start = oc / out_per_group * in_per_group;
+            let weights = &self.weights[oc * in_per_group * kh * kw..][..in_per_group * kh * kw];
+            for (j, out_row) in out_plane.chunks_exact_mut(s.output.width).enumerate() {
+                let top = (y_start + j) * sy;
+                let ky0 = py.saturating_sub(top).min(kh);
+                let ky1 = (input_height + py).saturating_sub(top).min(kh);
+                for (x, value) in out_row.iter_mut().enumerate() {
+                    let left = x * sx;
+                    let kx0 = px.saturating_sub(left).min(kw);
+                    let kx1 = (s.input.width + px).saturating_sub(left).min(kw);
+                    let mut sum = self.math.initial(oc);
+                    for (ic, filter) in weights.chunks_exact(kh * kw).enumerate() {
+                        for ky in ky0..ky1 {
+                            if kx0 >= kx1 {
+                                continue;
+                            }
+                            let base = (channel_start + ic) * plane
+                                + (top + ky - py) * s.input.width
+                                + (left + kx0 - px);
+                            let pixels = &input[base..base + (kx1 - kx0)];
+                            let coeffs = &filter[ky * kw + kx0..ky * kw + kx1];
+                            for (&a, &b) in pixels.iter().zip(coeffs) {
+                                A::mac(&mut sum, a, b);
+                            }
+                        }
+                    }
+                    *value = self.math.finish(oc, sum);
+                }
+            }
+        }
+    }
+}
+
+/// Scratch elements required to consume a producer's output in strips.
+pub fn tile_elements(image: Image, rows: usize) -> Result<usize, Error> {
+    image.elements()?;
+    if rows == 0 {
+        return Err(Error::InvalidShape);
+    }
+    Ok(image.channels * image.width * rows.min(image.height))
+}
+
+/// Stream a spatial convolution directly into a stride-one, unpadded 1x1 consumer.
+/// Scratch stores the intermediate tensor only. The caller supplies full input and output.
+pub fn run_pointwise_pair<A: Arithmetic, B: Arithmetic<Value = A::Value>>(
+    first: &Layer<'_, A>,
+    next: &Layer<'_, B>,
+    input: &[A::Value],
+    output: &mut [A::Value],
+    rows: usize,
+    scratch: &mut [A::Value],
+) -> Result<(), Error> {
+    let middle = first.shape.output;
+    let s = next.shape;
+    if middle != s.input || s.kernel != [1, 1] || s.stride != [1, 1] || s.padding != [0, 0] {
+        return Err(Error::InvalidShape);
+    }
+    if input.len() != first.shape.input.elements()? || output.len() != s.output.elements()? {
+        return Err(Error::Length);
+    }
+    let required = tile_elements(middle, rows)?;
+    if scratch.len() < required {
+        return Err(Error::ScratchTooSmall { required });
+    }
+    let plane = middle.height * middle.width;
+    let in_per_group = middle.channels / s.groups;
+    let out_per_group = s.output.channels / s.groups;
+    for y in (0..middle.height).step_by(rows) {
+        let count = rows.min(middle.height - y);
+        let strip = count * middle.width;
+        let tile = &mut scratch[..strip * middle.channels];
+        first.rows(input, first.shape.input.height, y, count, tile);
+        for (oc, channel) in output.chunks_exact_mut(plane).enumerate() {
+            let offset = oc / out_per_group * in_per_group * strip;
+            let weights = &next.weights[oc * in_per_group..][..in_per_group];
+            for (pos, value) in channel[y * middle.width..][..strip].iter_mut().enumerate() {
+                let mut sum = next.math.initial(oc);
+                for (i, &w) in weights.iter().enumerate() {
+                    B::mac(&mut sum, tile[offset + i * strip + pos], w);
+                }
+                *value = next.math.finish(oc, sum);
+            }
+        }
+    }
+    Ok(())
+}
