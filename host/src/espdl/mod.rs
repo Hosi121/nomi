@@ -267,6 +267,18 @@ impl Compiler<'_> {
                         }
                     }
                 }
+                let aligned = groups == 1
+                    && out <= 16
+                    && taps <= 144
+                    && (ic % 16 != 0 || out % 16 != 0)
+                    && !self.joined.contains_key(x);
+                if aligned {
+                    let mut padded = vec![0; taps.next_multiple_of(16) * 16];
+                    for (row, dst) in packed.chunks_exact(out).zip(padded.chunks_exact_mut(16)) {
+                        dst[..out].copy_from_slice(row);
+                    }
+                    packed = padded;
+                }
                 let b = b.raw;
                 let biases = self.store(b, 4)?;
                 let weights = self.store(&packed, 16)?;
@@ -298,18 +310,34 @@ impl Compiler<'_> {
                         lut,
                     });
                 } else {
-                    ops.push(Op::Conv {
-                        src,
-                        dst,
-                        weights,
-                        bias: biases,
-                        shifts,
-                        hwc,
-                        kernel: kernel.map(|n| n as u32),
-                        stride: stride.map(|n| n as u32),
-                        pad: pad.map(|n| n as u32),
-                        groups: groups.try_into()?,
-                        lut,
+                    ops.push(if aligned {
+                        Op::AlignedConv {
+                            src,
+                            dst,
+                            weights,
+                            bias: biases,
+                            shifts,
+                            hwc,
+                            kernel: kernel.map(|n| n as u32),
+                            stride: stride.map(|n| n as u32),
+                            pad: pad.map(|n| n as u32),
+                            groups: groups.try_into()?,
+                            lut,
+                        }
+                    } else {
+                        Op::Conv {
+                            src,
+                            dst,
+                            weights,
+                            bias: biases,
+                            shifts,
+                            hwc,
+                            kernel: kernel.map(|n| n as u32),
+                            stride: stride.map(|n| n as u32),
+                            pad: pad.map(|n| n as u32),
+                            groups: groups.try_into()?,
+                            lut,
+                        }
                     });
                 }
             }

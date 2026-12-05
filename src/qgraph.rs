@@ -87,6 +87,20 @@ pub enum Op {
         shifts: Span,
         lut: Option<Span>,
     },
+    /// Gather a small receptive field into one aligned vector tile.
+    AlignedConv {
+        src: Span,
+        dst: Span,
+        weights: Span,
+        bias: Span,
+        shifts: Span,
+        hwc: [u32; 3],
+        kernel: [u32; 2],
+        stride: [u32; 2],
+        pad: [u32; 2],
+        groups: u32,
+        lut: Option<Span>,
+    },
 }
 
 fn product(shape: &[usize]) -> Result<usize, Error> {
@@ -235,6 +249,19 @@ impl Op {
                 pad,
                 groups,
                 lut,
+            }
+            | AlignedConv {
+                src,
+                dst,
+                weights,
+                bias,
+                shifts,
+                hwc,
+                kernel,
+                stride,
+                pad,
+                groups,
+                lut,
             } => {
                 let (inputs, out) = separate(arena, dst)?;
                 let x = inputs.get(src)?;
@@ -262,14 +289,58 @@ impl Op {
                     groups,
                 )?;
                 let o = spec.output();
+                let aligned = matches!(self, AlignedConv { .. });
+                let taps = spec.weight_elements() / oc;
+                let padded = taps
+                    .checked_next_multiple_of(16)
+                    .ok_or(Error::SizeOverflow)?;
+                let weight_count = if aligned {
+                    if groups != 1 || oc > 16 || padded > 144 {
+                        return Err(Error::InvalidShape);
+                    }
+                    padded * 16
+                } else {
+                    spec.weight_elements()
+                };
                 if x.len() != spec.input().elements()?
                     || out.len() != o.elements()?
-                    || weights.len() != spec.weight_elements()
+                    || weights.len() != weight_count
                     || shifts.len() != oc
                     || lut.is_some_and(|t| t.len() != 256)
                     || (groups != 1 && (groups != ic || ic != oc))
                 {
                     return Err(Error::InvalidShape);
+                }
+                if aligned {
+                    let scales = scales(bias, shifts, taps, rounding)?;
+                    #[repr(align(16))]
+                    struct Patch([i8; 144]);
+                    let mut work = Patch([0; 144]);
+                    for y in 0..o.height {
+                        let ky0 = py.saturating_sub(y * sy).min(kh);
+                        let ky1 = (h + py).saturating_sub(y * sy).min(kh);
+                        for col in 0..o.width {
+                            let kx0 = px.saturating_sub(col * sx).min(kw);
+                            let kx1 = (w + px).saturating_sub(col * sx).min(kw);
+                            if ky0 != 0 || ky1 != kh || kx0 != 0 || kx1 != kw {
+                                work.0[..taps].fill(0);
+                            }
+                            if kx1 > kx0 {
+                                for ky in ky0..ky1 {
+                                    let n = (kx1 - kx0) * ic;
+                                    let start = ((y * sy + ky - py) * w + col * sx + kx0 - px) * ic;
+                                    let dst = (ky * kw + kx0) * ic;
+                                    work.0[dst..dst + n].copy_from_slice(&x[start..start + n]);
+                                }
+                            }
+                            let mut sums = [0; 16];
+                            sums[..oc].copy_from_slice(bias);
+                            dot_block(backend, &mut sums, &work.0[..padded], weights, 16);
+                            let dst = (y * o.width + col) * oc;
+                            finish_block(&mut out[dst..dst + oc], &sums, &scales, lut);
+                        }
+                    }
+                    return Ok(());
                 }
                 let ig = ic / groups;
                 let taps = kh * kw * ig;
