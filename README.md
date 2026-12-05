@@ -43,3 +43,20 @@ Espressif QEMU の S3 マシンでは同じビルドディレクトリに対し�
 公式 FP32 YOLO11n 320 の全 6 ヘッド（302,400 値）を固定乱数入力で照合。ONNX Runtime に対する最大絶対誤差は 0.000058 以下。重み 10,464,928 バイト、演算列 4,695 バイト、推論用 arena 3,584,000 バイト。スタックとアプリの他のメモリは別途必要。
 
 同じ FP32 実行計画を同一 x86-64 ホスト・release ビルドで交互に実行し、各 1 回のウォームアップ後の 5 回の中央値を比較した。画素単位の参照畳み込みが 713.46 ms、連続する列をまとめて積和した版が 128.31 ms で、出力ファイルはバイト単位で一致した。ESP での所要時間は実機で測定する。
+
+### YOLO11n 全体を ESP の命令セットで照合する
+
+この検証用パーティション表は Flash 16 MiB を使う。FP32 重みは読取専用の `model` パーティション、参照出力は `reference` パーティションに置き、推論 arena は PSRAM に確保する。検証済みの S3 QEMU 条件は PSRAM 8 MiB。PSRAM を大きく設定すると Flash のメモリマップに使える仮想アドレスが減るため、QEMU の容量も明示する。
+
+```sh
+target/release/nomi-host compile target/fixtures/yolo11n_320.onnx target/fixtures/yolo11n_320.nomi
+python3 tools/yolo_reference.py target/fixtures/yolo11n_320.onnx target/fixtures/board-reference.f32
+idf.py -C examples/esp-idf -B "$PWD/target/yolo-esp32s3" \
+  -D SDKCONFIG="$PWD/target/yolo-esp32s3/sdkconfig" \
+  -D SDKCONFIG_DEFAULTS="$PWD/examples/esp-idf/sdkconfig.yolo" -D IDF_TARGET=esp32s3 \
+  -D NOMI_YOLO_PACK="$PWD/target/fixtures/yolo11n_320.nomi" \
+  -D NOMI_YOLO_REFERENCE="$PWD/target/fixtures/board-reference.f32" build
+python3 tools/check_qemu.py target/yolo-esp32s3 --psram-mib 8 --marker 'nomi: YOLO PASS'
+```
+
+ESP-IDF v5.5.2 と S3 QEMU で、固定入力の 302,400 値が個別に `abs(error) <= 1e-4 + 1e-5 * abs(reference)` を満たした。最大絶対誤差は 0.0001297。モデルファイルは 10,469,704 バイト、検証用 S3 アプリ本体は 187,776 バイト。数値は別々のパーティションを指す。実機の速度・消費電力は未測定。

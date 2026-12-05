@@ -20,6 +20,9 @@ int32_t nomi_output_span(const uint8_t *model, size_t bytes, uint32_t index,
 // Supply an initialized arena with exclusive access, separate from the model bytes.
 int32_t nomi_run(const uint8_t *model, size_t bytes, float *arena, size_t arena_floats);
 
+int32_t nomi_run_with_yield(const uint8_t *model, size_t bytes, float *arena,
+                            size_t arena_floats, void (*after_op)(void));
+
 #ifdef __cplusplus
 }
 #endif

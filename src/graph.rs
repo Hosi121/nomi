@@ -467,6 +467,11 @@ impl<'a> Model<'a> {
         arena.get_mut(self.input().range()?).ok_or(Error::Length)
     }
     pub fn run(&self, arena: &mut [f32]) -> Result<(), Error> {
+        self.run_with(arena, || {})
+    }
+
+    /// Notify the caller after each operation, e.g. to yield to the RTOS.
+    pub fn run_with(&self, arena: &mut [f32], mut completed: impl FnMut()) -> Result<(), Error> {
         let arena = arena
             .get_mut(..self.arena_elements())
             .ok_or(Error::ScratchTooSmall {
@@ -477,6 +482,7 @@ impl<'a> Model<'a> {
             let (op, rest) =
                 postcard::take_from_bytes::<Op>(remaining).map_err(|_| Error::InvalidModel)?;
             op.execute(self.weights, arena)?;
+            completed();
             remaining = rest;
         }
         Ok(())
