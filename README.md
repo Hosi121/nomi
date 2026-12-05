@@ -214,3 +214,7 @@ ESP-EMU v1.4.0 上で、同じ入力・モデル・メモリ配置の YOLO11n �
 `nomi-host pack-v0 INPUT.bin MODEL.lm [f32|w4|w8]` で llama2.c の v0 FP32 チェックポイントを変換する。元データを保持する FP32 と、32 重みごとの W4/W8 が使える。`nomi::stream::MappedWeights::mapped` と C API の `nomi_lm_generate_mapped` はフラッシュなどにマップした重みをその場で読み、I/O バッファを必要としない。
 
 15M の `stories15M.bin`（元 60,816,028 バイト）を変換すると、FP32 は 60,766,912 バイト、W8 は 16,152,256 バイト、W4 は **8,558,272 バイト**。16 トークン続けて greedy 生成し、各形式の重みを独立に復元した llama2.c の出力と、プロンプトを含む 20 位置の全 640,000 logits を比較した。最大絶対誤差は FP32 0.0000287、W8 0.0000334、W4 0.0000315。各形式で参照と 16 個の生成 ID が一致し、W4 は FP32 と 16 個目の ID が異なった。元のモデルは [karpathy/tinyllamas の固定版](https://huggingface.co/karpathy/tinyllamas/tree/0bd21da7698eaf29a0d7de3992de8a46ef624add)。照合には `python3 tools/verify_v0_pack.py INPUT.bin run.c MODEL.lm --mode w4` を使う。
+
+### 任意の Llama トークン列を SD から与える
+
+`PROMPT.U32` にモデル用のトークン ID をリトルエンディアン u32 で置くと、既定の英文プロンプトを差し替えられる。`PROMPT.TXT` を使う場合は `PROMPT.U32` をカードから外す。`CONFIG_NOMI_GENERATE_TOKENS` は検証する生成ステップ数。検証アプリは EOS の後も指定数まで比較する。対話用のホスト `stream-text` は EOS で終了する。`tools/verify_stream_llm.py --emit-prompt PROMPT.U32 --emit-reference LOGITS.F32 --emit-tokens TOKENS.U32` で、同じプロンプトと参照値を用意できる。

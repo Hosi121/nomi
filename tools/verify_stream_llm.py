@@ -16,6 +16,7 @@ p.add_argument("--quant", choices=["w4","w8"], help="Apply matching symmetric we
 p.add_argument("--kv", choices=["f32","bf16"], default="f32")
 p.add_argument("--prefill-batch", type=int, default=1)
 p.add_argument("--new-tokens", type=int, default=5)
+p.add_argument("--emit-prompt", type=Path, help="Write prompt token IDs as little-endian u32")
 p.add_argument("--emit-tokens", type=Path, help="Write reference greedy token IDs as little-endian u32")
 p.add_argument("--emit-reference", type=Path, help="Write logits for each generated token to a file for firmware verification")
 args = p.parse_args()
@@ -32,6 +33,8 @@ if args.kv == "bf16":
 binary = [args.binary, "--kv", args.kv]
 ids = tokenizer.encode(args.prompt)
 csv = ",".join(map(str, ids))
+if args.emit_prompt:
+    np.asarray(ids,dtype="<u4").tofile(args.emit_prompt)
 with torch.inference_mode():
     prompt = torch.tensor([ids])
     expected = model(prompt, use_cache=False).logits[0].numpy()
