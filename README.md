@@ -252,3 +252,5 @@ python3 tools/yolo_reference.py target/yolo640.onnx target/yolo640-reference.f32
 ```
 
 デバイス用のビルドは上の FP32 用コマンドで `NOMI_YOLO_PACK` と `NOMI_YOLO_REFERENCE` をこの 2 ファイルに置き換える。大きい演算の途中でタスクを譲るサンプルは、`nomi_run_with_callbacks` に渡したフックで経過時間を確認する。COCO val2017 の 320 全 5,000 枚では、以前の compact FP32 と結合入力の INT8（S3 / P4）の各候補が、対応する融合前の実装と全検出枠・スコアまで一致した。
+
+`nomi-host inspect MODEL` は重みファイルと推論 arena のバイト数を表示する。グラフには `--ops` を付けると、各演算の番号・形状・入出力範囲を確認できる。INT8 検証アプリで `CONFIG_NOMI_PROFILE_OPS=y` にすると同じ番号にゲストサイクル数が出る。LLM は `nomi-host inspect MODEL.lm 128` のように文脈長を指定すると、ヘッダーだけを読んで FP32 / BF16 KV と語彙タイルの必要量を計算する。

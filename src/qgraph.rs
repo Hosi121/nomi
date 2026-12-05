@@ -676,6 +676,11 @@ impl<'a> Model<'a> {
     pub fn input_mut<'b>(&self, arena: &'b mut [i8]) -> Result<&'b mut [i8], Error> {
         arena.get_mut(self.input().0.range()?).ok_or(Error::Length)
     }
+    /// Decode plan metadata without executing operators or allocating the arena.
+    pub fn operations(&self) -> impl Iterator<Item = Result<Op, Error>> + '_ {
+        crate::graph::decode_plan(self.ops)
+    }
+
     pub fn run(&self, arena: &mut [i8]) -> Result<(), Error> {
         self.run_with(arena, || {})
     }
@@ -693,13 +698,9 @@ impl<'a> Model<'a> {
             .ok_or(Error::ScratchTooSmall {
                 required: self.arena_bytes(),
             })?;
-        let mut rest = self.ops;
-        while !rest.is_empty() {
-            let (op, tail) =
-                postcard::take_from_bytes::<Op>(rest).map_err(|_| Error::InvalidModel)?;
-            op.execute_with(self.weights, self.rounding, arena, backend)?;
+        for op in self.operations() {
+            op?.execute_with(self.weights, self.rounding, arena, backend)?;
             completed();
-            rest = tail;
         }
         Ok(())
     }

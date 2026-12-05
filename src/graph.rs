@@ -8,6 +8,26 @@ use serde::{Deserialize, Serialize};
 
 pub const MAGIC: &[u8; 8] = b"NOMIFP01";
 
+pub(crate) fn decode_plan<T: serde::de::DeserializeOwned>(
+    mut bytes: &[u8],
+) -> impl Iterator<Item = Result<T, Error>> + '_ {
+    core::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        match postcard::take_from_bytes(bytes) {
+            Ok((op, tail)) => {
+                bytes = tail;
+                Some(Ok(op))
+            }
+            Err(_) => {
+                bytes = &[];
+                Some(Err(Error::InvalidModel))
+            }
+        }
+    })
+}
+
 /// Address in elements inside the activation arena or the parameter section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
@@ -683,6 +703,11 @@ impl<'a> Model<'a> {
     pub fn input_mut<'b>(&self, arena: &'b mut [f32]) -> Result<&'b mut [f32], Error> {
         arena.get_mut(self.input().range()?).ok_or(Error::Length)
     }
+    /// Decode plan metadata without executing operators or allocating the arena.
+    pub fn operations(&self) -> impl Iterator<Item = Result<Op, Error>> + '_ {
+        decode_plan(self.ops)
+    }
+
     pub fn run(&self, arena: &mut [f32]) -> Result<(), Error> {
         self.run_with(arena, || {})
     }
@@ -705,13 +730,9 @@ impl<'a> Model<'a> {
             .ok_or(Error::ScratchTooSmall {
                 required: self.arena_elements(),
             })?;
-        let mut remaining = self.ops;
-        while !remaining.is_empty() {
-            let (op, rest) =
-                postcard::take_from_bytes::<Op>(remaining).map_err(|_| Error::InvalidModel)?;
-            op.execute_with(self.weights, arena, &mut checkpoint)?;
+        for op in self.operations() {
+            op?.execute_with(self.weights, arena, &mut checkpoint)?;
             completed();
-            remaining = rest;
         }
         Ok(())
     }
