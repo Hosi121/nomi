@@ -12,14 +12,35 @@ pub const HEADER_BYTES: usize = 64;
 pub enum Precision {
     Bf16,
     F32,
+    /// 32 symmetric integers per block, one BF16 scale.
+    W4,
+    W8,
 }
 
 impl Precision {
-    fn bytes(self) -> u64 {
+    pub fn block(self) -> (usize, usize) {
         match self {
-            Self::Bf16 => 2,
-            Self::F32 => 4,
+            Self::Bf16 => (1, 2),
+            Self::F32 => (1, 4),
+            Self::W4 => (32, 18),
+            Self::W8 => (32, 34),
         }
+    }
+    pub fn tensor(self, t: Tensor) -> Self {
+        if matches!(self, Self::W4 | Self::W8)
+            && matches!(
+                t,
+                Tensor::FinalNorm | Tensor::AttentionNorm(_) | Tensor::FfnNorm(_)
+            )
+        {
+            Self::F32
+        } else {
+            self
+        }
+    }
+    fn row_bytes(self, cols: usize) -> Result<u64, Error> {
+        let (n, bytes) = self.block();
+        mul(cols.div_ceil(n) as u64, bytes as u64)
     }
 }
 
@@ -54,7 +75,12 @@ impl Header {
                     .to_le_bytes(),
             );
         }
-        h[36] = self.precision.bytes() as u8;
+        h[36] = match self.precision {
+            Precision::Bf16 => 2,
+            Precision::F32 => 4,
+            Precision::W4 => 0x14,
+            Precision::W8 => 0x18,
+        };
         h[37] = u8::from(self.tied) | (u8::from(self.split_rope) << 1);
         h[40..44].copy_from_slice(&self.theta.to_le_bytes());
         h[44..48].copy_from_slice(&self.epsilon.to_le_bytes());
@@ -79,6 +105,8 @@ impl Header {
             precision: match h[36] {
                 2 => Precision::Bf16,
                 4 => Precision::F32,
+                0x14 => Precision::W4,
+                0x18 => Precision::W8,
                 _ => return Err(Error::InvalidModel),
             },
             tied: h[37] & 1 != 0,
@@ -144,16 +172,24 @@ impl Layout {
     pub fn new(header: Header) -> Result<Self, Error> {
         header.validate()?;
         let c = header.config;
-        let width = header.precision.bytes();
-        let embed = mul(mul(c.vocab as u64, c.dim as u64)?, width)?;
+        let embed = mul(c.vocab as u64, header.precision.row_bytes(c.dim)?)?;
         let first_block = add(HEADER_BYTES as u64, embed)?;
         let mut within = [0; 10];
         for (i, t) in layer_tensors(0).into_iter().enumerate() {
             let (_, _, rows, cols) = Self::dims(c, t);
-            within[i + 1] = add(within[i], mul(mul(rows as u64, cols as u64)?, width)?)?;
+            within[i + 1] = add(
+                within[i],
+                mul(rows as u64, header.precision.tensor(t).row_bytes(cols)?)?,
+            )?;
         }
         let final_norm = add(first_block, mul(within[9], c.layers as u64)?)?;
-        let end = add(final_norm, mul(c.dim as u64, width)?)?;
+        let end = add(
+            final_norm,
+            header
+                .precision
+                .tensor(Tensor::FinalNorm)
+                .row_bytes(c.dim)?,
+        )?;
         let (classifier, size) = if header.tied {
             (HEADER_BYTES as u64, end)
         } else {
@@ -224,25 +260,29 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         if layout.size() != size {
             return Err(Error::Length);
         }
-        let width = layout.header.precision.bytes() as usize;
-        let len = buffer.len() / width * width;
-        if len == 0 {
+        let width = layout.header.precision.block().1;
+        if buffer.len() < width {
             return Err(Error::ScratchTooSmall { required: width });
         }
         Ok(Self {
             layout,
             reader,
-            buffer: &mut buffer[..len],
+            buffer,
         })
     }
     fn chunks(
         &mut self,
         mut offset: u64,
         mut bytes: u64,
+        unit: usize,
         mut f: impl FnMut(&[u8]),
     ) -> Result<(), Error> {
+        let capacity = self.buffer.len() / unit * unit;
+        if capacity == 0 {
+            return Err(Error::ScratchTooSmall { required: unit });
+        }
         while bytes > 0 {
-            let n = bytes.min(self.buffer.len() as u64) as usize;
+            let n = bytes.min(capacity as u64) as usize;
             let buf = &mut self.buffer[..n];
             self.reader.read_at(offset, buf)?;
             f(buf);
@@ -256,25 +296,62 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         if row >= r.rows || out.len() != r.cols {
             return Err(Error::Length);
         }
-        let dtype = self.layout.header.precision;
-        let bytes = r.cols as u64 * dtype.bytes();
+        let dtype = self.layout.header.precision.tensor(t);
+        let bytes = dtype.row_bytes(r.cols)?;
         let mut written = 0;
-        self.chunks(r.offset + row as u64 * bytes, bytes, |b| {
-            let n = b.len() / dtype.bytes() as usize;
-            let dest = &mut out[written..written + n];
+        let (n, unit) = dtype.block();
+        self.chunks(r.offset + row as u64 * bytes, bytes, unit, |b| {
+            let count = (b.len() / unit * n).min(out.len() - written);
+            let dest = &mut out[written..written + count];
             match dtype {
                 Precision::F32 => {
-                    for (o, v) in dest.iter_mut().zip(b.as_chunks::<4>().0) {
-                        *o = f32::from_le_bytes(*v);
+                    for (v, b) in dest.iter_mut().zip(b.as_chunks::<4>().0) {
+                        *v = f32::from_le_bytes(*b);
                     }
                 }
                 Precision::Bf16 => {
-                    for (o, v) in dest.iter_mut().zip(b.as_chunks::<2>().0) {
-                        *o = bf16(*v);
+                    for (v, b) in dest.iter_mut().zip(b.as_chunks::<2>().0) {
+                        *v = bf16(*b);
+                    }
+                }
+                Precision::W4 | Precision::W8 => {
+                    for (values, block) in dest.chunks_mut(32).zip(b.chunks_exact(unit)) {
+                        let scale = bf16([block[0], block[1]]);
+                        for (i, v) in values.iter_mut().enumerate() {
+                            *v = f32::from(quant_value(&block[2..], i, dtype)) * scale;
+                        }
                     }
                 }
             }
-            written += n;
+            written += count;
+        })
+    }
+    fn quantized_matrix(
+        &mut self,
+        r: Region,
+        x: &[f32],
+        out: &mut [f32],
+        dtype: Precision,
+    ) -> Result<(), Error> {
+        let unit = dtype.block().1;
+        let bytes = r.rows as u64 * dtype.row_bytes(r.cols)?;
+        let (mut row, mut col, mut sum) = (0, 0, 0.);
+        self.chunks(r.offset, bytes, unit, |data| {
+            for block in data.chunks_exact(unit) {
+                let n = (x.len() - col).min(32);
+                let mut dot = 0.;
+                for (i, &v) in x[col..col + n].iter().enumerate() {
+                    dot += v * f32::from(quant_value(&block[2..], i, dtype));
+                }
+                sum += dot * bf16([block[0], block[1]]);
+                col += n;
+                if col == x.len() {
+                    out[row] = sum;
+                    row += 1;
+                    col = 0;
+                    sum = 0.;
+                }
+            }
         })
     }
     fn matrix<const N: usize>(
@@ -286,7 +363,7 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
     ) -> Result<(), Error> {
         let bytes = r.rows as u64 * r.cols as u64 * N as u64;
         let (mut row, mut col, mut sum) = (0, 0, 0.);
-        self.chunks(r.offset, bytes, |b| {
+        self.chunks(r.offset, bytes, N, |b| {
             let mut vals = b.as_chunks::<N>().0;
             while !vals.is_empty() {
                 let take = vals.len().min(x.len() - col);
@@ -306,6 +383,21 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         })
     }
 }
+#[inline]
+fn quant_value(data: &[u8], i: usize, dtype: Precision) -> i8 {
+    if dtype == Precision::W8 {
+        data[i] as i8
+    } else {
+        let packed = data[i / 2];
+        let v = if i.is_multiple_of(2) {
+            packed & 15
+        } else {
+            packed >> 4
+        };
+        ((v << 4) as i8) >> 4
+    }
+}
+
 #[inline]
 fn bf16(b: [u8; 2]) -> f32 {
     f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
@@ -348,6 +440,7 @@ impl<R: ReadAt> Weights for StreamWeights<'_, R> {
         match self.layout.header.precision {
             Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
             Precision::Bf16 => self.matrix(r, x, out, bf16),
+            p @ (Precision::W4 | Precision::W8) => self.quantized_matrix(r, x, out, p),
         }
     }
 }

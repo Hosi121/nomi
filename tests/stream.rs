@@ -96,3 +96,65 @@ fn nonaligned_reads_match_mapped_decoder_and_io_failure_can_be_retried() {
         assert_eq!(a.step(0).unwrap(), b.step(0).unwrap());
     }
 }
+
+#[test]
+fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
+    use nomi::llm::Weights;
+    for dtype in [Precision::W4, Precision::W8] {
+        let c = Config {
+            dim: 34,
+            hidden: 36,
+            layers: 1,
+            heads: 1,
+            kv_heads: 1,
+            vocab: 3,
+            max_context: 2,
+        };
+        let h = Header {
+            config: c,
+            precision: dtype,
+            tied: true,
+            split_rope: true,
+            theta: 10000.,
+            epsilon: 1e-5,
+        };
+        let lay = Layout::new(h).unwrap();
+        let r = lay.region(Tensor::Embedding).unwrap();
+        let mut raw = h.encode().unwrap().to_vec();
+        raw.resize(lay.size() as usize, 0);
+        let unit = dtype.block().1;
+        for row in 0..r.rows {
+            for block in 0..2 {
+                let off = r.offset as usize + (row * 2 + block) * unit;
+                raw[off..off + 2].copy_from_slice(&0x3f00u16.to_le_bytes()); // scale=0.5
+                for j in 0..32 {
+                    let q = (((row + j + block) % 15) as i8 - 7) as u8;
+                    if dtype == Precision::W4 {
+                        raw[off + 2 + j / 2] |= (q & 15) << ((j % 2) * 4);
+                    } else {
+                        raw[off + 2 + j] = q;
+                    }
+                }
+            }
+        }
+        let count = Cell::new(None);
+        let source = Source {
+            raw: &raw,
+            max: 37,
+            countdown: &count,
+        };
+        let mut buffer = [0; 37];
+        let mut w = StreamWeights::open(source, raw.len() as u64, &mut buffer).unwrap();
+        let x = [1.; 34];
+        let mut out = [0.; 3];
+        w.project(Tensor::Classifier, &x, &mut out).unwrap();
+        for (i, &v) in out.iter().enumerate() {
+            let mut decoded = [0.; 34];
+            w.embedding(i, &mut decoded).unwrap();
+            for (j, &a) in decoded.iter().enumerate() {
+                assert_eq!(a, (((i + j % 32 + j / 32) % 15) as f32 - 7.) * 0.5);
+            }
+            assert_eq!(v, decoded.iter().sum::<f32>());
+        }
+    }
+}

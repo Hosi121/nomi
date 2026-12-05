@@ -12,20 +12,30 @@ p.add_argument("hf_dir", type=Path)
 p.add_argument("pack", type=Path)
 p.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
 p.add_argument("--prompt", default="The capital of France is")
+p.add_argument("--quant", choices=["w4","w8"], help="Apply matching symmetric weight blocks to the PyTorch reference")
 p.add_argument("--new-tokens", type=int, default=5)
+p.add_argument("--emit-reference", type=Path, help="Write logits for each generated token to a file for firmware verification")
 args = p.parse_args()
 torch.set_num_threads(1)
 tokenizer = AutoTokenizer.from_pretrained(args.hf_dir, local_files_only=True)
 model = AutoModelForCausalLM.from_pretrained(args.hf_dir, dtype=torch.float32,
                                             attn_implementation="eager", local_files_only=True).eval()
+if args.quant:
+    from quant_reference import quantize_matrices
+    quantize_matrices(model,args.quant)
 ids = tokenizer.encode(args.prompt)
 csv = ",".join(map(str, ids))
 with torch.inference_mode():
     prompt = torch.tensor([ids])
     expected = model(prompt, use_cache=False).logits[0].numpy()
-    all_ids = model.generate(prompt, attention_mask=torch.ones_like(prompt), do_sample=False,
-                             min_new_tokens=args.new_tokens, max_new_tokens=args.new_tokens,
-                             use_cache=True)[0].tolist()
+    all_ids = ids.copy()
+    generation_rows = []
+    for _ in range(args.new_tokens):
+        row = model(torch.tensor([all_ids]), use_cache=False).logits[0,-1].numpy()
+        all_ids.append(int(row.argmax()))
+        generation_rows.append(row)
+    if args.emit_reference:
+        np.asarray(generation_rows, dtype="<f4").tofile(args.emit_reference)
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)/"actual.f32"
     subprocess.run([args.binary, "stream-logits", args.pack, csv, out], check=True)

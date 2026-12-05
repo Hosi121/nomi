@@ -7,7 +7,7 @@ use nomi::{
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -82,8 +82,65 @@ fn header(config: &Value, dtype: &str) -> Result<Header> {
     })
 }
 
+// Original BF16 or F32 rows are consumed in groups of up to 32 weights.
+fn write_quantized(
+    input: &mut impl Read,
+    out: &mut impl Write,
+    rows: usize,
+    cols: usize,
+    src: Precision,
+    dst: Precision,
+) -> Result<()> {
+    let width = src.block().1;
+    let limit = if dst == Precision::W4 { 7. } else { 127. };
+    let mut bytes = [0u8; 128];
+    for _ in 0..rows {
+        for start in (0..cols).step_by(32) {
+            let n = (cols - start).min(32);
+            input.read_exact(&mut bytes[..n * width])?;
+            let mut values = [0f32; 32];
+            for (v, b) in values[..n]
+                .iter_mut()
+                .zip(bytes[..n * width].chunks_exact(width))
+            {
+                *v = if src == Precision::Bf16 {
+                    f32::from_bits(u32::from(u16::from_le_bytes(b.try_into()?)) << 16)
+                } else {
+                    f32::from_le_bytes(b.try_into()?)
+                };
+                ensure!(v.is_finite(), "non-finite weight");
+            }
+            if dst == Precision::F32 {
+                for &v in &values[..n] {
+                    out.write_all(&v.to_le_bytes())?;
+                }
+                continue;
+            }
+            let max = values.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let raw = (max / limit).to_bits();
+            let round = (raw + 0x7fff + ((raw >> 16) & 1)) >> 16;
+            let bits = if max > 0. { round.max(1) } else { 0 };
+            let scale = f32::from_bits(bits << 16);
+            out.write_all(&(bits as u16).to_le_bytes())?;
+            let mut packed = [0u8; 32];
+            if scale != 0. {
+                for (i, &v) in values[..n].iter().enumerate() {
+                    let q = (v / scale).round().clamp(-limit, limit) as i8 as u8;
+                    if dst == Precision::W8 {
+                        packed[i] = q;
+                    } else {
+                        packed[i / 2] |= (q & 15) << ((i % 2) * 4);
+                    }
+                }
+            }
+            out.write_all(&packed[..dst.block().1 - 2])?;
+        }
+    }
+    Ok(())
+}
+
 /// Pack a single Hugging Face safetensors shard. Transfer original tensor payload bytes.
-pub fn pack(root: &Path, dest: &Path) -> Result<()> {
+pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
     let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
     let mut f = File::open(root.join("model.safetensors"))?;
     let total = f.metadata()?.len();
@@ -100,7 +157,16 @@ pub fn pack(root: &Path, dest: &Path) -> Result<()> {
     let dtype = index["model.embed_tokens.weight"]["dtype"]
         .as_str()
         .context("embedding dtype")?;
-    let h = header(&config, dtype)?;
+    let mut h = header(&config, dtype)?;
+    let source_precision = h.precision;
+    if let Some(mode) = mode {
+        h.precision = match mode {
+            "w4" => Precision::W4,
+            "w8" => Precision::W8,
+            _ => bail!("expected w4 or w8"),
+        };
+    }
+
     let layout = Layout::new(h).map_err(error)?;
     let mut tensors = vec![Tensor::Embedding];
     for l in 0..h.config.layers {
@@ -141,13 +207,13 @@ pub fn pack(root: &Path, dest: &Path) -> Result<()> {
             pair[0].as_u64().context("offset")?,
             pair[1].as_u64().context("offset")?,
         );
-        let width = if h.precision == Precision::Bf16 { 2 } else { 4 };
+        let width = source_precision.block().1 as u64;
         let bytes = r.rows as u64 * r.cols as u64 * width;
         ensure!(
             to <= total - 8 - len && to.checked_sub(from) == Some(bytes),
             "{name}: payload extent"
         );
-        ranges.push((len + 8 + from, bytes));
+        ranges.push((len + 8 + from, bytes, r, h.precision.tensor(t)));
     }
     let mut file = NamedTempFile::new_in(
         dest.parent()
@@ -157,12 +223,24 @@ pub fn pack(root: &Path, dest: &Path) -> Result<()> {
     {
         let mut out = BufWriter::new(file.as_file_mut());
         out.write_all(&h.encode().map_err(error)?)?;
-        for (start, bytes) in ranges {
+        for (start, bytes, r, dest_precision) in ranges {
             f.seek(SeekFrom::Start(start))?;
-            ensure!(
-                io::copy(&mut (&mut f).take(bytes), &mut out)? == bytes,
-                "truncated tensor data"
-            );
+            let mut input = (&mut f).take(bytes);
+            if source_precision == dest_precision {
+                ensure!(
+                    io::copy(&mut input, &mut out)? == bytes,
+                    "truncated tensor data"
+                );
+            } else {
+                write_quantized(
+                    &mut BufReader::with_capacity(65536, input),
+                    &mut out,
+                    r.rows,
+                    r.cols,
+                    source_precision,
+                    dest_precision,
+                )?;
+            }
         }
         out.flush()?;
     }
@@ -253,5 +331,67 @@ pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize) -> Result
         reader.count,
         reader.reads
     );
+    Ok(())
+}
+
+/// Teacher-forced next-token likelihood over independent windows. Per-window
+/// totals allow interrupted evaluations to resume at any window boundary.
+pub fn score(path: &str, input: &str, window: usize, start: usize, stop: usize) -> Result<()> {
+    ensure!(
+        window >= 2 && start < stop,
+        "invalid evaluation window or range"
+    );
+    let raw = fs::read(input)?;
+    ensure!(
+        raw.len().is_multiple_of(4),
+        "expected little-endian u32 token IDs"
+    );
+    let ids: Vec<u32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|a| u32::from_le_bytes(*a))
+        .collect();
+    let mut reader = Reader {
+        file: File::open(path)?,
+        pos: 0,
+        count: 0,
+        reads: 0,
+    };
+    let size = reader.file.metadata()?.len();
+    let mut buffer = [0u8; 8192];
+    let model = StreamWeights::open(&mut reader, size, &mut buffer).map_err(error)?;
+    let c = model.config();
+    ensure!(
+        ids.iter().all(|&id| (id as usize) < c.vocab),
+        "token ID exceeds vocabulary"
+    );
+    let capacity = window - 1;
+    let mut arena = vec![0.; c.arena_elements(capacity).map_err(error)?];
+    let mut s = Decoder::new(model, capacity, &mut arena).map_err(error)?;
+    let mut output = io::stdout().lock();
+    for (index, block) in ids.chunks(window).enumerate().take(stop).skip(start) {
+        if block.len() < 2 {
+            break;
+        }
+        s.reset();
+        let (mut nll, mut correct) = (0f64, 0usize);
+        for pair in block.windows(2) {
+            let logits = s.step(pair[0]).map_err(error)?;
+            let true_id = pair[1] as usize;
+            let mut best = 0;
+            for i in 1..logits.len() {
+                if logits[i] > logits[best] {
+                    best = i;
+                }
+            }
+            let top = f64::from(logits[best]);
+            let total: f64 = logits.iter().map(|&v| (f64::from(v) - top).exp()).sum();
+            nll += total.ln() + top - f64::from(logits[true_id]);
+            correct += usize::from(best == true_id);
+        }
+        writeln!(output, "{index} {} {nll:.12} {correct}", block.len() - 1)?;
+        output.flush()?;
+    }
     Ok(())
 }
