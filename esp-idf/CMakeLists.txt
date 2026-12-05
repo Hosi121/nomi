@@ -26,4 +26,12 @@ add_custom_command(
 add_custom_target(nomi_rust_build DEPENDS "${archive}")
 add_prebuilt_library(nomi_rust "${archive}")
 add_dependencies(nomi_rust nomi_rust_build)
+# Resolve IDF's integer intrinsics with its ilp32f libgcc before scanning the
+# Rust staticlib (which also bundles compiler-builtins archive members).
+if(IDF_TARGET STREQUAL "esp32p4")
+    execute_process(
+        COMMAND "${CMAKE_C_COMPILER}" -march=rv32imafc -mabi=ilp32f -print-libgcc-file-name
+        OUTPUT_VARIABLE p4_libgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "${p4_libgcc}")
+endif()
 target_link_libraries(${COMPONENT_LIB} INTERFACE nomi_rust)
