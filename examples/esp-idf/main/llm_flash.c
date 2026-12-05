@@ -30,25 +30,32 @@ static int32_t read_piece(void *ctx, uint64_t off, uint8_t *dest,size_t n) {
 struct output {
     nomi_lm_source_t tokenizer;
     const float *reference;
-    size_t step, mismatches, checked;
+    size_t step, mismatches, checked, vocab, best;
+    float best_score;
     float max_error;
 };
-static int32_t emit(void *ctx,uint32_t id,const float *logits,size_t vocab) {
+static int32_t check_rows(void *ctx,size_t first,const float *logits,size_t n) {
     struct output *r=ctx;
-    uint8_t piece[128];
-    size_t n=0, best=0;
-    if (nomi_bpe_read_piece(&r->tokenizer,id,piece,sizeof(piece),&n)) { ++r->mismatches; return 1; }
-    fwrite(piece,1,n,stdout);
-    const float *row=r->reference+r->step*vocab;
-    for (size_t j=0;j<vocab;++j) {
-        if (row[j]>row[best]) best=j;
+    if (first>r->vocab || n>r->vocab-first) return -1;
+    const float *row=r->reference+r->step*r->vocab+first;
+    for (size_t j=0;j<n;++j) {
+        if (first+j==0 || row[j]>r->best_score) { r->best=first+j; r->best_score=row[j]; }
         float delta=fabsf(row[j]-logits[j]);
         if (!(delta<=1e-3f+5e-5f*fabsf(row[j]))) ++r->mismatches;
         r->max_error=fmaxf(delta,r->max_error);
     }
-    if (id!=best) ++r->mismatches;
+    r->checked+=n;
+    return 0;
+}
+static int32_t emit(void *ctx,uint32_t id,const float *logits,size_t vocab) {
+    struct output *r=ctx;
+    if (logits && check_rows(ctx,0,logits,vocab)) { ++r->mismatches; return 1; }
+    if (id!=r->best) ++r->mismatches;
+    uint8_t piece[128];
+    size_t n=0;
+    if (nomi_bpe_read_piece(&r->tokenizer,id,piece,sizeof(piece),&n)) { ++r->mismatches; return 1; }
+    fwrite(piece,1,n,stdout);
     ++r->step;
-    r->checked+=vocab;
     vTaskDelay(1);
     return 0;
 }
@@ -68,7 +75,8 @@ void app_main(void) {
         ESP_LOGE("nomi","invalid mapped model, vocabulary or reference"); goto done;
     }
     const size_t steps=REFERENCE_BYTES/(info.vocab*sizeof(float));
-    if (nomi_lm_info(model.data,n+steps-1,&info) || info.file_bytes!=model.size || info.arena_floats>SIZE_MAX/sizeof(float)) {
+    nomi_logit_tiles_t tiles={.rows=CONFIG_NOMI_LOGIT_ROWS,.visit=check_rows};
+    if (nomi_lm_info_tiled(model.data,n+steps-1,&info,NOMI_KV_F32,tiles.rows) || info.file_bytes!=model.size || info.arena_floats>SIZE_MAX/sizeof(float)) {
         ESP_LOGE("nomi","invalid context"); goto done;
     }
     b.arena_floats=info.arena_floats;
@@ -79,14 +87,14 @@ void app_main(void) {
         goto done;
     }
     ESP_LOGI("nomi","FLASH LLM start arena=%u model=%u tokens=%u",(unsigned)(4*b.arena_floats),MODEL_BYTES,(unsigned)steps);
-    struct output result={.tokenizer={tok.size,&tok,read_piece},.reference=(const float *)ref.data};
+    struct output result={.tokenizer={tok.size,&tok,read_piece},.reference=(const float *)ref.data, .vocab=info.vocab};
     nomi_generation_t request={ids,n,steps,&result,emit};
     int64_t begin=esp_timer_get_time();
     fputs(prompt,stdout);
-    int rc=nomi_lm_generate_mapped(model.data,model.size,&b,&request,NULL,NOMI_KV_F32);
+    int rc=nomi_lm_generate_mapped_tiled(model.data,model.size,&b,&request,NULL,NOMI_KV_F32,tiles.rows ? &tiles : NULL);
     putchar('\n');
     ESP_LOGI("nomi","FLASH LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f elapsed_us=%" PRId64,
-        rc || result.mismatches || result.step!=steps ? "FAIL":"PASS",(unsigned)result.step,(unsigned)result.checked,
+        rc || result.mismatches || result.step!=steps || result.checked!=steps*result.vocab ? "FAIL":"PASS",(unsigned)result.step,(unsigned)result.checked,
         (unsigned)result.mismatches,result.max_error,esp_timer_get_time()-begin);
 done:
     free(b.arena);

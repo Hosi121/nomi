@@ -1,0 +1,6 @@
+menu "nomi flash LLM example"
+config NOMI_LOGIT_ROWS
+    int "Vocabulary rows per output tile (0 for full logits)"
+    range 0 32000
+    default 256
+endmenu

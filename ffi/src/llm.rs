@@ -66,6 +66,12 @@ pub struct Generation {
     emit: Option<unsafe extern "C" fn(*mut c_void, u32, *const f32, usize) -> i32>,
 }
 
+#[repr(C)]
+pub struct LogitTiles {
+    rows: usize,
+    visit: Option<unsafe extern "C" fn(*mut c_void, usize, *const f32, usize) -> i32>,
+}
+
 fn kv_precision(flag: u32) -> Result<KvPrecision, i32> {
     match flag {
         0 => Ok(KvPrecision::F32),
@@ -80,12 +86,17 @@ unsafe fn info(
     context: u32,
     dest: *mut LmInfo,
     kv_precision: KvPrecision,
+    rows: usize,
 ) -> Result<(), i32> {
     if dest.is_null() || !dest.is_aligned() {
         return Err(-1);
     }
     let n = c
-        .arena_elements_with_kv(context as usize, kv_precision)
+        .workspace(
+            context as usize,
+            kv_precision,
+            if rows == 0 { c.vocab } else { rows },
+        )
         .map_err(status)?;
     let kv = c.kv_elements(context as usize).map_err(status)?;
     let value = LmInfo {
@@ -120,6 +131,19 @@ pub unsafe extern "C" fn nomi_lm_info_kv(
     dest: *mut LmInfo,
     kv: u32,
 ) -> i32 {
+    unsafe { nomi_lm_info_tiled(header, context, dest, kv, 0) }
+}
+
+/// # Safety
+/// Same as nomi_lm_info. Zero rows selects the full vocabulary.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_info_tiled(
+    header: *const u8,
+    context: u32,
+    dest: *mut LmInfo,
+    kv: u32,
+    rows: usize,
+) -> i32 {
     let precision = match kv_precision(kv) {
         Ok(p) => p,
         Err(e) => return e,
@@ -139,6 +163,7 @@ pub unsafe extern "C" fn nomi_lm_info_kv(
             context,
             dest,
             precision,
+            rows,
         )
     }
     .map_or_else(|e| e, |_| 0)
@@ -161,7 +186,7 @@ pub unsafe extern "C" fn nomi_v0_info(
         Ok(m) => m,
         Err(e) => return status(e),
     };
-    unsafe { info(m.config(), len as u64, context, dest, KvPrecision::F32) }
+    unsafe { info(m.config(), len as u64, context, dest, KvPrecision::F32, 0) }
         .map_or_else(|e| e, |_| 0)
 }
 
@@ -187,6 +212,7 @@ unsafe fn generate(
     g: &Generation,
     batch: Option<&LmBatch>,
     kv: KvPrecision,
+    tiles: Option<&LogitTiles>,
 ) -> Result<(), i32> {
     if b.arena.is_null()
         || !b.arena.is_aligned()
@@ -203,34 +229,64 @@ unsafe fn generate(
     let context = g.prompt_tokens.checked_add(g.new_tokens - 1).ok_or(-4)?;
     let arena = unsafe { slice::from_raw_parts_mut(b.arena, b.arena_floats) };
     let prompt = unsafe { slice::from_raw_parts(g.prompt, g.prompt_tokens) };
-    let mut decoder = Decoder::with_kv(w, context, arena, kv).map_err(status)?;
-    let mut logits = if let Some(batch) = batch {
-        if batch.tokens < 2
-            || batch.scratch.is_null()
-            || !batch.scratch.is_aligned()
-            || batch.scratch_floats > isize::MAX as usize / 4
+    let rows = tiles.map_or(w.config().vocab, |t| t.rows);
+    let mut decoder = Decoder::with_logit_rows(w, context, arena, kv, rows).map_err(status)?;
+    let (batch, scratch) = if let Some(b) = batch {
+        if b.tokens < 2
+            || b.scratch.is_null()
+            || !b.scratch.is_aligned()
+            || b.scratch_floats > isize::MAX as usize / 4
         {
             return Err(-1);
         }
-        let scratch = unsafe { slice::from_raw_parts_mut(batch.scratch, batch.scratch_floats) };
-        decoder.prefill_batched(prompt, batch.tokens, scratch)
+        (b.tokens, unsafe {
+            slice::from_raw_parts_mut(b.scratch, b.scratch_floats)
+        })
     } else {
-        decoder.prefill(prompt)
-    }
-    .map_err(status)?;
+        (1, &mut [][..])
+    };
+    let mut previous = 0u32;
     for i in 0..g.new_tokens {
-        let mut best = 0;
-        for j in 1..logits.len() {
-            if logits[j] > logits[best] {
-                best = j;
+        let ids = if i == 0 {
+            prompt
+        } else {
+            core::slice::from_ref(&previous)
+        };
+        let (best, ptr, n) = if let Some(tiles) = tiles {
+            let (mut best, mut score) = (0, 0.);
+            decoder
+                .visit_logits(ids, batch, scratch, |first, logits| {
+                    for (j, &v) in logits.iter().enumerate() {
+                        if first + j == 0 || v > score {
+                            best = (first + j) as u32;
+                            score = v;
+                        }
+                    }
+                    if let Some(visit) = tiles.visit
+                        && unsafe { visit(g.user, first, logits.as_ptr(), logits.len()) } != 0
+                    {
+                        return Err(Error::ReadFailed);
+                    }
+                    Ok(())
+                })
+                .map_err(status)?;
+            (best, core::ptr::null(), 0)
+        } else {
+            let logits = decoder
+                .prefill_batched(ids, batch, scratch)
+                .map_err(status)?;
+            let mut best = 0;
+            for j in 1..logits.len() {
+                if logits[j] > logits[best] {
+                    best = j;
+                }
             }
-        }
-        if unsafe { emit(g.user, best as u32, logits.as_ptr(), logits.len()) } != 0
-            || i + 1 == g.new_tokens
-        {
+            (best as u32, logits.as_ptr(), logits.len())
+        };
+        if unsafe { emit(g.user, best, ptr, n) } != 0 {
             break;
         }
-        logits = decoder.step(best as u32).map_err(status)?;
+        previous = best;
     }
     Ok(())
 }
@@ -273,6 +329,25 @@ pub unsafe extern "C" fn nomi_lm_generate_with_kv(
     batch: *const LmBatch,
     kv: u32,
 ) -> i32 {
+    unsafe { nomi_lm_generate_tiled(source, b, g, batch, kv, core::ptr::null()) }
+}
+
+/// # Safety
+/// All pointers follow nomi_lm_generate_with_kv. A non-null tile descriptor is
+/// readable. Its callback only borrows each logit slice while it executes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_generate_tiled(
+    source: *const LmSource,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+    tiles: *const LogitTiles,
+) -> i32 {
+    if !tiles.is_null() && !tiles.is_aligned() {
+        return -1;
+    }
+
     let precision = match kv_precision(kv) {
         Ok(p) => p,
         Err(e) => return e,
@@ -299,7 +374,8 @@ pub unsafe extern "C" fn nomi_lm_generate_with_kv(
         Ok(w) => w,
         Err(e) => return status(e),
     };
-    unsafe { generate(w, b, g, batch.as_ref(), precision) }.map_or_else(|e| e, |_| 0)
+    unsafe { generate(w, b, g, batch.as_ref(), precision, tiles.as_ref()) }
+        .map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety
@@ -314,6 +390,26 @@ pub unsafe extern "C" fn nomi_lm_generate_mapped(
     batch: *const LmBatch,
     kv: u32,
 ) -> i32 {
+    unsafe { nomi_lm_generate_mapped_tiled(ptr, len, b, g, batch, kv, core::ptr::null()) }
+}
+
+/// # Safety
+/// All pointers follow nomi_lm_generate_mapped. A non-null tile descriptor is
+/// readable. Its callback only borrows each logit slice while it executes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_generate_mapped_tiled(
+    ptr: *const u8,
+    len: usize,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+    tiles: *const LogitTiles,
+) -> i32 {
+    if !tiles.is_null() && !tiles.is_aligned() {
+        return -1;
+    }
+
     if b.is_null()
         || !b.is_aligned()
         || g.is_null()
@@ -334,7 +430,8 @@ pub unsafe extern "C" fn nomi_lm_generate_mapped(
         Ok(m) => m,
         Err(e) => return status(e),
     };
-    unsafe { generate(m, &*b, &*g, batch.as_ref(), precision) }.map_or_else(|e| e, |_| 0)
+    unsafe { generate(m, &*b, &*g, batch.as_ref(), precision, tiles.as_ref()) }
+        .map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety
@@ -358,7 +455,7 @@ pub unsafe extern "C" fn nomi_v0_generate(
         Ok(m) => m,
         Err(e) => return status(e),
     };
-    unsafe { generate(&m, &*b, &*g, None, KvPrecision::F32) }.map_or_else(|e| e, |_| 0)
+    unsafe { generate(&m, &*b, &*g, None, KvPrecision::F32, None) }.map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety

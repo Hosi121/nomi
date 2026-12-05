@@ -87,6 +87,18 @@ impl Config {
         context: usize,
         precision: KvPrecision,
     ) -> Result<usize, Error> {
+        self.workspace(context, precision, self.vocab)
+    }
+    /// Total 32-bit words when logits are visited in bounded vocabulary slices.
+    pub fn workspace(
+        self,
+        context: usize,
+        precision: KvPrecision,
+        logit_rows: usize,
+    ) -> Result<usize, Error> {
+        if logit_rows == 0 || logit_rows > self.vocab {
+            return Err(Error::InvalidShape);
+        }
         let cache = precision.words(self.kv_elements(context)?);
         [
             cache,
@@ -94,7 +106,7 @@ impl Config {
             product(&[2, self.hidden])?,
             self.head(),
             context,
-            self.vocab,
+            logit_rows,
         ]
         .iter()
         .try_fold(0usize, |s, &v| s.checked_add(v).ok_or(Error::SizeOverflow))
@@ -244,6 +256,12 @@ pub trait Weights {
     fn embedding(&mut self, token: usize, out: &mut [f32]) -> Result<(), Error>;
     fn rms(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
     fn project(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
+    fn classifier_rows(&mut self, x: &[f32], first: usize, out: &mut [f32]) -> Result<(), Error> {
+        if first != 0 || out.len() != self.config().vocab {
+            return Err(Error::InvalidShape);
+        }
+        self.project(Tensor::Classifier, x, out)
+    }
     fn project_many(
         &mut self,
         tensor: Tensor,
@@ -304,6 +322,18 @@ impl Weights for &Llama<'_> {
             return Err(Error::Length);
         }
         norm(x, w, out);
+        Ok(())
+    }
+    fn classifier_rows(&mut self, x: &[f32], first: usize, out: &mut [f32]) -> Result<(), Error> {
+        let d = self.config.dim;
+        if d != x.len()
+            || out.is_empty()
+            || first > self.config.vocab
+            || out.len() > self.config.vocab - first
+        {
+            return Err(Error::Length);
+        }
+        linear(&self.head[first * d..(first + out.len()) * d], x, out);
         Ok(())
     }
     fn project(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
@@ -454,14 +484,25 @@ impl<'s, W: Weights> Decoder<'s, W> {
         arena: &'s mut [f32],
         precision: KvPrecision,
     ) -> Result<Self, Error> {
+        let vocab = model.config().vocab;
+        Self::with_logit_rows(model, context, arena, precision, vocab)
+    }
+
+    pub fn with_logit_rows(
+        model: W,
+        context: usize,
+        arena: &'s mut [f32],
+        precision: KvPrecision,
+        logit_rows: usize,
+    ) -> Result<Self, Error> {
         let c = model.config();
-        let required = c.arena_elements_with_kv(context, precision)?;
+        let required = c.workspace(context, precision, logit_rows)?;
         if arena.len() < required {
             return Err(Error::ScratchTooSmall { required });
         }
         let (work, rest) = Work::take(c, 1, arena)?;
         let (scores, rest) = rest.split_at_mut(context);
-        let (logits, rest) = rest.split_at_mut(c.vocab);
+        let (logits, rest) = rest.split_at_mut(logit_rows);
         let n = c.kv_elements(context)?;
         let storage = &mut rest[..precision.words(n)];
         let cache = match precision {
@@ -501,7 +542,7 @@ impl<'s, W: Weights> Decoder<'s, W> {
     /// Consume a prompt in order. Only the last token requires a vocabulary projection.
     /// Validation precedes all state changes, including when the context is full.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32], Error> {
-        self.prefill_inner(tokens, None)
+        self.prefill_batched(tokens, 1, &mut [])
     }
 
     /// Sweep each layer's matrices once per tile of prompt tokens. A short
@@ -512,20 +553,28 @@ impl<'s, W: Weights> Decoder<'s, W> {
         batch: usize,
         scratch: &mut [f32],
     ) -> Result<&[f32], Error> {
+        let vocab = self.model.config().vocab;
+        if self.logits.len() < vocab {
+            return Err(Error::ScratchTooSmall { required: vocab });
+        }
+        self.visit_logits(tokens, batch, scratch, |_, _| Ok(()))?;
+        Ok(self.logits)
+    }
+
+    /// Run the prompt, then visit contiguous rows of the last token's full
+    /// vocabulary projection. Each slice is borrowed only during its callback.
+    /// On failure the KV cursor is restored; discard already visited slices.
+    pub fn visit_logits(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        scratch: &mut [f32],
+        mut visit: impl FnMut(usize, &[f32]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if batch == 0 {
             return Err(Error::InvalidShape);
         }
-        if batch == 1 {
-            return self.prefill(tokens);
-        }
-        self.prefill_inner(tokens, Some((batch, scratch)))
-    }
-
-    fn prefill_inner(
-        &mut self,
-        tokens: &[u32],
-        mut batching: Option<(usize, &mut [f32])>,
-    ) -> Result<&[f32], Error> {
+        let mut batching = (batch > 1).then_some((batch, scratch));
         let c = self.model.config();
         if tokens.is_empty() || tokens.iter().any(|&v| v as usize >= c.vocab) {
             return Err(Error::InvalidShape);
@@ -555,14 +604,19 @@ impl<'s, W: Weights> Decoder<'s, W> {
             }
             self.model
                 .rms(Tensor::FinalNorm, self.work.x, self.work.norm)?;
-            self.model
-                .project(Tensor::Classifier, self.work.norm, self.logits)
+            for first in (0..c.vocab).step_by(self.logits.len()) {
+                let count = self.logits.len().min(c.vocab - first);
+                let rows = &mut self.logits[..count];
+                self.model.classifier_rows(self.work.norm, first, rows)?;
+                visit(first, rows)?;
+            }
+            Ok(())
         })();
         if let Err(e) = result {
             self.position = initial;
             return Err(e);
         }
-        Ok(self.logits)
+        Ok(())
     }
 }
 

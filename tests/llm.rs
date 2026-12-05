@@ -65,3 +65,43 @@ fn bf16_cache_halves_storage_and_keeps_causal_batch_boundaries() {
     );
     assert_eq!(s.step(1).unwrap(), t.step(1).unwrap());
 }
+
+#[test]
+fn partial_vocabulary_keeps_every_logit_and_retries_callback_failures() {
+    use nomi::llm::{Decoder, KvPrecision};
+    let raw = fixture(false);
+    let m = Llama::load_v0(bytemuck::cast_slice(&raw)).unwrap();
+    for rows in [1, 2, 5] {
+        let c = m.config();
+        let mut a = vec![0.; c.workspace(4, KvPrecision::F32, rows).unwrap()];
+        let mut b = vec![0.; c.arena_elements(4).unwrap()];
+        let mut s = Decoder::with_logit_rows(&m, 4, &mut a, KvPrecision::F32, rows).unwrap();
+        let mut full = Decoder::new(&m, 4, &mut b).unwrap();
+        let ids = [2, 4, 0];
+        let mut scratch = vec![0.; c.batch_elements(3).unwrap()];
+        assert_eq!(
+            s.visit_logits(&ids, 3, &mut scratch, |_, _| Err(Error::ReadFailed)),
+            Err(Error::ReadFailed)
+        );
+        assert_eq!(s.position(), 0);
+        if rows < c.vocab {
+            assert!(s.prefill(&ids).is_err());
+            assert_eq!(s.position(), 0);
+        }
+        let mut v = vec![];
+        s.visit_logits(&ids, 3, &mut scratch, |first, chunk| {
+            assert_eq!(first, v.len());
+            v.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(v, full.prefill(&ids).unwrap());
+        v.clear();
+        s.visit_logits(&[3], 1, &mut [], |_, chunk| {
+            v.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(v, full.step(3).unwrap());
+    }
+}

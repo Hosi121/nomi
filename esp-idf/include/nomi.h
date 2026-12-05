@@ -74,6 +74,20 @@ int32_t nomi_lm_generate_with_kv(const nomi_lm_source_t *source, const nomi_lm_b
 // Directly read a mapped NOMILM01 checkpoint; buffers.io can be null.
 int32_t nomi_lm_generate_mapped(const uint8_t *model, size_t bytes, const nomi_lm_buffers_t *buffers,
                                 const nomi_generation_t *request, const nomi_lm_batch_t *batch, uint32_t kv);
+// Tiled generation visits every logit in ID order and delivers the winning ID
+// to emit with logits=NULL and vocab=0. A nonzero visit return aborts generation.
+typedef struct {
+    size_t rows;
+    int32_t (*visit)(void *user, size_t first, const float *logits, size_t count);
+} nomi_logit_tiles_t;
+int32_t nomi_lm_info_tiled(const uint8_t header[64], uint32_t context, nomi_lm_info_t *info,
+                           uint32_t kv, size_t rows);
+int32_t nomi_lm_generate_tiled(const nomi_lm_source_t *source, const nomi_lm_buffers_t *buffers,
+                               const nomi_generation_t *request, const nomi_lm_batch_t *batch,
+                               uint32_t kv, const nomi_logit_tiles_t *tiles);
+int32_t nomi_lm_generate_mapped_tiled(const uint8_t *model, size_t bytes, const nomi_lm_buffers_t *buffers,
+                                      const nomi_generation_t *request, const nomi_lm_batch_t *batch,
+                                      uint32_t kv, const nomi_logit_tiles_t *tiles);
 int32_t nomi_lm_prefill_space(const uint8_t header[64], uint32_t tokens, uint32_t *scratch_floats);
 int32_t nomi_lm_generate_batched(const nomi_lm_source_t *source, const nomi_lm_buffers_t *buffers,
                                  const nomi_generation_t *request, const nomi_lm_batch_t *batch);

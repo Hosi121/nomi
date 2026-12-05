@@ -369,6 +369,13 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
             written += count;
         })
     }
+    fn project_region(&mut self, r: Region, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self.layout.header.precision {
+            Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
+            Precision::Bf16 => self.matrix(r, x, out, bf16),
+            p @ (Precision::W4 | Precision::W8) => self.quantized_matrix(r, x, out, p),
+        }
+    }
     fn quantized_matrix(
         &mut self,
         r: Region,
@@ -480,11 +487,22 @@ impl<R: ReadAt> Weights for StreamWeights<'_, R> {
         if x.len() != r.cols || out.len() != r.rows {
             return Err(Error::Length);
         }
-        match self.layout.header.precision {
-            Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
-            Precision::Bf16 => self.matrix(r, x, out, bf16),
-            p @ (Precision::W4 | Precision::W8) => self.quantized_matrix(r, x, out, p),
+        self.project_region(r, x, out)
+    }
+    fn classifier_rows(&mut self, x: &[f32], first: usize, out: &mut [f32]) -> Result<(), Error> {
+        let mut r = self.layout.region(Tensor::Classifier)?;
+        if x.len() != r.cols || out.is_empty() || first > r.rows || out.len() > r.rows - first {
+            return Err(Error::Length);
         }
+        r.offset = add(
+            r.offset,
+            mul(
+                first as u64,
+                self.layout.header.precision.row_bytes(r.cols)?,
+            )?,
+        )?;
+        r.rows = out.len();
+        self.project_region(r, x, out)
     }
     fn project_many(
         &mut self,
