@@ -77,3 +77,19 @@ python3 tools/verify_llm.py target/fixtures/stories260K.bin target/fixtures/run.
 ```
 
 ホストで stories260K の 7 トークン・全 3,584 logits を llama2.c と比較し、最大絶対誤差 0.0000153、全位置の argmax が一致した。`Once upon a time` に続く 32 トークンの greedy 生成では、重み 1,056,540 バイト、文脈容量 36、arena 50,704 バイト（うち KV 46,080 バイト）。
+
+### COCO val2017 で検出枠まで比較する
+
+公開 YOLO11n 320 に対し、COCO val2017 全 5,000 枚で RGB888 入力からの検出を評価した。スコア下限 0.25、IoU 0.7 のクラス横断 NMS、画像ごとに最大 10 件。入力画像と後処理の条件を揃え、ONNX 側の前後処理を別途 NumPy で実装した。
+
+| ホスト実装 | 検出件数 | AP (IoU 0.50–0.95) | AP50 |
+|---|---:|---:|---:|
+| nomi FP32 | 17,536 | 0.23707256 | 0.32192418 |
+| ONNX Runtime FP32 | 17,536 | 0.23707233 | 0.32192418 |
+
+検出順・クラス・整数座標まで一致した画像は 4,995 枚。AP は上記の出力上限とスコア下限での値。Python に numpy、Pillow、onnxruntime、pycocotools を用意して次を実行する。画像は ZIP のまま読み込める。
+
+```sh
+python3 tools/evaluate_coco.py target/fixtures/yolo11n_320.onnx target/fixtures/yolo11n_320.nomi \
+    /data/instances_val2017.json /data/val2017.zip target/coco-fp32
+```
