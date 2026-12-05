@@ -8,10 +8,14 @@ nomi_mac16:
     entry sp, 16
     ee.zero.qacc
     ee.vld.128.ip q0, a3, 16
-    .irp lane,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        ee.vld.128.ip q1, a4, 16
-        ee.vsmulas.s8.qacc q1, q0, \lane
+    ee.vld.128.ip q1, a4, 16
+    ee.vld.128.ip q2, a4, 16
+    .irp lane,0,2,4,6,8,10,12
+        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
+        ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
     .endr
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
     ee.st.qacc_l.l.128.ip a2, 16
     ee.st.qacc_l.h.32.ip a2, 16
     ee.st.qacc_h.l.128.ip a2, 16

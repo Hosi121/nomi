@@ -270,7 +270,7 @@ impl Compiler<'_> {
                 let aligned = groups == 1
                     && out <= 16
                     && taps <= 144
-                    && (ic % 16 != 0 || out % 16 != 0)
+                    && (!ic.is_multiple_of(16) || !out.is_multiple_of(16))
                     && !self.joined.contains_key(x);
                 if aligned {
                     let mut padded = vec![0; taps.next_multiple_of(16) * 16];
