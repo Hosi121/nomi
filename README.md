@@ -115,3 +115,18 @@ target/release/nomi-host detect target/int8/s3.q8 810 1080 target/fixtures/bus.r
 | INT8 | 2,681,468 B | 896,000 B | 188,352 B | 201,696 B |
 
 INT8 の S3・P4 両ファームも、エミュレータ上で全出力バイトが参照値と一致した。先の ESP-IDF ビルド例で `NOMI_YOLO_PACK` に機種別の `.q8`、`NOMI_YOLO_REFERENCE` に同じ機種の `*-verified.i8` を指定する。アプリの大きさには IDF の起動処理や検証処理を含む。静的モデルは別パーティションに置く。
+
+## PSRAM より大きい LLM を読み出す
+
+`nomi::stream::StreamWeights` は重みを `ReadAt` から分割読み出しし、積和を FP32 で行う。SD カードやファイルを接続できる。BF16・FP32 は元の各重みのビット列を保存する。入力埋め込みと出力の重みを共有するモデルでは、同じ領域を再利用する。
+
+```sh
+hf download HuggingFaceTB/SmolLM2-135M-Instruct --revision 12fd25f77366fa6b3b4b768ec3050bf629380bac --local-dir target/smollm
+target/release/nomi-host pack-llm target/smollm target/smollm.lm
+target/release/nomi-host stream-generate target/smollm.lm 504,3575,282,4649,314 5
+python3 tools/verify_stream_llm.py target/smollm target/smollm.lm
+```
+
+SmolLM2-135M-Instruct の元の BF16 重みを使い、ホストで「The capital of France is」から「 Paris. Paris is the」の 5 トークンを生成した。PyTorch/Transformers の FP32 推論と比較し、プロンプト 5 位置の全 245,760 logits の最大絶対誤差は 0.000147、各位置の argmax と生成 5 トークンはすべて一致した。モデルは 269,030,080 バイト、9 トークン分の arena は 633,124 バイト（KV 414,720 バイト）、別途 I/O バッファ 8,192 バイト。ホスト比較スクリプトは参照モデルを PC のメモリに展開する。
+
+この生成で Rust がストレージから取得した総量は 2,194,783,552 バイト。RAM に収まることと、会話に適した速度が出ることは別々に評価する必要がある。実機でのトークン毎秒は未測定。

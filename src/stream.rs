@@ -1,0 +1,353 @@
+//! Bounded-memory Llama weight reads. Matrices are row-major and all offsets
+//! are 64-bit so external media can address files larger than the device RAM.
+use crate::{
+    Error,
+    llm::{Config, Tensor, Weights},
+};
+
+pub const MAGIC: &[u8; 8] = b"NOMILM01";
+pub const HEADER_BYTES: usize = 64;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Precision {
+    Bf16,
+    F32,
+}
+
+impl Precision {
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Bf16 => 2,
+            Self::F32 => 4,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+pub struct Header {
+    pub config: Config,
+    pub precision: Precision,
+    pub tied: bool,
+    pub split_rope: bool,
+    pub theta: f32,
+    pub epsilon: f32,
+}
+
+impl Header {
+    pub fn encode(self) -> Result<[u8; HEADER_BYTES], Error> {
+        self.validate()?;
+        let c = self.config;
+        let mut h = [0; HEADER_BYTES];
+        h[..8].copy_from_slice(MAGIC);
+        for (buf, d) in h[8..36].chunks_exact_mut(4).zip([
+            c.dim,
+            c.hidden,
+            c.layers,
+            c.heads,
+            c.kv_heads,
+            c.vocab,
+            c.max_context,
+        ]) {
+            buf.copy_from_slice(
+                &u32::try_from(d)
+                    .map_err(|_| Error::SizeOverflow)?
+                    .to_le_bytes(),
+            );
+        }
+        h[36] = self.precision.bytes() as u8;
+        h[37] = u8::from(self.tied) | (u8::from(self.split_rope) << 1);
+        h[40..44].copy_from_slice(&self.theta.to_le_bytes());
+        h[44..48].copy_from_slice(&self.epsilon.to_le_bytes());
+        Ok(h)
+    }
+    pub fn decode(h: &[u8; HEADER_BYTES]) -> Result<Self, Error> {
+        if &h[..8] != MAGIC || h[37] & !3 != 0 || h[38..40] != [0; 2] || h[48..] != [0; 16] {
+            return Err(Error::InvalidModel);
+        }
+        let u = |i| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+        let config = Config {
+            dim: u(8) as usize,
+            hidden: u(12) as usize,
+            layers: u(16) as usize,
+            heads: u(20) as usize,
+            kv_heads: u(24) as usize,
+            vocab: u(28) as usize,
+            max_context: u(32) as usize,
+        };
+        let ans = Self {
+            config,
+            precision: match h[36] {
+                2 => Precision::Bf16,
+                4 => Precision::F32,
+                _ => return Err(Error::InvalidModel),
+            },
+            tied: h[37] & 1 != 0,
+            split_rope: h[37] & 2 != 0,
+            theta: f32::from_bits(u(40)),
+            epsilon: f32::from_bits(u(44)),
+        };
+        ans.validate()?;
+        Ok(ans)
+    }
+    fn validate(self) -> Result<(), Error> {
+        self.config.validate()?;
+        if !(self.theta.is_finite()
+            && self.theta > 0.
+            && self.epsilon.is_finite()
+            && self.epsilon > 0.)
+        {
+            return Err(Error::InvalidModel);
+        }
+        Ok(())
+    }
+}
+
+/// The checkpoint stores an embedding, blocks in inference order, a final RMS
+/// vector and (only for untied models) the output projection.
+pub fn layer_tensors(l: usize) -> [Tensor; 9] {
+    [
+        Tensor::AttentionNorm(l),
+        Tensor::Query(l),
+        Tensor::Key(l),
+        Tensor::Value(l),
+        Tensor::AttentionOut(l),
+        Tensor::FfnNorm(l),
+        Tensor::Gate(l),
+        Tensor::Up(l),
+        Tensor::Down(l),
+    ]
+}
+
+#[derive(Debug, Copy, Clone)]
+pub struct Region {
+    pub offset: u64,
+    pub rows: usize,
+    pub cols: usize,
+}
+pub struct Layout {
+    header: Header,
+    first_block: u64,
+    within: [u64; 10],
+    final_norm: u64,
+    classifier: u64,
+    size: u64,
+}
+
+fn add(a: u64, b: u64) -> Result<u64, Error> {
+    a.checked_add(b).ok_or(Error::SizeOverflow)
+}
+fn mul(a: u64, b: u64) -> Result<u64, Error> {
+    a.checked_mul(b).ok_or(Error::SizeOverflow)
+}
+
+impl Layout {
+    pub fn new(header: Header) -> Result<Self, Error> {
+        header.validate()?;
+        let c = header.config;
+        let width = header.precision.bytes();
+        let embed = mul(mul(c.vocab as u64, c.dim as u64)?, width)?;
+        let first_block = add(HEADER_BYTES as u64, embed)?;
+        let mut within = [0; 10];
+        for (i, t) in layer_tensors(0).into_iter().enumerate() {
+            let (_, _, rows, cols) = Self::dims(c, t);
+            within[i + 1] = add(within[i], mul(mul(rows as u64, cols as u64)?, width)?)?;
+        }
+        let final_norm = add(first_block, mul(within[9], c.layers as u64)?)?;
+        let end = add(final_norm, mul(c.dim as u64, width)?)?;
+        let (classifier, size) = if header.tied {
+            (HEADER_BYTES as u64, end)
+        } else {
+            (end, add(end, embed)?)
+        };
+        Ok(Self {
+            header,
+            first_block,
+            within,
+            final_norm,
+            classifier,
+            size,
+        })
+    }
+    fn dims(c: Config, t: Tensor) -> (usize, usize, usize, usize) {
+        let (d, k, h) = (c.dim, c.kv(), c.hidden);
+        match t {
+            Tensor::Embedding | Tensor::Classifier => (0, 0, c.vocab, d),
+            Tensor::FinalNorm => (0, 0, 1, d),
+            Tensor::AttentionNorm(l) => (l, 0, 1, d),
+            Tensor::Query(l) => (l, 1, d, d),
+            Tensor::Key(l) => (l, 2, k, d),
+            Tensor::Value(l) => (l, 3, k, d),
+            Tensor::AttentionOut(l) => (l, 4, d, d),
+            Tensor::FfnNorm(l) => (l, 5, 1, d),
+            Tensor::Gate(l) => (l, 6, h, d),
+            Tensor::Up(l) => (l, 7, h, d),
+            Tensor::Down(l) => (l, 8, d, h),
+        }
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn header(&self) -> Header {
+        self.header
+    }
+    pub fn region(&self, t: Tensor) -> Result<Region, Error> {
+        let (l, i, rows, cols) = Self::dims(self.header.config, t);
+        if l >= self.header.config.layers {
+            return Err(Error::InvalidShape);
+        }
+        let offset = match t {
+            Tensor::Embedding => HEADER_BYTES as u64,
+            Tensor::Classifier => self.classifier,
+            Tensor::FinalNorm => self.final_norm,
+            _ => self.first_block + l as u64 * self.within[9] + self.within[i],
+        };
+        Ok(Region { offset, rows, cols })
+    }
+}
+
+/// Fill the complete destination from a byte address. A short read is an error.
+pub trait ReadAt {
+    fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error>;
+}
+
+pub struct StreamWeights<'a, R> {
+    layout: Layout,
+    reader: R,
+    buffer: &'a mut [u8],
+}
+
+impl<'a, R: ReadAt> StreamWeights<'a, R> {
+    pub fn open(mut reader: R, size: u64, buffer: &'a mut [u8]) -> Result<Self, Error> {
+        let mut raw = [0; HEADER_BYTES];
+        reader.read_at(0, &mut raw)?;
+        let layout = Layout::new(Header::decode(&raw)?)?;
+        if layout.size() != size {
+            return Err(Error::Length);
+        }
+        let width = layout.header.precision.bytes() as usize;
+        let len = buffer.len() / width * width;
+        if len == 0 {
+            return Err(Error::ScratchTooSmall { required: width });
+        }
+        Ok(Self {
+            layout,
+            reader,
+            buffer: &mut buffer[..len],
+        })
+    }
+    fn chunks(
+        &mut self,
+        mut offset: u64,
+        mut bytes: u64,
+        mut f: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        while bytes > 0 {
+            let n = bytes.min(self.buffer.len() as u64) as usize;
+            let buf = &mut self.buffer[..n];
+            self.reader.read_at(offset, buf)?;
+            f(buf);
+            offset += n as u64;
+            bytes -= n as u64;
+        }
+        Ok(())
+    }
+    fn vector(&mut self, t: Tensor, row: usize, out: &mut [f32]) -> Result<(), Error> {
+        let r = self.layout.region(t)?;
+        if row >= r.rows || out.len() != r.cols {
+            return Err(Error::Length);
+        }
+        let dtype = self.layout.header.precision;
+        let bytes = r.cols as u64 * dtype.bytes();
+        let mut written = 0;
+        self.chunks(r.offset + row as u64 * bytes, bytes, |b| {
+            let n = b.len() / dtype.bytes() as usize;
+            let dest = &mut out[written..written + n];
+            match dtype {
+                Precision::F32 => {
+                    for (o, v) in dest.iter_mut().zip(b.as_chunks::<4>().0) {
+                        *o = f32::from_le_bytes(*v);
+                    }
+                }
+                Precision::Bf16 => {
+                    for (o, v) in dest.iter_mut().zip(b.as_chunks::<2>().0) {
+                        *o = bf16(*v);
+                    }
+                }
+            }
+            written += n;
+        })
+    }
+    fn matrix<const N: usize>(
+        &mut self,
+        r: Region,
+        x: &[f32],
+        out: &mut [f32],
+        decode: impl Fn([u8; N]) -> f32,
+    ) -> Result<(), Error> {
+        let bytes = r.rows as u64 * r.cols as u64 * N as u64;
+        let (mut row, mut col, mut sum) = (0, 0, 0.);
+        self.chunks(r.offset, bytes, |b| {
+            let mut vals = b.as_chunks::<N>().0;
+            while !vals.is_empty() {
+                let take = vals.len().min(x.len() - col);
+                let (part, rest) = vals.split_at(take);
+                for (&v, &a) in part.iter().zip(&x[col..col + take]) {
+                    sum += decode(v) * a;
+                }
+                col += take;
+                if col == x.len() {
+                    out[row] = sum;
+                    row += 1;
+                    col = 0;
+                    sum = 0.;
+                }
+                vals = rest;
+            }
+        })
+    }
+}
+#[inline]
+fn bf16(b: [u8; 2]) -> f32 {
+    f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
+}
+
+impl<R: ReadAt> Weights for StreamWeights<'_, R> {
+    fn config(&self) -> Config {
+        self.layout.header.config
+    }
+    fn rope_theta(&self) -> f32 {
+        self.layout.header.theta
+    }
+    fn split_rope(&self) -> bool {
+        self.layout.header.split_rope
+    }
+    fn embedding(&mut self, token: usize, out: &mut [f32]) -> Result<(), Error> {
+        self.vector(Tensor::Embedding, token, out)
+    }
+    fn rms(&mut self, t: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        if !matches!(
+            t,
+            Tensor::AttentionNorm(_) | Tensor::FfnNorm(_) | Tensor::FinalNorm
+        ) || x.len() != out.len()
+        {
+            return Err(Error::InvalidShape);
+        }
+        self.vector(t, 0, out)?;
+        let sum = x.iter().fold(0., |sum, &a| sum + a * a);
+        let rs = 1. / libm::sqrtf(sum / x.len() as f32 + self.layout.header.epsilon);
+        for (v, &a) in out.iter_mut().zip(x) {
+            *v *= rs * a;
+        }
+        Ok(())
+    }
+    fn project(&mut self, t: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        let r = self.layout.region(t)?;
+        if x.len() != r.cols || out.len() != r.rows {
+            return Err(Error::Length);
+        }
+        match self.layout.header.precision {
+            Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
+            Precision::Bf16 => self.matrix(r, x, out, bf16),
+        }
+    }
+}

@@ -1,0 +1,257 @@
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use nomi::{
+    Error,
+    llm::{Config, Decoder, Tensor, Weights},
+    stream::{Header, Layout, Precision, ReadAt, StreamWeights, layer_tensors},
+};
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+use tempfile::NamedTempFile;
+
+fn error(e: Error) -> anyhow::Error {
+    anyhow!("{e:?}")
+}
+
+fn hf_name(t: Tensor) -> String {
+    let (layer, name) = match t {
+        Tensor::Embedding => return "model.embed_tokens.weight".into(),
+        Tensor::FinalNorm => return "model.norm.weight".into(),
+        Tensor::Classifier => return "lm_head.weight".into(),
+        Tensor::AttentionNorm(l) => (l, "input_layernorm"),
+        Tensor::Query(l) => (l, "self_attn.q_proj"),
+        Tensor::Key(l) => (l, "self_attn.k_proj"),
+        Tensor::Value(l) => (l, "self_attn.v_proj"),
+        Tensor::AttentionOut(l) => (l, "self_attn.o_proj"),
+        Tensor::FfnNorm(l) => (l, "post_attention_layernorm"),
+        Tensor::Gate(l) => (l, "mlp.gate_proj"),
+        Tensor::Up(l) => (l, "mlp.up_proj"),
+        Tensor::Down(l) => (l, "mlp.down_proj"),
+    };
+    format!("model.layers.{layer}.{name}.weight")
+}
+
+fn header(config: &Value, dtype: &str) -> Result<Header> {
+    ensure!(
+        config["model_type"] == "llama" && config["hidden_act"] == "silu",
+        "expected a Llama model with SiLU"
+    );
+    for key in ["attention_bias", "mlp_bias"] {
+        ensure!(
+            config[key].is_null() || config[key] == false,
+            "unsupported {key}"
+        );
+    }
+    ensure!(
+        config["rope_scaling"].is_null() && config["rope_parameters"].is_null(),
+        "scaled RoPE is unsupported"
+    );
+    let integer = |k: &str| -> Result<usize> {
+        Ok(config[k]
+            .as_u64()
+            .with_context(|| format!("missing {k}"))?
+            .try_into()?)
+    };
+    let c = Config {
+        dim: integer("hidden_size")?,
+        hidden: integer("intermediate_size")?,
+        layers: integer("num_hidden_layers")?,
+        heads: integer("num_attention_heads")?,
+        kv_heads: integer("num_key_value_heads")?,
+        vocab: integer("vocab_size")?,
+        max_context: integer("max_position_embeddings")?,
+    };
+    ensure!(
+        c.heads > 0 && (config["head_dim"].is_null() || integer("head_dim")? == c.dim / c.heads),
+        "unsupported head dimension"
+    );
+    Ok(Header {
+        config: c,
+        precision: match dtype {
+            "BF16" => Precision::Bf16,
+            "F32" => Precision::F32,
+            _ => bail!("unsupported safetensors dtype {dtype}"),
+        },
+        tied: config["tie_word_embeddings"].as_bool().unwrap_or(false),
+        split_rope: !config["rope_interleaved"].as_bool().unwrap_or(false),
+        theta: config["rope_theta"].as_f64().unwrap_or(10000.) as f32,
+        epsilon: config["rms_norm_eps"].as_f64().context("RMS epsilon")? as f32,
+    })
+}
+
+/// Pack a single Hugging Face safetensors shard. Transfer original tensor payload bytes.
+pub fn pack(root: &Path, dest: &Path) -> Result<()> {
+    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    let mut f = File::open(root.join("model.safetensors"))?;
+    let total = f.metadata()?.len();
+    let mut sz = [0u8; 8];
+    f.read_exact(&mut sz)?;
+    let len = u64::from_le_bytes(sz);
+    ensure!(
+        len <= 100_000_000 && len <= total.saturating_sub(8),
+        "invalid safetensors header length"
+    );
+    let mut raw = vec![0; len.try_into()?];
+    f.read_exact(&mut raw)?;
+    let index: Value = serde_json::from_slice(&raw)?;
+    let dtype = index["model.embed_tokens.weight"]["dtype"]
+        .as_str()
+        .context("embedding dtype")?;
+    let h = header(&config, dtype)?;
+    let layout = Layout::new(h).map_err(error)?;
+    let mut tensors = vec![Tensor::Embedding];
+    for l in 0..h.config.layers {
+        tensors.extend(layer_tensors(l));
+    }
+    tensors.push(Tensor::FinalNorm);
+    if !h.tied {
+        tensors.push(Tensor::Classifier);
+    }
+    let mut ranges = vec![];
+    for t in tensors {
+        let r = layout.region(t).map_err(error)?;
+        let name = hf_name(t);
+        let value = index
+            .get(&name)
+            .with_context(|| format!("missing {name}"))?;
+        ensure!(value["dtype"] == dtype, "{name}: inconsistent dtype");
+        let shape = value["shape"].as_array().context("tensor shape")?;
+        let expected = if matches!(
+            t,
+            Tensor::FinalNorm | Tensor::AttentionNorm(_) | Tensor::FfnNorm(_)
+        ) {
+            vec![r.cols]
+        } else {
+            vec![r.rows, r.cols]
+        };
+        ensure!(
+            shape.len() == expected.len()
+                && shape
+                    .iter()
+                    .zip(expected)
+                    .all(|(n, s)| n.as_u64() == Some(s as u64)),
+            "{name}: tensor shape"
+        );
+        let pair = value["data_offsets"].as_array().context("tensor offsets")?;
+        ensure!(pair.len() == 2);
+        let (from, to) = (
+            pair[0].as_u64().context("offset")?,
+            pair[1].as_u64().context("offset")?,
+        );
+        let width = if h.precision == Precision::Bf16 { 2 } else { 4 };
+        let bytes = r.rows as u64 * r.cols as u64 * width;
+        ensure!(
+            to <= total - 8 - len && to.checked_sub(from) == Some(bytes),
+            "{name}: payload extent"
+        );
+        ranges.push((len + 8 + from, bytes));
+    }
+    let mut file = NamedTempFile::new_in(
+        dest.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    {
+        let mut out = BufWriter::new(file.as_file_mut());
+        out.write_all(&h.encode().map_err(error)?)?;
+        for (start, bytes) in ranges {
+            f.seek(SeekFrom::Start(start))?;
+            ensure!(
+                io::copy(&mut (&mut f).take(bytes), &mut out)? == bytes,
+                "truncated tensor data"
+            );
+        }
+        out.flush()?;
+    }
+    ensure!(file.as_file().metadata()?.len() == layout.size());
+    file.persist(dest)?;
+    eprintln!(
+        "{:?} weights, {} bytes, {} layers, tied embeddings={}",
+        h.precision,
+        layout.size(),
+        h.config.layers,
+        h.tied
+    );
+    Ok(())
+}
+
+struct Reader {
+    file: File,
+    pos: u64,
+    count: u64,
+    reads: u64,
+}
+impl ReadAt for &mut Reader {
+    fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error> {
+        if self.pos != offset {
+            self.file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|_| Error::ReadFailed)?;
+        }
+        self.file.read_exact(dest).map_err(|_| Error::ReadFailed)?;
+        self.pos = offset + dest.len() as u64;
+        self.count += dest.len() as u64;
+        self.reads += 1;
+        Ok(())
+    }
+}
+
+pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize) -> Result<()> {
+    let ids = csv
+        .split(',')
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut reader = Reader {
+        file: File::open(path)?,
+        pos: 0,
+        count: 0,
+        reads: 0,
+    };
+    let size = reader.file.metadata()?.len();
+    let mut io_buffer = [0u8; 8192];
+    let m = StreamWeights::open(&mut reader, size, &mut io_buffer).map_err(error)?;
+    let c = m.config();
+    let capacity = ids
+        .len()
+        .checked_add(tokens.saturating_sub(1))
+        .context("context size")?;
+    let mut arena = vec![0.; c.arena_elements(capacity).map_err(error)?];
+    let mut s = Decoder::new(m, capacity, &mut arena).map_err(error)?;
+    if let Some(output) = output {
+        let mut f = BufWriter::new(File::create(output)?);
+        for id in ids {
+            for &v in s.step(id).map_err(error)? {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+        f.flush()?;
+    } else {
+        ensure!(tokens > 0, "expected a positive token count");
+        let mut logits = s.prefill(&ids).map_err(error)?;
+        for i in 0..tokens {
+            let mut best = 0;
+            for j in 1..logits.len() {
+                if logits[j] > logits[best] {
+                    best = j;
+                }
+            }
+            println!("{best}");
+            if i + 1 < tokens {
+                logits = s.step(best as u32).map_err(error)?;
+            }
+        }
+    }
+    eprintln!(
+        "{} B checkpoint, {} B inference arena ({} B KV), {} B I/O buffer, {} B in {} reads",
+        size,
+        arena.len() * 4,
+        c.kv_elements(capacity).map_err(error)? * 4,
+        io_buffer.len(),
+        reader.count,
+        reader.reads
+    );
+    Ok(())
+}

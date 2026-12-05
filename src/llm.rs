@@ -19,7 +19,7 @@ fn product(d: &[usize]) -> Result<usize, Error> {
 }
 
 impl Config {
-    fn validate(self) -> Result<(), Error> {
+    pub(crate) fn validate(self) -> Result<(), Error> {
         if [
             self.dim,
             self.hidden,
@@ -41,7 +41,7 @@ impl Config {
     fn head(self) -> usize {
         self.dim / self.heads
     }
-    fn kv(self) -> usize {
+    pub(crate) fn kv(self) -> usize {
         self.kv_heads * self.head()
     }
     pub fn kv_elements(self, context: usize) -> Result<usize, Error> {
@@ -156,44 +156,108 @@ impl<'a> Llama<'a> {
         context: usize,
         arena: &'s mut [f32],
     ) -> Result<Session<'m, 'a, 's>, Error> {
-        let c = self.config;
-        let required = c.arena_elements(context)?;
-        if arena.len() < required {
-            return Err(Error::ScratchTooSmall { required });
-        }
-        let (x, rest) = arena.split_at_mut(c.dim);
-        let (norm, rest) = rest.split_at_mut(c.dim);
-        let (q, rest) = rest.split_at_mut(c.dim);
-        let (context_vec, rest) = rest.split_at_mut(c.dim);
-        let (gate, rest) = rest.split_at_mut(c.hidden);
-        let (up, rest) = rest.split_at_mut(c.hidden);
-        let (trig, rest) = rest.split_at_mut(c.head());
-        let (scores, rest) = rest.split_at_mut(context);
-        let (logits, rest) = rest.split_at_mut(c.vocab);
-        let cache = c.kv_elements(context)? / 2;
-        let (keys, rest) = rest.split_at_mut(cache);
-        let values = &mut rest[..cache];
-        Ok(Session {
-            model: self,
-            capacity: context,
-            position: 0,
-            x,
-            norm,
-            q,
-            context_vec,
-            gate,
-            up,
-            trig,
-            scores,
-            logits,
-            keys,
-            values,
-        })
+        Decoder::new(self, context, arena)
     }
 }
 
-pub struct Session<'m, 'a, 's> {
-    model: &'m Llama<'a>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tensor {
+    Embedding,
+    AttentionNorm(usize),
+    Query(usize),
+    Key(usize),
+    Value(usize),
+    AttentionOut(usize),
+    FfnNorm(usize),
+    Gate(usize),
+    Up(usize),
+    Down(usize),
+    FinalNorm,
+    Classifier,
+}
+
+/// Matrix rows and normalization weights can reside in mapped memory or external storage.
+pub trait Weights {
+    fn config(&self) -> Config;
+    fn rope_theta(&self) -> f32;
+    fn split_rope(&self) -> bool;
+    fn embedding(&mut self, token: usize, out: &mut [f32]) -> Result<(), Error>;
+    fn rms(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
+    fn project(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
+}
+
+impl Weights for &Llama<'_> {
+    fn config(&self) -> Config {
+        self.config
+    }
+    fn rope_theta(&self) -> f32 {
+        10000.
+    }
+    fn split_rope(&self) -> bool {
+        false
+    }
+    fn embedding(&mut self, token: usize, out: &mut [f32]) -> Result<(), Error> {
+        let d = self.config.dim;
+        let start = token.checked_mul(d).ok_or(Error::SizeOverflow)?;
+        let row = self
+            .embed
+            .get(start..)
+            .and_then(|v| v.get(..d))
+            .ok_or(Error::Length)?;
+        if row.len() != out.len() {
+            return Err(Error::Length);
+        }
+        out.copy_from_slice(row);
+        Ok(())
+    }
+    fn rms(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        let d = self.config.dim;
+        let (weights, index) = match tensor {
+            Tensor::AttentionNorm(l) => (self.att_norm, l),
+            Tensor::FfnNorm(l) => (self.ffn_norm, l),
+            Tensor::FinalNorm => (self.final_norm, 0),
+            _ => return Err(Error::InvalidModel),
+        };
+        let offset = index.checked_mul(d).ok_or(Error::SizeOverflow)?;
+        let w = weights
+            .get(offset..)
+            .and_then(|v| v.get(..d))
+            .ok_or(Error::Length)?;
+        if x.len() != d || out.len() != d {
+            return Err(Error::Length);
+        }
+        norm(x, w, out);
+        Ok(())
+    }
+    fn project(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        let (weights, layer) = match tensor {
+            Tensor::Query(l) => (self.wq, l),
+            Tensor::Key(l) => (self.wk, l),
+            Tensor::Value(l) => (self.wv, l),
+            Tensor::AttentionOut(l) => (self.wo, l),
+            Tensor::Gate(l) => (self.gate, l),
+            Tensor::Up(l) => (self.up, l),
+            Tensor::Down(l) => (self.down, l),
+            Tensor::Classifier => (self.head, 0),
+            _ => return Err(Error::InvalidModel),
+        };
+        if x.is_empty() || out.is_empty() {
+            return Err(Error::InvalidShape);
+        }
+        let size = product(&[x.len(), out.len()])?;
+        let offset = layer.checked_mul(size).ok_or(Error::SizeOverflow)?;
+        let w = weights
+            .get(offset..)
+            .and_then(|v| v.get(..size))
+            .ok_or(Error::Length)?;
+        linear(w, x, out);
+        Ok(())
+    }
+}
+
+pub type Session<'m, 'a, 's> = Decoder<'s, &'m Llama<'a>>;
+pub struct Decoder<'s, W> {
+    model: W,
     capacity: usize,
     position: usize,
     x: &'s mut [f32],
@@ -223,12 +287,17 @@ fn norm(x: &[f32], weights: &[f32], out: &mut [f32]) {
         *o = w * (rs * v);
     }
 }
-fn rope(v: &mut [f32], trig: &[f32]) {
+fn rope(v: &mut [f32], trig: &[f32], split: bool) {
     for head in v.chunks_exact_mut(trig.len()) {
-        for (pair, cs) in head.chunks_exact_mut(2).zip(trig.chunks_exact(2)) {
-            let (a, b) = (pair[0], pair[1]);
-            pair[0] = a * cs[0] - b * cs[1];
-            pair[1] = a * cs[1] + b * cs[0];
+        for (i, cs) in trig.chunks_exact(2).enumerate() {
+            let (lo, hi) = if split {
+                (i, i + trig.len() / 2)
+            } else {
+                (2 * i, 2 * i + 1)
+            };
+            let (a, b) = (head[lo], head[hi]);
+            head[lo] = a * cs[0] - b * cs[1];
+            head[hi] = a * cs[1] + b * cs[0];
         }
     }
 }
@@ -238,7 +307,43 @@ fn add(x: &mut [f32], v: &[f32]) {
     }
 }
 
-impl Session<'_, '_, '_> {
+impl<'s, W: Weights> Decoder<'s, W> {
+    pub fn new(model: W, context: usize, arena: &'s mut [f32]) -> Result<Self, Error> {
+        let c = model.config();
+        let required = c.arena_elements(context)?;
+        if arena.len() < required {
+            return Err(Error::ScratchTooSmall { required });
+        }
+        let (x, rest) = arena.split_at_mut(c.dim);
+        let (norm, rest) = rest.split_at_mut(c.dim);
+        let (q, rest) = rest.split_at_mut(c.dim);
+        let (context_vec, rest) = rest.split_at_mut(c.dim);
+        let (gate, rest) = rest.split_at_mut(c.hidden);
+        let (up, rest) = rest.split_at_mut(c.hidden);
+        let (trig, rest) = rest.split_at_mut(c.head());
+        let (scores, rest) = rest.split_at_mut(context);
+        let (logits, rest) = rest.split_at_mut(c.vocab);
+        let cache = c.kv_elements(context)? / 2;
+        let (keys, rest) = rest.split_at_mut(cache);
+        let values = &mut rest[..cache];
+        Ok(Self {
+            model,
+            capacity: context,
+            position: 0,
+            x,
+            norm,
+            q,
+            context_vec,
+            gate,
+            up,
+            trig,
+            scores,
+            logits,
+            keys,
+            values,
+        })
+    }
+
     pub fn position(&self) -> usize {
         self.position
     }
@@ -255,50 +360,53 @@ impl Session<'_, '_, '_> {
         if tokens.is_empty()
             || tokens
                 .iter()
-                .any(|&v| v as usize >= self.model.config.vocab)
+                .any(|&v| v as usize >= self.model.config().vocab)
         {
             return Err(Error::InvalidShape);
         }
         if tokens.len() > self.capacity - self.position {
             return Err(Error::ContextFull);
         }
-        for &token in tokens {
-            self.block(token as usize);
-            self.position += 1;
+        // Only rows at or after the original position are written. An I/O error
+        // can roll back the cursor and the next attempt overwrites those rows.
+        let initial = self.position;
+        let result = (|| {
+            for &token in tokens {
+                self.block(token as usize)?;
+                self.position += 1;
+            }
+            self.model.rms(Tensor::FinalNorm, self.x, self.norm)?;
+            self.model
+                .project(Tensor::Classifier, self.norm, self.logits)
+        })();
+        if let Err(e) = result {
+            self.position = initial;
+            return Err(e);
         }
-        norm(self.x, self.model.final_norm, self.norm);
-        linear(self.model.head, self.norm, self.logits);
         Ok(self.logits)
     }
 
-    fn block(&mut self, token: usize) {
-        let model = self.model;
-        let c = model.config;
-        let (d, h, kv, head) = (c.dim, c.hidden, c.kv(), c.head());
-        self.x.copy_from_slice(&model.embed[token * d..][..d]);
+    fn block(&mut self, token: usize) -> Result<(), Error> {
+        let model = &mut self.model;
+        let c = model.config();
+        let (kv, head) = (c.kv(), c.head());
+        model.embedding(token, self.x)?;
         for (i, cs) in self.trig.chunks_exact_mut(2).enumerate() {
-            let angle = self.position as f32 / libm::powf(10000., (2 * i) as f32 / head as f32);
+            let angle =
+                self.position as f32 / libm::powf(model.rope_theta(), (2 * i) as f32 / head as f32);
             (cs[0], cs[1]) = (libm::cosf(angle), libm::sinf(angle));
         }
         for l in 0..c.layers {
-            norm(self.x, &model.att_norm[l * d..][..d], self.norm);
-            linear(&model.wq[l * d * d..][..d * d], self.norm, self.q);
+            model.rms(Tensor::AttentionNorm(l), self.x, self.norm)?;
+            model.project(Tensor::Query(l), self.norm, self.q)?;
             let base = l * self.capacity * kv;
             let t = self.position;
             let keys = &mut self.keys[base..base + (t + 1) * kv];
             let values = &mut self.values[base..base + (t + 1) * kv];
-            linear(
-                &model.wk[l * kv * d..][..kv * d],
-                self.norm,
-                &mut keys[t * kv..],
-            );
-            linear(
-                &model.wv[l * kv * d..][..kv * d],
-                self.norm,
-                &mut values[t * kv..],
-            );
-            rope(self.q, self.trig);
-            rope(&mut keys[t * kv..], self.trig);
+            model.project(Tensor::Key(l), self.norm, &mut keys[t * kv..])?;
+            model.project(Tensor::Value(l), self.norm, &mut values[t * kv..])?;
+            rope(self.q, self.trig, model.split_rope());
+            rope(&mut keys[t * kv..], self.trig, model.split_rope());
             for (i, (q, weighted)) in self
                 .q
                 .chunks_exact(head)
@@ -325,16 +433,17 @@ impl Session<'_, '_, '_> {
                     }
                 }
             }
-            linear(&model.wo[l * d * d..][..d * d], self.context_vec, self.norm);
+            model.project(Tensor::AttentionOut(l), self.context_vec, self.norm)?;
             add(self.x, self.norm);
-            norm(self.x, &model.ffn_norm[l * d..][..d], self.norm);
-            linear(&model.gate[l * h * d..][..h * d], self.norm, self.gate);
-            linear(&model.up[l * h * d..][..h * d], self.norm, self.up);
+            model.rms(Tensor::FfnNorm(l), self.x, self.norm)?;
+            model.project(Tensor::Gate(l), self.norm, self.gate)?;
+            model.project(Tensor::Up(l), self.norm, self.up)?;
             for (g, &u) in self.gate.iter_mut().zip(self.up.iter()) {
                 *g = silu(*g) * u;
             }
-            linear(&model.down[l * d * h..][..d * h], self.gate, self.norm);
+            model.project(Tensor::Down(l), self.gate, self.norm)?;
             add(self.x, self.norm);
         }
+        Ok(())
     }
 }
