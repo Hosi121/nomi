@@ -13,9 +13,9 @@ use std::{env, fs, time::Instant};
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [cmd, src, dst] if cmd == "compile" => {
+        [cmd, src, dst] if cmd == "compile" || cmd == "compile-small" => {
             let model = onnx::Model::decode(fs::read(src)?.as_slice()).context("decode ONNX")?;
-            fs::write(dst, compile::compile(model)?)?;
+            fs::write(dst, compile::compile(model, cmd == "compile-small")?)?;
         }
         [cmd, path, input, dst] if cmd == "run" => {
             let bytes = fs::read(path)?;
@@ -98,7 +98,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host compile MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT"
+            "usage: nomi-host compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT"
         ),
     }
     Ok(())

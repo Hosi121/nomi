@@ -1,7 +1,7 @@
 //! A compact FP32 execution plan with offline buffer assignment and borrowed weights.
 use crate::{
     Error, Image,
-    conv::{Conv2d, Layer},
+    conv::{Conv2d, Fp32, Layer, run_channel_pair},
     sigmoid,
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,35 @@ impl Span {
     }
     pub fn read<T>(self, data: &[T]) -> Result<&[T], Error> {
         data.get(self.range()?).ok_or(Error::Length)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ConvParams {
+    pub weights: Span,
+    pub bias: Span,
+    pub kernel: [u32; 2],
+    pub stride: [u32; 2],
+    pub pad: [u32; 2],
+    pub groups: u32,
+    pub silu: bool,
+}
+impl ConvParams {
+    fn layer(self, input: Image, bank: &[f32]) -> Result<Layer<'_, Fp32<'_>>, Error> {
+        let spec = Conv2d::new(
+            input,
+            self.bias.len as usize,
+            pair(self.kernel),
+            pair(self.stride),
+            pair(self.pad),
+            self.groups as usize,
+        )?;
+        Layer::fp32(
+            spec,
+            self.weights.read(bank)?,
+            self.bias.read(bank)?,
+            self.silu,
+        )
     }
 }
 
@@ -114,6 +143,14 @@ pub enum Op {
         plane: u32,
         silu: bool,
     },
+    /// Destination is immediately followed by one working plane of the intermediate.
+    ConvPair {
+        sources: [Span; 4],
+        dst: Span,
+        chw: [u32; 3],
+        first: ConvParams,
+        next: ConvParams,
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -192,6 +229,37 @@ impl Op {
                 )?;
                 Layer::fp32(s, w.read(weights)?, bias.read(weights)?, silu)?
                     .run(inputs.get(src)?, out)?;
+            }
+            ConvPair {
+                sources,
+                dst,
+                chw,
+                first,
+                next,
+            } => {
+                let a = first.layer(image(chw), weights)?;
+                let mid = a.shape().output();
+                let b = next.layer(mid, weights)?;
+                let plane = mid
+                    .height
+                    .checked_mul(mid.width)
+                    .ok_or(Error::SizeOverflow)?;
+                let full = Span {
+                    start: dst.start,
+                    len: dst
+                        .len
+                        .checked_add(u32::try_from(plane).map_err(|_| Error::SizeOverflow)?)
+                        .ok_or(Error::SizeOverflow)?,
+                };
+                let (inputs, work) = separate(arena, full)?;
+                let mut slices: [&[f32]; 4] = [&[]; 4];
+                for (s, slot) in sources.into_iter().zip(&mut slices) {
+                    if s.len != 0 {
+                        *slot = inputs.get(s)?;
+                    }
+                }
+                let (out, scratch) = work.split_at_mut(dst.len as usize);
+                run_channel_pair(&a, &b, &slices, out, scratch)?;
             }
             PointwisePart {
                 src,

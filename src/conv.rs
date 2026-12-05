@@ -141,6 +141,51 @@ pub struct Layer<'a, A: Arithmetic> {
     math: A,
 }
 
+// Add one input channel into one output channel, in kernel row/column order.
+fn accumulate_spatial_plane(s: Conv2d, filter: &[f32], plane: &[f32], out: &mut [f32]) {
+    let kw = s.kernel[1];
+    let [sy, sx] = s.stride;
+    let [py, px] = s.padding;
+    for (ky, weights) in filter.chunks_exact(kw).enumerate() {
+        let y0 = py.saturating_sub(ky).div_ceil(sy).min(s.output.height);
+        let y1 = (s.input.height + py)
+            .saturating_sub(ky)
+            .div_ceil(sy)
+            .min(s.output.height);
+        for (kx, &w) in weights.iter().enumerate() {
+            let x0 = px.saturating_sub(kx).div_ceil(sx).min(s.output.width);
+            let x1 = (s.input.width + px)
+                .saturating_sub(kx)
+                .div_ceil(sx)
+                .min(s.output.width);
+            if x0 >= x1 {
+                continue;
+            }
+            for y in y0..y1 {
+                let left = (y * sy + ky - py) * s.input.width + (x0 * sx + kx - px);
+                let row = &mut out[y * s.output.width + x0..y * s.output.width + x1];
+                let values = &plane[left..left + (x1 - x0 - 1) * sx + 1];
+                match sx {
+                    1 => {
+                        for (o, &v) in row.iter_mut().zip(values) {
+                            *o += w * v;
+                        }
+                    }
+                    2 => {
+                        for (o, &v) in row.iter_mut().zip(values.iter().step_by(2)) {
+                            *o += w * v;
+                        }
+                    }
+                    _ => {
+                        for (o, &v) in row.iter_mut().zip(values.iter().step_by(sx)) {
+                            *o += w * v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 impl<'a> Layer<'a, Fp32<'a>> {
     /// Traverse adjacent output columns together, preserving the accumulation order
     /// within each pixel. All temporary values live in the output tensor.
@@ -154,8 +199,6 @@ impl<'a> Layer<'a, Fp32<'a>> {
         let ic = s.input.channels / s.groups;
         let oc = s.output.channels / s.groups;
         let [kh, kw] = s.kernel;
-        let [sy, sx] = s.stride;
-        let [py, px] = s.padding;
         for (channel, out) in output.chunks_exact_mut(op).enumerate() {
             out.fill(self.math.bias[channel]);
             let filters = &self.weights[channel * ic * kh * kw..][..ic * kh * kw];
@@ -168,48 +211,7 @@ impl<'a> Layer<'a, Fp32<'a>> {
                 }
             } else {
                 for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip)) {
-                    for (ky, weights) in filter.chunks_exact(kw).enumerate() {
-                        let y0 = py.saturating_sub(ky).div_ceil(sy).min(s.output.height);
-                        let y1 = (s.input.height + py)
-                            .saturating_sub(ky)
-                            .div_ceil(sy)
-                            .min(s.output.height);
-                        for (kx, &w) in weights.iter().enumerate() {
-                            let x0 = px.saturating_sub(kx).div_ceil(sx).min(s.output.width);
-                            let x1 = (s.input.width + px)
-                                .saturating_sub(kx)
-                                .div_ceil(sx)
-                                .min(s.output.width);
-                            if x0 >= x1 {
-                                continue;
-                            }
-                            for y in y0..y1 {
-                                let left = (y * sy + ky - py) * s.input.width + (x0 * sx + kx - px);
-                                let row =
-                                    &mut out[y * s.output.width + x0..y * s.output.width + x1];
-                                let values = &plane[left..left + (x1 - x0 - 1) * sx + 1];
-                                match sx {
-                                    1 => {
-                                        for (o, &v) in row.iter_mut().zip(values) {
-                                            *o += w * v;
-                                        }
-                                    }
-                                    2 => {
-                                        for (o, &v) in row.iter_mut().zip(values.iter().step_by(2))
-                                        {
-                                            *o += w * v;
-                                        }
-                                    }
-                                    _ => {
-                                        for (o, &v) in row.iter_mut().zip(values.iter().step_by(sx))
-                                        {
-                                            *o += w * v;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    accumulate_spatial_plane(s, filter, plane, out);
                 }
             }
             if self.math.use_silu {
@@ -219,6 +221,26 @@ impl<'a> Layer<'a, Fp32<'a>> {
             }
         }
         Ok(())
+    }
+
+    fn add_plane(
+        &self,
+        output_channel: usize,
+        input_within_group: usize,
+        values: &[f32],
+        out: &mut [f32],
+    ) {
+        let s = self.shape;
+        let taps = s.kernel[0] * s.kernel[1];
+        let start = (output_channel * (s.input.channels / s.groups) + input_within_group) * taps;
+        let filter = &self.weights[start..start + taps];
+        if s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0] {
+            for (o, &v) in out.iter_mut().zip(values) {
+                *o += filter[0] * v;
+            }
+        } else {
+            accumulate_spatial_plane(s, filter, values, out);
+        }
     }
 
     pub fn fp32(
@@ -393,6 +415,74 @@ pub fn run_pointwise_pair<A: Arithmetic, B: Arithmetic<Value = A::Value>>(
                 }
                 *value = next.math.finish(oc, sum);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Stream each output channel of the first layer directly into a second convolution.
+/// The input channels can occupy separate planar spans, for example after a channel concat.
+pub fn run_channel_pair<'a, 'b>(
+    first: &Layer<'a, Fp32<'a>>,
+    next: &Layer<'b, Fp32<'b>>,
+    sources: &[&[f32]],
+    output: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), Error> {
+    let (a, b) = (first.shape, next.shape);
+    if a.output != b.input || output.len() != b.output.elements()? {
+        return Err(Error::InvalidShape);
+    }
+    let ip = a.input.width * a.input.height;
+    let mid = a.output.width * a.output.height;
+    let op = b.output.width * b.output.height;
+    let mut channels = 0usize;
+    for &s in sources {
+        if !s.len().is_multiple_of(ip) {
+            return Err(Error::Length);
+        }
+        channels = channels
+            .checked_add(s.len() / ip)
+            .ok_or(Error::SizeOverflow)?;
+    }
+    if channels != a.input.channels {
+        return Err(Error::Length);
+    }
+    let tile = scratch
+        .get_mut(..mid)
+        .ok_or(Error::ScratchTooSmall { required: mid })?;
+    for (o, &bias) in output.chunks_exact_mut(op).zip(next.math.bias) {
+        o.fill(bias);
+    }
+    let (ig1, og1) = (a.input.channels / a.groups, a.output.channels / a.groups);
+    let (ig2, og2) = (b.input.channels / b.groups, b.output.channels / b.groups);
+    for c in 0..a.output.channels {
+        tile.fill(first.math.bias[c]);
+        let base = c / og1 * ig1;
+        // Walk source spans in channel order. Restrict every group to its own input interval.
+        let mut source_start = 0;
+        for &s in sources {
+            let source_end = source_start + s.len() / ip;
+            for i in base.max(source_start)..(base + ig1).min(source_end) {
+                let index = (i - source_start) * ip;
+                first.add_plane(c, i - base, &s[index..index + ip], tile);
+            }
+            source_start = source_end;
+        }
+        if first.math.use_silu {
+            for v in &mut *tile {
+                *v = silu(*v);
+            }
+        }
+        let group = c / ig2 * og2;
+        let dest = &mut output[group * op..(group + og2) * op];
+        for (j, o) in dest.chunks_exact_mut(op).enumerate() {
+            next.add_plane(j + group, c % ig2, tile, o);
+        }
+    }
+    if next.math.use_silu {
+        for o in output {
+            *o = silu(*o);
         }
     }
     Ok(())

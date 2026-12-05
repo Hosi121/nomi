@@ -1,6 +1,6 @@
 use crate::onnx::{self, Graph, Node, Tensor};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use nomi::graph::{MAGIC, Op, Span};
+use nomi::graph::{ConvParams, MAGIC, Op, Span};
 use std::collections::{HashMap, HashSet};
 
 fn elements(d: &[u32]) -> Result<u32> {
@@ -22,6 +22,7 @@ impl Layout {
         g: &Graph,
         nodes: &[(Node, bool)],
         joins: &HashMap<String, Vec<String>>,
+        pairs: &HashSet<usize>,
     ) -> Result<Self> {
         ensure!(
             g.inputs.len() == 1 && !g.outputs.is_empty(),
@@ -50,6 +51,7 @@ impl Layout {
         }
         let mut ends = HashMap::new();
         for (step, (n, _)) in nodes.iter().enumerate() {
+            let step = step + usize::from(pairs.contains(&step));
             for name in &n.input {
                 ends.insert(name.as_str(), step);
                 if let Some(parts) = joins.get(name) {
@@ -80,15 +82,33 @@ impl Layout {
             ensure!(last >= first, "unordered tensor {name}");
             // A fused concat is a logical shape only. Its input spans are read
             // directly by the following pointwise convolution.
-            let len = if joins.contains_key(name) { 0 } else { len };
+            let len = if joins.contains_key(name) || (name != input && pairs.contains(&first)) {
+                0
+            } else if name != input
+                && first
+                    .checked_sub(1)
+                    .is_some_and(|prev| pairs.contains(&prev))
+            {
+                let middle = &nodes[first - 1].0.output[0];
+                let mid = shapes.get(middle).context("intermediate shape")?;
+                ensure!(mid.len() == 4);
+                len.checked_add(elements(&mid[2..])?)
+                    .context("pair scratch size")?
+            } else {
+                len
+            };
             lifetimes.push(crate::arena::Lifetime { first, last, len });
         }
         let (peak, assigned) = crate::arena::plan(&lifetimes)?;
-        let spans = names
+        let mut spans: HashMap<String, Span> = names
             .into_iter()
             .map(|(name, _)| name.clone())
             .zip(assigned)
             .collect();
+        for &i in pairs {
+            let output = &nodes[i + 1].0.output[0];
+            spans.get_mut(output).context("paired output")?.len = elements(&shapes[output])?;
+        }
         Ok(Self {
             shapes,
             spans,
@@ -618,7 +638,138 @@ fn normalize_axis(axis: i64, rank: usize) -> Result<usize> {
     Ok(n as usize)
 }
 
-pub fn compile(model: onnx::Model) -> Result<Vec<u8>> {
+fn compact_layout(
+    g: &Graph,
+    nodes: &[(Node, bool)],
+    joins: &HashMap<String, Vec<String>>,
+    base: Layout,
+) -> Result<(Layout, HashSet<usize>)> {
+    use std::cmp::Reverse;
+    let mut uses = HashMap::new();
+    for (n, _) in nodes {
+        for s in &n.input {
+            *uses.entry(s.as_str()).or_insert(0) += 1;
+        }
+    }
+    for o in &g.outputs {
+        *uses.entry(o.name.as_str()).or_insert(0) += 1;
+    }
+    let mut candidates = Vec::new();
+    for (i, pair) in nodes.windows(2).enumerate() {
+        let (a, b) = (&pair[0].0, &pair[1].0);
+        if a.kind == "Conv"
+            && b.kind == "Conv"
+            && a.output.len() == 1
+            && !a.input.is_empty()
+            && b.input.first() == a.output.first()
+            && uses.get(a.output[0].as_str()) == Some(&1)
+            && joins.get(&a.input[0]).is_none_or(|v| v.len() <= 4)
+        {
+            let size = base
+                .spans
+                .get(&a.output[0])
+                .context("convolution output")?
+                .len;
+            candidates.push((Reverse(size), i));
+        }
+    }
+    candidates.sort_unstable();
+    let mut pairs = HashSet::new();
+    for &(_, i) in &candidates {
+        if !pairs.contains(&(i + 1)) && !i.checked_sub(1).is_some_and(|j| pairs.contains(&j)) {
+            pairs.insert(i);
+        }
+    }
+    let mut best = Layout::build(g, nodes, joins, &pairs)?;
+    // Drop fused pairs which do not help the high-water mark. This keeps the
+    // ordinary contiguous kernel on the rest of the graph.
+    for &(_, i) in candidates.iter().rev() {
+        if pairs.remove(&i) {
+            let trial = Layout::build(g, nodes, joins, &pairs)?;
+            if trial.peak <= best.peak {
+                best = trial;
+            } else {
+                pairs.insert(i);
+            }
+        }
+    }
+    if best.peak >= base.peak {
+        Ok((base, HashSet::new()))
+    } else {
+        Ok((best, pairs))
+    }
+}
+
+fn pair_op(operations: &[Op], chw: [u32; 3]) -> Result<Op> {
+    fn fields(op: &Op) -> Result<(Span, Span, ConvParams)> {
+        match *op {
+            Op::Conv {
+                src,
+                dst,
+                weights,
+                bias,
+                kernel,
+                stride,
+                pad,
+                groups,
+                silu,
+                ..
+            } => Ok((
+                src,
+                dst,
+                ConvParams {
+                    weights,
+                    bias,
+                    kernel,
+                    stride,
+                    pad,
+                    groups,
+                    silu,
+                },
+            )),
+            Op::PointwisePart {
+                src,
+                dst,
+                weights,
+                bias,
+                silu,
+                ..
+            } => Ok((
+                src,
+                dst,
+                ConvParams {
+                    weights,
+                    bias,
+                    kernel: [1, 1],
+                    stride: [1, 1],
+                    pad: [0, 0],
+                    groups: 1,
+                    silu,
+                },
+            )),
+            _ => bail!("expected consecutive convolutions"),
+        }
+    }
+    let (last, first_ops) = operations
+        .split_last()
+        .context("missing convolution pair")?;
+    ensure!((1..=4).contains(&first_ops.len()));
+    let (_, dst, next) = fields(last)?;
+    let (_, _, first) = fields(&first_ops[0])?;
+    let mut sources = [Span { start: 0, len: 0 }; 4];
+    for (slot, op) in sources.iter_mut().zip(first_ops) {
+        *slot = fields(op)?.0;
+    }
+    Ok(Op::ConvPair {
+        sources,
+        dst,
+        chw,
+        first,
+        next,
+    })
+}
+
+pub fn compile(model: onnx::Model, compact: bool) -> Result<Vec<u8>> {
     ensure!(
         model
             .opset
@@ -629,7 +780,12 @@ pub fn compile(model: onnx::Model) -> Result<Vec<u8>> {
     let g = model.graph.context("missing graph")?;
     let nodes = fused_nodes(&g);
     let joins = pointwise_joins(&g, &nodes);
-    let layout = Layout::build(&g, &nodes, &joins)?;
+    let layout = Layout::build(&g, &nodes, &joins, &HashSet::new())?;
+    let (layout, pairs) = if compact {
+        compact_layout(&g, &nodes, &joins, layout)?
+    } else {
+        (layout, HashSet::new())
+    };
     let constants = g
         .initializers
         .iter()
@@ -661,9 +817,20 @@ pub fn compile(model: onnx::Model) -> Result<Vec<u8>> {
         weights: vec![],
         ops: vec![],
     };
-    for (n, fused) in &nodes {
+    let mut first_op = 0;
+    for (i, (n, fused)) in nodes.iter().enumerate() {
+        if pairs.contains(&i) {
+            first_op = c.ops.len();
+        }
         c.lower(n, *fused)
             .with_context(|| format!("{} ({})", n.name, n.kind))?;
+        if i.checked_sub(1).is_some_and(|prev| pairs.contains(&prev)) {
+            let input = &nodes[i - 1].0.input[0];
+            let shape = &c.layout.shapes[input];
+            let op = pair_op(&c.ops[first_op..], shape[1..].try_into()?)?;
+            c.ops.truncate(first_op);
+            c.ops.push(op);
+        }
     }
     let input = c.layout.spans[&g.inputs[0].name];
     let mut plan = vec![];
