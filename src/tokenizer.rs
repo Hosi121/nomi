@@ -1,7 +1,8 @@
-//! Flash-backed byte-level BPE for the SmolLM2 tokenizer profile.
+//! Flash-backed ByteLevel and SentencePiece BPE tokenizer profiles.
 use crate::Error;
 
 pub const MAGIC: &[u8; 8] = b"NOMIBP01";
+pub const SENTENCEPIECE_MAGIC: &[u8; 8] = b"NOMISP01";
 pub const HEADER: usize = 32;
 pub const CODEPOINT_MASK: u32 = (1 << 21) - 1;
 pub const LETTER: u32 = 1;
@@ -9,6 +10,7 @@ pub const NUMBER: u32 = 2;
 pub const SPACE: u32 = 3;
 
 pub struct Tokenizer<'a> {
+    sentencepiece: bool,
     initial: &'a [u16],
     added: &'a [u16],
     offsets: &'a [u32],
@@ -29,7 +31,8 @@ fn take<'a, T: bytemuck::Pod>(bytes: &mut &'a [u8], count: usize) -> Result<&'a 
 
 impl<'a> Tokenizer<'a> {
     pub fn load(bytes: &'a [u8]) -> Result<Self, Error> {
-        if !cfg!(target_endian = "little") || bytes.get(..8) != Some(MAGIC) {
+        let sentencepiece = bytes.get(..8) == Some(SENTENCEPIECE_MAGIC);
+        if !cfg!(target_endian = "little") || (!sentencepiece && bytes.get(..8) != Some(MAGIC)) {
             return Err(Error::InvalidModel);
         }
         let mut bytes = &bytes[8..];
@@ -59,9 +62,24 @@ impl<'a> Tokenizer<'a> {
                 m[..3].iter().any(|&v| usize::from(v) >= n) || usize::from(m[3]) >= merges.len()
             })
             || merges.windows(2).any(|w| w[0][..2] >= w[1][..2])
-            || classes
-                .windows(2)
-                .any(|w| w[0] & CODEPOINT_MASK >= w[1] & CODEPOINT_MASK)
+        {
+            return Err(Error::InvalidModel);
+        }
+        if sentencepiece {
+            let (singles, remaining) = classes.as_chunks::<2>();
+            if n < 3
+                || !remaining.is_empty()
+                || singles.windows(2).any(|w| w[0][0] >= w[1][0])
+                || singles
+                    .iter()
+                    .any(|&[ch, id]| char::from_u32(ch).is_none() || id as usize >= n)
+                || initial.contains(&u16::MAX)
+            {
+                return Err(Error::InvalidModel);
+            }
+        } else if classes
+            .windows(2)
+            .any(|w| w[0] & CODEPOINT_MASK >= w[1] & CODEPOINT_MASK)
             || classes
                 .iter()
                 .any(|&v| v >> 21 > SPACE || (v & CODEPOINT_MASK) > 0x10ffff)
@@ -69,6 +87,7 @@ impl<'a> Tokenizer<'a> {
             return Err(Error::InvalidModel);
         }
         let t = Self {
+            sentencepiece,
             initial,
             added,
             offsets,
@@ -129,6 +148,15 @@ impl<'a> Tokenizer<'a> {
                 len += 1;
             }
         }
+        self.merge_ids(work, len, output)
+    }
+
+    fn merge_ids(
+        &self,
+        work: &mut [u16],
+        mut len: usize,
+        output: &mut [u32],
+    ) -> Result<usize, Error> {
         while len > 1 {
             let mut best = None;
             for p in work[..len].windows(2) {
@@ -192,12 +220,49 @@ impl<'a> Tokenizer<'a> {
         }
         end
     }
+    fn sp_plain(
+        &self,
+        text: &str,
+        output: &mut [u32],
+        scratch: &mut [u16],
+    ) -> Result<usize, Error> {
+        if text.is_empty() {
+            return Ok(0);
+        }
+        let need = text.len().checked_add(1).ok_or(Error::SizeOverflow)?;
+        let work = scratch
+            .get_mut(..need)
+            .ok_or(Error::ScratchTooSmall { required: need })?;
+        let mut n = 0;
+        let singles = self.classes.as_chunks::<2>().0;
+        for ch in core::iter::once('▁').chain(text.chars().map(|c| if c == ' ' { '▁' } else { c }))
+        {
+            if let Ok(i) = singles.binary_search_by_key(&(ch as u32), |v| v[0]) {
+                work[n] = singles[i][1] as u16;
+                n += 1;
+            } else {
+                if ch == '▁' {
+                    return Err(Error::InvalidModel);
+                }
+                let mut b = [0; 4];
+                for &byte in ch.encode_utf8(&mut b).as_bytes() {
+                    work[n] = self.initial[byte as usize];
+                    n += 1;
+                }
+            }
+        }
+        self.merge_ids(work, n, output)
+    }
+
     fn plain(
         &self,
         mut text: &str,
         output: &mut [u32],
         scratch: &mut [u16],
     ) -> Result<usize, Error> {
+        if self.sentencepiece {
+            return self.sp_plain(text, output, scratch);
+        }
         let mut n = 0;
         while !text.is_empty() {
             let c = text.chars().next().unwrap();
@@ -218,8 +283,8 @@ impl<'a> Tokenizer<'a> {
         }
         Ok(n)
     }
-    /// Both output and scratch can be reserved to text.len() for a simple upper bound.
-    /// Scratch only needs the byte length of the longest pretoken.
+    /// Reserve text.len() elements for ByteLevel, or text.len()+2 for the
+    /// SentencePiece prefix and BOS. Literal added tokens split normalization.
     pub fn encode(
         &self,
         mut text: &str,
@@ -227,6 +292,10 @@ impl<'a> Tokenizer<'a> {
         scratch: &mut [u16],
     ) -> Result<usize, Error> {
         let mut n = 0;
+        if self.sentencepiece {
+            *output.first_mut().ok_or(Error::Length)? = 1;
+            n = 1;
+        }
         while !text.is_empty() {
             let mut special = None;
             for &id in self.added {
@@ -273,7 +342,11 @@ impl StoredVocab {
             field(24),
             field(28),
         );
-        if &h[..8] != MAGIC || !(1..=65535).contains(&n) || merges > 65536 || eos >= n {
+        if (&h[..8] != MAGIC && &h[..8] != SENTENCEPIECE_MAGIC)
+            || !(1..=65535).contains(&n)
+            || merges > 65536
+            || eos >= n
+        {
             return Err(Error::InvalidModel);
         }
         // Header counts are u32, so these section offsets fit in u64.

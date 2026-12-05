@@ -1,0 +1,8 @@
+# 15M W4 model and vocabulary mapped directly from 16 MiB flash.
+# Name,     Type, SubType, Offset,   Size
+nvs,        data, nvs,     0x9000,   0x6000
+phy_init,   data, phy,     0xf000,   0x1000
+factory,    app,  factory, 0x10000,  512K
+model,      data, 0x40,             , 9M
+tokenizer,  data, 0x42,             , 1M
+reference,  data, 0x41,             , 2M

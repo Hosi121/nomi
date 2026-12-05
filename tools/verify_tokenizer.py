@@ -29,8 +29,25 @@ assert len(lines)==len(texts)
 total=0
 for text,line in zip(texts,lines):
     a=json.loads(line)
-    b=reference.encode(text,add_special_tokens=False).ids
+    b=reference.encode(text,add_special_tokens=True).ids
     if a!=b:
         raise SystemExit(f"Mismatch on {text!r}\nRust {a}\nHF {b}")
     total+=len(b)
 print(f"exact token IDs on {len(texts)} strings, {total} tokens")
+
+# Inspect the serialized piece table independently. An anchor token retains
+# legitimate leading spaces in the next piece under SentencePiece's Strip.
+import struct
+raw=args.pack.read_bytes()
+vocab,_,_,added,_,_=struct.unpack_from("<6I",raw,8)
+offset=32+512+4*((added+1)//2)
+offsets=struct.unpack_from(f"<{vocab+1}I",raw,offset)
+pool=len(raw)-offsets[-1]
+anchor_id=reference.encode("A",add_special_tokens=False).ids[-1]
+anchor=reference.decode([anchor_id],skip_special_tokens=False)
+for i in range(vocab):
+    piece=raw[pool+offsets[i]:pool+offsets[i+1]].decode(errors="replace")
+    want=reference.decode([anchor_id,i],skip_special_tokens=False)
+    if anchor+piece!=want:
+        raise SystemExit(f"Piece {i}: actual {piece!r}, reference {want!r} after {anchor!r}")
+print(f"decoded all {vocab} vocabulary entries")

@@ -218,3 +218,22 @@ ESP-EMU v1.4.0 上で、同じ入力・モデル・メモリ配置の YOLO11n �
 ### 任意の Llama トークン列を SD から与える
 
 `PROMPT.U32` にモデル用のトークン ID をリトルエンディアン u32 で置くと、既定の英文プロンプトを差し替えられる。`PROMPT.TXT` を使う場合は `PROMPT.U32` をカードから外す。`CONFIG_NOMI_GENERATE_TOKENS` は検証する生成ステップ数。検証アプリは EOS の後も指定数まで比較する。対話用のホスト `stream-text` は EOS で終了する。`tools/verify_stream_llm.py --emit-prompt PROMPT.U32 --emit-reference LOGITS.F32 --emit-tokens TOKENS.U32` で、同じプロンプトと参照値を用意できる。
+
+### SD と PSRAM を使わずに 15M を動かす
+
+16 MiB フラッシュから W4 の TinyStories 15M と Llama の SentencePiece BPE 辞書をマップした。S3、P4 とも ESP-IDF の `CONFIG_SPIRAM` を無効にしたエミュレータで「Once upon a time」から「, there was a」の 4 トークンを生成した。内部 RAM の推論 arena は **249,568 バイト**、検証アプリは S3 203,056 バイト、P4 207,648 バイト。両機種の全 128,000 logits が llama2.c 参照の許容誤差内で、最大絶対誤差は 0.0000229。SD カードや外部 RAM がない構成でも、この長さの推論を実行できる。
+
+```sh
+hf download TinyLlama/TinyLlama-1.1B-Chat-v1.0 --revision fe8a4ea1ffedaf415f4da2f062534de366a451e6 \
+  --include tokenizer.json config.json --local-dir target/llama-vocab
+target/release/nomi-host pack-tokenizer target/llama-vocab target/llama.tok
+target/release/nomi-host pack-v0 target/fixtures/stories15M.bin target/stories-w4.lm w4
+python3 tools/verify_v0_pack.py target/fixtures/stories15M.bin target/fixtures/run.c target/stories-w4.lm \
+  --mode w4 --new-tokens 4 --emit-reference target/stories-gold.f32
+idf.py -C examples/esp-idf -B "$PWD/target/flash15m-s3" -D IDF_TARGET=esp32s3 \
+  -D SDKCONFIG="$PWD/target/flash15m-s3/sdkconfig" -D SDKCONFIG_DEFAULTS="$PWD/examples/esp-idf/sdkconfig.llm-flash" \
+  -D NOMI_LLM_PACK="$PWD/target/stories-w4.lm" -D NOMI_LLM_TOKENIZER="$PWD/target/llama.tok" \
+  -D NOMI_LLM_REFERENCE="$PWD/target/stories-gold.f32" build merge-bin
+```
+
+Llama の辞書は 812,161 バイト。日本語・制御文字・追加トークンを含む 5,369 件で Hugging Face と全 415,582 トークン ID が一致し、全 32,000 語彙のデコードも照合した。SmolLM2 の ByteLevel でも全 49,152 語彙のデコードが一致した。
