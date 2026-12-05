@@ -170,8 +170,31 @@ fn scales(
     Ok(v)
 }
 
+/// Optional 16-output NHWC multiply-accumulate implementation. The weights
+/// contain one 16-element row per input. Return false without changing sums
+/// to select the portable implementation.
+pub trait BlockKernel {
+    fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool;
+}
+pub struct Portable;
+impl BlockKernel for Portable {
+    #[inline]
+    fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+        false
+    }
+}
+
 #[inline]
-fn dot_block(sums: &mut [i32; 16], x: &[i8], weights: &[i8], lanes: usize) {
+fn dot_block(
+    kernel: &impl BlockKernel,
+    sums: &mut [i32; 16],
+    x: &[i8],
+    weights: &[i8],
+    lanes: usize,
+) {
+    if lanes == 16 && kernel.accumulate(sums, x, weights) {
+        return;
+    }
     for (&a, f) in x.iter().zip(weights.chunks_exact(lanes)) {
         for (s, &b) in sums.iter_mut().zip(f) {
             *s += i32::from(a) * i32::from(b);
@@ -189,6 +212,15 @@ fn finish_block(out: &mut [i8], sums: &[i32; 16], scales: &[Requant; 16], lut: O
 
 impl Op {
     pub fn execute(&self, data: &[u8], rounding: Rounding, arena: &mut [i8]) -> Result<(), Error> {
+        self.execute_with(data, rounding, arena, &Portable)
+    }
+    fn execute_with(
+        &self,
+        data: &[u8],
+        rounding: Rounding,
+        arena: &mut [i8],
+        backend: &impl BlockKernel,
+    ) -> Result<(), Error> {
         use Op::*;
         match *self {
             Conv {
@@ -260,7 +292,13 @@ impl Op {
                                     let filter =
                                         &block_weights[(ky * kw + kx) * ig * lanes..][..ig * lanes];
                                     if groups == 1 {
-                                        dot_block(&mut sums, &x[pixel..][..ic], filter, lanes);
+                                        dot_block(
+                                            backend,
+                                            &mut sums,
+                                            &x[pixel..][..ic],
+                                            filter,
+                                            lanes,
+                                        );
                                     } else {
                                         for ((s, &a), &b) in sums
                                             .iter_mut()
@@ -347,6 +385,7 @@ impl Op {
                                 };
                                 let c = channels[i];
                                 dot_block(
+                                    backend,
                                     &mut sums,
                                     &views[i][p * c..][..c],
                                     &filter[start..][..c * lanes],
@@ -574,11 +613,11 @@ impl<'a> Model<'a> {
         let weights = bytes
             .get(
                 op_end
-                    .checked_next_multiple_of(4)
+                    .checked_next_multiple_of(if prefix[7] & 2 == 0 { 4 } else { 16 })
                     .ok_or(Error::SizeOverflow)?..,
             )
             .ok_or(Error::Length)?;
-        let rounding = match prefix[7] {
+        let rounding = match prefix[7] & !2 {
             0 => Rounding::HalfUp,
             1 => Rounding::HalfEven,
             _ => return Err(Error::InvalidModel),
@@ -640,7 +679,15 @@ impl<'a> Model<'a> {
     pub fn run(&self, arena: &mut [i8]) -> Result<(), Error> {
         self.run_with(arena, || {})
     }
-    pub fn run_with(&self, arena: &mut [i8], mut completed: impl FnMut()) -> Result<(), Error> {
+    pub fn run_with(&self, arena: &mut [i8], completed: impl FnMut()) -> Result<(), Error> {
+        self.run_with_kernel(arena, completed, &Portable)
+    }
+    pub fn run_with_kernel(
+        &self,
+        arena: &mut [i8],
+        mut completed: impl FnMut(),
+        backend: &impl BlockKernel,
+    ) -> Result<(), Error> {
         let arena = arena
             .get_mut(..self.arena_bytes())
             .ok_or(Error::ScratchTooSmall {
@@ -650,7 +697,7 @@ impl<'a> Model<'a> {
         while !rest.is_empty() {
             let (op, tail) =
                 postcard::take_from_bytes::<Op>(rest).map_err(|_| Error::InvalidModel)?;
-            op.execute(self.weights, self.rounding, arena)?;
+            op.execute_with(self.weights, self.rounding, arena, backend)?;
             completed();
             rest = tail;
         }

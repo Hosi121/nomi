@@ -1,5 +1,6 @@
 #include "nomi.h"
 #include "esp_heap_caps.h"
+#include "esp_cpu.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
@@ -14,7 +15,15 @@ static esp_err_t map_data(const char *name, size_t size, const void **data, esp_
     return p ? esp_partition_mmap(p, 0, size, ESP_PARTITION_MMAP_DATA, data, map) : ESP_ERR_NOT_FOUND;
 }
 
-static void after_op(void) { vTaskDelay(1); }
+// Take a per-op delta so 32-bit counter wrap is harmless and the deliberate
+// RTOS yield is excluded. ESP-IDF runs the main task pinned to core 0 by default.
+static uint32_t op_start;
+static uint64_t active_cycles;
+static void after_op(void) {
+    active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
+    vTaskDelay(1);
+    op_start = esp_cpu_get_cycle_count();
+}
 
 void app_main(void) {
     const void *model = NULL, *ref = NULL;
@@ -48,7 +57,7 @@ void app_main(void) {
         ESP_LOGE("nomi", "unexpected model");
         goto done;
     }
-    arena = heap_caps_calloc(capacity, sizeof(value_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    arena = heap_caps_aligned_calloc(16, capacity, sizeof(value_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!arena) {
         ESP_LOGE("nomi", "cannot allocate inference arena");
         goto done;
@@ -63,11 +72,13 @@ void app_main(void) {
     }
     ESP_LOGI("nomi", "YOLO start model=%u arena=%u", MODEL_BYTES, (unsigned)(capacity*sizeof(value_t)));
     int64_t start = esp_timer_get_time();
+    op_start = esp_cpu_get_cycle_count();
 #ifdef NOMI_INT8
     err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, after_op);
 #else
     err = nomi_run_with_yield(model, MODEL_BYTES, arena, capacity, after_op);
 #endif
+    active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
     int64_t elapsed = esp_timer_get_time() - start;
     if (err) {
         ESP_LOGE("nomi", "execution failed (%d)", err);
@@ -99,8 +110,8 @@ void app_main(void) {
         }
     }
     if (pos != REFERENCE_BYTES/sizeof(value_t)) ++failures;
-    ESP_LOGI("nomi", "YOLO %s values=%u failures=%u max_abs=%.7f elapsed_us=%" PRId64,
-             failures ? "FAIL" : "PASS", (unsigned)pos, (unsigned)failures, worst, elapsed);
+    ESP_LOGI("nomi", "YOLO %s values=%u failures=%u max_abs=%.7f elapsed_us=%" PRId64 " active_cycles=%" PRIu64,
+             failures ? "FAIL" : "PASS", (unsigned)pos, (unsigned)failures, worst, elapsed, active_cycles);
 done:
     free(arena);
     esp_partition_munmap(reference_map);

@@ -232,14 +232,30 @@ pub unsafe extern "C" fn nomi_i8_run(
         Ok(m) => m,
         Err(e) => return e,
     };
-    m.run_with(
+    #[cfg(all(
+        feature = "esp-pie",
+        any(target_arch = "xtensa", target_arch = "riscv32")
+    ))]
+    let backend = pie::Pie;
+    #[cfg(not(all(
+        feature = "esp-pie",
+        any(target_arch = "xtensa", target_arch = "riscv32")
+    )))]
+    let backend = nomi::qgraph::Portable;
+    m.run_with_kernel(
         unsafe { slice::from_raw_parts_mut(arena, arena_bytes) },
         || {
             if let Some(f) = after_op {
                 f();
             }
         },
+        &backend,
     )
     .map_or_else(status, |_| 0)
 }
 mod llm;
+#[cfg(all(
+    feature = "esp-pie",
+    any(target_arch = "xtensa", target_arch = "riscv32")
+))]
+mod pie;

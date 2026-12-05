@@ -1,0 +1,62 @@
+//! ESP-IDF supplies the chip's short PIE multiply-accumulate entry point.
+use nomi::qgraph::BlockKernel;
+
+pub struct Pie;
+#[repr(C, align(16))]
+struct Aligned([u32; 16]);
+
+unsafe extern "C" {
+    fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
+}
+
+impl BlockKernel for Pie {
+    #[inline]
+    fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
+        if x.is_empty()
+            || !x.len().is_multiple_of(16)
+            || x.len().checked_mul(16) != Some(weights.len())
+            || (x.as_ptr() as usize | weights.as_ptr() as usize) & 15 != 0
+        {
+            return false;
+        }
+        let mut raw = Aligned([0; 16]);
+        #[cfg(target_arch = "xtensa")]
+        for (tile, w) in x
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(weights.as_chunks::<256>().0)
+        {
+            // SAFETY: the checked tile extents and aligned result cover every vector access.
+            unsafe { nomi_mac16(raw.0.as_mut_ptr(), tile.as_ptr(), w.as_ptr(), 1) };
+            for (half, out) in raw.0.chunks_exact(8).zip(sums.chunks_exact_mut(8)) {
+                for (i, s) in out.iter_mut().enumerate() {
+                    let bit = i * 20;
+                    let word = bit / 32;
+                    let shift = bit % 32;
+                    let mut v = half[word] >> shift;
+                    if shift > 12 {
+                        v |= half[word + 1] << (32 - shift);
+                    }
+                    *s += ((v << 12) as i32) >> 12;
+                }
+            }
+        }
+        #[cfg(target_arch = "riscv32")]
+        {
+            // The graph has already checked the signed 32-bit accumulator bound.
+            unsafe {
+                nomi_mac16(
+                    raw.0.as_mut_ptr(),
+                    x.as_ptr(),
+                    weights.as_ptr(),
+                    x.len() / 16,
+                )
+            };
+            for (sum, v) in sums.iter_mut().zip(raw.0) {
+                *sum += v as i32;
+            }
+        }
+        true
+    }
+}

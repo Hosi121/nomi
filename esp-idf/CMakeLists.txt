@@ -1,3 +1,12 @@
+set(pie_src)
+if(CONFIG_NOMI_PIE)
+    if(IDF_TARGET STREQUAL "esp32s3")
+        set(pie_src "isa/s3.S")
+    elseif(IDF_TARGET STREQUAL "esp32p4")
+        set(pie_src "isa/p4.S")
+    endif()
+    set(pie_feature --features esp-pie)
+endif()
 idf_component_register(INCLUDE_DIRS "include")
 
 if(IDF_TARGET STREQUAL "esp32s3")
@@ -17,11 +26,11 @@ set(archive "${cargo_dir}/${target_triple}/release/libnomi_ffi.a")
 file(GLOB rust_sources CONFIGURE_DEPENDS "${nomi_root}/src/*.rs" "${nomi_root}/ffi/src/*.rs")
 add_custom_command(
     OUTPUT "${archive}"
-    COMMAND cargo ${cargo_toolchain} build --locked --release ${build_std}
+    COMMAND cargo ${cargo_toolchain} build --locked --release ${build_std} ${pie_feature}
             --manifest-path "${nomi_root}/ffi/Cargo.toml" --target ${target_triple}
             --target-dir "${cargo_dir}"
     DEPENDS ${rust_sources} "${nomi_root}/Cargo.toml" "${nomi_root}/ffi/Cargo.toml"
-            "${nomi_root}/Cargo.lock"
+            "${nomi_root}/Cargo.lock" "${SDKCONFIG}"
     VERBATIM)
 add_custom_target(nomi_rust_build DEPENDS "${archive}")
 add_prebuilt_library(nomi_rust "${archive}")
@@ -35,3 +44,7 @@ if(IDF_TARGET STREQUAL "esp32p4")
     target_link_libraries(${COMPONENT_LIB} INTERFACE "${p4_libgcc}")
 endif()
 target_link_libraries(${COMPONENT_LIB} INTERFACE nomi_rust)
+if(pie_src)
+    add_library(nomi_pie STATIC "${CMAKE_CURRENT_LIST_DIR}/${pie_src}")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE nomi_pie)
+endif()

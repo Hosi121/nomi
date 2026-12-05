@@ -555,7 +555,7 @@ pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
         outs.len().try_into()?,
         ops.len().try_into()?,
         c.weights.len().try_into()?,
-        u32::from(chip == "p4"),
+        2 | u32::from(chip == "p4"),
     ] {
         blob.extend(v.to_le_bytes());
     }
@@ -566,7 +566,7 @@ pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
         }
     }
     blob.extend(&ops);
-    blob.resize(blob.len().next_multiple_of(4), 0);
+    blob.resize(blob.len().next_multiple_of(16), 0);
     blob.extend(&c.weights);
     eprintln!(
         "{chip}: {} operations before fusion; {} bytes plan, {} bytes parameters, {peak} bytes INT8 arena",

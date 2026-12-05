@@ -9,5 +9,8 @@ crate-type = ["staticlib"]
 test = false
 doctest = false
 
+[features]
+esp-pie = []
+
 [dependencies]
 nomi = { path = ".." }
