@@ -200,3 +200,41 @@ fn channel_streaming_matches_two_full_convolutions_across_group_and_source_bound
         );
     }
 }
+
+#[test]
+fn native_requantization_matches_wide_reference_at_ties_and_saturation() {
+    use nomi::quant::{Requant, Rounding};
+    for shift in -31i8..=31 {
+        for round in [Rounding::HalfUp, Rounding::HalfEven] {
+            let q = Requant::new(shift, round).unwrap();
+            let check = |v: i32| {
+                let x = i64::from(v);
+                let w = if shift <= 0 {
+                    x << -shift
+                } else {
+                    let divisor = 1i64 << shift;
+                    let floor = x.div_euclid(divisor);
+                    let twice = x.rem_euclid(divisor) * 2;
+                    floor
+                        + i64::from(
+                            twice > divisor
+                                || (twice == divisor
+                                    && (round == Rounding::HalfUp || floor % 2 != 0)),
+                        )
+                };
+                assert_eq!(q.apply(v), w.clamp(-128, 127) as i8);
+            };
+            for v in [i32::MIN, i32::MIN + 1, i32::MAX - 1, i32::MAX] {
+                check(v);
+            }
+            for i in -132i64..=132 {
+                for offset in [-1, 0, 1] {
+                    let divisor = 1i64 << shift.max(0);
+                    if let Ok(v) = i32::try_from(i * divisor + divisor / 2 + offset) {
+                        check(v);
+                    }
+                }
+            }
+        }
+    }
+}

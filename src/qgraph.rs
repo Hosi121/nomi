@@ -287,25 +287,28 @@ impl Op {
                             let mut sums = [0i32; 16];
                             sums[..lanes].copy_from_slice(biases);
                             for ky in ky0..ky1 {
-                                for kx in kx0..kx1 {
-                                    let pixel = ((y * sy + ky - py) * w + col * sx + kx - px) * ic;
-                                    let filter =
-                                        &block_weights[(ky * kw + kx) * ig * lanes..][..ig * lanes];
-                                    if groups == 1 {
-                                        dot_block(
-                                            backend,
-                                            &mut sums,
-                                            &x[pixel..][..ic],
-                                            filter,
-                                            lanes,
-                                        );
-                                    } else {
-                                        for ((s, &a), &b) in sums
-                                            .iter_mut()
-                                            .zip(&x[pixel + base..][..lanes])
-                                            .zip(filter)
+                                if kx0 >= kx1 {
+                                    continue;
+                                }
+                                let pixel = ((y * sy + ky - py) * w + col * sx + kx0 - px) * ic;
+                                let count = (kx1 - kx0) * ig;
+                                let start = (ky * kw + kx0) * ig * lanes;
+                                let filters = &block_weights[start..][..count * lanes];
+                                if groups == 1 {
+                                    dot_block(
+                                        backend,
+                                        &mut sums,
+                                        &x[pixel..][..count],
+                                        filters,
+                                        lanes,
+                                    );
+                                } else {
+                                    for (kx, filter) in filters.chunks_exact(lanes).enumerate() {
+                                        let start = pixel + kx * ic + base;
+                                        for ((sum, &a), &w) in
+                                            sums.iter_mut().zip(&x[start..][..lanes]).zip(filter)
                                         {
-                                            *s += i32::from(a) * i32::from(b);
+                                            *sum += i32::from(a) * i32::from(w);
                                         }
                                     }
                                 }

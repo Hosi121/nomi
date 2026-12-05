@@ -254,3 +254,5 @@ python3 tools/yolo_reference.py target/yolo640.onnx target/yolo640-reference.f32
 デバイス用のビルドは上の FP32 用コマンドで `NOMI_YOLO_PACK` と `NOMI_YOLO_REFERENCE` をこの 2 ファイルに置き換える。大きい演算の途中でタスクを譲るサンプルは、`nomi_run_with_callbacks` に渡したフックで経過時間を確認する。COCO val2017 の 320 全 5,000 枚では、以前の compact FP32 と結合入力の INT8（S3 / P4）の各候補が、対応する融合前の実装と全検出枠・スコアまで一致した。
 
 `nomi-host inspect MODEL` は重みファイルと推論 arena のバイト数を表示する。グラフには `--ops` を付けると、各演算の番号・形状・入出力範囲を確認できる。INT8 検証アプリで `CONFIG_NOMI_PROFILE_OPS=y` にすると同じ番号にゲストサイクル数が出る。LLM は `nomi-host inspect MODEL.lm 128` のように文脈長を指定すると、ヘッダーだけを読んで FP32 / BF16 KV と語彙タイルの必要量を計算する。
+
+公式 INT8 モデルを ESP-DL の固定版でも単一コアで実行した。ESP-EMU v1.4.0 上の ESP-DL は、3 回の推論の中央値が S3 110,515,672、P4 rev3 90,349,693 ゲストサイクルだった。ESP-DL が報告する可変テンソルの PSRAM は両方 1,024,000 バイト。nomi は横方向に連続する入力をまとめて積和し、丸めを 32 ビットで計算すると、同じ公式出力を維持したまま S3 1,185,361,284、P4 713,746,857 ゲストサイクルになった（変更前は上表）。現状の nomi は可変テンソル領域を 30% 減らせる一方、公式の最適化済み INT8 実装が速い。実機での比較は今後の検証対象。

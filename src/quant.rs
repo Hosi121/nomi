@@ -39,16 +39,18 @@ impl Requant {
 
     #[inline]
     pub fn apply(self, value: i32) -> i8 {
-        let value = i64::from(value);
         let shift = self.right_shift;
         let rounded = if shift <= 0 {
-            value << (-shift as u32)
+            // Clamping before a left shift preserves saturation to the final byte.
+            value.clamp(-128, 127) << (-shift).min(8)
         } else {
             let floor = value >> shift;
-            let remainder = value - (floor << shift);
-            let half = 1_i64 << (shift - 1);
-            let tie_up = self.rounding == Rounding::HalfUp || floor & 1 != 0;
-            floor + i64::from(remainder > half || (remainder == half && tie_up))
+            let half = 1 << (shift - 1);
+            let above_or_odd = (value & (half - 1)) != 0 || (floor & 1) != 0;
+            floor
+                + i32::from(
+                    value & half != 0 && (self.rounding == Rounding::HalfUp || above_or_odd),
+                )
         };
         rounded.clamp(-128, 127) as i8
     }
