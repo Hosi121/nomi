@@ -40,3 +40,28 @@ fn truncated_checkpoint_fails_before_allocating() {
     assert!(Llama::load_v0(bytemuck::cast_slice(&w[..w.len() - 1])).is_err());
     assert!(Llama::load_v0(&[]).is_err());
 }
+
+#[test]
+fn bf16_cache_halves_storage_and_keeps_causal_batch_boundaries() {
+    use nomi::llm::{Decoder, KvPrecision};
+    let words = fixture(true);
+    let m = Llama::load_v0(bytemuck::cast_slice(&words)).unwrap();
+    let c = m.config();
+    let required = c.arena_elements_with_kv(8, KvPrecision::Bf16).unwrap();
+    assert_eq!(
+        c.arena_elements(8).unwrap() - required,
+        c.kv_elements(8).unwrap() / 2
+    );
+    let mut a = vec![f32::NAN; required];
+    let mut b = a.clone();
+    assert!(Decoder::with_kv(&m, 8, &mut a[..required - 1], KvPrecision::Bf16).is_err());
+    let mut s = Decoder::with_kv(&m, 8, &mut a, KvPrecision::Bf16).unwrap();
+    let mut t = Decoder::with_kv(&m, 8, &mut b, KvPrecision::Bf16).unwrap();
+    let mut work = vec![f32::NAN; c.batch_elements(3).unwrap()];
+    let ids = [4, 2, 1, 0, 3, 3, 4];
+    assert_eq!(
+        s.prefill_batched(&ids, 3, &mut work).unwrap(),
+        t.prefill(&ids).unwrap()
+    );
+    assert_eq!(s.step(1).unwrap(), t.step(1).unwrap());
+}

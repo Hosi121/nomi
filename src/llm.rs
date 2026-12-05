@@ -1,6 +1,21 @@
-//! Single-sequence FP32 Llama decoder with a caller-sized KV cache.
+//! FP32 Llama decoder with a caller-sized FP32 or BF16 KV cache.
 //! Loads the little-endian llama2.c v0 checkpoint, including grouped-query attention.
 use crate::{Error, silu};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvPrecision {
+    F32,
+    Bf16,
+}
+
+impl KvPrecision {
+    fn words(self, elements: usize) -> usize {
+        match self {
+            Self::F32 => elements,
+            Self::Bf16 => elements.div_ceil(2),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -64,7 +79,15 @@ impl Config {
         product(&[batch, per])
     }
     pub fn arena_elements(self, context: usize) -> Result<usize, Error> {
-        let cache = self.kv_elements(context)?;
+        self.arena_elements_with_kv(context, KvPrecision::F32)
+    }
+    /// Total workspace in aligned 32-bit words, including cache storage.
+    pub fn arena_elements_with_kv(
+        self,
+        context: usize,
+        precision: KvPrecision,
+    ) -> Result<usize, Error> {
+        let cache = precision.words(self.kv_elements(context)?);
         [
             cache,
             product(&[4, self.dim])?,
@@ -335,9 +358,44 @@ impl<'a> Work<'a> {
 }
 struct History<'a> {
     capacity: usize,
-    keys: &'a mut [f32],
-    values: &'a mut [f32],
+    cache: Cache<'a>,
     scores: &'a mut [f32],
+}
+
+enum Cache<'a> {
+    F32 {
+        keys: &'a mut [f32],
+        values: &'a mut [f32],
+    },
+    Bf16 {
+        keys: &'a mut [u16],
+        values: &'a mut [u16],
+    },
+}
+
+fn compact(v: f32) -> u16 {
+    let b = v.to_bits();
+    if v.is_nan() {
+        ((b >> 16) as u16) | 0x40
+    } else {
+        (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16
+    }
+}
+
+trait CacheValue: Copy {
+    fn expand(self) -> f32;
+}
+impl CacheValue for f32 {
+    #[inline]
+    fn expand(self) -> f32 {
+        self
+    }
+}
+impl CacheValue for u16 {
+    #[inline]
+    fn expand(self) -> f32 {
+        f32::from_bits(u32::from(self) << 16)
+    }
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -376,25 +434,43 @@ fn add(x: &mut [f32], v: &[f32]) {
 
 impl<'s, W: Weights> Decoder<'s, W> {
     pub fn new(model: W, context: usize, arena: &'s mut [f32]) -> Result<Self, Error> {
+        Self::with_kv(model, context, arena, KvPrecision::F32)
+    }
+
+    pub fn with_kv(
+        model: W,
+        context: usize,
+        arena: &'s mut [f32],
+        precision: KvPrecision,
+    ) -> Result<Self, Error> {
         let c = model.config();
-        let required = c.arena_elements(context)?;
+        let required = c.arena_elements_with_kv(context, precision)?;
         if arena.len() < required {
             return Err(Error::ScratchTooSmall { required });
         }
         let (work, rest) = Work::take(c, 1, arena)?;
         let (scores, rest) = rest.split_at_mut(context);
         let (logits, rest) = rest.split_at_mut(c.vocab);
-        let cache = c.kv_elements(context)? / 2;
-        let (keys, rest) = rest.split_at_mut(cache);
-        let values = &mut rest[..cache];
+        let n = c.kv_elements(context)?;
+        let storage = &mut rest[..precision.words(n)];
+        let cache = match precision {
+            KvPrecision::F32 => {
+                let (keys, values) = storage.split_at_mut(n / 2);
+                Cache::F32 { keys, values }
+            }
+            KvPrecision::Bf16 => {
+                let packed = bytemuck::cast_slice_mut::<f32, u16>(storage);
+                let (keys, values) = packed[..n].split_at_mut(n / 2);
+                Cache::Bf16 { keys, values }
+            }
+        };
         Ok(Self {
             model,
             position: 0,
             work,
             history: History {
                 capacity: context,
-                keys,
-                values,
+                cache,
                 scores,
             },
             logits,
@@ -511,27 +587,41 @@ impl History<'_> {
             }
             model.project_many(Tensor::Query(l), w.norm, w.q, batch)?;
             let base = l * self.capacity * kv;
-            let keys = &mut self.keys[base..base + limit * kv];
-            let values = &mut self.values[base..base + limit * kv];
-            model.project_many(Tensor::Key(l), w.norm, &mut keys[start * kv..], batch)?;
-            model.project_many(Tensor::Value(l), w.norm, &mut values[start * kv..], batch)?;
-            for (j, ((q, context_vec), trig)) in
-                w.q.chunks_exact_mut(c.dim)
-                    .zip(w.context_vec.chunks_exact_mut(c.dim))
-                    .zip(w.trig.chunks_exact(head))
-                    .enumerate()
-            {
-                let t = start + j;
-                rope(q, trig, model.split_rope());
-                rope(&mut keys[t * kv..(t + 1) * kv], trig, model.split_rope());
-                attention(
-                    c,
-                    q,
-                    context_vec,
-                    &keys[..(t + 1) * kv],
-                    &values[..(t + 1) * kv],
-                    &mut self.scores[..=t],
-                );
+            let range = base..base + limit * kv;
+            match &mut self.cache {
+                Cache::F32 { keys, values } => {
+                    let (keys, values) = (&mut keys[range.clone()], &mut values[range]);
+                    model.project_many(Tensor::Key(l), w.norm, &mut keys[start * kv..], batch)?;
+                    rotate_rows(
+                        &mut keys[start * kv..],
+                        kv,
+                        w.trig,
+                        head,
+                        model.split_rope(),
+                    );
+                    model.project_many(
+                        Tensor::Value(l),
+                        w.norm,
+                        &mut values[start * kv..],
+                        batch,
+                    )?;
+                    attend_tile(c, w, keys, values, self.scores, start, model.split_rope());
+                }
+                Cache::Bf16 { keys, values } => {
+                    let (keys, values) = (&mut keys[range.clone()], &mut values[range]);
+                    // No additional scratch: the attention output is still dead.
+                    let tmp = &mut w.context_vec[..batch * kv];
+                    model.project_many(Tensor::Key(l), w.norm, tmp, batch)?;
+                    rotate_rows(tmp, kv, w.trig, head, model.split_rope());
+                    for (dst, &v) in keys[start * kv..].iter_mut().zip(tmp.iter()) {
+                        *dst = compact(v);
+                    }
+                    model.project_many(Tensor::Value(l), w.norm, tmp, batch)?;
+                    for (dst, &v) in values[start * kv..].iter_mut().zip(tmp.iter()) {
+                        *dst = compact(v);
+                    }
+                    attend_tile(c, w, keys, values, self.scores, start, model.split_rope());
+                }
             }
             model.project_many(Tensor::AttentionOut(l), w.context_vec, w.norm, batch)?;
             add(w.x, w.norm);
@@ -550,12 +640,45 @@ impl History<'_> {
     }
 }
 
-fn attention(
+fn rotate_rows(x: &mut [f32], width: usize, trig: &[f32], head: usize, split: bool) {
+    for (r, trig) in x.chunks_exact_mut(width).zip(trig.chunks_exact(head)) {
+        rope(r, trig, split);
+    }
+}
+
+fn attend_tile<T: CacheValue>(
+    c: Config,
+    w: &mut Work<'_>,
+    keys: &[T],
+    values: &[T],
+    scores: &mut [f32],
+    start: usize,
+    split: bool,
+) {
+    rotate_rows(w.q, c.dim, w.trig, c.head(), split);
+    for (j, (q, ctx)) in
+        w.q.chunks_exact(c.dim)
+            .zip(w.context_vec.chunks_exact_mut(c.dim))
+            .enumerate()
+    {
+        let n = start + j + 1;
+        attention(
+            c,
+            q,
+            ctx,
+            &keys[..n * c.kv()],
+            &values[..n * c.kv()],
+            &mut scores[..n],
+        );
+    }
+}
+
+fn attention<T: CacheValue>(
     c: Config,
     queries: &[f32],
     context_vec: &mut [f32],
-    keys: &[f32],
-    values: &[f32],
+    keys: &[T],
+    values: &[T],
     scores: &mut [f32],
 ) {
     let (kv, head) = (c.kv(), c.head());
@@ -567,7 +690,11 @@ fn attention(
         let offset = i / (c.heads / c.kv_heads) * head;
         let mut max = f32::NEG_INFINITY;
         for (score, k) in scores.iter_mut().zip(keys.chunks_exact(kv)) {
-            *score = dot(q, &k[offset..][..head]) / libm::sqrtf(head as f32);
+            *score = q
+                .iter()
+                .zip(&k[offset..][..head])
+                .fold(0., |sum, (&x, &v)| sum + x * v.expand())
+                / libm::sqrtf(head as f32);
             max = max.max(*score);
         }
         let mut sum = 0.;
@@ -579,8 +706,28 @@ fn attention(
         for (&s, v) in scores.iter().zip(values.chunks_exact(kv)) {
             let a = s / sum;
             for (o, &v) in weighted.iter_mut().zip(&v[offset..][..head]) {
-                *o += a * v;
+                *o += a * v.expand();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact;
+
+    #[test]
+    fn bf16_rounds_midpoints_to_even_and_preserves_nan() {
+        for (raw, want) in [
+            (0x3f808000, 0x3f80),
+            (0x3f818000, 0x3f82),
+            (0xbf818000, 0xbf82),
+            (0x80000000, 0x8000),
+            (0x7f800000, 0x7f80),
+            (0x00008001, 1),
+        ] {
+            assert_eq!(compact(f32::from_bits(raw)), want);
+        }
+        assert!(f32::from_bits(u32::from(compact(f32::from_bits(0x7f800001))) << 16).is_nan());
     }
 }

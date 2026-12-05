@@ -3,7 +3,7 @@ use super::{bytes, status};
 use core::{ffi::c_void, slice};
 use nomi::{
     Error,
-    llm::{Config, Decoder, Llama, Weights},
+    llm::{Config, Decoder, KvPrecision, Llama, Weights},
     stream::{HEADER_BYTES, Header, Layout, ReadAt, StreamWeights},
 };
 
@@ -66,16 +66,38 @@ pub struct Generation {
     emit: Option<unsafe extern "C" fn(*mut c_void, u32, *const f32, usize) -> i32>,
 }
 
-unsafe fn info(c: Config, size: u64, context: u32, dest: *mut LmInfo) -> Result<(), i32> {
+fn kv_precision(flag: u32) -> Result<KvPrecision, i32> {
+    match flag {
+        0 => Ok(KvPrecision::F32),
+        1 => Ok(KvPrecision::Bf16),
+        _ => Err(-1),
+    }
+}
+
+unsafe fn info(
+    c: Config,
+    size: u64,
+    context: u32,
+    dest: *mut LmInfo,
+    kv_precision: KvPrecision,
+) -> Result<(), i32> {
     if dest.is_null() || !dest.is_aligned() {
         return Err(-1);
     }
-    let n = c.arena_elements(context as usize).map_err(status)?;
+    let n = c
+        .arena_elements_with_kv(context as usize, kv_precision)
+        .map_err(status)?;
     let kv = c.kv_elements(context as usize).map_err(status)?;
     let value = LmInfo {
         file_bytes: size,
         arena_floats: n.try_into().map_err(|_| -4)?,
-        kv_floats: kv.try_into().map_err(|_| -4)?,
+        kv_floats: (if kv_precision == KvPrecision::F32 {
+            kv
+        } else {
+            kv.div_ceil(2)
+        })
+        .try_into()
+        .map_err(|_| -4)?,
         vocab: c.vocab.try_into().map_err(|_| -4)?,
     };
     unsafe { dest.write(value) };
@@ -86,6 +108,22 @@ unsafe fn info(c: Config, size: u64, context: u32, dest: *mut LmInfo) -> Result<
 /// Header points to at least 64 readable bytes. Output is writable and disjoint.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nomi_lm_info(header: *const u8, context: u32, dest: *mut LmInfo) -> i32 {
+    unsafe { nomi_lm_info_kv(header, context, dest, 0) }
+}
+
+/// # Safety
+/// The pointer requirements are the same as nomi_lm_info.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_info_kv(
+    header: *const u8,
+    context: u32,
+    dest: *mut LmInfo,
+    kv: u32,
+) -> i32 {
+    let precision = match kv_precision(kv) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     if header.is_null() {
         return -1;
     }
@@ -94,7 +132,16 @@ pub unsafe extern "C" fn nomi_lm_info(header: *const u8, context: u32, dest: *mu
         Ok(l) => l,
         Err(e) => return status(e),
     };
-    unsafe { info(layout.header().config, layout.size(), context, dest) }.map_or_else(|e| e, |_| 0)
+    unsafe {
+        info(
+            layout.header().config,
+            layout.size(),
+            context,
+            dest,
+            precision,
+        )
+    }
+    .map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety
@@ -114,7 +161,8 @@ pub unsafe extern "C" fn nomi_v0_info(
         Ok(m) => m,
         Err(e) => return status(e),
     };
-    unsafe { info(m.config(), len as u64, context, dest) }.map_or_else(|e| e, |_| 0)
+    unsafe { info(m.config(), len as u64, context, dest, KvPrecision::F32) }
+        .map_or_else(|e| e, |_| 0)
 }
 
 impl ReadAt for &LmSource {
@@ -138,6 +186,7 @@ unsafe fn generate(
     b: &LmBuffers,
     g: &Generation,
     batch: Option<&LmBatch>,
+    kv: KvPrecision,
 ) -> Result<(), i32> {
     if b.arena.is_null()
         || !b.arena.is_aligned()
@@ -154,7 +203,7 @@ unsafe fn generate(
     let context = g.prompt_tokens.checked_add(g.new_tokens - 1).ok_or(-4)?;
     let arena = unsafe { slice::from_raw_parts_mut(b.arena, b.arena_floats) };
     let prompt = unsafe { slice::from_raw_parts(g.prompt, g.prompt_tokens) };
-    let mut decoder = Decoder::new(w, context, arena).map_err(status)?;
+    let mut decoder = Decoder::with_kv(w, context, arena, kv).map_err(status)?;
     let mut logits = if let Some(batch) = batch {
         if batch.tokens < 2
             || batch.scratch.is_null()
@@ -210,6 +259,24 @@ pub unsafe extern "C" fn nomi_lm_generate_batched(
     g: *const Generation,
     batch: *const LmBatch,
 ) -> i32 {
+    unsafe { nomi_lm_generate_with_kv(source, b, g, batch, 0) }
+}
+
+/// # Safety
+/// All pointers and callbacks follow nomi_lm_generate_batched. Use the same
+/// cache precision when querying the required arena size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_generate_with_kv(
+    source: *const LmSource,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+) -> i32 {
+    let precision = match kv_precision(kv) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     if !batch.is_null() && !batch.is_aligned() {
         return -1;
     }
@@ -232,7 +299,7 @@ pub unsafe extern "C" fn nomi_lm_generate_batched(
         Ok(w) => w,
         Err(e) => return status(e),
     };
-    unsafe { generate(w, b, g, batch.as_ref()) }.map_or_else(|e| e, |_| 0)
+    unsafe { generate(w, b, g, batch.as_ref(), precision) }.map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety
@@ -256,7 +323,7 @@ pub unsafe extern "C" fn nomi_v0_generate(
         Ok(m) => m,
         Err(e) => return status(e),
     };
-    unsafe { generate(&m, &*b, &*g, None) }.map_or_else(|e| e, |_| 0)
+    unsafe { generate(&m, &*b, &*g, None, KvPrecision::F32) }.map_or_else(|e| e, |_| 0)
 }
 
 /// # Safety

@@ -6,4 +6,9 @@ config NOMI_PREFILL_BATCH
     help
         Process up to this many prompt tokens per weight read. A tile of one
         needs no extra workspace. The example prompt has five tokens.
+config NOMI_KV_BF16
+    bool "Store attention keys and values in BF16"
+    default n
+    help
+        Halves the KV cache. Reference logits must use the same KV precision.
 endmenu

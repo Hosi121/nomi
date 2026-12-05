@@ -13,7 +13,25 @@ use std::{env, fs, time::Instant};
 
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    match args.as_slice() {
+    let (kv, args) = match args.as_slice() {
+        [flag, mode, cmd, ..] if flag == "--kv" => {
+            ensure!(
+                matches!(
+                    cmd.as_str(),
+                    "stream-text" | "stream-score" | "stream-logits" | "stream-generate"
+                ),
+                "--kv applies to streaming inference"
+            );
+            let precision = match mode.as_str() {
+                "bf16" => nomi::llm::KvPrecision::Bf16,
+                "f32" => nomi::llm::KvPrecision::F32,
+                _ => bail!("expected f32 or bf16 for KV cache"),
+            };
+            (precision, &args[2..])
+        }
+        args => (nomi::llm::KvPrecision::F32, args),
+    };
+    match args {
         [cmd, src, dst] if cmd == "compile" || cmd == "compile-small" => {
             let model = onnx::Model::decode(fs::read(src)?.as_slice()).context("decode ONNX")?;
             fs::write(dst, compile::compile(model, cmd == "compile-small")?)?;
@@ -66,22 +84,22 @@ fn main() -> Result<()> {
             stream::pack(root.as_ref(), dst.as_ref(), Some(mode))?
         }
         [cmd, path, ids, window, start, end] if cmd == "stream-score" => {
-            stream::score(path, ids, window.parse()?, start.parse()?, end.parse()?)?
+            stream::score(kv, path, ids, window.parse()?, start.parse()?, end.parse()?)?
         }
         [cmd, path, ids, dest] if cmd == "stream-logits" => {
-            stream::run(path, ids, Some(dest), 0, 1)?
+            stream::run(kv, path, ids, Some(dest), 0, 1)?
         }
         [cmd, path, ids, count] if cmd == "stream-generate" => {
-            stream::run(path, ids, None, count.parse()?, 1)?
+            stream::run(kv, path, ids, None, count.parse()?, 1)?
         }
         [cmd, path, ids, count, batch] if cmd == "stream-generate" => {
-            stream::run(path, ids, None, count.parse()?, batch.parse()?)?
+            stream::run(kv, path, ids, None, count.parse()?, batch.parse()?)?
         }
         [cmd, path, tok, prompt, count, batch] if cmd == "stream-text" => {
-            stream::text(path, tok, prompt, count.parse()?, batch.parse()?)?
+            stream::text(kv, path, tok, prompt, count.parse()?, batch.parse()?)?
         }
         [cmd, path, tok, prompt, count] if cmd == "stream-text" => {
-            stream::text(path, tok, prompt, count.parse()?, 1)?
+            stream::text(kv, path, tok, prompt, count.parse()?, 1)?
         }
         [cmd, root, dst] if cmd == "pack-tokenizer" => {
             tokenizer::pack(root.as_ref(), dst.as_ref())?
@@ -115,7 +133,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-llm HF_DIR MODEL.lm [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())

@@ -66,6 +66,11 @@ typedef struct {
     float *scratch;
     size_t scratch_floats;
 } nomi_lm_batch_t;
+enum { NOMI_KV_F32 = 0, NOMI_KV_BF16 = 1 };
+// arena_floats and kv_floats report storage in 4-byte words for either cache mode.
+int32_t nomi_lm_info_kv(const uint8_t header[64], uint32_t context, nomi_lm_info_t *info, uint32_t kv);
+int32_t nomi_lm_generate_with_kv(const nomi_lm_source_t *source, const nomi_lm_buffers_t *buffers,
+                                 const nomi_generation_t *request, const nomi_lm_batch_t *batch, uint32_t kv);
 int32_t nomi_lm_prefill_space(const uint8_t header[64], uint32_t tokens, uint32_t *scratch_floats);
 int32_t nomi_lm_generate_batched(const nomi_lm_source_t *source, const nomi_lm_buffers_t *buffers,
                                  const nomi_generation_t *request, const nomi_lm_batch_t *batch);

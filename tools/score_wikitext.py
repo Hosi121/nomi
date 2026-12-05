@@ -20,6 +20,7 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--pack", type=Path, help="Omit for the PyTorch FP32 reference")
     p.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
+    p.add_argument("--kv", choices=["f32","bf16"], default="f32")
     p.add_argument("--window", type=int, default=128)
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--end", type=int)
@@ -36,7 +37,7 @@ def main():
     if not 0 <= a.start < end:
         p.error("invalid window range")
     a.output.mkdir(parents=True, exist_ok=True)
-    sig = {"config":digest(a.hf_dir / "config.json"),"tokens":hashlib.sha256(ids.tobytes()).hexdigest(),"window":a.window,"start":a.start,"end":end,
+    sig = {"kv":a.kv,"config":digest(a.hf_dir / "config.json"),"tokens":hashlib.sha256(ids.tobytes()).hexdigest(),"window":a.window,"start":a.start,"end":end,
            "model":digest(a.pack or a.hf_dir/"model.safetensors"),
            "engine":digest(a.binary) if a.pack else "transformers-fp32-eager",
            "evaluator":digest(Path(__file__))}
@@ -57,12 +58,15 @@ def main():
         if begin < end and a.pack:
             tokens = a.output/"tokens.u32"
             ids.tofile(tokens)
-            subprocess.run([a.binary,"stream-score",a.pack,tokens,str(a.window),str(begin),str(end)], stdout=f,check=True)
+            subprocess.run([a.binary,"--kv",a.kv,"stream-score",a.pack,tokens,str(a.window),str(begin),str(end)], stdout=f,check=True)
         elif begin < end:
             import torch
             import transformers
             torch.set_num_threads(2)
             net=transformers.AutoModelForCausalLM.from_pretrained(a.hf_dir,dtype=torch.float32,attn_implementation="eager",local_files_only=True).eval()
+            if a.kv == "bf16":
+                from quant_reference import use_bf16_kv
+                use_bf16_kv()
             with torch.inference_mode():
                 for i in range(begin,end):
                     block=torch.tensor(ids[i*a.window:(i+1)*a.window].astype(np.int64))

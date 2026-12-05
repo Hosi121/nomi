@@ -24,6 +24,8 @@ struct sd_reader { FILE *file; uint64_t pos, total, next_yield; };
 struct result {
     size_t step, mismatches, checked, text_bytes;
     FILE *reference;
+    bool has_ids;
+    uint32_t expected_ids[COUNT(expected)];
     const nomi_lm_source_t *tokenizer;
     bool default_prompt;
     float max_error;
@@ -108,7 +110,8 @@ static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab
             r->checked += n;
         }
     }
-    if ((r->reference || r->default_prompt) && token!=target) { ++r->mismatches; return 1; }
+    if (r->has_ids && token!=r->expected_ids[r->step-1]) { ++r->mismatches; return 1; }
+    if ((r->reference || (r->default_prompt && !r->has_ids)) && token!=target) { ++r->mismatches; return 1; }
     if (r->tokenizer) {
         size_t n;
         if (nomi_bpe_read_piece(r->tokenizer,token,r->text+r->text_bytes,sizeof(r->text)-r->text_bytes,&n)) {
@@ -141,11 +144,23 @@ void app_main(void) {
     nomi_lm_buffers_t b = {0};
     nomi_lm_batch_t batch = { .tokens=CONFIG_NOMI_PREFILL_BATCH };
     uint32_t scratch_floats=0;
+    FILE *ids_file=fopen("/sd/TOKENS.U32","rb");
+    if (ids_file) {
+        result.has_ids=fread(result.expected_ids, sizeof(uint32_t), COUNT(expected), ids_file)==COUNT(expected)
+                       && fgetc(ids_file)==EOF && !ferror(ids_file);
+        fclose(ids_file);
+        if (!result.has_ids) { ESP_LOGE("nomi", "invalid TOKENS.U32"); goto done; }
+    } else if (errno!=ENOENT) { ESP_LOGE("nomi", "cannot open TOKENS.U32"); goto done; }
     if (!prepare_prompt(&tok,&vocab)) { ESP_LOGE("nomi", "invalid prompt or tokenizer on SD"); goto done; }
     result.default_prompt = !prompt.custom;
+#ifdef CONFIG_NOMI_KV_BF16
+    const uint32_t kv = NOMI_KV_BF16;
+#else
+    const uint32_t kv = NOMI_KV_F32;
+#endif
     const size_t context = prompt.count + COUNT(expected) - 1;
     if (!source.file || stat("/sd/MODEL.LM",&st) || st.st_size < 0 ||
-        read_at(&source,0,header,sizeof(header)) || nomi_lm_info(header,context,&info) ||
+        read_at(&source,0,header,sizeof(header)) || nomi_lm_info_kv(header,context,&info,kv) ||
         (uint64_t)st.st_size != info.file_bytes || info.vocab != 49152 ||
         info.arena_floats > SIZE_MAX/sizeof(float) || nomi_lm_prefill_space(header,batch.tokens,&scratch_floats) ||
         scratch_floats > SIZE_MAX/sizeof(float)) {
@@ -164,7 +179,7 @@ void app_main(void) {
         .new_tokens=COUNT(expected), .user=&result, .emit=emit };
     ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u", info.file_bytes,
              (unsigned)(b.arena_floats*sizeof(float)),(unsigned)b.io_bytes,(unsigned)(scratch_floats*sizeof(float)));
-    int err = nomi_lm_generate_batched(&file,&b,&request,batch.tokens>1 ? &batch : NULL);
+    int err = nomi_lm_generate_with_kv(&file,&b,&request,batch.tokens>1 ? &batch : NULL,kv);
     if (result.tokenizer) {
         fputs("Generated: ",stdout);
         fwrite(result.text,1,result.text_bytes,stdout);

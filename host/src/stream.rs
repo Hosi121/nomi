@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::{
     Error,
-    llm::{Config, Decoder, Tensor, Weights},
+    llm::{Config, Decoder, KvPrecision, Tensor, Weights},
     stream::{Header, Layout, Precision, ReadAt, StreamWeights, layer_tensors},
 };
 use serde_json::Value;
@@ -277,25 +277,39 @@ impl ReadAt for &mut Reader {
     }
 }
 
-pub fn run(path: &str, csv: &str, output: Option<&str>, tokens: usize, batch: usize) -> Result<()> {
+pub fn run(
+    kv: KvPrecision,
+    path: &str,
+    csv: &str,
+    output: Option<&str>,
+    tokens: usize,
+    batch: usize,
+) -> Result<()> {
     let ids = csv
         .split(',')
         .map(str::parse::<u32>)
         .collect::<Result<Vec<_>, _>>()?;
-    run_ids(path, &ids, output, tokens, batch, |id| {
+    run_ids(kv, path, &ids, output, tokens, batch, |id| {
         println!("{id}");
         Ok(true)
     })
 }
 
-pub fn text(path: &str, tokenizer: &str, prompt: &str, tokens: usize, batch: usize) -> Result<()> {
+pub fn text(
+    kv: KvPrecision,
+    path: &str,
+    tokenizer: &str,
+    prompt: &str,
+    tokens: usize,
+    batch: usize,
+) -> Result<()> {
     let bytes = fs::read(tokenizer)?;
     let t = nomi::tokenizer::Tokenizer::load(&bytes).map_err(error)?;
     let ids = crate::tokenizer::ids(&t, prompt)?;
     ensure!(!ids.is_empty(), "prompt must have at least one token");
     let mut stdout = io::stdout().lock();
     stdout.write_all(prompt.as_bytes())?;
-    run_ids(path, &ids, None, tokens, batch, |id| {
+    run_ids(kv, path, &ids, None, tokens, batch, |id| {
         if id == t.eos() {
             return Ok(false);
         }
@@ -308,6 +322,7 @@ pub fn text(path: &str, tokenizer: &str, prompt: &str, tokens: usize, batch: usi
 }
 
 fn run_ids(
+    kv: KvPrecision,
     path: &str,
     ids: &[u32],
     output: Option<&str>,
@@ -329,7 +344,7 @@ fn run_ids(
         .len()
         .checked_add(tokens.saturating_sub(1))
         .context("context size")?;
-    let mut arena = vec![0.; c.arena_elements(capacity).map_err(error)?];
+    let mut arena = vec![0.; c.arena_elements_with_kv(capacity, kv).map_err(error)?];
     ensure!(batch > 0, "expected a positive prefill tile");
     let actual_batch = batch.min(ids.len());
     let mut scratch = if actual_batch > 1 {
@@ -337,7 +352,7 @@ fn run_ids(
     } else {
         vec![]
     };
-    let mut s = Decoder::new(m, capacity, &mut arena).map_err(error)?;
+    let mut s = Decoder::with_kv(m, capacity, &mut arena, kv).map_err(error)?;
     if let Some(output) = output {
         let mut f = BufWriter::new(File::create(output)?);
         for &id in ids {
@@ -370,7 +385,7 @@ fn run_ids(
         "{} B checkpoint, {} B inference arena ({} B KV), {} B I/O buffer, {} B prefill scratch, {} B in {} reads",
         size,
         arena.len() * 4,
-        c.kv_elements(capacity).map_err(error)? * 4,
+        c.kv_elements(capacity).map_err(error)? * if kv == KvPrecision::F32 { 4 } else { 2 },
         io_buffer.len(),
         scratch.len() * 4,
         reader.count,
@@ -381,7 +396,14 @@ fn run_ids(
 
 /// Teacher-forced next-token likelihood over independent windows. Per-window
 /// totals allow interrupted evaluations to resume at any window boundary.
-pub fn score(path: &str, input: &str, window: usize, start: usize, stop: usize) -> Result<()> {
+pub fn score(
+    kv: KvPrecision,
+    path: &str,
+    input: &str,
+    window: usize,
+    start: usize,
+    stop: usize,
+) -> Result<()> {
     ensure!(
         window >= 2 && start < stop,
         "invalid evaluation window or range"
@@ -412,8 +434,8 @@ pub fn score(path: &str, input: &str, window: usize, start: usize, stop: usize) 
         "token ID exceeds vocabulary"
     );
     let capacity = window - 1;
-    let mut arena = vec![0.; c.arena_elements(capacity).map_err(error)?];
-    let mut s = Decoder::new(model, capacity, &mut arena).map_err(error)?;
+    let mut arena = vec![0.; c.arena_elements_with_kv(capacity, kv).map_err(error)?];
+    let mut s = Decoder::with_kv(model, capacity, &mut arena, kv).map_err(error)?;
     let mut output = io::stdout().lock();
     for (index, block) in ids.chunks(window).enumerate().take(stop).skip(start) {
         if block.len() < 2 {
