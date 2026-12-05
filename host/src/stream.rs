@@ -36,8 +36,9 @@ fn hf_name(t: Tensor) -> String {
 
 fn header(config: &Value, dtype: &str) -> Result<Header> {
     ensure!(
-        config["model_type"] == "llama" && config["hidden_act"] == "silu",
-        "expected a Llama model with SiLU"
+        matches!(config["model_type"].as_str(), Some("llama" | "qwen2"))
+            && config["hidden_act"] == "silu",
+        "expected Llama or Qwen2 with SiLU"
     );
     for key in ["attention_bias", "mlp_bias"] {
         ensure!(
@@ -48,6 +49,14 @@ fn header(config: &Value, dtype: &str) -> Result<Header> {
     ensure!(
         config["rope_scaling"].is_null() && config["rope_parameters"].is_null(),
         "scaled RoPE is unsupported"
+    );
+    ensure!(
+        config["use_sliding_window"] != true
+            && (config["layer_types"].is_null()
+                || config["layer_types"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().all(|t| t == "full_attention"))),
+        "sliding-window or hybrid attention unsupported"
     );
     let integer = |k: &str| -> Result<usize> {
         Ok(config[k]
@@ -76,6 +85,7 @@ fn header(config: &Value, dtype: &str) -> Result<Header> {
             _ => bail!("unsupported safetensors dtype {dtype}"),
         },
         tied: config["tie_word_embeddings"].as_bool().unwrap_or(false),
+        qkv_bias: config["model_type"] == "qwen2",
         split_rope: !config["rope_interleaved"].as_bool().unwrap_or(false),
         theta: config["rope_theta"].as_f64().unwrap_or(10000.) as f32,
         epsilon: config["rms_norm_eps"].as_f64().context("RMS epsilon")? as f32,
@@ -165,6 +175,7 @@ pub fn pack_v0(source: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
         precision,
         tied: m.tied(),
         split_rope: false,
+        qkv_bias: false,
         theta: 10000.,
         epsilon: 1e-5,
     };
@@ -230,43 +241,60 @@ pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
 
     let layout = Layout::new(h).map_err(error)?;
     let mut ranges = vec![];
+    let mut add_tensor =
+        |name: String, r: nomi::stream::Region, vector: bool, precision: Precision| -> Result<()> {
+            let expected = if vector {
+                vec![r.cols]
+            } else {
+                vec![r.rows, r.cols]
+            };
+            let value = index
+                .get(&name)
+                .with_context(|| format!("missing {name}"))?;
+            ensure!(value["dtype"] == dtype, "{name}: inconsistent dtype");
+            let shape = value["shape"].as_array().context("tensor shape")?;
+            ensure!(
+                shape.len() == expected.len()
+                    && shape
+                        .iter()
+                        .zip(expected)
+                        .all(|(n, s)| n.as_u64() == Some(s as u64)),
+                "{name}: tensor shape"
+            );
+            let pair = value["data_offsets"].as_array().context("tensor offsets")?;
+            ensure!(pair.len() == 2);
+            let (from, to) = (
+                pair[0].as_u64().context("offset")?,
+                pair[1].as_u64().context("offset")?,
+            );
+            let width = source_precision.block().1 as u64;
+            let bytes = r.rows as u64 * r.cols as u64 * width;
+            ensure!(
+                to <= total - 8 - len && to.checked_sub(from) == Some(bytes),
+                "{name}: payload extent"
+            );
+            ranges.push((len + 8 + from, bytes, r, precision));
+            Ok(())
+        };
     for t in packed_tensors(h) {
         let r = layout.region(t).map_err(error)?;
-        let name = hf_name(t);
-        let value = index
-            .get(&name)
-            .with_context(|| format!("missing {name}"))?;
-        ensure!(value["dtype"] == dtype, "{name}: inconsistent dtype");
-        let shape = value["shape"].as_array().context("tensor shape")?;
-        let expected = if matches!(
+        let vector = matches!(
             t,
             Tensor::FinalNorm | Tensor::AttentionNorm(_) | Tensor::FfnNorm(_)
-        ) {
-            vec![r.cols]
-        } else {
-            vec![r.rows, r.cols]
-        };
-        ensure!(
-            shape.len() == expected.len()
-                && shape
-                    .iter()
-                    .zip(expected)
-                    .all(|(n, s)| n.as_u64() == Some(s as u64)),
-            "{name}: tensor shape"
         );
-        let pair = value["data_offsets"].as_array().context("tensor offsets")?;
-        ensure!(pair.len() == 2);
-        let (from, to) = (
-            pair[0].as_u64().context("offset")?,
-            pair[1].as_u64().context("offset")?,
-        );
-        let width = source_precision.block().1 as u64;
-        let bytes = r.rows as u64 * r.cols as u64 * width;
-        ensure!(
-            to <= total - 8 - len && to.checked_sub(from) == Some(bytes),
-            "{name}: payload extent"
-        );
-        ranges.push((len + 8 + from, bytes, r, h.precision.tensor(t)));
+        add_tensor(hf_name(t), r, vector, h.precision.tensor(t))?;
+        if let Tensor::Down(l) = t
+            && h.qkv_bias
+        {
+            for proj in [Tensor::Query(l), Tensor::Key(l), Tensor::Value(l)] {
+                let bias = layout
+                    .bias_region(proj)
+                    .map_err(error)?
+                    .context("QKV bias")?;
+                let name = hf_name(proj).replace(".weight", ".bias");
+                add_tensor(name, bias, true, Precision::F32)?;
+            }
+        }
     }
     let mut file = NamedTempFile::new_in(
         dest.parent()

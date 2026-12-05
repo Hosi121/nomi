@@ -45,6 +45,7 @@ fn nonaligned_reads_match_mapped_decoder_and_io_failure_can_be_retried() {
             config: c,
             precision,
             tied: false,
+            qkv_bias: false,
             split_rope: false,
             theta: 10000.,
             epsilon: 1e-5,
@@ -132,6 +133,7 @@ fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
             config: c,
             precision: dtype,
             tied: true,
+            qkv_bias: false,
             split_rope: true,
             theta: 10000.,
             epsilon: 1e-5,
@@ -184,6 +186,58 @@ fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
                 assert_eq!(a, (((i + j % 32 + j / 32) % 15) as f32 - 7.) * 0.5);
             }
             assert_eq!(v, decoded.iter().sum::<f32>());
+        }
+    }
+}
+
+#[test]
+fn qkv_bias_is_layer_local_and_added_once_per_batch_position() {
+    use nomi::llm::Weights;
+    let h = Header {
+        config: Config {
+            dim: 4,
+            hidden: 8,
+            layers: 2,
+            heads: 2,
+            kv_heads: 1,
+            vocab: 8,
+            max_context: 4,
+        },
+        precision: Precision::W4,
+        tied: true,
+        qkv_bias: true,
+        split_rope: true,
+        theta: 1e6,
+        epsilon: 1e-6,
+    };
+    let layout = Layout::new(h).unwrap();
+    let mut raw = h.encode().unwrap().to_vec();
+    raw.resize(layout.size() as usize, 0);
+    for l in 0..2 {
+        for (i, t) in [Tensor::Query(l), Tensor::Key(l), Tensor::Value(l)]
+            .into_iter()
+            .enumerate()
+        {
+            let b = layout.bias_region(t).unwrap().unwrap();
+            for j in 0..b.cols {
+                let pos = b.offset as usize + j * 4;
+                raw[pos..pos + 4].copy_from_slice(&((l * 10 + i * 2 + j + 1) as f32).to_le_bytes());
+            }
+        }
+    }
+    let mut io = [0u8; 19];
+    let mut model = StreamWeights::open(raw.as_slice(), raw.len() as u64, &mut io).unwrap();
+    for l in 0..2 {
+        for (i, t) in [Tensor::Query(l), Tensor::Key(l), Tensor::Value(l)]
+            .into_iter()
+            .enumerate()
+        {
+            let cols = layout.bias_region(t).unwrap().unwrap().cols;
+            let mut y = vec![f32::NAN; 3 * cols];
+            model.project_many(t, &[1.; 12], &mut y, 3).unwrap();
+            for (j, v) in y.into_iter().enumerate() {
+                assert_eq!(v, (l * 10 + i * 2 + j % cols + 1) as f32);
+            }
         }
     }
 }

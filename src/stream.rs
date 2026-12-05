@@ -50,6 +50,7 @@ pub struct Header {
     pub precision: Precision,
     pub tied: bool,
     pub split_rope: bool,
+    pub qkv_bias: bool,
     pub theta: f32,
     pub epsilon: f32,
 }
@@ -81,13 +82,14 @@ impl Header {
             Precision::W4 => 0x14,
             Precision::W8 => 0x18,
         };
-        h[37] = u8::from(self.tied) | (u8::from(self.split_rope) << 1);
+        h[37] =
+            u8::from(self.tied) | (u8::from(self.split_rope) << 1) | (u8::from(self.qkv_bias) << 2);
         h[40..44].copy_from_slice(&self.theta.to_le_bytes());
         h[44..48].copy_from_slice(&self.epsilon.to_le_bytes());
         Ok(h)
     }
     pub fn decode(h: &[u8; HEADER_BYTES]) -> Result<Self, Error> {
-        if &h[..8] != MAGIC || h[37] & !3 != 0 || h[38..40] != [0; 2] || h[48..] != [0; 16] {
+        if &h[..8] != MAGIC || h[37] & !7 != 0 || h[38..40] != [0; 2] || h[48..] != [0; 16] {
             return Err(Error::InvalidModel);
         }
         let u = |i| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
@@ -111,6 +113,7 @@ impl Header {
             },
             tied: h[37] & 1 != 0,
             split_rope: h[37] & 2 != 0,
+            qkv_bias: h[37] & 4 != 0,
             theta: f32::from_bits(u(40)),
             epsilon: f32::from_bits(u(44)),
         };
@@ -156,6 +159,7 @@ pub struct Layout {
     header: Header,
     first_block: u64,
     within: [u64; 10],
+    block_bytes: u64,
     final_norm: u64,
     classifier: u64,
     size: u64,
@@ -182,7 +186,15 @@ impl Layout {
                 mul(rows as u64, header.precision.tensor(t).row_bytes(cols)?)?,
             )?;
         }
-        let final_norm = add(first_block, mul(within[9], c.layers as u64)?)?;
+        let block_bytes = if header.qkv_bias {
+            add(
+                within[9],
+                mul(4, add(c.dim as u64, mul(2, c.kv() as u64)?)?)?,
+            )?
+        } else {
+            within[9]
+        };
+        let final_norm = add(first_block, mul(block_bytes, c.layers as u64)?)?;
         let end = add(
             final_norm,
             header
@@ -199,6 +211,7 @@ impl Layout {
             header,
             first_block,
             within,
+            block_bytes,
             final_norm,
             classifier,
             size,
@@ -226,6 +239,30 @@ impl Layout {
     pub fn header(&self) -> Header {
         self.header
     }
+    /// Qwen2 stores three FP32 bias vectors after each layer's matrices.
+    pub fn bias_region(&self, t: Tensor) -> Result<Option<Region>, Error> {
+        if !self.header.qkv_bias {
+            return Ok(None);
+        }
+        let c = self.header.config;
+        let (layer, prior, cols) = match t {
+            Tensor::Query(l) => (l, 0, c.dim),
+            Tensor::Key(l) => (l, c.dim as u64, c.kv()),
+            Tensor::Value(l) => (l, c.dim as u64 + c.kv() as u64, c.kv()),
+            _ => return Ok(None),
+        };
+        if layer >= c.layers {
+            return Err(Error::InvalidShape);
+        }
+        let offset =
+            self.first_block + layer as u64 * self.block_bytes + self.within[9] + prior * 4;
+        Ok(Some(Region {
+            offset,
+            rows: 1,
+            cols,
+        }))
+    }
+
     pub fn region(&self, t: Tensor) -> Result<Region, Error> {
         let (l, i, rows, cols) = Self::dims(self.header.config, t);
         if l >= self.header.config.layers {
@@ -235,7 +272,7 @@ impl Layout {
             Tensor::Embedding => HEADER_BYTES as u64,
             Tensor::Classifier => self.classifier,
             Tensor::FinalNorm => self.final_norm,
-            _ => self.first_block + l as u64 * self.within[9] + self.within[i],
+            _ => self.first_block + l as u64 * self.block_bytes + self.within[i],
         };
         Ok(Region { offset, rows, cols })
     }
@@ -333,6 +370,21 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
             bytes -= n as u64;
         }
         Ok(())
+    }
+    fn add_bias(&mut self, t: Tensor, out: &mut [f32]) -> Result<(), Error> {
+        let Some(r) = self.layout.bias_region(t)? else {
+            return Ok(());
+        };
+        let mut col = 0;
+        self.chunks(r.offset, r.cols as u64 * 4, 4, |data| {
+            let values = data.as_chunks::<4>().0;
+            for row in out.chunks_exact_mut(r.cols) {
+                for (v, &b) in row[col..].iter_mut().zip(values) {
+                    *v += f32::from_le_bytes(b);
+                }
+            }
+            col += values.len();
+        })
     }
     fn vector(&mut self, t: Tensor, row: usize, out: &mut [f32]) -> Result<(), Error> {
         let r = self.layout.region(t)?;
@@ -487,7 +539,8 @@ impl<R: ReadAt> Weights for StreamWeights<'_, R> {
         if x.len() != r.cols || out.len() != r.rows {
             return Err(Error::Length);
         }
-        self.project_region(r, x, out)
+        self.project_region(r, x, out)?;
+        self.add_bias(t, out)
     }
     fn classifier_rows(&mut self, x: &[f32], first: usize, out: &mut [f32]) -> Result<(), Error> {
         let mut r = self.layout.region(Tensor::Classifier)?;
@@ -573,6 +626,7 @@ impl<R: ReadAt> Weights for StreamWeights<'_, R> {
                 }
                 bytes = rest;
             }
-        })
+        })?;
+        self.add_bias(t, out)
     }
 }

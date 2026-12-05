@@ -256,3 +256,7 @@ python3 tools/yolo_reference.py target/yolo640.onnx target/yolo640-reference.f32
 `nomi-host inspect MODEL` は重みファイルと推論 arena のバイト数を表示する。グラフには `--ops` を付けると、各演算の番号・形状・入出力範囲を確認できる。INT8 検証アプリで `CONFIG_NOMI_PROFILE_OPS=y` にすると同じ番号にゲストサイクル数が出る。LLM は `nomi-host inspect MODEL.lm 128` のように文脈長を指定すると、ヘッダーだけを読んで FP32 / BF16 KV と語彙タイルの必要量を計算する。
 
 公式 INT8 モデルを ESP-DL の固定版でも単一コアで実行した。ESP-EMU v1.4.0 上の ESP-DL は、3 回の推論の中央値が S3 110,515,672、P4 rev3 90,349,693 ゲストサイクルだった。ESP-DL が報告する可変テンソルの PSRAM は両方 1,024,000 バイト。nomi は横方向に連続する入力をまとめて積和し、丸めを 32 ビットで計算すると、同じ公式出力を維持したまま S3 1,185,361,284、P4 713,746,857 ゲストサイクルになった（変更前は上表）。現状の nomi は可変テンソル領域を 30% 減らせる一方、公式の最適化済み INT8 実装が速い。実機での比較は今後の検証対象。
+
+### Qwen2.5 の日本語プロンプト
+
+`nomi-host pack-llm HF_DIR MODEL.lm [w4|w8]` は全層が通常の因果注意を使う Qwen2 にも対応する。Q/K/V のバイアスは重みの量子化設定にかかわらず元の値を保つ。Qwen2.5-0.5B-Instruct は原版 BF16 で 988,120,896 バイト、W4 で 278,139,456 バイト。日本語の質問を公式チャットテンプレートで構成し、ホストで 42 位置の全 6,381,312 logits を独立の PyTorch 推論と比較した。最大絶対誤差は BF16 0.0004194、W4 0.0005627。各形式で全 12 ステップの greedy ID が対応する参照と一致し、終了トークンまでの出力はそれぞれ「日本の首都は東京です。」「日本の首都は、東京です。」だった。[検証した Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775)
