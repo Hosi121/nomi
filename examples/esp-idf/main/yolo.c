@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 static esp_err_t map_data(const char *name, size_t size, const void **data, esp_partition_mmap_handle_t *map) {
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, name);
@@ -88,11 +89,21 @@ void app_main(void) {
                  (unsigned)(capacity*sizeof(value_t)), (unsigned)largest);
         goto done;
     }
+    size_t expected_count = REFERENCE_BYTES / sizeof(value_t);
     value_t *input = arena + info.input_offset;
 #ifdef NOMI_INT8
+#if CONFIG_NOMI_INT8_TEST_PATTERN == 4
+    if (expected_count < input_count) {
+        ESP_LOGE("nomi", "missing input bytes after reference");
+        goto done;
+    }
+    expected_count -= input_count;
+    memcpy(input, (const int8_t *)ref + expected_count, input_count);
+#else
     uint32_t input_state = 0x6d2b79f5;
     for (size_t i = 0; i < input_count; ++i)
         input[i] = nomi_check_input(i, CONFIG_NOMI_INT8_TEST_PATTERN, &input_state);
+#endif
 #else
     if (input_count) read_input(NULL, 0, input, input_count);
 #endif
@@ -123,7 +134,7 @@ void app_main(void) {
 #else
         err = nomi_output_span(model, MODEL_BYTES, i, &offset, &n);
 #endif
-        if (err || n > REFERENCE_BYTES/sizeof(value_t) - pos) {
+        if (err || n > expected_count - pos) {
             ESP_LOGE("nomi", "invalid output span");
             goto done;
         }
@@ -137,7 +148,7 @@ void app_main(void) {
 #endif
         }
     }
-    if (pos != REFERENCE_BYTES/sizeof(value_t)) ++failures;
+    if (pos != expected_count) ++failures;
     ESP_LOGI("nomi", "main_stack_remaining_bytes=%u", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     ESP_LOGI("nomi", "YOLO %s values=%u failures=%u max_abs=%.7f elapsed_us=%" PRId64 " active_cycles=%" PRIu64,
              failures ? "FAIL" : "PASS", (unsigned)pos, (unsigned)failures, worst, elapsed, active_cycles);
