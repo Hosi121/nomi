@@ -21,6 +21,18 @@ static esp_err_t map_data(const char *name, size_t size, const void **data, esp_
 // RTOS yield is excluded. ESP-IDF runs the main task pinned to core 0 by default.
 static uint32_t op_start;
 static uint64_t active_cycles;
+#if defined(CONFIG_NOMI_PROFILE_OPS) && defined(NOMI_INT8) && CONFIG_NOMI_BENCHMARK_FRAMES
+#define TIMED_OP_PROFILE 1
+static uint32_t *op_ends;
+static size_t profile_ops, profile_capacity;
+
+static void count_op(void) { ++profile_ops; }
+
+static void record_op_end(void) {
+    if (profile_ops < profile_capacity) op_ends[profile_ops] = (uint32_t)esp_timer_get_time();
+    ++profile_ops;
+}
+#endif
 #if defined(CONFIG_NOMI_PROFILE_OPS) && defined(NOMI_INT8)
 static unsigned op_index;
 #endif
@@ -132,9 +144,20 @@ void app_main(void) {
              (unsigned)(before_worker - heap_caps_get_free_size(internal)));
     if (CONFIG_NOMI_BENCHMARK_FRAMES) frames *= 2;
 #endif
+#ifdef TIMED_OP_PROFILE
+    // Count operators once, then pair each clean frame with an instrumented
+    // frame in the same core mode. UART output stays outside the measured call.
+    frames = 1 + 2 * frames;
+    ESP_LOGI("nomi", "profile model_sha256=%s", NOMI_PROFILE_PACK_SHA);
+#endif
     ESP_LOGI("nomi", "YOLO start model=%u arena=%u", MODEL_BYTES, (unsigned)(capacity*sizeof(value_t)));
     for (unsigned frame = 0; frame < frames; ++frame) {
         active_cycles = 0;
+#ifdef TIMED_OP_PROFILE
+        const bool warmup = frame == 0;
+        const bool capture = !warmup && frame % 2 == 0;
+        profile_ops = 0;
+#endif
         size_t expected_count = REFERENCE_BYTES / sizeof(value_t);
 #ifdef NOMI_INT8_STREAM
         i8_source_t source = {.state=0x6d2b79f5};
@@ -162,13 +185,19 @@ void app_main(void) {
 #else
         if (input_count) read_input(NULL, 0, input, input_count);
 #endif
+#if defined(TIMED_OP_PROFILE) && defined(CONFIG_NOMI_DUAL_CORE)
+        const bool dual = !warmup && (frame-1)/2 >= CONFIG_NOMI_BENCHMARK_FRAMES;
+#endif
         int64_t start = esp_timer_get_time();
         op_start = esp_cpu_get_cycle_count();
-#if defined(CONFIG_NOMI_DUAL_CORE)
+#if defined(CONFIG_NOMI_DUAL_CORE) && !defined(TIMED_OP_PROFILE)
         const bool dual = !CONFIG_NOMI_BENCHMARK_FRAMES || frame >= CONFIG_NOMI_BENCHMARK_FRAMES;
 #endif
 #ifdef NOMI_INT8
         void (*completed)(void) = CONFIG_NOMI_BENCHMARK_FRAMES ? NULL : after_op;
+#ifdef TIMED_OP_PROFILE
+        completed = warmup ? count_op : (capture ? record_op_end : NULL);
+#endif
 #if defined(CONFIG_NOMI_DUAL_CORE)
         if (dual)
 #ifdef NOMI_INT8_STREAM
@@ -244,6 +273,27 @@ void app_main(void) {
             ESP_LOGE("nomi", "YOLO FAIL values=%u failures=%u max_abs=%.7f", (unsigned)pos, (unsigned)failures, worst);
             goto done;
         }
+#ifdef TIMED_OP_PROFILE
+        if (warmup) {
+            profile_capacity = profile_ops;
+            op_ends = heap_caps_calloc(profile_capacity, sizeof(*op_ends), caps);
+            if (!profile_capacity || !op_ends) {
+                ESP_LOGE("nomi", "cannot allocate profile for %u operations", (unsigned)profile_capacity);
+                goto done;
+            }
+        } else if (capture) {
+            if (profile_ops != profile_capacity) {
+                ESP_LOGE("nomi", "profile operator count changed");
+                goto done;
+            }
+            uint32_t previous = (uint32_t)start;
+            for (size_t i = 0; i < profile_ops; ++i) {
+                ESP_LOGI("nomi", "profile frame=%u op=%u us=%" PRIu32,
+                         frame, (unsigned)i, op_ends[i] - previous);
+                previous = op_ends[i];
+            }
+        }
+#endif
 #if CONFIG_NOMI_BENCHMARK_FRAMES
 #ifndef NOMI_INT8
         ESP_LOGI("nomi", "fp32_reference_bit_differences=%u", (unsigned)bit_differences);
@@ -271,6 +321,10 @@ void app_main(void) {
         }
     }
 done:
+#ifdef TIMED_OP_PROFILE
+    free(op_ends);
+    op_ends = NULL;
+#endif
 #if defined(CONFIG_NOMI_DUAL_CORE)
     nomi_worker_destroy(worker);
 #endif
