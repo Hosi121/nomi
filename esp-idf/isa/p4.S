@@ -115,6 +115,21 @@ nomi_requant16:
 nomi_project nomi_dense16, 0
 nomi_project nomi_depth16, 1
 
+    .section .text.nomi_prefix16, "ax", @progbits
+    .p2align 2
+    .global nomi_prefix16
+    .type nomi_prefix16, @function
+nomi_prefix16:
+    nomi_load_bias
+    lw a5, 84(a0)
+    nomi_dense_row a5
+    esp.st.qacc.l.l.128.ip a3, 16
+    esp.st.qacc.l.h.128.ip a3, 16
+    esp.st.qacc.h.l.128.ip a3, 16
+    esp.st.qacc.h.h.128.ip a3, 0
+    ret
+    .size nomi_prefix16, .-nomi_prefix16
+
     .section .text.nomi_join16, "ax", @progbits
     .p2align 2
     .global nomi_join16

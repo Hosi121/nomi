@@ -252,6 +252,17 @@ pub trait BlockKernel {
         false
     }
 
+    /// Reuse a low-resolution projection for each exact 2x2 nearest block.
+    fn joined_nearest(
+        &self,
+        _block: &JoinedBlock<'_>,
+        _low: usize,
+        _width: usize,
+        _out: &mut [i8],
+    ) -> bool {
+        false
+    }
+
     /// Requantize 16 sums with validated shifts in 0..=31. Return false
     /// without modifying it for unsupported alignments, shifts or tie modes.
     fn requantize(
@@ -616,27 +627,34 @@ impl Op {
                     let lanes = bs.len();
                     let scales = scales(bs, &shifts[base..], taps, rounding)?;
                     let filter = &weights[base * taps..][..lanes * taps];
-                    if upsample == 0
-                        && let Ok(bias) = bs.try_into()
-                        && backend.joined_pointwise(
-                            &JoinedBlock {
-                                range_cache: &range_cache,
-                                sources: &views[..count],
-                                input_channels: &channels[..count],
-                                output_channels: oc,
-                                base,
-                                channels: ChannelBlock {
-                                    weights: filter,
-                                    bias,
-                                    shifts: &scales.shifts.0,
-                                    rounding,
-                                    lut,
-                                },
+                    if let Ok(bias) = bs.try_into() {
+                        let block = JoinedBlock {
+                            range_cache: &range_cache,
+                            sources: &views[..count],
+                            input_channels: &channels[..count],
+                            output_channels: oc,
+                            base,
+                            channels: ChannelBlock {
+                                weights: filter,
+                                bias,
+                                shifts: &scales.shifts.0,
+                                rounding,
+                                lut,
                             },
-                            out,
-                        )
-                    {
-                        continue;
+                        };
+                        let projected = match (count, upsample) {
+                            (_, 0) => backend.joined_pointwise(&block, out),
+                            (2, 1 | 2) => backend.joined_nearest(
+                                &block,
+                                upsample.trailing_zeros() as usize,
+                                w,
+                                out,
+                            ),
+                            _ => false,
+                        };
+                        if projected {
+                            continue;
+                        }
                     }
                     let limit = if lanes == 16 {
                         backend.tile_limit(filter)

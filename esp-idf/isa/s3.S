@@ -87,6 +87,22 @@ nomi_mac16:
 nomi_project nomi_dense16, 0
 nomi_project nomi_depth16, 1
 
+    .section .text.nomi_prefix16, "ax", @progbits
+    .p2align 2
+    .global nomi_prefix16
+    .type nomi_prefix16, @function
+nomi_prefix16:
+    entry sp, 16
+    nomi_load_bias
+    l32i a7, a2, 84
+    nomi_dense_row a7
+    ee.st.qacc_l.l.128.ip a5, 16
+    ee.st.qacc_l.h.32.ip a5, 16
+    ee.st.qacc_h.l.128.ip a5, 16
+    ee.st.qacc_h.h.32.ip a5, 0
+    retw
+    .size nomi_prefix16, .-nomi_prefix16
+
     .section .text.nomi_join16, "ax", @progbits
     .p2align 2
     .global nomi_join16

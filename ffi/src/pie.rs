@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *const Segment, weights: *const i8, out: *mut i8);
+    fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
     fn nomi_depth16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
@@ -145,50 +146,9 @@ impl BlockKernel for Pie {
     fn joined_pointwise(&self, block: &nomi::qgraph::JoinedBlock<'_>, out: &mut [i8]) -> bool {
         let parts = block.sources.len();
         let oc = block.output_channels;
-        if !(2..=4).contains(&parts)
-            || oc == 0
-            || !oc.is_multiple_of(16)
-            || !out.len().is_multiple_of(oc)
-            || block.base.checked_add(16).is_none_or(|end| end > oc)
-            || (out.as_ptr() as usize + block.base | block.channels.weights.as_ptr() as usize) & 15
-                != 0
-            || block.input_channels.len() != parts
-        {
+        let Some(mut segments) = joined_segments(block, out, None) else {
             return false;
-        }
-        let pixels = out.len() / oc;
-        let mut segments = [Segment {
-            input: core::ptr::null(),
-            tiles: 0,
-        }; 4];
-        let mut expected_weights = 0usize;
-        for ((dest, &source), &n) in segments
-            .iter_mut()
-            .zip(block.sources)
-            .zip(block.input_channels)
-        {
-            if n == 0
-                || !n.is_multiple_of(16)
-                || source.as_ptr() as usize & 15 != 0
-                || n.checked_mul(pixels) != Some(source.len())
-            {
-                return false;
-            }
-            let Some(total) = n
-                .checked_mul(16)
-                .and_then(|len| expected_weights.checked_add(len))
-            else {
-                return false;
-            };
-            expected_weights = total;
-            *dest = Segment {
-                input: source.as_ptr(),
-                tiles: (n / 16) as u32,
-            };
-        }
-        if block.channels.weights.len() != expected_weights {
-            return false;
-        }
+        };
         let Some(mut params) =
             Projection::new(&block.channels, Some((block.range_cache, block.sources)))
         else {
@@ -215,6 +175,71 @@ impl BlockKernel for Pie {
             }
             for part in &mut segments[..parts] {
                 part.input = part.input.wrapping_add(part.tiles as usize * 16);
+            }
+        }
+        true
+    }
+
+    fn joined_nearest(
+        &self,
+        block: &nomi::qgraph::JoinedBlock<'_>,
+        low: usize,
+        width: usize,
+        out: &mut [i8],
+    ) -> bool {
+        if block.sources.len() != 2 || low > 1 || width < 2 || !width.is_multiple_of(2) {
+            return false;
+        }
+        let Some(segments) = joined_segments(block, out, Some(low)) else {
+            return false;
+        };
+        let oc = block.output_channels;
+        let pixels = out.len() / oc;
+        if !pixels.is_multiple_of(width) || !(pixels / width).is_multiple_of(2) {
+            return false;
+        }
+        let sources = block.sources;
+        let channels = block.input_channels;
+        let high = 1 - low;
+        let Some(mut prefix) = Projection::new(&block.channels, Some((block.range_cache, sources)))
+        else {
+            return false;
+        };
+        prefix.tiles = segments[low].tiles;
+        let mut fine = prefix;
+        fine.rows = 1;
+        fine.tiles = segments[high].tiles;
+        let (left, right) = block.channels.weights.split_at(channels[0] * 16);
+        let filters = [left, right];
+        for (p, coarse) in sources[low].chunks_exact(channels[low]).enumerate() {
+            // All products are covered by the same prefix bound, independent of
+            // source order. Keep the unrounded QACC layout between the two calls.
+            unsafe {
+                nomi_prefix16(
+                    &prefix,
+                    coarse.as_ptr(),
+                    filters[low].as_ptr(),
+                    fine.bias.as_mut_ptr(),
+                )
+            };
+            let half_width = width / 2;
+            let top = (p / half_width) * 2 * width + (p % half_width) * 2;
+            for pixel in [top, top + 1, top + width, top + width + 1] {
+                let input = &sources[high][pixel * channels[high]..];
+                let cell = &mut out[pixel * oc + block.base..][..16];
+                unsafe {
+                    nomi_dense16(
+                        &fine,
+                        input.as_ptr(),
+                        filters[high].as_ptr(),
+                        cell.as_mut_ptr(),
+                    )
+                };
+                if let Some(table) = block.channels.lut {
+                    for v in cell {
+                        *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                    }
+                }
             }
         }
         true
@@ -307,8 +332,67 @@ impl BlockKernel for Pie {
     }
 }
 
+// Validate aligned per-pixel spans and assign the native tile count for each
+// source. A nearest-neighbour source supplies one pixel per four destinations.
+fn joined_segments(
+    block: &nomi::qgraph::JoinedBlock<'_>,
+    out: &[i8],
+    low: Option<usize>,
+) -> Option<[Segment; 4]> {
+    let parts = block.sources.len();
+    let oc = block.output_channels;
+    if !(2..=4).contains(&parts)
+        || oc == 0
+        || !oc.is_multiple_of(16)
+        || !out.len().is_multiple_of(oc)
+        || block.base.checked_add(16).is_none_or(|end| end > oc)
+        || (out.get(block.base..)?.as_ptr() as usize | block.channels.weights.as_ptr() as usize)
+            & 15
+            != 0
+        || block.input_channels.len() != parts
+    {
+        return None;
+    }
+    let pixels = out.len() / oc;
+    let mut segments = [Segment {
+        input: core::ptr::null(),
+        tiles: 0,
+    }; 4];
+    let mut expected_weights = 0usize;
+    for (i, ((dest, &source), &n)) in segments
+        .iter_mut()
+        .zip(block.sources)
+        .zip(block.input_channels)
+        .enumerate()
+    {
+        if n == 0
+            || !n.is_multiple_of(16)
+            || source.as_ptr() as usize & 15 != 0
+            || n.checked_mul(if low == Some(i) { pixels / 4 } else { pixels }) != Some(source.len())
+        {
+            return None;
+        }
+        let Some(total) = n
+            .checked_mul(16)
+            .and_then(|len| expected_weights.checked_add(len))
+        else {
+            return None;
+        };
+        expected_weights = total;
+        *dest = Segment {
+            input: source.as_ptr(),
+            tiles: (n / 16) as u32,
+        };
+    }
+    if block.channels.weights.len() != expected_weights {
+        return None;
+    }
+    Some(segments)
+}
+
 // The assembler offsets are checked below. Bias and shifts stay aligned even
 // when the caller's model contains unaligned or partial parameter banks.
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct Projection {
     bias: [u32; 16],
