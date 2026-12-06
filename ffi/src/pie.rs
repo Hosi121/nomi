@@ -63,6 +63,41 @@ impl BlockKernel for Pie {
         })
     }
 
+    fn gathered(&self, block: &nomi::qgraph::GatheredBlock<'_>, out: &mut [i8]) -> bool {
+        let weights = block.channels.weights;
+        if weights.as_ptr() as usize & 15 != 0 {
+            return false;
+        }
+        let Some(mut params) = Projection::new(&block.channels) else {
+            return false;
+        };
+        params.rows = 1;
+        params.tiles = (weights.len() / 256) as u32;
+        #[repr(align(16))]
+        struct Lanes([i8; 16]);
+        let mut result = Lanes([0; 16]);
+        block.visit_patches(out, |patch, cell| {
+            // Each packed tap supplies 16 aligned weights and the output has
+            // room for all sixteen lanes, including unused classifier lanes.
+            unsafe {
+                nomi_dense16(
+                    &params,
+                    patch.as_ptr(),
+                    weights.as_ptr(),
+                    result.0.as_mut_ptr(),
+                );
+            }
+            if let Some(table) = block.channels.lut {
+                for (v, &lane) in cell.iter_mut().zip(&result.0) {
+                    *v = table[usize::from(lane as u8 ^ 128)] as i8;
+                }
+            } else {
+                cell.copy_from_slice(&result.0[..cell.len()]);
+            }
+        });
+        true
+    }
+
     fn joined_pointwise(&self, block: &nomi::qgraph::JoinedBlock<'_>, out: &mut [i8]) -> bool {
         let parts = block.sources.len();
         let oc = block.output_channels;

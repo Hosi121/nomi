@@ -1,7 +1,7 @@
 //! Compact symmetric INT8 execution plans. Activations use the layout of the
 //! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
 mod block;
-pub use block::{ChannelBlock, ConvBlock, ConvStrip, JoinedBlock, pack_s3_bias};
+pub use block::{ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, pack_s3_bias};
 
 use crate::{
     Error, Image,
@@ -188,7 +188,7 @@ fn scales(
     taps: usize,
     rounding: Rounding,
 ) -> Result<OutputScales, Error> {
-    let mut values = [0; 16];
+    let mut values = [shifts[0]; 16];
     for (j, &b) in biases.iter().enumerate() {
         if taps > ((i64::from(i32::MAX) - i64::from(b).abs()) / 16384).max(0) as usize {
             return Err(Error::InvalidQuantization);
@@ -219,6 +219,11 @@ pub trait BlockKernel {
     fn convolve(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
         false
     }
+    /// Project one small, padded receptive field per output pixel.
+    fn gathered(&self, _block: &GatheredBlock<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
+
     /// Project multiple aligned NHWC sources without materializing their concatenation.
     fn joined_pointwise(&self, _block: &JoinedBlock<'_>, _out: &mut [i8]) -> bool {
         false
@@ -429,34 +434,27 @@ impl Op {
                 }
                 if aligned {
                     let scales = scales(bias, shifts, taps, rounding)?;
-                    #[repr(align(16))]
-                    struct Patch([i8; 144]);
-                    let mut work = Patch([0; 144]);
-                    let limit = backend.tile_limit(weights);
-                    for y in 0..o.height {
-                        let ky0 = py.saturating_sub(y * sy).min(kh);
-                        let ky1 = (h + py).saturating_sub(y * sy).min(kh);
-                        for col in 0..o.width {
-                            let kx0 = px.saturating_sub(col * sx).min(kw);
-                            let kx1 = (w + px).saturating_sub(col * sx).min(kw);
-                            if ky0 != 0 || ky1 != kh || kx0 != 0 || kx1 != kw {
-                                work.0[..taps].fill(0);
-                            }
-                            if kx1 > kx0 {
-                                for ky in ky0..ky1 {
-                                    let n = (kx1 - kx0) * ic;
-                                    let start = ((y * sy + ky - py) * w + col * sx + kx0 - px) * ic;
-                                    let dst = (ky * kw + kx0) * ic;
-                                    work.0[dst..dst + n].copy_from_slice(&x[start..start + n]);
-                                }
-                            }
-                            let mut accum = Aligned([0; 16]);
-                            let sums = &mut accum.0;
-                            sums[..oc].copy_from_slice(bias);
-                            dot_block(backend, sums, &work.0[..padded], weights, 16, limit);
-                            let dst = (y * o.width + col) * oc;
-                            finish_block(backend, &mut out[dst..dst + oc], sums, &scales, lut);
-                        }
+                    let mut biases = [0; 16];
+                    biases[..oc].copy_from_slice(bias);
+                    let block = GatheredBlock {
+                        spec,
+                        input: x,
+                        padded,
+                        channels: ChannelBlock {
+                            weights,
+                            bias: &biases,
+                            shifts: &scales.shifts.0,
+                            rounding,
+                            lut,
+                        },
+                    };
+                    if !backend.gathered(&block, out) {
+                        let limit = backend.tile_limit(weights);
+                        block.visit_patches(out, |patch, output| {
+                            let mut sums = Aligned(biases);
+                            dot_block(backend, &mut sums.0, patch, weights, 16, limit);
+                            finish_block(backend, output, &sums.0, &scales, lut);
+                        });
                     }
                     return Ok(());
                 }

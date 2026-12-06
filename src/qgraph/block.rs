@@ -31,6 +31,49 @@ pub struct JoinedBlock<'a> {
     pub channels: ChannelBlock<'a>,
 }
 
+/// Small filters whose flattened input and output channels were padded by the compiler.
+pub struct GatheredBlock<'a> {
+    pub(super) spec: Conv2d,
+    pub(super) input: &'a [i8],
+    pub(super) padded: usize,
+    pub channels: ChannelBlock<'a>,
+}
+
+impl GatheredBlock<'_> {
+    /// Visit aligned, zero-padded inputs and their exact output-channel slices.
+    pub fn visit_patches(&self, out: &mut [i8], mut visit: impl FnMut(&[i8], &mut [i8])) {
+        let i = self.spec.input();
+        let o = self.spec.output();
+        let [kh, kw] = self.spec.kernel;
+        let [sy, sx] = self.spec.stride;
+        let [py, px] = self.spec.padding;
+        let taps = kh * kw * i.channels;
+        let mut work = super::Aligned([0; 144]);
+        for y in 0..o.height {
+            let ky0 = py.saturating_sub(y * sy).min(kh);
+            let ky1 = (i.height + py).saturating_sub(y * sy).min(kh);
+            for col in 0..o.width {
+                let kx0 = px.saturating_sub(col * sx).min(kw);
+                let kx1 = (i.width + px).saturating_sub(col * sx).min(kw);
+                if ky0 != 0 || ky1 != kh || kx0 != 0 || kx1 != kw {
+                    work.0[..taps].fill(0);
+                }
+                if kx1 > kx0 {
+                    for ky in ky0..ky1 {
+                        let n = (kx1 - kx0) * i.channels;
+                        let start =
+                            ((y * sy + ky - py) * i.width + col * sx + kx0 - px) * i.channels;
+                        let dest = (ky * kw + kx0) * i.channels;
+                        work.0[dest..dest + n].copy_from_slice(&self.input[start..start + n]);
+                    }
+                }
+                let start = (y * o.width + col) * o.channels;
+                visit(&work.0[..self.padded], &mut out[start..][..o.channels]);
+            }
+        }
+    }
+}
+
 /// A horizontal run whose pixels see the same clipped filter rectangle.
 /// Strides are bytes. Slices include only the span up to the last accessible
 /// lane. A depthwise tap reads 16 channels at an input pixel.
