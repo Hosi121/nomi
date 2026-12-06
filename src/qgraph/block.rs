@@ -49,6 +49,9 @@ pub struct RgbStrip<'a> {
     pub step: usize,
 }
 
+type PatchVisitor<'a> = dyn FnMut(&[i8], &mut [i8]) + 'a;
+type RgbVisitor<'a> = dyn FnMut(RgbStrip<'_>, &mut [i8]) -> bool + 'a;
+
 // The three source rows of an interior 3x3 patch have a fixed byte width.
 // Trailing padded taps retain the zeros set when the patch was allocated.
 fn gather_rows<const BYTES: usize>(
@@ -58,7 +61,7 @@ fn gather_rows<const BYTES: usize>(
     cells: &mut [i8],
     channels: usize,
     patch: &mut [i8],
-    visit: &mut impl FnMut(&[i8], &mut [i8]),
+    visit: &mut PatchVisitor<'_>,
 ) {
     for (x, cell) in cells.chunks_exact_mut(channels).enumerate() {
         let start = x * step;
@@ -84,6 +87,13 @@ impl GatheredBlock<'_> {
         mut rgb: impl FnMut(RgbStrip<'_>, &mut [i8]) -> bool,
         mut visit: impl FnMut(&[i8], &mut [i8]),
     ) {
+        self.visit_rows(out, &mut rgb, &mut visit);
+    }
+
+    // Keep a single copy of the clipping and gather logic for both the
+    // portable accumulator and the native projection fallback.
+    #[inline(never)]
+    fn visit_rows(&self, out: &mut [i8], rgb: &mut RgbVisitor<'_>, visit: &mut PatchVisitor<'_>) {
         let i = self.spec.input();
         let o = self.spec.output();
         let [kh, kw] = self.spec.kernel;
@@ -142,15 +152,13 @@ impl GatheredBlock<'_> {
                     }
                     let patch = &mut work.0[..self.padded];
                     match kw * i.channels {
-                        9 => gather_rows::<9>(
-                            input, pitch, step, cells, o.channels, patch, &mut visit,
-                        ),
-                        24 => gather_rows::<24>(
-                            input, pitch, step, cells, o.channels, patch, &mut visit,
-                        ),
-                        48 => gather_rows::<48>(
-                            input, pitch, step, cells, o.channels, patch, &mut visit,
-                        ),
+                        9 => gather_rows::<9>(input, pitch, step, cells, o.channels, patch, visit),
+                        24 => {
+                            gather_rows::<24>(input, pitch, step, cells, o.channels, patch, visit)
+                        }
+                        48 => {
+                            gather_rows::<48>(input, pitch, step, cells, o.channels, patch, visit)
+                        }
                         _ => unreachable!(),
                     }
                     col = inner_end;
