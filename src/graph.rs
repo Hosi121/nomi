@@ -396,11 +396,11 @@ impl Op {
                     if first == 0 {
                         o.fill(b);
                     }
-                    for (&w, values) in row[first..end]
-                        .iter()
-                        .zip(source.chunks_exact(source_plane))
-                    {
-                        if let Some(width) = width {
+                    if let Some(width) = width {
+                        for (&w, values) in row[first..end]
+                            .iter()
+                            .zip(source.chunks_exact(source_plane))
+                        {
                             for (twice, src_row) in o
                                 .chunks_exact_mut(4 * width)
                                 .zip(values.chunks_exact(width))
@@ -413,11 +413,9 @@ impl Op {
                                     }
                                 }
                             }
-                        } else {
-                            for (o, &v) in o.iter_mut().zip(values) {
-                                *o += w * v;
-                            }
                         }
+                    } else {
+                        crate::conv::add_pointwise(o, &row[first..end], source);
                     }
                     if end == channels && silu {
                         for v in o {

@@ -141,6 +141,58 @@ pub struct Layer<'a, A: Arithmetic> {
     math: A,
 }
 
+// Four neighbouring outputs share adjacent input samples and all three weights.
+// A pixel receives products in the same left-to-right order as the scalar path.
+#[inline]
+fn add_row3<const STEP: usize>(input: &[f32], out: &mut [f32], [a, b, c]: [f32; 3]) {
+    out[0] += b * input[0];
+    out[0] += c * input[1];
+    let end = ((input.len() - 2) / STEP + 1).min(out.len());
+    let (interior, right) = out.split_at_mut(end);
+    let mut start = STEP - 1;
+    let (blocks, tail) = interior[1..].as_chunks_mut::<4>();
+    for block in blocks {
+        let v = &input[start..][..3 * STEP + 3];
+        for j in 0..4 {
+            let i = j * STEP;
+            block[j] = ((block[j] + a * v[i]) + b * v[i + 1]) + c * v[i + 2];
+        }
+        start += 4 * STEP;
+    }
+    for o in tail {
+        *o = ((*o + a * input[start]) + b * input[start + 1]) + c * input[start + 2];
+        start += STEP;
+    }
+    if let Some(o) = right.first_mut() {
+        *o += a * input[input.len() - 2];
+        *o += b * input[input.len() - 1];
+    }
+}
+
+// Keep the output in a register across four input channels, in OIHW order.
+// The caller supplies one contiguous input plane per weight.
+pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
+    let n = out.len();
+    let (blocks, tail) = weights.as_chunks::<4>();
+    let mut planes = source.chunks_exact(n);
+    for &[a, b, c, d] in blocks {
+        let (x, y, z, t) = (
+            planes.next().unwrap(),
+            planes.next().unwrap(),
+            planes.next().unwrap(),
+            planes.next().unwrap(),
+        );
+        for i in 0..n {
+            out[i] = (((out[i] + a * x[i]) + b * y[i]) + c * z[i]) + d * t[i];
+        }
+    }
+    for (&w, plane) in tail.iter().zip(planes) {
+        for (o, &v) in out.iter_mut().zip(plane) {
+            *o += w * v;
+        }
+    }
+}
+
 // Add one input channel into one output channel, in kernel row/column order.
 fn accumulate_spatial_plane(
     s: Conv2d,
@@ -159,6 +211,21 @@ fn accumulate_spatial_plane(
             .saturating_sub(ky)
             .div_ceil(sy)
             .min(output_y + out.len() / s.output.width);
+        if kw == 3 && px == 1 && s.input.width >= 3 && (sx == 1 || sx == 2) {
+            let coefficients = [weights[0], weights[1], weights[2]];
+            for y in y0..y1 {
+                let left = (y * sy + ky - py - input_y) * s.input.width;
+                let dst = (y - output_y) * s.output.width;
+                let input = &plane[left..][..s.input.width];
+                let row = &mut out[dst..][..s.output.width];
+                if sx == 1 {
+                    add_row3::<1>(input, row, coefficients);
+                } else {
+                    add_row3::<2>(input, row, coefficients);
+                }
+            }
+            continue;
+        }
         for (kx, &w) in weights.iter().enumerate() {
             let x0 = px.saturating_sub(kx).div_ceil(sx).min(s.output.width);
             let x1 = (s.input.width + px)
@@ -222,11 +289,7 @@ impl<'a> Layer<'a, Fp32<'a>> {
             let filters = &self.weights[channel * ic * kh * kw..][..ic * kh * kw];
             let group = &input[(channel / oc) * ic * ip..][..ic * ip];
             if s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0] {
-                for (&w, plane) in filters.iter().zip(group.chunks_exact(ip)) {
-                    for (o, &v) in out.iter_mut().zip(plane) {
-                        *o += w * v;
-                    }
-                }
+                add_pointwise(out, filters, group);
             } else {
                 for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip)) {
                     accumulate_spatial_plane(s, filter, plane, 0, out, 0);

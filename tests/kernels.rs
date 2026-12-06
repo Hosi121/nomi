@@ -144,6 +144,34 @@ fn planar_kernel_keeps_fp32_results_for_padding_stride_and_groups() {
 }
 
 #[test]
+fn fp32_tiles_match_each_ordered_sum_at_edges_and_channel_tails() {
+    for width in 1..=18 {
+        for (k, s) in [(1, 1), (3, 1), (3, 2)] {
+            let shape =
+                Conv2d::new(image(10, 3, width), 4, [k, k], [s, s], [k / 2, k / 2], 2).unwrap();
+            let data = |n| {
+                (0..n)
+                    .map(|i: usize| ((i * 17 % 71) as f32 - 34.) / 13.)
+                    .collect::<Vec<_>>()
+            };
+            let x = data(shape.input().elements().unwrap());
+            let w = data(shape.weight_elements());
+            let l = Layer::fp32(shape, &w, &[0.3, -0.9, 1., -1.], false).unwrap();
+            let mut got = vec![0.; shape.output().elements().unwrap()];
+            let mut want = got.clone();
+            l.run_reference(&x, &mut want).unwrap();
+            l.run(&x, &mut got).unwrap();
+            assert!(
+                got.iter()
+                    .zip(want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "width {width}, kernel {k}, stride {s}"
+            );
+        }
+    }
+}
+
+#[test]
 fn channel_streaming_matches_two_full_convolutions_across_group_and_source_boundaries() {
     use nomi::conv::{channel_pair_scratch, run_channel_pair, run_channel_pair_rows};
     for (g1, g2) in [(1, 1), (2, 3), (4, 6)] {
