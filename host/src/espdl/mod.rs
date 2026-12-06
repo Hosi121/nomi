@@ -23,30 +23,51 @@ impl Step<'_> {
 }
 
 fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
-    let mut uses = HashMap::new();
-    for n in &g.nodes {
+    // A private producer output can be consumed directly, even when another
+    // branch is scheduled between producer and activation. Graph outputs are
+    // observable too and therefore count as consumers.
+    let mut sole_consumer = HashMap::new();
+    for (i, n) in g.nodes.iter().enumerate() {
         for v in &n.ins {
-            *uses.entry(v.as_str()).or_insert(0) += 1;
+            sole_consumer
+                .entry(v.as_str())
+                .and_modify(|c| *c = None)
+                .or_insert(Some(i));
         }
     }
     for v in &g.outputs {
-        *uses.entry(v.as_str()).or_insert(0) += 1;
+        sole_consumer.insert(v.as_str(), None);
     }
-    let mut steps = vec![];
-    let mut i = 0;
-    while i < g.nodes.len() {
-        let n = &g.nodes[i];
-        let f = g.nodes.get(i + 1).filter(|f| {
-            n.outs.len() == 1
-                && uses.get(n.outs[0].as_str()) == Some(&1)
-                && f.ins.first() == n.outs.first()
-                && matches!(
-                    (n.op.as_str(), f.op.as_str()),
-                    ("Conv", "Swish") | ("Softmax", "QuantizeLinear")
-                )
+    let mut folded = vec![false; g.nodes.len()];
+    let mut steps = Vec::new();
+    for (i, n) in g.nodes.iter().enumerate() {
+        if folded[i] {
+            continue;
+        }
+        let fused = match n.outs.as_slice() {
+            [v] => sole_consumer
+                .get(v.as_str())
+                .copied()
+                .flatten()
+                .filter(|&j| {
+                    let f = &g.nodes[j];
+                    j > i
+                        && f.ins.first() == Some(v)
+                        && (j == i + 1 || f.ins[1..].iter().all(|s| g.constants.contains_key(s)))
+                        && matches!(
+                            (n.op.as_str(), f.op.as_str()),
+                            ("Conv", "Swish") | ("Softmax", "QuantizeLinear")
+                        )
+                }),
+            _ => None,
+        };
+        if let Some(j) = fused {
+            folded[j] = true;
+        }
+        steps.push(Step {
+            n,
+            fused: fused.map(|j| &g.nodes[j]),
         });
-        steps.push(Step { n, fused: f });
-        i += 1 + usize::from(f.is_some());
     }
     steps
 }
@@ -123,6 +144,7 @@ struct Compiler<'a> {
     shapes: HashMap<String, Vec<usize>>,
     spans: HashMap<String, Span>,
     weights: Vec<u8>,
+    tables: HashMap<[u8; 256], Span>,
     rounding: Rounding,
     joined: HashMap<String, Joined>,
 }
@@ -141,6 +163,15 @@ impl Compiler<'_> {
         };
         self.weights.extend_from_slice(data);
         Ok(s)
+    }
+    fn store_table(&mut self, bytes: &[u8]) -> Result<Span> {
+        let table: &[u8; 256] = bytes.try_into().context("INT8 lookup table length")?;
+        if let Some(&span) = self.tables.get(table) {
+            return Ok(span);
+        }
+        let span = self.store(bytes, 1)?;
+        self.tables.insert(*table, span);
+        Ok(span)
     }
     fn exp(&self, name: &str) -> Result<i32> {
         if let Some(v) = self.g.vals.get(name) {
@@ -287,7 +318,7 @@ impl Compiler<'_> {
                     let t = &self.g.constants[f.text("lut")?];
                     ensure!(t.dtype == 3 && t.raw.len() == 256);
                     let bytes = t.raw;
-                    Some(self.store(bytes, 1)?)
+                    Some(self.store_table(bytes)?)
                 } else {
                     None
                 };
@@ -348,7 +379,7 @@ impl Compiler<'_> {
                 ops.push(Op::Lut {
                     src,
                     dst,
-                    table: self.store(bytes, 1)?,
+                    table: self.store_table(bytes)?,
                 });
             }
             "RequantizeLinear" | "Mul" => {
@@ -365,7 +396,7 @@ impl Compiler<'_> {
                 ops.push(Op::Lut {
                     src,
                     dst,
-                    table: self.store(&bytes, 1)?,
+                    table: self.store_table(&bytes)?,
                 });
             }
             "Add" => {
@@ -572,6 +603,7 @@ pub fn compile(data: &[u8], chip: &str, report_path: Option<&std::path::Path>) -
         shapes,
         spans: names.into_iter().zip(spans).collect(),
         weights: vec![],
+        tables: HashMap::new(),
         rounding,
         joined,
     };
@@ -622,4 +654,39 @@ pub fn compile(data: &[u8], chip: &str, report_path: Option<&std::path::Path>) -
         std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
     Ok(blob)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fusion_crosses_an_independent_branch_and_keeps_observable_intermediates() {
+        let node = |op: &str, x: &str, y: &str| Node {
+            name: y.into(),
+            op: op.into(),
+            ins: vec![x.into()],
+            outs: vec![y.into()],
+            attrs: HashMap::new(),
+        };
+        let mut g = Graph {
+            nodes: vec![
+                node("Conv", "input", "a"),
+                node("Conv", "input", "b"),
+                node("Swish", "a", "c"),
+                node("Swish", "b", "d"),
+            ],
+            vals: HashMap::new(),
+            constants: HashMap::new(),
+            input: "input".into(),
+            outputs: vec!["b".into(), "c".into(), "d".into()],
+        };
+        let plan = steps(&g);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].outputs(), &["c"]);
+        assert_eq!(plan[1].outputs(), &["b"]);
+        assert_eq!(plan[2].outputs(), &["d"]);
+        g.nodes.push(node("Swish", "a", "e"));
+        assert_eq!(steps(&g).len(), 5);
+    }
 }
