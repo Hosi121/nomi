@@ -70,7 +70,7 @@ pub enum WideOp {
 fn sample(data: &[u8], i: usize) -> i16 {
     i16::from_le_bytes([data[2 * i], data[2 * i + 1]])
 }
-fn shifted(value: i64, shift: i8, round: Rounding) -> i16 {
+pub(super) fn shifted(value: i64, shift: i8, round: Rounding) -> i16 {
     if shift <= 0 {
         return ((value.clamp(-32768, 32767) as i32) << (-i16::from(shift)).min(16))
             .clamp(-32768, 32767) as i16;
@@ -86,7 +86,7 @@ fn shifted(value: i64, shift: i8, round: Rounding) -> i16 {
         + i64::from(rem > half || (rem == half && (round == Rounding::HalfUp || floor & 1 != 0))))
     .clamp(-32768, 32767) as i16
 }
-fn round_f32(value: f32, round: Rounding) -> i16 {
+pub(super) fn round_f32(value: f32, round: Rounding) -> i16 {
     (match round {
         Rounding::HalfUp => libm::floorf(value + 0.5),
         Rounding::HalfEven => libm::rintf(value),

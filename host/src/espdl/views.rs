@@ -16,7 +16,7 @@ pub(super) fn same_bytes(
     if step.fused.is_some()
         || !matches!(
             node.op.as_str(),
-            "Reshape" | "Squeeze" | "Flatten" | "Transpose" | "RequantizeLinear"
+            "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Transpose" | "RequantizeLinear"
         )
     {
         return Ok(false);

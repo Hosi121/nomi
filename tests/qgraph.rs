@@ -306,3 +306,61 @@ fn row_reader_retries_and_checks_each_source_extent_before_calling_back() {
         });
     assert_eq!((result, calls), (Err(Error::Length), 1));
 }
+
+#[cfg(feature = "espdl-transformer")]
+#[test]
+fn proposal_selection_is_stable_at_the_cutoff_and_preserves_invalid_anchors() {
+    use nomi::qgraph::{detector::DetectorOp, wide::Operand};
+    let mut arena = [0i8; 20];
+    arena[..8].copy_from_slice(&[-4, 4, 4, -3, 7, 1, 4, 4]);
+    let indices = span(8, 8);
+    Op::Detector(DetectorOp::ProposalIndices {
+        logits: span(0, 8),
+        dst: indices,
+        classes: 2,
+    })
+    .execute(&[], Rounding::HalfEven, &mut arena)
+    .unwrap();
+    assert_eq!(&arena[8..16], &[2, 0, 0, 0, 0, 0, 0, 0]);
+    let anchors: [i16; 4] = [32767, 0, -12, 0];
+    Op::Detector(DetectorOp::Gather {
+        indices,
+        source: Operand::Constant(span(0, 8)),
+        dst: span(16, 4),
+        cols: 1,
+        wide: true,
+        out16: true,
+        anchor: true,
+        shift: 1,
+    })
+    .execute(
+        bytemuck::cast_slice(&anchors),
+        Rounding::HalfEven,
+        &mut arena,
+    )
+    .unwrap();
+    assert_eq!(
+        bytemuck::cast_slice::<i8, u8>(&arena[16..]),
+        &[250, 255, 255, 127]
+    );
+}
+
+#[cfg(feature = "espdl-transformer")]
+#[test]
+fn bilinear_half_pixel_edges_and_half_even_ties() {
+    use nomi::qgraph::tensor::TensorOp;
+    let mut arena = [0; 20];
+    arena[..4].copy_from_slice(&[0, 2, 4, 6]);
+    Op::Tensor(TensorOp::Bilinear {
+        src: span(0, 4),
+        dst: span(4, 16),
+        hwc: [2, 2, 1],
+        output: [4, 4],
+    })
+    .execute(&[], Rounding::HalfEven, &mut arena)
+    .unwrap();
+    assert_eq!(
+        &arena[4..],
+        &[0, 0, 2, 2, 1, 2, 2, 3, 3, 4, 4, 5, 4, 4, 6, 6]
+    );
+}

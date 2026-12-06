@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Allocation-free inference kernels for ESP32-S3 and ESP32-P4"
 
+[features]
+espdl-transformer = []
+
 [dependencies]
 bytemuck = { version = "1.25.2", default-features = false }
 libm = { version = "0.2", default-features = false }

@@ -12,6 +12,7 @@ doctest = false
 [features]
 esp-pie = []
 esp-dual-core = []
+espdl-transformer = ["nomi/espdl-transformer"]
 
 [dependencies]
 nomi = { path = ".." }

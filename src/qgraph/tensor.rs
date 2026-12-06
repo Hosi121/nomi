@@ -1,0 +1,312 @@
+//! Portable tensor operations used between quantized transformer blocks.
+use super::{
+    product,
+    wide::{Binary, Operand, round_f32, shifted},
+};
+use crate::{
+    Error,
+    graph::{Span, separate},
+    quant::Rounding,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum TensorOp {
+    Reduce {
+        src: Span,
+        dst: Span,
+        axis_len: u32,
+        inner: u32,
+        wide: bool,
+        factor: f32,
+    },
+    Bilinear {
+        src: Span,
+        dst: Span,
+        hwc: [u32; 3],
+        output: [u32; 2],
+    },
+    Broadcast {
+        left: Span,
+        right: Operand,
+        dst: Span,
+        shape: [u32; 5],
+        lhs: [u32; 5],
+        rhs: [u32; 5],
+        kind: Binary,
+        wide: bool,
+        scale: f32,
+    },
+    Clip {
+        src: Span,
+        dst: Span,
+        low: i16,
+        high: i16,
+    },
+    Logit {
+        src: Span,
+        dst: Span,
+        input_scale: f32,
+        output_scale: f32,
+        epsilon: f32,
+    },
+    Softmax16 {
+        src: Span,
+        dst: Span,
+        width: u32,
+        tables: Span,
+    },
+    Quantize16 {
+        src: Span,
+        dst: Span,
+        scale: f32,
+    },
+}
+
+pub(super) fn read(data: &[u8], i: usize, wide: bool) -> i32 {
+    if wide {
+        i32::from(i16::from_le_bytes([data[2 * i], data[2 * i + 1]]))
+    } else {
+        i32::from(data[i] as i8)
+    }
+}
+fn store(out: &mut [u8], value: f32, round: Rounding) {
+    if out.len() == 2 {
+        out.copy_from_slice(&round_f32(value, round).to_le_bytes())
+    } else {
+        out[0] = round.to_i8(value) as u8
+    }
+}
+fn coord(i: usize, size: usize, target: usize, round: Rounding) -> (usize, usize, i32) {
+    let p = ((i as f32 + 0.5) * (size as f32 / target as f32) - 0.5).clamp(0., (size - 1) as f32);
+    let start = p as usize;
+    (
+        start,
+        (start + 1).min(size - 1),
+        i32::from(round_f32((1. - (p - start as f32)) * 16384., round)),
+    )
+}
+impl TensorOp {
+    pub(super) fn execute(
+        self,
+        bank: &[u8],
+        round: Rounding,
+        arena: &mut [i8],
+    ) -> Result<(), Error> {
+        let arena = bytemuck::cast_slice_mut::<i8, u8>(arena);
+        match self {
+            Self::Reduce {
+                src,
+                dst,
+                axis_len,
+                inner,
+                wide,
+                factor,
+            } => {
+                let (pre, out) = separate(arena, dst)?;
+                let x = pre.get(src)?;
+                let n = axis_len as usize;
+                let stride = inner as usize;
+                let bytes = 1 + usize::from(wide);
+                let row = product(&[n, stride, bytes])?;
+                if !x.len().is_multiple_of(row) || x.len() / n != out.len() || !factor.is_finite() {
+                    return Err(Error::Length);
+                }
+                for (row, output) in x
+                    .chunks_exact(row)
+                    .zip(out.chunks_exact_mut(stride * bytes))
+                {
+                    for (j, o) in output.chunks_exact_mut(bytes).enumerate() {
+                        let sum: i64 = (0..n)
+                            .map(|r| i64::from(read(row, r * stride + j, wide)))
+                            .sum();
+                        store(o, sum as f32 * factor, round);
+                    }
+                }
+            }
+            Self::Bilinear {
+                src,
+                dst,
+                hwc,
+                output,
+            } => {
+                let (pre, out) = separate(arena, dst)?;
+                let x = pre.get(src)?;
+                let [h, w, c] = hwc.map(|v| v as usize);
+                let [oh, ow] = output.map(|v| v as usize);
+                if x.len() != product(&[h, w, c])? || out.len() != product(&[oh, ow, c])? {
+                    return Err(Error::Length);
+                }
+                for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
+                    let (y0, y1, wy) = coord(i / ow, h, oh, round);
+                    let (x0, x1, wx) = coord(i % ow, w, ow, round);
+                    let mut taps = [
+                        wy * wx,
+                        wy * (16384 - wx),
+                        (16384 - wy) * wx,
+                        (16384 - wy) * (16384 - wx),
+                    ]
+                    .map(|v| (v + 8192) >> 14);
+                    let mut largest = 0;
+                    for j in 1..4 {
+                        if taps[j] > taps[largest] {
+                            largest = j
+                        }
+                    }
+                    taps[largest] += 16384 - taps.iter().sum::<i32>();
+                    let offsets =
+                        [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1].map(|v| v * c);
+                    for (j, o) in pixel.iter_mut().enumerate() {
+                        let sum: i32 = (0..4)
+                            .map(|k| i32::from(x[offsets[k] + j] as i8) * taps[k])
+                            .sum();
+                        *o = shifted(i64::from(sum), 14, round).clamp(-128, 127) as u8;
+                    }
+                }
+            }
+            Self::Broadcast {
+                left,
+                right,
+                dst,
+                shape,
+                lhs,
+                rhs,
+                kind,
+                wide,
+                scale,
+            } => {
+                let (pre, out) = separate(arena, dst)?;
+                let a = pre.get(left)?;
+                let b = match right {
+                    Operand::Tensor(s) => pre.get(s)?,
+                    Operand::Constant(s) => s.read(bank)?,
+                };
+                let bytes = 1 + usize::from(wide);
+                let dims = shape.map(|v| v as usize);
+                if product(&dims)?.checked_mul(bytes) != Some(out.len()) || !scale.is_finite() {
+                    return Err(Error::Length);
+                }
+                for (steps, span) in [(lhs, a), (rhs, b)] {
+                    let last = dims
+                        .iter()
+                        .zip(steps)
+                        .try_fold(0usize, |offset, (&d, s)| {
+                            offset.checked_add((d - 1).checked_mul(s as usize)?)
+                        })
+                        .ok_or(Error::SizeOverflow)?;
+                    if last >= span.len() / bytes {
+                        return Err(Error::Length);
+                    }
+                }
+                for (i, o) in out.chunks_exact_mut(bytes).enumerate() {
+                    let (mut pos, mut ai, mut bi) = (i, 0, 0);
+                    for j in (0..5).rev() {
+                        let ix = pos % dims[j];
+                        pos /= dims[j];
+                        ai += ix * lhs[j] as usize;
+                        bi += ix * rhs[j] as usize;
+                    }
+                    let (l, r) = (read(a, ai, wide), read(b, bi, wide));
+                    let v = match kind {
+                        Binary::Add => (l + r) as f32,
+                        Binary::Sub => (l - r) as f32,
+                        Binary::Mul => (l * r) as f32 * scale,
+                        Binary::Div => l as f32 / r as f32 * scale,
+                    };
+                    store(o, v, round);
+                }
+            }
+            Self::Clip {
+                src,
+                dst,
+                low,
+                high,
+            } => {
+                let (pre, out) = separate(arena, dst)?;
+                let x = pre.get(src)?;
+                if x.len() != out.len() || !out.len().is_multiple_of(2) || low > high {
+                    return Err(Error::InvalidShape);
+                }
+                for (i, o) in out.chunks_exact_mut(2).enumerate() {
+                    o.copy_from_slice(&(read(x, i, true) as i16).clamp(low, high).to_le_bytes())
+                }
+            }
+            Self::Logit {
+                src,
+                dst,
+                input_scale,
+                output_scale,
+                epsilon,
+            } => {
+                let (pre, out) = separate(arena, dst)?;
+                let x = pre.get(src)?;
+                if x.len() != out.len()
+                    || !out.len().is_multiple_of(2)
+                    || !(epsilon > 0. && epsilon < 1.)
+                {
+                    return Err(Error::InvalidShape);
+                }
+                for (i, o) in out.chunks_exact_mut(2).enumerate() {
+                    let p = (read(x, i, true) as f32 * input_scale).clamp(0., 1.);
+                    store(
+                        o,
+                        libm::logf(p.max(epsilon) / (1. - p).max(epsilon)) * output_scale,
+                        round,
+                    );
+                }
+            }
+            Self::Softmax16 {
+                src,
+                dst,
+                width,
+                tables,
+            } => {
+                let (pre, out) = separate(arena, dst)?;
+                let x = pre.get(src)?;
+                let w = width as usize;
+                let table: &[f32] = bytemuck::try_cast_slice(tables.read(bank)?)
+                    .map_err(|_| Error::InvalidModel)?;
+                let n = product(&[w, 2])?;
+                if table.len() != 512
+                    || !x.len().is_multiple_of(n)
+                    || x.len().checked_mul(2) != Some(out.len())
+                {
+                    return Err(Error::Length);
+                }
+                for (row, out) in x.chunks_exact(n).zip(out.chunks_exact_mut(4 * w)) {
+                    let peak = (0..w)
+                        .map(|i| read(row, i, true))
+                        .max()
+                        .ok_or(Error::Length)?;
+                    let mut sum = 0.;
+                    for (i, o) in out.chunks_exact_mut(4).enumerate() {
+                        let diff = (peak - read(row, i, true)) as usize;
+                        let e = table[diff % 256] * table[256 + diff / 256];
+                        sum += e;
+                        o.copy_from_slice(&e.to_le_bytes());
+                    }
+                    let inv = 1. / sum;
+                    for o in out.chunks_exact_mut(4) {
+                        let e = f32::from_le_bytes([o[0], o[1], o[2], o[3]]);
+                        o.copy_from_slice(&(e * inv).to_le_bytes());
+                    }
+                }
+            }
+            Self::Quantize16 { src, dst, scale } => {
+                let (pre, out) = separate(arena, dst)?;
+                let x = pre.get(src)?;
+                if !x.len().is_multiple_of(4) || x.len() / 2 != out.len() {
+                    return Err(Error::Length);
+                }
+                for (v, o) in x.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
+                    store(
+                        o,
+                        f32::from_le_bytes([v[0], v[1], v[2], v[3]]) * scale,
+                        round,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

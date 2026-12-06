@@ -20,6 +20,7 @@ impl Compiler<'_> {
             "Reshape"
                 | "Flatten"
                 | "Squeeze"
+                | "Unsqueeze"
                 | "Transpose"
                 | "Concat"
                 | "Slice"

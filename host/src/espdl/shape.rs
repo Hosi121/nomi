@@ -16,6 +16,21 @@ pub(super) fn elems(d: &[usize]) -> Result<usize> {
 pub(super) fn strides(d: &[usize]) -> Result<Vec<usize>> {
     (0..d.len()).map(|i| elems(&d[i + 1..])).collect()
 }
+pub(super) fn broadcast(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let rank = a.len().max(b.len());
+    let mut out = vec![1; rank];
+    for shape in [a, b] {
+        for (v, &d) in out[rank - shape.len()..].iter_mut().zip(shape) {
+            ensure!(
+                *v == 1 || d == 1 || *v == d,
+                "incompatible broadcast dimensions"
+            );
+            *v = (*v).max(d);
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn geometry(n: &Node) -> Result<([usize; 2], [usize; 2], [usize; 2])> {
     let k = n.ints("kernel_shape")?;
     let s = n.ints("strides")?;
@@ -129,6 +144,108 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                         vec![1, c.output().height, c.output().width, oc]
                     };
                 }
+                "ProposalIndices" => {
+                    let k: usize = n.int("topk")?.try_into()?;
+                    ensure!(
+                        x.len() == 3 && x[0] == 1 && k > 0 && k <= x[1] && g.vals[name].dtype == 3
+                    );
+                    y = vec![k];
+                }
+                "ProposalGather" => {
+                    let b = if let Ok(t) = constant(1) {
+                        &t.dims
+                    } else {
+                        rhs()?
+                    };
+                    ensure!(x.len() == 1 && b.len() == 3 && b[0] == 1);
+                    y = vec![1, x[0], b[2]];
+                }
+                "TopKValues" => {
+                    let k = constant(1)?.ints()?;
+                    let a = axis(n.int("axis")?, x.len())?;
+                    ensure!(
+                        a + 1 == x.len()
+                            && k.len() == 1
+                            && n.int("largest")? == 1
+                            && n.int("sorted")? == 1
+                            && k[0] > 0
+                            && k[0] <= x[a] as i64
+                    );
+                    y[a] = k[0] as usize;
+                }
+                "MSDeformableAttention" => {
+                    ensure!(n.ins.len() == 3 && x.len() == 4 && x[0] == 1);
+                    let loc = rhs()?;
+                    let probs = shapes.get(&n.ins[2]).context("deformable probabilities")?;
+                    ensure!(
+                        loc.len() == 5
+                            && loc[0] == 1
+                            && loc[4] == 2
+                            && probs == &loc[..4]
+                            && x[2] == loc[2]
+                    );
+                    let levels = n.ints("spatial_shapes")?;
+                    let points = n.ints("num_points_list")?;
+                    ensure!(
+                        levels.len() == 6
+                            && points.len() == 3
+                            && levels.iter().chain(points).all(|&v| v > 0 && v <= 65535)
+                    );
+                    ensure!(
+                        levels.chunks_exact(2).map(|p| p[0] * p[1]).sum::<i64>() == x[1] as i64
+                            && points.iter().sum::<i64>() == loc[3] as i64
+                    );
+                    y = vec![1, loc[1], elems(&x[2..])?];
+                }
+                "GatedLayerNorm" => {
+                    ensure!(n.ins.len() == 5 && x.len() == 3 && x[0] == 1);
+                    let a = rhs()?;
+                    ensure!(
+                        a.len() == 3
+                            && a[..2] == x[..2]
+                            && a[2].checked_mul(2) == Some(x[2])
+                            && shapes.get(&n.ins[2]) == Some(a)
+                    );
+                    for i in [3, 4] {
+                        ensure!(constant(i)?.dims == [a[2]] && constant(i)?.dtype == 5);
+                    }
+                    y = a.clone();
+                }
+                "DFineBoxDecode" => {
+                    ensure!(
+                        n.ins.len() == 3
+                            && x.last() == Some(&4)
+                            && rhs()? == x
+                            && constant(2)?.floats()?.len() == 1
+                    );
+                }
+                "Attention" => {
+                    ensure!(
+                        x.len() == 4
+                            && x[0] == 1
+                            && n.ins.len() == 3
+                            && n.ins[1..].iter().all(|v| shapes.get(v) == Some(x))
+                    );
+                }
+                "LayerNormalization" => {
+                    ensure!(n.ins.len() == 3 && axis(n.int("axis")?, x.len())? == x.len() - 1);
+                    let channels = *x.last().context("missing channels")?;
+                    for t in [constant(1)?, constant(2)?] {
+                        ensure!(
+                            t.dims == [channels]
+                                && t.exp.len() == 1
+                                && t.dtype == g.vals[name].dtype
+                        );
+                    }
+                }
+                "RotaryEmbedding" => {
+                    ensure!(
+                        x.len() == 4 && x[0] == 1 && x[3].is_multiple_of(2) && n.ins.len() == 3
+                    );
+                    for t in [constant(1)?, constant(2)?] {
+                        ensure!(t.dims == [1, x[2], x[3] / 2] && t.dtype == 5 && t.exp.len() == 1);
+                    }
+                }
                 "Gemm" => {
                     let w = constant(1)?;
                     ensure!(
@@ -152,6 +269,22 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     ensure!((-rank..=rank).contains(&a));
                     let a = if a < 0 { a + rank } else { a } as usize;
                     y = vec![elems(&x[..a])?, elems(&x[a..])?];
+                }
+                "Unsqueeze" => {
+                    let axes = constant(1)?.ints()?;
+                    let rank = axes.len() + x.len();
+                    ensure!(rank <= 5);
+                    let mut insert = vec![false; rank];
+                    for v in axes {
+                        let index = axis(v, rank)?;
+                        ensure!(!insert[index]);
+                        insert[index] = true;
+                    }
+                    let mut dims = x.iter();
+                    y = insert
+                        .into_iter()
+                        .map(|extra| if extra { 1 } else { *dims.next().unwrap() })
+                        .collect();
                 }
                 "Squeeze" => {
                     let axes = constant(1)?
@@ -177,19 +310,32 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     }
                 }
                 "GlobalAveragePool" | "ReduceMean" => {
-                    if n.op == "ReduceMean" {
-                        let axes = constant(1)?.ints()?;
-                        ensure!(
-                            (x.len() == 4 && axes == [1, 2]) || (x.len() == 3 && axes == [1]),
-                            "spatial ReduceMean required"
-                        );
-                    }
-                    ensure!(matches!(x.len(), 3 | 4) && x[0] == 1);
-                    if n.op == "ReduceMean" && n.int("keepdims")? == 0 {
-                        y = vec![1, *x.last().unwrap()];
+                    let axes = if n.op == "ReduceMean" {
+                        constant(1)?
+                            .ints()?
+                            .into_iter()
+                            .map(|a| axis(a, x.len()))
+                            .collect::<Result<Vec<_>>>()?
                     } else {
-                        y[1..x.len() - 1].fill(1);
-                    }
+                        ensure!(matches!(x.len(), 3 | 4) && x[0] == 1);
+                        (1..x.len() - 1).collect()
+                    };
+                    ensure!(
+                        !axes.is_empty() && (axes.len() == 1 || axes == [1, 2]),
+                        "unsupported reduction axes"
+                    );
+                    let keep = n.op != "ReduceMean" || n.int("keepdims")? != 0;
+                    y = x
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &d)| {
+                            if axes.contains(&i) {
+                                keep.then_some(1)
+                            } else {
+                                Some(d)
+                            }
+                        })
+                        .collect();
                 }
                 "PRelu" => {
                     let a = constant(1)?;
@@ -228,31 +374,15 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                         "undefined INT8 lookup table"
                     );
                 }
-                "RequantizeLinear" | "QuantizeLinear" | "Softmax" => {}
-                "Sub" | "Div" | "Mul" => {
-                    if let Ok(t) = constant(1) {
-                        ensure!(elems(&t.dims)? == 1);
+                "InverseSigmoid" | "Clip" | "Relu" | "RequantizeLinear" | "QuantizeLinear"
+                | "Softmax" => {}
+                "Add" | "Sub" | "Div" | "Mul" => {
+                    let b = if let Ok(t) = constant(1) {
+                        &t.dims
                     } else {
-                        let b = rhs()?;
-                        ensure!(
-                            b.len() == x.len() && b.iter().zip(x).all(|(r, l)| r == l || *r == 1)
-                        );
-                        // A contiguous trailing block is repeated for each outer index.
-                        let start = b.iter().position(|&v| v != 1).unwrap_or(b.len());
-                        ensure!(b[start..] == x[start..], "noncontiguous Mul broadcast");
-                    }
-                }
-                "Add" => {
-                    if let Ok(t) = constant(1) {
-                        ensure!(
-                            matches!(t.dtype, 3 | 5)
-                                && x.ends_with(
-                                    &t.dims[t.dims.iter().take_while(|&&v| v == 1).count()..]
-                                )
-                        );
-                    } else {
-                        ensure!(rhs()? == x);
-                    }
+                        rhs()?
+                    };
+                    y = broadcast(x, b)?;
                 }
                 "Split" => {
                     let a = axis(n.int("axis")?, x.len())?;
@@ -329,9 +459,9 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                             steps[j] == 1
                                 && starts[j] >= 0
                                 && starts[j] < ends[j]
-                                && usize::try_from(ends[j])? <= x[a]
+                                && starts[j] < x[a] as i64
                         );
-                        y[a] = usize::try_from(ends[j] - starts[j])?;
+                        y[a] = usize::try_from(ends[j].min(x[a] as i64) - starts[j])?;
                     }
                 }
                 "MatMul" => {
@@ -345,6 +475,18 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     );
                     y[rank - 1] = b[rank - 1];
                 }
+                "Resize" if n.text("mode")? == "linear" => {
+                    ensure!(
+                        x.len() == 4
+                            && x[0] == 1
+                            && n.text("coordinate_transformation_mode")? == "half_pixel"
+                            && n.int("antialias")? == 0
+                    );
+                    let sizes = constant(3)?.ints()?;
+                    ensure!(sizes.len() == 4);
+                    y[1] = sizes[2].try_into()?;
+                    y[2] = sizes[3].try_into()?;
+                }
                 "Resize" => {
                     ensure!(
                         x.len() == 4
@@ -352,7 +494,18 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                             && n.text("nearest_mode")? == "floor"
                             && n.text("coordinate_transformation_mode")? == "asymmetric"
                     );
-                    let scales = constant(2)?.floats()?;
+                    let scales = if let Ok(t) = constant(3) {
+                        let sizes = t.ints()?;
+                        ensure!(sizes.len() == 4 && sizes[2] > 0 && sizes[3] > 0);
+                        vec![
+                            1.,
+                            1.,
+                            sizes[2] as f32 / x[1] as f32,
+                            sizes[3] as f32 / x[2] as f32,
+                        ]
+                    } else {
+                        constant(2)?.floats()?
+                    };
                     ensure!(
                         scales.len() == 4
                             && scales[..2] == [1., 1.]

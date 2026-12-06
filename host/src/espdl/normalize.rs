@@ -1,11 +1,65 @@
 //! Express exporter variants in terms of the graph operations used by the planner.
 use super::reader::{Attr, Graph, Node};
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
     let mut nodes = Vec::with_capacity(g.nodes.len());
+    let read: HashSet<String> = g
+        .nodes
+        .iter()
+        .flat_map(|n| n.ins.iter())
+        .chain(&g.outputs)
+        .cloned()
+        .collect();
     for mut n in std::mem::take(&mut g.nodes) {
+        if n.op == "ProposalTopKSelect" {
+            ensure!(n.ins.len() == 3 && n.outs.len() == 3);
+            let k = n.int("topk")?;
+            let ranks = format!("{}.proposal_indices", n.name);
+            ensure!(!g.vals.contains_key(&ranks) && !g.constants.contains_key(&ranks));
+            g.vals.insert(
+                ranks.clone(),
+                super::reader::Value {
+                    dims: vec![k.try_into()?],
+                    dtype: 6,
+                    exp: 0,
+                },
+            );
+            nodes.push(Node {
+                name: ranks.clone(),
+                op: "ProposalIndices".into(),
+                ins: vec![n.ins[0].clone()],
+                outs: vec![ranks.clone()],
+                attrs: n.attrs.clone(),
+            });
+            for (i, source) in [1, 0, 2].into_iter().enumerate() {
+                if read.contains(&n.outs[i]) {
+                    nodes.push(Node {
+                        name: format!("{}.gather_{i}", n.name),
+                        op: "ProposalGather".into(),
+                        ins: vec![ranks.clone(), n.ins[source].clone()],
+                        outs: vec![n.outs[i].clone()],
+                        attrs: HashMap::from([
+                            ("quant_type".into(), Attr::Text("S16".into())),
+                            ("anchor".into(), Attr::Int(i64::from(i == 2))),
+                        ]),
+                    });
+                }
+            }
+            continue;
+        }
+        if n.op == "TopK" && n.outs.len() == 2 && !read.contains(&n.outs[1]) {
+            n.outs.truncate(1);
+            n.op = "TopKValues".into();
+        }
+        if matches!(n.op.as_str(), "Add" | "Mul")
+            && n.ins.len() == 2
+            && g.constants.contains_key(&n.ins[0])
+            && !g.constants.contains_key(&n.ins[1])
+        {
+            n.ins.swap(0, 1);
+        }
         if n.op == "Resize" && n.text("mode")? == "nearest" {
             let x = n.ins.first().context("missing resize source")?;
             let y = n.outs.first().context("missing resize result")?;

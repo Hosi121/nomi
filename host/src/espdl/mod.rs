@@ -1,11 +1,15 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
+mod detector;
 mod energy;
+mod exp;
 mod insert_zeros;
 mod normalize;
 mod output_split;
 mod reader;
 mod shape;
+mod tensor;
 mod tiles;
+mod transformer;
 mod views;
 mod wide;
 use crate::arena::{self, Lifetime};
@@ -61,6 +65,8 @@ fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
                     j > i
                         && f.ins.first() == Some(v)
                         && (j == i + 1 || f.ins[1..].iter().all(|s| g.constants.contains_key(s)))
+                        && !(n.op == "Softmax"
+                            && g.vals.get(&n.ins[0]).is_some_and(|x| x.dtype == 5))
                         && matches!(
                             (n.op.as_str(), f.op.as_str()),
                             ("Conv" | "SubpixelConv2x", "Swish") | ("Softmax", "QuantizeLinear")
@@ -133,6 +139,7 @@ fn joined_inputs(
             );
             if let Some(resize) = producers.get(name).filter(|p| {
                 p.op == "Resize"
+                    && p.text("mode").ok() == Some("nearest")
                     && uses[name] == 1
                     && shapes[&p.ins[0]][1].checked_mul(2) == Some(shapes[name][1])
             }) {
@@ -159,6 +166,8 @@ struct Compiler<'a> {
     shifts: HashMap<Vec<u8>, Span>,
     tables: HashMap<[u8; 256], Span>,
     table_group: u32,
+    attention_exp: Option<Span>,
+    sigmoid_tables: HashMap<i32, Span>,
     rounding: Rounding,
     joined: HashMap<String, Joined>,
 }
@@ -268,6 +277,18 @@ impl Compiler<'_> {
     }
 
     fn lower(&mut self, n: &Node, fused: Option<&Node>) -> Result<Vec<Op>> {
+        if let Some(op) = self.detector_op(n)? {
+            ensure!(fused.is_none());
+            return Ok(vec![op]);
+        }
+        if let Some(op) = self.tensor_op(n)? {
+            ensure!(fused.is_none());
+            return Ok(vec![op]);
+        }
+        if let Some(op) = self.transformer_op(n)? {
+            ensure!(fused.is_none());
+            return Ok(vec![op]);
+        }
         if let Some(op) = self.wide_op(n)? {
             ensure!(fused.is_none());
             return Ok(vec![op]);
@@ -298,7 +319,7 @@ impl Compiler<'_> {
         };
         if matches!(
             n.op.as_str(),
-            "Reshape" | "Squeeze" | "Flatten" | "Transpose" | "Slice"
+            "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Transpose" | "Slice"
         ) {
             ensure!(
                 self.exp(x)? == self.exp(y)?,
@@ -700,7 +721,7 @@ impl Compiler<'_> {
                     offset += len;
                 }
             }
-            "Reshape" | "Squeeze" | "Flatten" => {
+            "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" => {
                 self.add_copy(&mut ops, (x, y), &[elems(&shape)?], &[1], &[1], (0, 0))?
             }
             "Transpose" => {
@@ -835,6 +856,26 @@ fn compile_graph(
     };
     let imported_nodes = g.nodes.len();
     normalize::normalize(&mut g)?;
+    for n in &g.nodes {
+        ensure!(
+            !n.ins.is_empty() && !n.outs.is_empty(),
+            "{} has no input or output",
+            n.name
+        );
+        for name in n.ins.iter().filter(|v| !v.is_empty()).chain(&n.outs) {
+            ensure!(
+                g.vals.contains_key(name) || g.constants.contains_key(name),
+                "missing tensor metadata for {name} in {}",
+                n.name
+            );
+        }
+    }
+    ensure!(
+        g.outputs
+            .iter()
+            .all(|v| g.vals.get(v).is_some_and(|t| matches!(t.dtype, 3 | 5))),
+        "quantized pack outputs must be INT8 or INT16"
+    );
     let shapes = shape::infer(&g)?;
     insert_zeros::fuse(&mut g, &shapes)?;
     let (joined, skip) = joined_inputs(&g, &shapes)?;
@@ -866,6 +907,7 @@ fn compile_graph(
         let width = match g.vals.get(v).context("missing tensor metadata")?.dtype {
             3 => 1,
             5 => 2,
+            1 | 6 => 4,
             _ => bail!("unsupported materialized tensor type for {v}"),
         };
         Ok(elems(&shapes[v])?
@@ -1107,6 +1149,8 @@ fn compile_graph(
         shifts: HashMap::new(),
         tables: HashMap::new(),
         table_group: 0,
+        attention_exp: None,
+        sigmoid_tables: HashMap::new(),
         rounding,
         joined,
     };
@@ -1213,7 +1257,7 @@ fn compile_graph(
     blob.resize(blob.len().next_multiple_of(16), 0);
     blob.extend(&c.weights);
     eprintln!(
-        "{chip}: {} operations before fusion; {} bytes plan, {} bytes parameters, {peak} bytes INT8 arena",
+        "{chip}: {} operations before fusion; {} bytes plan, {} bytes parameters, {peak} bytes activation arena",
         imported_nodes,
         ops.len(),
         c.weights.len()

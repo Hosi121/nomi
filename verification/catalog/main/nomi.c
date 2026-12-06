@@ -2,6 +2,8 @@
 #include "digest.h"
 #include "esp_heap_caps.h"
 #include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <stdint.h>
 
 // The host verifier writes the pack length followed by the aligned pack.
@@ -39,6 +41,8 @@ void app_main(void) {
         input[width * i] = (i * 37) % 65;
         // The high byte is zero from calloc for this input pattern.
     }
+    // Long single-core kernels share CPU time with the idle task and its watchdog.
+    vTaskPrioritySet(NULL, tskIDLE_PRIORITY);
     int err = nomi_i8_run(mapped, bytes, arena, info.arena_bytes, NULL);
     if (err) {
         ESP_LOGE("nomi", "inference failed (%d)", err);

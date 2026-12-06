@@ -212,7 +212,7 @@ fn main() -> Result<()> {
             };
             result.map_err(|e| anyhow!("run: {e:?}"))?;
             eprintln!(
-                "host INT8 inference {:.2?}, {} bytes arena",
+                "host quantized inference {:.2?}, {} bytes arena",
                 start.elapsed(),
                 arena.len()
             );

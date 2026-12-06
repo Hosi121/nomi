@@ -12,6 +12,11 @@ config NOMI_DUAL_CORE
     help
         Runs independent INT8 output bands, FP32 planes and mapped language-model
         projections on both cores. Reuse the worker across inference calls.
+config NOMI_ESPDL_TRANSFORMER
+    bool "Include quantized transformer detector kernels"
+    default n
+    help
+        Enables the attention, proposal and decoder operations used by LTDETRv2 packs.
 config NOMI_SIZE_OPT
     bool "Optimize Rust firmware code for flash size"
     default n

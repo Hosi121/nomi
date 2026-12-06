@@ -1,7 +1,15 @@
 //! Compact symmetric INT8 execution plans. Activations use the layout of the
 //! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
+#[cfg(feature = "espdl-transformer")]
+pub mod attention;
 mod block;
+#[cfg(feature = "espdl-transformer")]
+pub mod detector;
 mod rows;
+#[cfg(feature = "espdl-transformer")]
+pub mod tensor;
+#[cfg(feature = "espdl-transformer")]
+pub mod transformer;
 mod transpose;
 pub mod wide;
 pub use block::{
@@ -168,6 +176,14 @@ pub enum Op {
         factor: u8,
     },
     Wide(wide::WideOp),
+    #[cfg(feature = "espdl-transformer")]
+    Transformer(transformer::TransformerOp),
+    #[cfg(feature = "espdl-transformer")]
+    Attention(attention::Attention),
+    #[cfg(feature = "espdl-transformer")]
+    Tensor(tensor::TensorOp),
+    #[cfg(feature = "espdl-transformer")]
+    Detector(detector::DetectorOp),
 }
 
 fn product(shape: &[usize]) -> Result<usize, Error> {
@@ -528,6 +544,14 @@ impl Op {
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
+            #[cfg(feature = "espdl-transformer")]
+            Detector(op) => return op.execute(data, rounding, arena),
+            #[cfg(feature = "espdl-transformer")]
+            Tensor(op) => return op.execute(data, rounding, arena),
+            #[cfg(feature = "espdl-transformer")]
+            Attention(op) => return op.execute(data, rounding, arena),
+            #[cfg(feature = "espdl-transformer")]
+            Transformer(op) => return op.execute(data, rounding, arena),
             Wide(op) => return op.execute(data, rounding, arena),
             ReadInput { .. } => return Err(Error::ReadFailed),
             PadCopy { src, dst, prefix } => {
