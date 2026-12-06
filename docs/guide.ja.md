@@ -1,10 +1,10 @@
 # nomi の使い方とモデル別の検証手順
 
-コマンドはリポジトリのルートから実行する。各モデルの初回測定、データセット、検証用パーティションも掲載している。現行版の速度と実行条件は [README](../README.md) と [マルチコア測定記録](../verification/multicore_results.json) を参照。
+コマンドはリポジトリのルートから実行する。各モデルの初回測定、データセット、検証用パーティションも掲載している。現行版の速度と実行条件は [README](../README.md) と [INT8 測定記録](../verification/int8_stream_results.json) を参照。
 
 ## 何が動くか
 
-INT8 の YOLO11n 320 は、バス写真1枚の推論が2コアで S3 321.6 ms、P4 rev3 100.6 ms。公式 ESP-DL 3.3.16 は同じ条件で 375.3 ms、121.4 ms だった。ESP-EMU 1.4.0 のゲスト時間を各3回測定した中央値で、前処理・NMS・出力照合は時間に含めない。推論領域を 700 KiB から 500 KiB に抑えたプランは、最後の最近傍拡大カーネル変更前に 326.3 ms、101.7 ms だった。各入力の6ヘッドすべてが公式出力とバイト単位で一致した。実機の速度・消費電力は未測定。[比較条件と再現手順](../verification/README.md#dual-core-benchmark)
+INT8 の YOLO11n 320 は、バス写真1枚の推論が2コアで S3 315.0 ms、P4 rev3 100.6 ms。公式 ESP-DL 3.3.16 は 375.3 ms、121.4 ms。いずれも ESP-EMU 1.4.0 のゲスト時間を各3回測定した中央値で、前処理・NMS・出力照合は区間外。475 KiB の行入力プランは、Flash からの入力コピー込みで 324.9 ms、103.0 ms だった。画像を先頭から順に1回読み、5入力すべてで6ヘッドの出力が公式とバイト単位で一致した。実機の速度・消費電力は未測定。[比較条件と再現手順](../verification/README.md#int8-stream)
 
 量子化なしの YOLO11n 704 は、8 MiB PSRAM の S3 エミュレーターで動作した。ホスト側の `compile-stream-budget` に 8,200,000 B を指定すると、畳み込みが最後に読む入力を再利用し、7,953,088 B の連続領域で実行できる。ストレージから重みを読む TinyStories 15M は、W4・W8 のどちらも外部 RAM なしで検証している。[704 の実行手順](../verification/README.md#fp32-budget-test)
 
@@ -115,7 +115,9 @@ done
 target/release/nomi-host detect target/int8/s3.q8 810 1080 target/fixtures/bus.rgb
 ```
 
-INT8 の arena を優先するときは `nomi-host compile-espdl-small s3 MODEL.espdl MODEL.q8 --arena-report placement.json` を選ぶ。P4 は `s3` を `p4` に変える。同じ重みと丸めを使い、各層を同じ arena に収まる幅の帯で処理する。このモデルでは最初の畳み込みペアが 32 出力行ずつ、結合を含むペアが 8 出力行ずつになる。入力は従来どおり NHWC を一度書き込む。読み終えた画像領域を検出器自身が再利用するので、次の画像は推論ごとに書き込む。ESP-IDF の `CONFIG_NOMI_SIZE_OPT=y` では Rust ライブラリをフラッシュ容量優先でビルドできる。
+画像をまとめて渡し、INT8 の arena を 500 KiB に抑えるときは `nomi-host compile-espdl-small s3 MODEL.espdl MODEL.q8 --arena-report placement.json` を選ぶ。P4 は `s3` を `p4` に変える。同じ重みと丸めを使い、各層を同じ arena に収まる幅の帯で処理する。このモデルでは最初の畳み込みペアが 32 出力行ずつ、結合を含むペアが 8 出力行ずつになる。入力は従来どおり NHWC を一度書き込む。読み終えた画像領域を検出器自身が再利用するので、次の画像は推論ごとに書き込む。ESP-IDF の `CONFIG_NOMI_SIZE_OPT=y` では Rust ライブラリをフラッシュ容量優先でビルドできる。
+
+カメラやファイルから量子化済みの NHWC データを順に渡せる場合は、`nomi-host compile-espdl-stream` で 475 KiB のプランを作る。`nomi_i8_info` の `input_bytes` はゼロになり、画像全体のバイト数は `nomi_i8_input_bytes` で取得できる。`nomi_i8_run_from_reader` または `nomi_i8_run_dual_from_reader` のコールバックで、要求された分を渡されたバッファに直接書き込む。YOLO11n 320 ではフレームごとに先頭から5回で読み終える。[照合と再現手順](../verification/README.md#int8-stream)
 
 各機種向けの固定入力に対する 6 ヘッドを、同じモデルを実行した公式 ESP-DL v3.3.16 の出力と照合した。S3 と P4 の各 302,400 バイトが一致した。比較順は box0, score0, box1, score1, box2, score2。P4 の参照ファームは ESP-IDF v5.5.2 の `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n` と ESP-EMU v1.4.0 の内蔵 rev3 ROM、S3 の参照ファームは S3 エミュレータで実行した。
 
@@ -267,7 +269,7 @@ python3 tools/yolo_reference.py target/yolo640.onnx target/yolo640-reference.f32
 
 `nomi-host inspect MODEL` は重みファイルと推論 arena のバイト数を表示する。グラフには `--ops` を付けると、各演算の番号・形状・入出力範囲を確認できる。INT8 検証アプリで `CONFIG_NOMI_PROFILE_OPS=y` にすると同じ番号にゲストサイクル数が出る。LLM は `nomi-host inspect MODEL.lm 128` のように文脈長を指定すると、ヘッダーだけを読んで FP32 / BF16 KV と語彙タイルの必要量を計算する。
 
-公式 INT8 エンジンが報告する可変テンソル用の PSRAM は 1,024,000 B。nomi の行分割版は同じ入出力に 512,000 B を使う。公式との比較には同じ量子化済みモデルを用い、S3 の HalfUp と P4 の HalfEven をそれぞれ維持する。[比較アプリと測定手順](../verification/README.md)
+公式 INT8 エンジンが報告する可変テンソル用の PSRAM は 1,024,000 B。Nomi の行分割版は同じ入出力に 512,000 B、行入力版は 486,400 B を使う。公式との比較には同じ量子化済みモデルを用い、S3 の HalfUp と P4 の HalfEven をそれぞれ維持する。[比較アプリと測定手順](../verification/README.md)
 
 ### Qwen2.5 の日本語プロンプト
 

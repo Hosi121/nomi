@@ -2,11 +2,11 @@
 
 Nomi is a Rust inference framework for the ESP32-S3 and ESP32-P4. Its compiler runs on your PC and puts the weights, execution order and tensor addresses in one model file. The `no_std` runtime maps the file from flash and executes it in a caller-owned arena. C and C++ applications can use the ESP-IDF component.
 
-On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector in **101 ms** on two cores. ESP-DL takes **121 ms** on the same image and returns the same 302,400 output bytes. On the S3 emulator the times are **322 ms** and **375 ms**. These are inference times for a prepared input. Physical-board timing and power measurements are still open. [Benchmark details](verification/multicore_results.json) · [日本語の使い方](docs/guide.ja.md)
+On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector in **101 ms** on two cores. ESP-DL takes **121 ms** on the same image and returns the same 302,400 output bytes. On the S3 emulator the times are **315 ms** and **375 ms**. These are inference times for a prepared input. Physical-board timing and power measurements are still open. [Benchmark details](verification/int8_stream_results.json) · [日本語の使い方](docs/guide.ja.md)
 
 ## Why Nomi?
 
-**Find out whether a model fits before flashing it.** The host compiler assigns an address and a lifetime to every temporary tensor. The firmware borrows one arena of that size. For YOLO11n 320 INT8 you can choose a 700 KiB plan, or a 500 KiB plan that runs adjacent convolutions a few rows at a time. The weights and integer rounding are the same. For both chips, a Quint check on the exported plans found that the largest set of simultaneously live reservations fills the arena exactly. Reducing it further requires changing what runs together. [Memory planner](host/src/arena.rs) · [Placement checks](verification/README.md)
+**Find out whether a model fits before flashing it.** The host compiler assigns an address and a lifetime to every temporary tensor. The firmware borrows one arena of that size. YOLO11n 320 INT8 uses 700 KiB with a resident image, 500 KiB with tiled convolutions, or 475 KiB when it reads the image in bands. The 475 KiB plan reads each of the 307,200 input bytes once. It keeps the three rows shared by neighboring bands in the arena. The weights and integer rounding stay the same. Quint checks that live reservations and their views fit the exported layout. [Memory planner](host/src/arena.rs) · [Placement checks](verification/README.md)
 
 **Skip work that a faster kernel would still have to do.** Consider a channel concatenation feeding a 1×1 convolution. The convolution can read the original branches in order and accumulate their contributions directly. This saves a write of the combined tensor and a read of the same bytes. At a channel split, the compiler can send groups of output filters straight to their consumers. S3 and P4 have separate 128-bit PIE kernels for these paths. On YOLO11n 320, the full plan executes 153 operations from a 252-operation import. You can inspect the count with the command below. [INT8 compiler](host/src/espdl) · [PIE kernels](esp-idf/isa)
 
@@ -20,12 +20,22 @@ YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with i
 
 | Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | Nomi 1→2 cores |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ESP32-S3 | 690.8 ms | 599.8 ms | 375.3 ms | **321.6 ms** | 1.87× |
+| ESP32-S3 | 690.8 ms | 593.2 ms | 375.3 ms | **315.0 ms** | 1.88× |
 | ESP32-P4 rev3 | 225.9 ms | 194.8 ms | 121.4 ms | **100.6 ms** | 1.94× |
 
-Nomi uses the 700 KiB plan and flash-mapped weights here. ESP-DL uses its default parameter placement and its explicit single- or multi-core execution mode. ESP-DL also supports static memory planning and dual-core convolutions. S3 kernel selection depends on activation ranges. The measurement record includes signed random values, extremes, zeros and a deterministic pattern as well as the photo. [Measurements and conditions](verification/multicore_results.json) · [Reproduce the timing](verification/README.md#dual-core-benchmark) · [ESP-DL verifier](verification/espdl) · [ESP-DL design](https://github.com/espressif/esp-dl/blob/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/README.md)
+Nomi uses the 700 KiB plan and flash-mapped weights here. ESP-DL uses its default parameter placement and its explicit single- or multi-core execution mode. ESP-DL also supports static memory planning and dual-core convolutions. S3 kernel selection depends on activation ranges. The tests also cover signed random values, extremes, zeros and a deterministic pattern. [Nomi measurements](verification/int8_stream_results.json) · [ESP-DL measurements and conditions](verification/multicore_results.json) · [Reproduce the timing](verification/README.md#dual-core-benchmark) · [ESP-DL verifier](verification/espdl) · [ESP-DL design](https://github.com/espressif/esp-dl/blob/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/README.md)
 
-The smaller INT8 plan saves **200 KiB** of arena. It uses 512,000 B for activations and scratch. ESP-DL reports 1,024,000 B of variable tensor storage for this model. Before the final nearest-neighbor kernel change, the 500 KiB plan took 326.3 ms on S3 and 101.7 ms on P4 in the two-core photo test. The table above uses the final kernel. The full-plan model files are 2.66 MB on both targets. The dual-core verifier apps are 230,848 B and 238,704 B respectively, an increase of 4,464 B and 2,800 B over the current single-core builds. Weights are stored in a separate partition. [Flash sizes and raw timings](verification/multicore_results.json)
+For applications with a tighter RAM budget, the compiler can tile the first two convolutions and accept the image a band at a time. On the same two-core photo test, this saves 225 KiB and adds 9.9 ms on S3 or 2.4 ms on P4.
+
+| Input plan | Arena | S3 | P4 rev3 |
+| --- | ---: | ---: | ---: |
+| Full, resident image | 700 KiB | 315.0 ms | 100.6 ms |
+| Tiled, resident image | 500 KiB | 319.0 ms | 101.5 ms |
+| Tiled, forward-only input | **475 KiB** | 324.9 ms | 103.0 ms |
+
+The streamed times include copying input bands from flash. The resident plans receive the image before the timer starts. ESP-DL reports 1,024,000 B of variable tensor storage for this model. [Reproduce the streamed comparison](verification/README.md#int8-stream)
+
+The full-plan model files are 2.66 MB on both targets. The dual-core verifier apps are 232,928 B on S3 and 241,152 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and raw timings](verification/int8_stream_results.json)
 
 ## Try it on your computer
 
@@ -39,19 +49,19 @@ python3 tools/verify_int8.py s3 target/fixtures/s3.espdl target/int8
 target/release/nomi-host inspect target/int8/s3.q8
 ```
 
-For the smaller arena, pass `--small` to the verifier. To inspect every reservation, run the compiler directly.
+Pass `--small` for a resident image or `--stream` for a forward-only image source. To inspect the streamed reservations, run the compiler directly.
 
 ```sh
-target/release/nomi-host compile-espdl-small s3 target/fixtures/s3.espdl target/int8/s3-small.q8 --arena-report target/int8/placement.json
+target/release/nomi-host compile-espdl-stream s3 target/fixtures/s3.espdl target/int8/s3-stream.q8 --arena-report target/int8/placement.json
 ```
 
-On an ESP, add `esp-idf/` to the application's `EXTRA_COMPONENT_DIRS`, map the model partition, and allocate the arena size reported by `nomi_i8_info`. The example restores the input for each frame, calls `nomi_i8_run` or `nomi_i8_run_dual`, and reads the six heads in order. Flash usage for the linked app and the model partition is reported separately. [ESP-IDF example](examples/esp-idf) · [Board and emulator instructions](docs/guide.ja.md)
+On an ESP, add `esp-idf/` to the application's `EXTRA_COMPONENT_DIRS`, map the model partition, and allocate the arena size reported by `nomi_i8_info`. The example calls `nomi_i8_run` or `nomi_i8_run_dual` for resident images. For a streamed pack, the corresponding `_from_reader` functions request NHWC bytes in order on the calling task. Both paths return the same six raw heads. Flash usage for the linked app and the model partition is reported separately. [ESP-IDF example](examples/esp-idf) · [Board and emulator instructions](docs/guide.ja.md)
 
 ## Models and precision
 
 | Workload | Verified configuration | Reference |
 | --- | --- | --- |
-| YOLO11n, INT8 | S3 and P4 rev3, 320×320. Both arena sizes and core counts | ESP-DL, all six raw heads |
+| YOLO11n, INT8 | S3 and P4 rev3, 320×320. Resident, tiled and streamed input plans, one or two cores | ESP-DL, all six raw heads |
 | YOLO11n, FP32 | Row-fed 320×320 and 640×640 on both chips. Budgeted 704×704 on S3 | Ordered scalar Rust and ONNX Runtime |
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |
 | SmolLM2-135M | S3 and P4, BF16 weights streamed from SD | PyTorch, 245,760 logits |

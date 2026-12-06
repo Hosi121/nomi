@@ -1,6 +1,6 @@
 # 推論プランの検証
 
-S3・P4 の現行版で YOLO11n を比較する手順と計測値は「[1コアと2コアの YOLO を比較する](#dual-core-benchmark)」に掲載している。
+S3・P4 で YOLO11n を動かす手順と、同じ画像で比較した推論時間・メモリ使用量を掲載している。[1コアと2コアの比較](#dual-core-benchmark) · [INT8 行入力の計測](#int8-stream)
 
 検証時は Java 21 と Quint 0.35.0 を使用した。Node.js 環境では `npm exec --yes --package=@informalsystems/quint@0.35.0 -- quint --version` で固定版を呼び出せる。以下の `quint` は同じ版の CLI を指す。
 
@@ -139,7 +139,7 @@ P4 rev3 は `chip=p4`、32 MiB PSRAM と `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n` 
 
 ESP-IDF 5.5.2 と ESP-EMU 1.4.0 を使う。Nomi と公式 ESP-DL の両方で機種ごとの同じモデルと入力を使い、毎回6ヘッドを照合する。S3 は 160 MHz・8 MiB PSRAM、P4 は rev3・400 MHz・32 MiB PSRAM。Nomi は各入力で起動し直し、写真を各3回、合成入力4種類を各1回実行する。公式側は同じ起動内で入力を切り替え、写真と先頭の合成入力を各3回、他を各1回実行する。ゲストの `esp_timer` で推論呼び出しを囲み、前処理・NMS・照合を計測から外した。公式のパラメータ配置は既定値、Nomi の重みは Flash マップ。実機のキャッシュ・PSRAM 帯域・消費電力は今後の測定項目。[生データ](multicore_results.json)
 
-5入力・2プラン・2機種の全組合せを `1ef8beb` で照合した。最終カーネル `09dabab` では通常プランの写真を含む9組を再測定した。生データの各入力に、完走した版と各コア数の全測定値を記録している。
+5入力・2プラン・2機種の全組合せを `1ef8beb` で照合した。当時のカーネル `09dabab` では通常プランの写真を含む9組を再測定した。生データの各入力に、完走した版と各コア数の全測定値を記録している。
 
 以下はリポジトリのルートで実行する。ESP-IDF の環境を有効化し、[機種別の Rust ツールチェーン](../docs/guide.ja.md) を用意する。写真の復元には Python の Pillow と NumPy を使う。
 
@@ -179,7 +179,7 @@ quint test verification/projection_energy.qnt --backend typescript
 quint test verification/output_filters.qnt --backend typescript
 ```
 
-### 容量優先ビルドの効果
+### 容量優先ビルドの効果（マルチコア導入時の計測）
 
 同じ INT8 フルプランと写真で、1コア専用にビルドしたアプリの Rust 最適化だけを変えた。アプリ欄は ESP-IDF と照合コード込みの `nomi_inference.bin`、時間は3回の中央値。モデルは別パーティションに置く。[全フレームとバイト数](multicore_results.json)
 
@@ -187,6 +187,30 @@ quint test verification/output_filters.qnt --backend typescript
 | --- | ---: | ---: | ---: |
 | S3 | 226,384 B | 210,448 B | 600.9 → 612.3 ms |
 | P4 rev3 | 235,904 B | 222,352 B | 194.7 → 197.8 ms |
+
+<a id="int8-stream"></a>
+
+### INT8 の画像を順に読み、475 KiB の arena で照合する
+
+YOLO11n 320 の `compile-espdl-stream` は、入口の2層を行単位で合成する。入力は量子化済みの NHWC。隣接する帯がともに参照する最大3行は作業領域内で移動する。320×320 RGB では61,440 Bずつ5回読み出し、合計は画像1枚分の307,200 Bになる。検証用ファームのリーダーは次に読むオフセットを記録し、戻り読み・飛び越し・読み残しがあれば失敗する。戻り値が非ゼロなら推論を中断し、入力の先頭から再試行できる。stride 2 の 3×3 畳み込みが連続する対応グラフを対象にしている。
+
+上のベンチマークと同じ入力を使い、以下をリポジトリのルートで実行する。P4 は `chip=p4` にする。
+
+```sh
+chip=s3
+out="$PWD/target/bench-$chip"
+cargo build --release --locked -p nomi-host
+python3 tools/verify_int8.py "$chip" "$out/model.espdl" "$out" --stream --bench-photo "$out/bus.jpg"
+target/release/nomi-host compile-espdl-stream "$chip" "$out/model.espdl" "$out/$chip-stream.q8" \
+  --arena-report "$out/stream-placement.json"
+python3 tools/verify_arena.py "$out/stream-placement.json" --quint quint
+```
+
+ESP-IDF の比較手順で `NOMI_YOLO_PACK="$out/$chip-stream.q8"` を指定する。同じファームで1コア・2コアを実行する。写真の参照ファイルは同じものを使う。行入力の時間には Flash に置いた入力のコピーが含まれ、常駐入力のコピーは従来どおり計測前に行う。両者とも letterbox と NMS は区間外である。
+
+Quint は S3・P4 それぞれ167項目の配置を検査した。割り当てた 486,400 B に対し、同時に必要な予約の最大は 460,800 B。写真も含む5入力の全6ヘッドを照合した。S3 の 3×3 畳み込みでは重みの二乗和とバイアスから20ビット積和の許容入力エネルギーをホストで計算する。旧形式のモデルは従来の実行時計算を使う。[全フレームの所要時間・モデルサイズ・判定条件](int8_stream_results.json)
+
+S3 の通常プランで固定重みの境界値を保存すると、モデルは 592 B 大きくなる。推論プランの読み取りを常駐入力・行入力で共有したところ、写真を2コアで処理した際のメインタスクの最小空きスタックは 68 B から 356 B になった。予約はどちらも 3,584 B。P4 の 1×1 畳み込みでも32入力チャネル専用に重みをレジスタに残す実装を試した。写真1枚で 100.603 ms から 100.537 ms、アプリは 208 B 増えたため、既存カーネルを採用した。[個別の実験結果](int8_stream_results.json)
 
 <a id="fp32-budget-test"></a>
 
