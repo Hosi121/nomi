@@ -127,17 +127,26 @@ nomi_prefix16:
     .type nomi_join16, @function
 nomi_join16:
     entry sp, 16
-    nomi_load_bias
-    mov a9, a3
+    mov a14, a3
+    mov a15, a4
+5:  nomi_load_bias
+    mov a9, a14
+    mov a4, a15
     l32i a6, a2, 80
 3:  l32i a3, a9, 0
     l32i a7, a9, 4
     nomi_dense_row a7
+    s32i a3, a9, 0
     addi a9, a9, 8
     addi a6, a6, -1
     bnez a6, 3b
     nomi_finish
-    retw
+    l32i a8, a2, 108
+    beq a5, a8, 6f
+    l32i a8, a2, 104
+    add a5, a5, a8
+    j 5b
+6:  retw
     .size nomi_join16, .-nomi_join16
 
 .macro nomi_binary name, instruction

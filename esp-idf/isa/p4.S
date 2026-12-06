@@ -160,16 +160,31 @@ nomi_prefix16:
     .global nomi_join16
     .type nomi_join16, @function
 nomi_join16:
-    nomi_load_bias
-    mv t0, a1
+    mv t3, a1
+    mv t6, a2
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+5:  nomi_load_bias
+    mv t0, t3
+    mv a2, t6
     lw a4, 80(a0)
 3:  lw a1, 0(t0)
     lw a5, 4(t0)
     nomi_dense_row a5
+    sw a1, 0(t0)
     addi t0, t0, 8
     addi a4, a4, -1
     bnez a4, 3b
-    nomi_finish
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    esp.vst.128.ip q0, a3, 16
+    lw t4, 108(a0)
+    beq a3, t4, 6f
+    lw t4, 104(a0)
+    add a3, a3, t4
+    j 5b
+6:  esp.movx.w.cfg t5
     ret
     .size nomi_join16, .-nomi_join16
 

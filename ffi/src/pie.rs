@@ -11,7 +11,7 @@ unsafe extern "C" {
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
-    fn nomi_join16(param: &Projection, inputs: *const Segment, weights: *const i8, out: *mut i8);
+    fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -158,26 +158,28 @@ impl BlockKernel for Pie {
             return false;
         };
         params.rows = parts as u32;
-        for pixel in out.chunks_exact_mut(oc) {
-            let cell = &mut pixel[block.base..][..16];
-            // Each validated segment contains one aligned vector per input tile.
-            // Weights are contiguous across segments, and the last increment
-            // places each input at its slice's one-past-the-end address.
+        params.output_gap = (oc - 16) as u32;
+        // Cap the scatter span so a following activation still sees hot output.
+        for group in out.chunks_mut(oc.saturating_mul(32)) {
+            let end = group.len() - oc + block.base + 16;
+            let cells = &mut group[block.base..end];
+            params.output_end = cells.as_ptr_range().end;
+            // Each segment cursor advances by one pixel after its last input
+            // vector. All writes remain inside these validated destination lanes.
             unsafe {
                 nomi_join16(
                     &params,
-                    segments.as_ptr(),
+                    segments.as_mut_ptr(),
                     block.channels.weights.as_ptr(),
-                    cell.as_mut_ptr(),
+                    cells.as_mut_ptr(),
                 );
             }
             if let Some(table) = block.channels.lut {
-                for v in cell {
-                    *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                for cell in cells.chunks_mut(oc) {
+                    for v in &mut cell[..16] {
+                        *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                    }
                 }
-            }
-            for part in &mut segments[..parts] {
-                part.input = part.input.wrapping_add(part.tiles as usize * 16);
             }
         }
         true
