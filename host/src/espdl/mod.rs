@@ -1,7 +1,9 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
+mod output_split;
 mod reader;
 mod shape;
 mod tiles;
+mod views;
 use crate::arena::{self, Lifetime};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::{
@@ -613,23 +615,72 @@ pub fn compile(
         }
     }
     let mut placement = arena::plan(&life)?;
-    let mut tiled = std::collections::BTreeMap::new();
-    let mut input_view = None;
+    let mut splits = output_split::candidates(&g, &shapes, &steps)?;
+    let ids: HashMap<_, _> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let mut owners: Vec<_> = (0..life.len()).collect();
+    let mut skip_views = HashSet::new();
+    for (i, step) in steps.iter().enumerate() {
+        if !views::same_bytes(&g, &shapes, step)? {
+            continue;
+        }
+        let view = ids[step.outputs()[0].as_str()];
+        let root = owners[ids[step.n.ins[0].as_str()]];
+        if life[root].len != life[view].len {
+            continue;
+        }
+        let mut shared = life.clone();
+        shared[root].last = shared[root].last.max(shared[view].last);
+        shared[view].len = 0;
+        let layout = arena::plan(&shared)?;
+        if layout.0 <= placement.0 {
+            owners[view] = root;
+            life = shared;
+            placement = layout;
+            skip_views.insert(i);
+        }
+    }
+    let mut candidates = Vec::new();
     if small {
-        let ids: HashMap<_, _> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.as_str(), i))
-            .collect();
-        let mut candidates = Vec::new();
         for (i, pair) in steps.windows(2).enumerate() {
             if let Some(tile) = tiles::Pair::candidate(pair, &shapes, &joined, &ids, &g.input)?
                 && life[tile.middle].last == i + 1
                 && tile.scratch < life[tile.middle].len
             {
+                splits.remove(&(i + 1));
                 candidates.push((i, tile));
             }
         }
+    }
+    // A materialized split can be cheaper to place when its branches have very
+    // different lifetimes. Try the largest copies first and keep each rewrite
+    // only while it fits the existing peak.
+    let mut choices: Vec<_> = splits.drain().collect();
+    choices.sort_by_key(|&i| {
+        (
+            std::cmp::Reverse(life[ids[steps[i].outputs()[0].as_str()]].len),
+            i,
+        )
+    });
+    for i in choices {
+        let mut direct = life.clone();
+        direct[ids[steps[i].outputs()[0].as_str()]].len = 0;
+        for part in steps[i + 1].outputs() {
+            direct[ids[part.as_str()]].first = i;
+        }
+        let layout = arena::plan(&direct)?;
+        if layout.0 <= placement.0 {
+            life = direct;
+            placement = layout;
+            splits.insert(i);
+        }
+    }
+    let mut tiled = std::collections::BTreeMap::new();
+    let mut input_view = None;
+    if small {
         // The two largest intermediates can tie at distinct high-water marks.
         // Keep the full-frame plan if the resulting placement does not shrink.
         let max_len = candidates.iter().map(|(_, t)| life[t.middle].len).max();
@@ -647,8 +698,10 @@ pub fn compile(
                 .map(|j| j.parts.as_slice())
                 .unwrap_or(std::slice::from_ref(src));
             for v in inputs {
-                let l = &mut striped[ids[v.as_str()]];
-                l.last = l.last.max(i + 1);
+                let id = ids[v.as_str()];
+                striped[id].last = striped[id].last.max(i + 1);
+                let root = owners[id];
+                striped[root].last = striped[root].last.max(i + 1);
             }
             tiled.insert(i, tile);
             skip = Some(i + 1);
@@ -706,7 +759,19 @@ pub fn compile(
             input_view = None;
         }
     }
-    let (peak, spans) = placement;
+    let (peak, mut spans) = placement;
+    for (i, &owner) in owners.iter().enumerate() {
+        if i != owner {
+            spans[i] = spans[owner];
+        }
+    }
+    if let Some(view) = input_view {
+        for owner in &mut owners {
+            if *owner == view {
+                *owner = 0;
+            }
+        }
+    }
     let report = report_path.map(|path| {
         let rows: Vec<_> = names
             .iter()
@@ -715,7 +780,7 @@ pub fn compile(
             .enumerate()
             .map(|(owner, ((name, &life), &span))| arena::Binding {
                 name,
-                owner: if input_view == Some(owner) { 0 } else { owner },
+                owner: owners[owner],
                 offset: 0,
                 span,
                 life,
@@ -737,11 +802,31 @@ pub fn compile(
     let mut ops = vec![];
     let mut i = 0;
     while i < scheduled.len() {
+        if skip_views.contains(&i) {
+            i += 1;
+            continue;
+        }
         let (n, f) = &scheduled[i];
         let lowered = c
             .lower(n, f.as_ref())
             .with_context(|| format!("{} ({})", n.name, n.op))?;
-        if let Some(&tile) = tiled.get(&i) {
+        if splits.contains(&i) {
+            let [producer] = lowered.as_slice() else {
+                bail!("expected one split producer")
+            };
+            let (split, _) = &scheduled[i + 1];
+            let whole = &split.ins[0];
+            let mut parts = Vec::with_capacity(split.outs.len());
+            for name in &split.outs {
+                ensure!(
+                    c.exp(whole)? == c.exp(name)?,
+                    "split changes activation scale"
+                );
+                parts.push((c.spans[name], c.shapes[name][3].try_into()?));
+            }
+            output_split::emit(producer, &parts, &mut ops)?;
+            i += 2;
+        } else if let Some(&tile) = tiled.get(&i) {
             let (next, act) = &scheduled[i + 1];
             let second = c.lower(next, act.as_ref())?;
             let [a] = lowered.as_slice() else {
