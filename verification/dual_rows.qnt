@@ -18,6 +18,25 @@ module dual_rows {
     partition(h,w,1) and (w % 2 != 0 or partition(h,w,2)))))
   run nearestBoundaryWitnessTest = assert((3*4)/4 != (3/2)*(4/2))
 
+  // Valid 1-D convolution, partitioned between two tasks at an output
+  // pixel. Source windows may overlap; each local tap reads the original
+  // sample and no task writes its neighbour's output.
+  pure def columnWindow(width, kernel, stride) = {
+    val pixels = (width-kernel)/stride+1
+    val split = pixels/2
+    split == 0 or 0.to(1).forall(task => {
+      val first = if (task == 0) 0 else split
+      val count = if (task == 0) split else pixels-split
+      val offset = first*stride
+      val inputCount = (count-1)*stride+kernel
+      offset+inputCount <= width and 0.to(count-1).forall(i =>
+        (first+i < split) == (task == 0) and 0.to(kernel-1).forall(tap =>
+          i*stride+tap < inputCount and offset+i*stride+tap == (first+i)*stride+tap))
+    })
+  }
+  run columnWindowTest = assert(1.to(24).forall(width => 1.to(width).forall(kernel =>
+    1.to(4).forall(stride => columnWindow(width,kernel,stride)))))
+
   var pending: Set[int]
   var consumed: Set[int]
   var reused: bool

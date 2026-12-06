@@ -584,9 +584,33 @@ impl Op {
                 {
                     return Err(Error::InvalidShape);
                 }
-                let row_bytes = o.width * oc;
-                let work = RowWork::new(row_bytes, taps);
-                executor.run(backend, out, work, |backend, first_row, out| {
+                // A temporal convolution may have only one row. A dense 1x1
+                // projection on odd-height maps can also balance the two tasks
+                // across a row boundary: its receptive field is a single pixel.
+                let columns = pad == [0, 0]
+                    && if h == 1 {
+                        // With only one pixel on either task, setup dominates.
+                        kh == 1 && o.width >= 4
+                    } else {
+                        h % 2 == 1 && w > 1 && kernel == [1, 1] && stride == [1, 1] && groups == 1
+                    };
+                let work = RowWork::new(if columns { oc } else { o.width * oc }, taps);
+                let full_len = out.len();
+                executor.run(backend, out, work, |backend, first, out| {
+                    if out.is_empty() {
+                        return Ok(());
+                    }
+                    let (spec, x, first_row) = if columns && out.len() != full_len {
+                        let local = spec.column_window(out.len() / oc);
+                        let start = first * sx * ic;
+                        (local, &x[start..][..local.input().width * ic], 0)
+                    } else {
+                        (spec, x, first)
+                    };
+                    let o = spec.output();
+                    let row_bytes = o.width * oc;
+                    let w = spec.input().width;
+                    let h = spec.input().height;
                     if aligned {
                         let scales = scales(bias, shifts, taps, rounding)?;
                         let mut biases = [0; 16];

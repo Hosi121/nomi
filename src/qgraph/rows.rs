@@ -1,4 +1,4 @@
-//! Independent horizontal bands of one validated operator.
+//! Independent contiguous output bands of one validated operator.
 use crate::Error;
 
 /// Nearest-neighbour joins need pairs of output rows; ordinary convolutions need one.
@@ -35,7 +35,8 @@ impl RowWork {
 }
 
 /// A synchronous executor must finish every output band before returning.
-/// Each job receives its first absolute output row and a disjoint mutable slice.
+/// Each job receives its first absolute work row and a disjoint mutable slice.
+/// A work row can be one pixel when a convolution splits across columns.
 pub trait RowExecutor<K> {
     fn run<F>(&self, kernel: &K, output: &mut [i8], work: RowWork, job: F) -> Result<(), Error>
     where
@@ -104,21 +105,36 @@ mod tests {
     }
     #[test]
     fn convolutions_keep_absolute_padding_and_local_output_offsets() {
-        for (h, s, p) in [(9, 1, 0), (8, 1, 1), (9, 2, 1), (8, 2, 0)] {
+        // Height, width, kernel, stride, padding. Exercise both temporal halos
+        // and odd pointwise maps whose split lands inside an image row.
+        for (h, w, [kh, kw], [sy, sx], [py, px]) in [
+            (9, 9, [3, 3], [1, 1], [0, 0]),
+            (8, 9, [3, 3], [1, 1], [1, 1]),
+            (9, 9, [3, 3], [2, 2], [1, 1]),
+            (8, 9, [3, 3], [2, 2], [0, 0]),
+            (1, 14, [1, 5], [1, 2], [0, 0]),
+            (1, 18, [1, 3], [1, 2], [0, 0]),
+            (5, 7, [1, 1], [1, 1], [0, 0]),
+        ] {
             for (ic, oc, g, aligned) in [(16, 19, 1, false), (17, 17, 17, false), (3, 13, 1, true)]
             {
-                let w = 9;
                 let input = h * w * ic;
-                let output = ((h + 2 * p - 3) / s + 1) * ((w + 2 * p - 3) / s + 1) * oc;
-                let n = if aligned { 32 * 16 } else { 9 * ic / g * oc };
+                let output = ((h + 2 * py - kh) / sy + 1) * ((w + 2 * px - kw) / sx + 1) * oc;
+                let taps: usize = kh * kw * ic / g;
+                let n = if aligned {
+                    taps.next_multiple_of(16) * 16
+                } else {
+                    taps * oc
+                };
                 let src = span(0, input);
                 let dst = span(input, output);
                 let weights = span(4 * oc, n);
                 let bias = span(0, 4 * oc);
                 let shifts = span(4 * oc + n, oc);
                 let hwc = [h as u32, w as u32, ic as u32];
-                let stride = [s as u32; 2];
-                let pad = [p as u32; 2];
+                let kernel = [kh as u32, kw as u32];
+                let stride = [sy as u32, sx as u32];
+                let pad = [py as u32, px as u32];
                 let op = if aligned {
                     Op::AlignedConv {
                         src,
@@ -127,7 +143,7 @@ mod tests {
                         bias,
                         shifts,
                         hwc,
-                        kernel: [3, 3],
+                        kernel,
                         stride,
                         pad,
                         groups: g as u32,
@@ -141,7 +157,7 @@ mod tests {
                         bias,
                         shifts,
                         hwc,
-                        kernel: [3, 3],
+                        kernel,
                         stride,
                         pad,
                         groups: g as u32,

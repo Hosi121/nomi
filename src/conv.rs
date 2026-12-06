@@ -64,6 +64,16 @@ impl Conv2d {
         })
     }
 
+    /// Restrict a valid horizontal convolution to consecutive output positions.
+    /// A unit-stride pointwise filter may also span adjacent NHWC image rows.
+    pub(crate) fn column_window(mut self, pixels: usize) -> Self {
+        self.input.height = 1;
+        self.input.width = (pixels - 1) * self.stride[1] + self.kernel[1];
+        self.output.height = 1;
+        self.output.width = pixels;
+        self
+    }
+
     pub fn input(self) -> Image {
         self.input
     }
