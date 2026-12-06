@@ -353,7 +353,8 @@ impl BlockKernel for Pie {
         };
         prefix.tiles = segments[low].tiles;
         let mut fine = prefix;
-        fine.rows = 1;
+        fine.input_step = channels[high] as u32;
+        fine.output_gap = (oc - 16) as u32;
         fine.tiles = segments[high].tiles;
         let (left, right) = block.channels.weights.split_at(channels[0] * 16);
         let filters = [left, right];
@@ -370,20 +371,23 @@ impl BlockKernel for Pie {
             };
             let half_width = width / 2;
             let top = (p / half_width) * 2 * width + (p % half_width) * 2;
-            for pixel in [top, top + 1, top + width, top + width + 1] {
+            for pixel in [top, top + width] {
                 let input = &sources[high][pixel * channels[high]..];
-                let cell = &mut out[pixel * oc + block.base..][..16];
+                let cells = &mut out[pixel * oc + block.base..][..oc + 16];
+                fine.output_end = cells.as_ptr_range().end;
                 unsafe {
-                    nomi_dense16(
+                    nomi_point_strip16(
                         &fine,
                         input.as_ptr(),
                         filters[high].as_ptr(),
-                        cell.as_mut_ptr(),
+                        cells.as_mut_ptr(),
                     )
                 };
                 if let Some(table) = block.channels.lut.filter(|_| fine.lookup.is_null()) {
-                    for v in cell {
-                        *v = table.apply(*v);
+                    for cell in cells.chunks_mut(oc) {
+                        for v in &mut cell[..16] {
+                            *v = table.apply(*v);
+                        }
                     }
                 }
             }
