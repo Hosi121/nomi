@@ -236,6 +236,19 @@ impl Layout {
     pub fn size(&self) -> u64 {
         self.size
     }
+    /// External weight payload read by one ordinary decode step with a full
+    /// vocabulary projection. Excludes opening the header, tokenizer and KV.
+    pub fn decode_read_bytes(&self) -> Result<u64, Error> {
+        let embedding_row = self.header.precision.row_bytes(self.header.config.dim)?;
+        // With tied embeddings the complete table is read by the classifier.
+        // Otherwise only the selected input row of the initial table is used.
+        let start = if self.header.tied {
+            HEADER_BYTES as u64
+        } else {
+            self.first_block
+        };
+        add(self.size - start, embedding_row)
+    }
     pub fn header(&self) -> Header {
         self.header
     }

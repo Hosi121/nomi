@@ -34,9 +34,14 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
         let mut raw = [0; stream::HEADER_BYTES];
         file.read_exact(&mut raw)?;
         let h = stream::Header::decode(&raw).map_err(error)?;
+        let layout = stream::Layout::new(h).map_err(error)?;
         ensure!(
-            stream::Layout::new(h).map_err(error)?.size() == file_bytes,
+            layout.size() == file_bytes,
             "file size differs from model header"
+        );
+        println!(
+            "decode_weight_bytes_per_token={}",
+            layout.decode_read_bytes().map_err(error)?
         );
         let c = h.config;
         let context = option.map(str::parse).transpose()?.unwrap_or(1);

@@ -241,3 +241,58 @@ fn qkv_bias_is_layer_local_and_added_once_per_batch_position() {
         }
     }
 }
+
+#[test]
+fn decode_traffic_matches_reader_for_each_packing_and_embedding_layout() {
+    struct Count<'a>(&'a [u8], &'a Cell<u64>);
+    impl ReadAt for Count<'_> {
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            self.1.set(self.1.get() + out.len() as u64);
+            self.0.read_at(offset, out)
+        }
+    }
+    let config = Config {
+        dim: 6,
+        hidden: 14,
+        layers: 2,
+        heads: 3,
+        kv_heads: 1,
+        vocab: 11,
+        max_context: 2,
+    };
+    for precision in [
+        Precision::Bf16,
+        Precision::F32,
+        Precision::W8,
+        Precision::W4,
+    ] {
+        for tied in [true, false] {
+            for qkv_bias in [true, false] {
+                let h = Header {
+                    config,
+                    precision,
+                    tied,
+                    qkv_bias,
+                    split_rope: true,
+                    theta: 10000.,
+                    epsilon: 0.00001,
+                };
+                let layout = Layout::new(h).unwrap();
+                let mut raw = h.encode().unwrap().to_vec();
+                raw.resize(layout.size() as usize, 0);
+                let traffic = Cell::new(0);
+                let mut scratch = [0u8; 128];
+                let weights =
+                    StreamWeights::open(Count(&raw, &traffic), layout.size(), &mut scratch)
+                        .unwrap();
+                let mut arena = vec![0.; config.arena_elements(2).unwrap()];
+                let mut decoder = Decoder::new(weights, 2, &mut arena).unwrap();
+                for token in [0, 10] {
+                    let start = traffic.get();
+                    decoder.step(token).unwrap();
+                    assert_eq!(traffic.get() - start, layout.decode_read_bytes().unwrap());
+                }
+            }
+        }
+    }
+}
