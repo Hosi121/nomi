@@ -48,13 +48,18 @@ nomi_mac16:
     ee.vst.128.ip q0, a5, 16
 .endm
 
-.macro nomi_project name, depthwise
+.macro nomi_project name, depthwise, strip=0
     .section .text.\name, "ax", @progbits
     .align 4
     .global \name
     .type \name, @function
 \name:
     entry sp, 16
+    .if \strip
+        mov a14, a3
+        mov a15, a4
+    .endif
+5:
     nomi_load_bias
     l32i a6, a2, 80
     l32i a11, a2, 88
@@ -80,12 +85,25 @@ nomi_mac16:
     addi a6, a6, -1
     bnez a6, 3b
     nomi_finish
+    .if \strip
+        l32i a8, a2, 108
+        beq a5, a8, 6f
+        l32i a8, a2, 100
+        add a14, a14, a8
+        mov a3, a14
+        mov a4, a15
+        l32i a8, a2, 104
+        add a5, a5, a8
+        j 5b
+6:
+    .endif
     retw
     .size \name, .-\name
 .endm
 
 nomi_project nomi_dense16, 0
-nomi_project nomi_depth16, 1
+nomi_project nomi_strip16, 0, 1
+nomi_project nomi_depth_strip16, 1, 1
 
     .section .text.nomi_prefix16, "ax", @progbits
     .p2align 2

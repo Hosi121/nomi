@@ -13,7 +13,8 @@ unsafe extern "C" {
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *const Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
-    fn nomi_depth16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
@@ -78,28 +79,30 @@ impl BlockKernel for Pie {
             params.input_row_stride = strip.input_row_stride as u32;
             params.weight_row_stride = strip.weight_row_stride as u32;
             params.channels = strip.input_channels as u32;
-            for (p, cell) in dest.chunks_mut(strip.output_pixel_stride).enumerate() {
-                let input = &strip.input[p * strip.input_pixel_stride..];
-                // The validated strip contains all rows of this receptive field.
-                // No kernel fetches past the last filter or input vector.
-                unsafe {
-                    if depthwise {
-                        nomi_depth16(
-                            &params,
-                            input.as_ptr(),
-                            strip.weights.as_ptr(),
-                            cell.as_mut_ptr(),
-                        );
-                    } else {
-                        nomi_dense16(
-                            &params,
-                            input.as_ptr(),
-                            strip.weights.as_ptr(),
-                            cell.as_mut_ptr(),
-                        );
-                    }
+            params.input_step = strip.input_pixel_stride as u32;
+            params.output_gap = (strip.output_pixel_stride - 16) as u32;
+            params.output_end = dest.as_ptr_range().end;
+            // The strip ends exactly after the last sixteen output lanes.
+            // Each step starts at the same clipped filter geometry.
+            unsafe {
+                if depthwise {
+                    nomi_depth_strip16(
+                        &params,
+                        strip.input.as_ptr(),
+                        strip.weights.as_ptr(),
+                        dest.as_mut_ptr(),
+                    );
+                } else {
+                    nomi_strip16(
+                        &params,
+                        strip.input.as_ptr(),
+                        strip.weights.as_ptr(),
+                        dest.as_mut_ptr(),
+                    );
                 }
-                if let Some(table) = block.channels.lut {
+            }
+            if let Some(table) = block.channels.lut {
+                for cell in dest.chunks_mut(strip.output_pixel_stride) {
                     for v in &mut cell[..16] {
                         *v = table[usize::from(*v as u8 ^ 128)] as i8;
                     }
@@ -402,6 +405,9 @@ struct Projection {
     input_row_stride: u32,
     weight_row_stride: u32,
     channels: u32,
+    input_step: u32,
+    output_gap: u32,
+    output_end: *const i8,
 }
 
 const _: () = {
@@ -411,6 +417,9 @@ const _: () = {
     assert!(core::mem::offset_of!(Projection, input_row_stride) == 88);
     assert!(core::mem::offset_of!(Projection, weight_row_stride) == 92);
     assert!(core::mem::offset_of!(Projection, channels) == 96);
+    assert!(core::mem::offset_of!(Projection, input_step) == 100);
+    assert!(core::mem::offset_of!(Projection, output_gap) == 104);
+    assert!(core::mem::offset_of!(Projection, output_end) == 108);
 };
 
 impl Projection {
@@ -437,6 +446,9 @@ impl Projection {
             input_row_stride: 0,
             weight_row_stride: 0,
             channels: 0,
+            input_step: 0,
+            output_gap: 0,
+            output_end: core::ptr::null(),
         })
     }
 }

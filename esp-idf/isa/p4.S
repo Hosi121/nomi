@@ -78,12 +78,21 @@ nomi_requant16:
     esp.movx.w.cfg t5
 .endm
 
-.macro nomi_project name, depthwise
+.macro nomi_project name, depthwise, strip=0
     .section .text.\name, "ax", @progbits
     .p2align 2
     .global \name
     .type \name, @function
 \name:
+    .if \strip
+        mv t3, a1
+        mv t6, a2
+        esp.movx.r.cfg t5
+        andi t4, t5, -241
+        ori t4, t4, 96
+        esp.movx.w.cfg t4
+    .endif
+5:
     nomi_load_bias
     lw a4, 80(a0)
     lw t2, 88(a0)
@@ -107,13 +116,29 @@ nomi_requant16:
     add a2, t1, a6
     addi a4, a4, -1
     bnez a4, 3b
-    nomi_finish
+    .if \strip
+        esp.srcmb.s8.q.qacc q0, q3, 1
+        esp.vst.128.ip q0, a3, 16
+        lw t4, 108(a0)
+        beq a3, t4, 6f
+        lw t4, 100(a0)
+        add t3, t3, t4
+        mv a1, t3
+        mv a2, t6
+        lw t4, 104(a0)
+        add a3, a3, t4
+        j 5b
+6:      esp.movx.w.cfg t5
+    .else
+        nomi_finish
+    .endif
     ret
     .size \name, .-\name
 .endm
 
 nomi_project nomi_dense16, 0
-nomi_project nomi_depth16, 1
+nomi_project nomi_strip16, 0, 1
+nomi_project nomi_depth_strip16, 1, 1
 
     .section .text.nomi_prefix16, "ax", @progbits
     .p2align 2
