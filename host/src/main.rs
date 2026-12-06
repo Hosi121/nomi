@@ -121,10 +121,17 @@ fn main() -> Result<()> {
             llm::generate(model, tokenizer, prompt, count.parse()?)?
         }
         [cmd, model, tokens, dest] if cmd == "logits" => llm::logits(model, tokens, dest)?,
-        [cmd, chip, src, dst, options @ ..] if cmd == "compile-espdl" => {
+        [cmd, chip, src, dst, options @ ..]
+            if matches!(cmd.as_str(), "compile-espdl" | "compile-espdl-small") =>
+        {
             fs::write(
                 dst,
-                espdl::compile(&fs::read(src)?, chip, report_path(options, src, dst)?)?,
+                espdl::compile(
+                    &fs::read(src)?,
+                    chip,
+                    cmd == "compile-espdl-small",
+                    report_path(options, src, dst)?,
+                )?,
             )?;
         }
         [cmd, src, dst] if cmd == "pack-v0" => stream::pack_v0(src.as_ref(), dst.as_ref(), None)?,
@@ -193,7 +200,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small] s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())

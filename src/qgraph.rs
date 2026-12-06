@@ -15,7 +15,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 pub const MAGIC: &[u8; 8] = b"NOMIQ801";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
     Conv {
         src: Span,
@@ -106,6 +106,12 @@ pub enum Op {
         pad: [u32; 2],
         groups: u32,
         lut: Option<Span>,
+    },
+    /// Copy a contiguous source into a zero-padded destination band.
+    PadCopy {
+        src: Span,
+        dst: Span,
+        prefix: u32,
     },
 }
 
@@ -450,6 +456,21 @@ impl Op {
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
+            PadCopy { src, dst, prefix } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let at = prefix as usize;
+                let end = at
+                    .checked_add(src.len as usize)
+                    .ok_or(Error::SizeOverflow)?;
+                if end > out.len() {
+                    return Err(Error::Length);
+                }
+                if src.len != 0 {
+                    out[at..end].copy_from_slice(inputs.get(src)?);
+                }
+                out[..at].fill(0);
+                out[end..].fill(0);
+            }
             Conv {
                 src,
                 dst,

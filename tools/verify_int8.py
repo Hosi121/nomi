@@ -49,20 +49,21 @@ parser.add_argument("chip", choices=GOLD)
 parser.add_argument("model", type=Path)
 parser.add_argument("output", type=Path, help="Directory for plan, input, and verified reference")
 parser.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
+parser.add_argument("--small", action="store_true", help="Use the row-tiled INT8 plan")
 parser.add_argument("--pattern", type=int, choices=range(4), default=0, help="0 original, 1 signed random, 2 extrema, 3 zeros")
 args = parser.parse_args()
 src, expected = GOLD[args.chip]
 if sha256(args.model.read_bytes()).hexdigest() != src:
     parser.error("Model hash differs from the pinned export")
 args.output.mkdir(parents=True, exist_ok=True)
-pack = args.output / (args.chip + ".q8")
+pack = args.output / (args.chip + ("-small.q8" if args.small else ".q8"))
 suffix = f"-p{args.pattern}" if args.pattern else ""
 raw = args.output / f"input{suffix}.i8"
 actual = args.output / (args.chip + suffix + "-verified.i8")
 raw.write_bytes(input_bytes(args.pattern, 320 * 320 * 3))
 if args.pattern:
     expected = EXTRA[args.chip][args.pattern-1]
-subprocess.run([args.binary, "compile-espdl", args.chip, args.model, pack], check=True)
+subprocess.run([args.binary, "compile-espdl-small" if args.small else "compile-espdl", args.chip, args.model, pack], check=True)
 subprocess.run([args.binary, "run-i8", pack, raw, actual], check=True)
 data = actual.read_bytes()
 if len(data) != 302400 or sha256(data).hexdigest() != expected:

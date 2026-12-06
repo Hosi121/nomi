@@ -1,6 +1,7 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
 mod reader;
 mod shape;
+mod tiles;
 use crate::arena::{self, Lifetime};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::{
@@ -550,7 +551,12 @@ impl Compiler<'_> {
     }
 }
 
-pub fn compile(data: &[u8], chip: &str, report_path: Option<&std::path::Path>) -> Result<Vec<u8>> {
+pub fn compile(
+    data: &[u8],
+    chip: &str,
+    small: bool,
+    report_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
     let rounding = match chip {
         "s3" => Rounding::HalfUp,
         "p4" => Rounding::HalfEven,
@@ -599,7 +605,55 @@ pub fn compile(data: &[u8], chip: &str, report_path: Option<&std::path::Path>) -
             });
         }
     }
-    let (peak, spans) = arena::plan(&life)?;
+    let mut placement = arena::plan(&life)?;
+    let mut tiled = HashMap::new();
+    if small {
+        let ids: HashMap<_, _> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+        let mut candidates = Vec::new();
+        for (i, pair) in steps.windows(2).enumerate() {
+            if let Some(tile) = tiles::Pair::candidate(pair, &shapes, &joined, &ids, &g.input)?
+                && life[tile.middle].last == i + 1
+                && tile.scratch < life[tile.middle].len
+            {
+                candidates.push((i, tile));
+            }
+        }
+        // The two largest intermediates can tie at distinct high-water marks.
+        // Keep the full-frame plan if the resulting placement does not shrink.
+        let max_len = candidates.iter().map(|(_, t)| life[t.middle].len).max();
+        let mut striped = life.clone();
+        let mut skip = None;
+        for (i, tile) in candidates {
+            if skip == Some(i) || Some(life[tile.middle].len) != max_len {
+                continue;
+            }
+            striped[tile.middle].len = tile.scratch;
+            striped[tile.output].first = i;
+            let src = &steps[i].n.ins[0];
+            let inputs = joined
+                .get(src)
+                .map(|j| j.parts.as_slice())
+                .unwrap_or(std::slice::from_ref(src));
+            for v in inputs {
+                let l = &mut striped[ids[v.as_str()]];
+                l.last = l.last.max(i + 1);
+            }
+            tiled.insert(i, tile);
+            skip = Some(i + 1);
+        }
+        let candidate = arena::plan(&striped)?;
+        if candidate.0 < placement.0 {
+            placement = candidate;
+            life = striped;
+        } else {
+            tiled.clear();
+        }
+    }
+    let (peak, spans) = placement;
     let report = report_path.map(|path| {
         let rows: Vec<_> = names
             .iter()
@@ -627,12 +681,28 @@ pub fn compile(data: &[u8], chip: &str, report_path: Option<&std::path::Path>) -
         joined,
     };
     let mut ops = vec![];
-    for (n, f) in &scheduled {
-        for op in c
+    let mut i = 0;
+    while i < scheduled.len() {
+        let (n, f) = &scheduled[i];
+        let lowered = c
             .lower(n, f.as_ref())
-            .with_context(|| format!("{} ({})", n.name, n.op))?
-        {
-            ops.extend(postcard::to_allocvec(&op)?);
+            .with_context(|| format!("{} ({})", n.name, n.op))?;
+        if let Some(&tile) = tiled.get(&i) {
+            let (next, act) = &scheduled[i + 1];
+            let second = c.lower(next, act.as_ref())?;
+            let [a] = lowered.as_slice() else {
+                bail!("expected one producer")
+            };
+            let [b] = second.as_slice() else {
+                bail!("expected one consumer")
+            };
+            tile.emit(a, b, c.spans[&f.as_ref().unwrap_or(n).outs[0]], &mut ops)?;
+            i += 2;
+        } else {
+            for op in lowered {
+                ops.extend(postcard::to_allocvec(&op)?);
+            }
+            i += 1;
         }
     }
     let mut outs = c.g.outputs.clone();
