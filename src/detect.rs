@@ -47,7 +47,39 @@ impl Letterbox {
             return Err(Error::Length);
         }
         output.fill(114. / 255.);
-        self.resize(rgb, |pixel, c, v| output[c * plane + pixel] = v)
+        self.resize(rgb, 0..self.side, 0..3, |pixel, c, v| {
+            output[c * plane + pixel] = v
+        })
+    }
+
+    /// Fill consecutive rows of one CHW channel using the same letterbox
+    /// geometry and FP32 interpolation as the full-frame path.
+    pub fn prepare_rows(
+        self,
+        rgb: &[u8],
+        channel: usize,
+        first: usize,
+        out: &mut [f32],
+    ) -> Result<(), Error> {
+        let rows = out.len() / self.side;
+        if channel >= 3
+            || !out.len().is_multiple_of(self.side)
+            || first > self.side
+            || rows > self.side - first
+        {
+            return Err(Error::Length);
+        }
+        let offset = first.checked_mul(self.side).ok_or(Error::SizeOverflow)?;
+        self.side
+            .checked_mul(self.side)
+            .ok_or(Error::SizeOverflow)?;
+        out.fill(114. / 255.);
+        self.resize(
+            rgb,
+            first..first + rows,
+            channel..channel + 1,
+            |pixel, _, v| out[pixel - offset] = v,
+        )
     }
 
     /// Write normalized, symmetrically quantized RGB directly in NHWC order.
@@ -72,10 +104,18 @@ impl Letterbox {
         let scale = libm::scalbnf(1., -exponent);
         let encode = |v: f32| rounding.to_i8(v * scale);
         output.fill(encode(114. / 255.));
-        self.resize(rgb, |pixel, c, v| output[pixel * 3 + c] = encode(v))
+        self.resize(rgb, 0..self.side, 0..3, |pixel, c, v| {
+            output[pixel * 3 + c] = encode(v)
+        })
     }
 
-    fn resize(self, rgb: &[u8], mut write: impl FnMut(usize, usize, f32)) -> Result<(), Error> {
+    fn resize(
+        self,
+        rgb: &[u8],
+        rows: core::ops::Range<usize>,
+        channels: core::ops::Range<usize>,
+        mut write: impl FnMut(usize, usize, f32),
+    ) -> Result<(), Error> {
         let Self {
             width,
             height,
@@ -94,12 +134,12 @@ impl Letterbox {
             let a = (f as usize).min(src - 1);
             (a, (a + 1).min(src - 1), f - a as f32)
         };
-        for y in 0..scaled_h {
+        for y in rows.start.saturating_sub(top)..rows.end.saturating_sub(top).min(scaled_h) {
             let (y0, y1, dy) = coord(y, height, scaled_h);
             for x in 0..scaled_w {
                 let (x0, x1, dx) = coord(x, width, scaled_w);
                 let at = |y, x, c| f32::from(rgb[(y * width + x) * 3 + c]);
-                for c in 0..3 {
+                for c in channels.clone() {
                     let a = at(y0, x0, c) * (1. - dx) + at(y0, x1, c) * dx;
                     let b = at(y1, x0, c) * (1. - dx) + at(y1, x1, c) * dx;
                     write(

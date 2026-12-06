@@ -34,6 +34,11 @@ static void after_op(void) {
 }
 
 #ifndef NOMI_INT8
+static int32_t read_input(void *user, size_t offset, float *dest, size_t count) {
+    (void)user;
+    for (size_t i = 0; i < count; ++i) dest[i] = (float)(((offset+i)*37)%251) / 250.f;
+    return 0;
+}
 static int64_t last_yield_us;
 static void checkpoint(void) {
     if (esp_timer_get_time() - last_yield_us >= 100000) {
@@ -71,7 +76,7 @@ void app_main(void) {
     uint32_t capacity = err ? 0 : info.arena_floats;
 #endif
     value_t *arena = NULL;
-    if (err || !input_count || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
+    if (err || !capacity || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
         ESP_LOGE("nomi", "unexpected model");
         goto done;
     }
@@ -87,13 +92,12 @@ void app_main(void) {
 #ifdef NOMI_INT8
     uint32_t input_state = 0x6d2b79f5;
 #endif
-    for (size_t i = 0; i < input_count; ++i) {
 #ifdef NOMI_INT8
+    for (size_t i = 0; i < input_count; ++i)
         input[i] = nomi_check_input(i, CONFIG_NOMI_INT8_TEST_PATTERN, &input_state);
 #else
-        input[i] = (float)((i*37)%251) / 250.f;
+    if (input_count) read_input(NULL, 0, input, input_count);
 #endif
-    }
     ESP_LOGI("nomi", "YOLO start model=%u arena=%u", MODEL_BYTES, (unsigned)(capacity*sizeof(value_t)));
     int64_t start = esp_timer_get_time();
     op_start = esp_cpu_get_cycle_count();
@@ -101,7 +105,8 @@ void app_main(void) {
     err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, after_op);
 #else
     last_yield_us = start;
-    err = nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, checkpoint, checkpoint);
+    err = input_count ? nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, checkpoint, checkpoint)
+                      : nomi_run_from_reader(model, MODEL_BYTES, arena, capacity, NULL, read_input, checkpoint, checkpoint);
 #endif
     active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
     int64_t elapsed = esp_timer_get_time() - start;

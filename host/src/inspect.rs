@@ -82,7 +82,7 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
         println!(
             "weights=F32 arena_bytes={} input_floats={} outputs={}",
             4 * m.arena_elements() as u64,
-            m.input().len,
+            m.input_elements().map_err(error)?,
             m.output_count()
         );
         operations(m.operations(), option.is_some())

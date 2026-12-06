@@ -17,6 +17,7 @@ const PAIR_ROWS: u32 = 16;
 pub enum Mode {
     Standard,
     Compact,
+    StreamInput,
     Budget(u64),
 }
 
@@ -77,7 +78,22 @@ fn contiguous_views(
     Ok(views)
 }
 
+#[derive(Clone, Copy)]
+struct Tiling {
+    rows: u32,
+    stream_input: bool,
+}
+impl Tiling {
+    fn resident(rows: u32) -> Self {
+        Self {
+            rows,
+            stream_input: false,
+        }
+    }
+}
+
 struct Layout {
+    input_scratch: Option<(Span, crate::arena::Lifetime)>,
     lifetimes: HashMap<String, crate::arena::Lifetime>,
     views: HashMap<String, View>,
     spans: HashMap<String, Span>,
@@ -93,7 +109,7 @@ impl Layout {
         resizes: &HashMap<String, String>,
         pairs: &HashSet<usize>,
         enabled_views: &HashSet<String>,
-        tile_rows: u32,
+        tiling: Tiling,
     ) -> Result<Self> {
         ensure!(
             g.inputs.len() == 1 && !g.outputs.is_empty(),
@@ -154,7 +170,8 @@ impl Layout {
                 *owner_end = (*owner_end).max(last);
             }
         }
-        let mut lifetimes = Vec::with_capacity(names.len());
+        let mut lifetimes = Vec::with_capacity(names.len() + 1);
+        let mut input_scratch = None;
         for &(name, first) in &names {
             let len = elements(shapes.get(name).with_context(|| {
                 format!("missing static shape for {name}; run ONNX shape inference")
@@ -163,7 +180,8 @@ impl Layout {
             ensure!(last >= first, "unordered tensor {name}");
             // A fused concat is a logical shape only. Its input spans are read
             // directly by the following pointwise convolution.
-            let len = if views.contains_key(name)
+            let len = if (name == input && tiling.stream_input)
+                || views.contains_key(name)
                 || resizes.contains_key(name)
                 || joins.contains_key(name)
                 || (name != input && pairs.contains(&first))
@@ -188,7 +206,7 @@ impl Layout {
                 let mid = shapes.get(middle).context("intermediate shape")?;
                 ensure!(mid.len() == 4 && shapes[name].len() == 4);
                 let consumer = &nodes[first].0;
-                let vertical = |key: &str, default: u32| -> Result<usize> {
+                let vertical = |consumer: &Node, key: &str, default: u32| -> Result<usize> {
                     consumer.attrs.iter().find(|a| a.name == key).map_or(
                         Ok(default as usize),
                         |a| {
@@ -203,19 +221,53 @@ impl Layout {
                         height: mid[2] as usize,
                         width: mid[3] as usize,
                     },
-                    vertical("kernel_shape", 1)?,
-                    vertical("strides", 1)?,
-                    tile_rows.min(shapes[name][2]) as usize,
+                    vertical(consumer, "kernel_shape", 1)?,
+                    vertical(consumer, "strides", 1)?,
+                    tiling.rows.min(shapes[name][2]) as usize,
                 )
                 .map_err(|e| anyhow!("{e:?}"))?;
-                len.checked_add(scratch.try_into()?)
-                    .context("pair scratch size")?
+                if tiling.stream_input && first == 1 {
+                    let source = &shapes[input];
+                    let producer = &nodes[0].0;
+                    let image = nomi::Image {
+                        channels: source[1] as usize,
+                        height: source[2] as usize,
+                        width: source[3] as usize,
+                    };
+                    let per_channel = nomi::conv::channel_pair_scratch(
+                        image,
+                        vertical(producer, "kernel_shape", 1)?,
+                        vertical(producer, "strides", 1)?,
+                        scratch / mid[3] as usize,
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                    let extra = per_channel
+                        .checked_mul(image.channels)
+                        .and_then(|n| n.checked_add(scratch))
+                        .context("streamed input scratch")?;
+                    input_scratch = Some(crate::arena::Lifetime {
+                        first,
+                        last: first,
+                        len: extra.try_into()?,
+                    });
+                    len
+                } else {
+                    len.checked_add(scratch.try_into()?)
+                        .context("pair scratch size")?
+                }
             } else {
                 len
             };
             lifetimes.push(crate::arena::Lifetime { first, last, len });
         }
-        let (peak, assigned) = crate::arena::plan(&lifetimes)?;
+        if let Some(extra) = input_scratch {
+            lifetimes.push(extra);
+        }
+        let (peak, mut assigned) = crate::arena::plan(&lifetimes)?;
+        let input_scratch = input_scratch.map(|life| {
+            lifetimes.pop();
+            (assigned.pop().unwrap(), life)
+        });
         let mut spans: HashMap<String, Span> = names
             .iter()
             .copied()
@@ -250,6 +302,7 @@ impl Layout {
             .zip(lifetimes)
             .collect();
         Ok(Self {
+            input_scratch,
             lifetimes,
             views,
             shapes,
@@ -275,6 +328,15 @@ impl Layout {
                 name,
                 owner,
                 offset: view.map_or(0, |v| v.offset),
+                span,
+                life,
+            });
+        }
+        if let Some((span, life)) = self.input_scratch {
+            bindings.push(crate::arena::Binding {
+                name: "input row workspace",
+                owner: bindings.len(),
+                offset: 0,
                 span,
                 life,
             });
@@ -961,7 +1023,7 @@ fn compact_layout(
     joins: &HashMap<String, Vec<String>>,
     resizes: &HashMap<String, String>,
     base: Layout,
-    tile_rows: u32,
+    tiling: Tiling,
     budget: Option<u32>,
 ) -> Result<(Layout, HashSet<usize>)> {
     use std::cmp::Reverse;
@@ -997,18 +1059,27 @@ fn compact_layout(
     }
     candidates.sort_unstable();
     let mut pairs = HashSet::new();
+    if tiling.stream_input {
+        let input = &g.inputs[0].name;
+        ensure!(
+            candidates.iter().any(|&(_, i)| i == 0)
+                && nodes[0].0.input.first() == Some(input)
+                && uses.get(input.as_str()) == Some(&1),
+            "streamed input needs a single-consumer two-convolution stem"
+        );
+        pairs.insert(0);
+    }
     for &(_, i) in &candidates {
         if !pairs.contains(&(i + 1)) && !i.checked_sub(1).is_some_and(|j| pairs.contains(&j)) {
             pairs.insert(i);
         }
     }
-    let mut best = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new(), tile_rows)?;
+    let mut best = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new(), tiling)?;
     // Drop fused pairs which do not help the high-water mark. This keeps the
     // ordinary contiguous kernel on the rest of the graph.
     for &(_, i) in candidates.iter().rev() {
-        if pairs.remove(&i) {
-            let trial =
-                Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new(), tile_rows)?;
+        if !(tiling.stream_input && i == 0) && pairs.remove(&i) {
+            let trial = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new(), tiling)?;
             if trial.peak <= budget.unwrap_or(0).max(best.peak) {
                 best = trial;
             } else {
@@ -1016,7 +1087,7 @@ fn compact_layout(
             }
         }
     }
-    if best.peak >= base.peak {
+    if !tiling.stream_input && best.peak >= base.peak {
         Ok((base, HashSet::new()))
     } else {
         Ok((best, pairs))
@@ -1121,13 +1192,23 @@ pub fn compile(
         &resizes,
         &empty,
         &HashSet::new(),
-        PAIR_ROWS,
+        Tiling::resident(PAIR_ROWS),
     )?;
     let (layout, pairs, tile_rows) = match mode {
         Mode::Standard => (base, empty, PAIR_ROWS),
-        Mode::Compact => {
-            let (layout, pairs) =
-                compact_layout(&g, &nodes, &joins, &resizes, base, PAIR_ROWS, None)?;
+        Mode::Compact | Mode::StreamInput => {
+            let (layout, pairs) = compact_layout(
+                &g,
+                &nodes,
+                &joins,
+                &resizes,
+                base,
+                Tiling {
+                    rows: PAIR_ROWS,
+                    stream_input: matches!(mode, Mode::StreamInput),
+                },
+                None,
+            )?;
             (layout, pairs, PAIR_ROWS)
         }
         Mode::Budget(bytes) => {
@@ -1135,8 +1216,15 @@ pub fn compile(
             if base.peak <= limit {
                 (base, empty, PAIR_ROWS)
             } else {
-                let (mut best, pairs) =
-                    compact_layout(&g, &nodes, &joins, &resizes, base, 1, Some(limit))?;
+                let (mut best, pairs) = compact_layout(
+                    &g,
+                    &nodes,
+                    &joins,
+                    &resizes,
+                    base,
+                    Tiling::resident(1),
+                    Some(limit),
+                )?;
                 let heights: Vec<_> = pairs
                     .iter()
                     .map(|&i| best.shapes[&nodes[i + 1].0.output[0]][2])
@@ -1166,8 +1254,15 @@ pub fn compile(
                     } else {
                         rows.saturating_mul(2).min(height)
                     };
-                    let trial =
-                        Layout::build(&g, &nodes, &joins, &resizes, &pairs, &HashSet::new(), rows)?;
+                    let trial = Layout::build(
+                        &g,
+                        &nodes,
+                        &joins,
+                        &resizes,
+                        &pairs,
+                        &HashSet::new(),
+                        Tiling::resident(rows),
+                    )?;
                     let cost = (strips(rows), trial.peak);
                     if trial.peak <= limit && (best.peak > limit || cost < best_cost) {
                         best_cost = cost;
@@ -1178,6 +1273,11 @@ pub fn compile(
                 (best, pairs, best_rows)
             }
         }
+    };
+    let stream_input = matches!(mode, Mode::StreamInput);
+    let tiling = Tiling {
+        rows: tile_rows,
+        stream_input,
     };
     // A long-lived subview can pin its entire owner. Prefer views when they fit
     // the original schedule's RAM budget. Fall back to the most valuable groups.
@@ -1196,7 +1296,7 @@ pub fn compile(
     });
     let all = candidates.iter().flat_map(|g| g.iter().cloned()).collect();
     let trial =
-        |set: &HashSet<String>| Layout::build(&g, &nodes, &joins, &resizes, &pairs, set, tile_rows);
+        |set: &HashSet<String>| Layout::build(&g, &nodes, &joins, &resizes, &pairs, set, tiling);
     let full = trial(&all)?;
     let layout = if full.peak <= layout.peak {
         full
@@ -1268,7 +1368,29 @@ pub fn compile(
             let shape = &c.layout.shapes[input];
             let op = pair_op(&c.ops[first_op..], shape[1..].try_into()?, tile_rows)?;
             c.ops.truncate(first_op);
-            c.ops.push(op);
+            if stream_input && i == 1 {
+                let Op::ConvPairRows {
+                    dst,
+                    chw,
+                    first,
+                    next,
+                    rows,
+                    ..
+                } = op
+                else {
+                    unreachable!()
+                };
+                c.ops.push(Op::InputConvPairRows {
+                    scratch: c.layout.input_scratch.context("input workspace")?.0,
+                    dst,
+                    chw,
+                    first,
+                    next,
+                    rows,
+                });
+            } else {
+                c.ops.push(op);
+            }
         }
     }
     let input = c.layout.spans[&g.inputs[0].name];

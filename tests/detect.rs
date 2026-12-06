@@ -74,3 +74,25 @@ fn quantized_nhwc_uses_tensor_scale_and_dfl_bins_in_cell_order() {
     assert_eq!((result[0].class, result[0].xyxy), (1, [0, 8, 24, 31]));
     assert!((result[0].score - 0.9820138).abs() < 1e-6);
 }
+
+#[test]
+fn partial_letterbox_rows_match_full_chw_for_portrait_and_landscape() {
+    for (w, h, side) in [(7, 2, 9), (2, 7, 9), (5, 3, 4), (1, 1, 2)] {
+        let transform = Letterbox::new(w, h, side).unwrap();
+        let rgb = (0..w * h * 3)
+            .map(|i| (i * 137 + 31) as u8)
+            .collect::<Vec<_>>();
+        let mut full = vec![0.; 3 * side * side];
+        transform.prepare(&rgb, &mut full).unwrap();
+        for channel in 0..3 {
+            for y in 0..side {
+                for count in 1..=side - y {
+                    let mut rows = vec![-1.; count * side];
+                    transform.prepare_rows(&rgb, channel, y, &mut rows).unwrap();
+                    let offset = (channel * side + y) * side;
+                    assert_eq!(rows, full[offset..offset + rows.len()]);
+                }
+            }
+        }
+    }
+}

@@ -32,13 +32,31 @@ fn fp32(
     result: &mut [Detection],
 ) -> Result<usize> {
     let model = Model::load(bytes).map_err(error)?;
-    let input_side = input_side(model.input().len, model.output_count())?;
+    let input_side = input_side(
+        model.input_elements().map_err(error)?.try_into()?,
+        model.output_count(),
+    )?;
     let transform = Letterbox::new(width, height, input_side).map_err(error)?;
     let mut arena = vec![0.; model.arena_elements()];
-    transform
-        .prepare(rgb, model.input_mut(&mut arena).map_err(error)?)
+    model
+        .run_from_reader(
+            &mut arena,
+            |offset, dest| {
+                if model.input().len != 0 {
+                    transform.prepare(rgb, dest)
+                } else {
+                    transform.prepare_rows(
+                        rgb,
+                        offset / (input_side * input_side),
+                        offset / input_side % input_side,
+                        dest,
+                    )
+                }
+            },
+            || {},
+            || {},
+        )
         .map_err(error)?;
-    model.run(&mut arena).map_err(error)?;
     let out = |i| model.output(i).and_then(|s| s.read(&arena)).map_err(error);
     let mut heads = vec![];
     for (i, stride) in STRIDES.into_iter().enumerate() {

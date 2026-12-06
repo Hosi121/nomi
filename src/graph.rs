@@ -199,6 +199,15 @@ pub enum Op {
         shape: [u32; 5],
         scale: f32,
     },
+    /// Fetch CHW input bands into a workspace live only for this operation.
+    InputConvPairRows {
+        scratch: Span,
+        dst: Span,
+        chw: [u32; 3],
+        first: ConvParams,
+        next: ConvParams,
+        rows: u32,
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -263,6 +272,7 @@ impl Op {
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
+            InputConvPairRows { .. } => return Err(Error::ReadFailed),
             Conv {
                 src,
                 dst,
@@ -711,6 +721,9 @@ impl<'a> Model<'a> {
         if model.input().range()?.end > model.arena_elements() {
             return Err(Error::InvalidModel);
         }
+        if model.input().len == 0 {
+            model.input_elements()?;
+        }
         for i in 0..model.output_count() {
             if model.output(i)?.range()?.end > model.arena_elements() {
                 return Err(Error::InvalidModel);
@@ -722,6 +735,16 @@ impl<'a> Model<'a> {
         Span {
             start: self.words[1],
             len: self.words[2],
+        }
+    }
+    /// Logical FP32 input size. A streamed plan has an empty resident input span.
+    pub fn input_elements(&self) -> Result<usize, Error> {
+        if self.input().len != 0 {
+            return Ok(self.input().len as usize);
+        }
+        match self.operations().next().transpose()? {
+            Some(Op::InputConvPairRows { chw, .. }) => image(chw).elements(),
+            _ => Err(Error::InvalidModel),
         }
     }
     pub fn output_count(&self) -> usize {
@@ -741,6 +764,9 @@ impl<'a> Model<'a> {
         self.words[0] as usize
     }
     pub fn input_mut<'b>(&self, arena: &'b mut [f32]) -> Result<&'b mut [f32], Error> {
+        if self.input().len == 0 {
+            return Err(Error::ReadFailed);
+        }
         arena.get_mut(self.input().range()?).ok_or(Error::Length)
     }
     /// Decode plan metadata without executing operators or allocating the arena.
@@ -750,6 +776,59 @@ impl<'a> Model<'a> {
 
     pub fn run(&self, arena: &mut [f32]) -> Result<(), Error> {
         self.run_with(arena, || {})
+    }
+
+    /// Fetch original FP32 values by flat CHW element offset. The reader fills
+    /// its complete destination or returns an error. Streamed plans request
+    /// consecutive rows of one channel at a time, including convolution halos.
+    pub fn run_from_reader(
+        &self,
+        arena: &mut [f32],
+        mut read: impl FnMut(usize, &mut [f32]) -> Result<(), Error>,
+        mut completed: impl FnMut(),
+        mut checkpoint: impl FnMut(),
+    ) -> Result<(), Error> {
+        let arena = arena
+            .get_mut(..self.arena_elements())
+            .ok_or(Error::ScratchTooSmall {
+                required: self.arena_elements(),
+            })?;
+        if self.input().len != 0 {
+            read(0, self.input_mut(arena)?)?;
+            return self.run_with_callbacks(arena, completed, checkpoint);
+        }
+        let mut ops = self.operations();
+        let Some(Op::InputConvPairRows {
+            dst,
+            scratch,
+            chw,
+            first,
+            next,
+            rows,
+        }) = ops.next().transpose()?
+        else {
+            return Err(Error::InvalidModel);
+        };
+        let first = first.layer(image(chw), self.weights)?;
+        let next = next.layer(first.shape().output(), self.weights)?;
+        let [output, scratch] = arena
+            .get_disjoint_mut([dst.range()?, scratch.range()?])
+            .map_err(|_| Error::InvalidModel)?;
+        crate::conv::channel_pair_from_reader(
+            &first,
+            &next,
+            &mut read,
+            output,
+            rows as usize,
+            scratch,
+            &mut checkpoint,
+        )?;
+        completed();
+        for op in ops {
+            op?.execute_with(self.weights, arena, &mut checkpoint)?;
+            completed();
+        }
+        Ok(())
     }
 
     /// Notify the caller after each operation, e.g. to yield to the RTOS.

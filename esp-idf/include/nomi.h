@@ -26,6 +26,13 @@ int32_t nomi_run_with_yield(const uint8_t *model, size_t bytes, float *arena,
 int32_t nomi_run_with_callbacks(const uint8_t *model, size_t bytes, float *arena, size_t arena_floats,
                                 void (*after_op)(void), void (*checkpoint)(void));
 
+// compile-stream plans report input_floats == 0. Fill count FP32 values from
+// the flat CHW element offset. The reader can be called again for halo rows.
+// Return zero on success. A resident plan requests its full input once.
+typedef int32_t (*nomi_read_f32_t)(void *user, size_t offset, float *dest, size_t count);
+int32_t nomi_run_from_reader(const uint8_t *model, size_t bytes, float *arena, size_t arena_floats,
+                             void *user, nomi_read_f32_t read, void (*after_op)(void), void (*checkpoint)(void));
+
 // INT8 spans are measured in bytes. Scales are 2^exponent.
 typedef struct {
     uint32_t arena_bytes, input_offset, input_bytes;

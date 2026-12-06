@@ -153,9 +153,9 @@ fn add_row3<const STEP: usize>(input: &[f32], out: &mut [f32], [a, b, c]: [f32; 
     let (blocks, tail) = interior[1..].as_chunks_mut::<4>();
     for block in blocks {
         let v = &input[start..][..3 * STEP + 3];
-        for j in 0..4 {
+        for (j, value) in block.iter_mut().enumerate() {
             let i = j * STEP;
-            block[j] = ((block[j] + a * v[i]) + b * v[i + 1]) + c * v[i + 2];
+            *value = ((*value + a * v[i]) + b * v[i + 1]) + c * v[i + 2];
         }
         start += 4 * STEP;
     }
@@ -644,11 +644,90 @@ pub(crate) fn channel_pair_with<'a, 'b>(
     scratch: &mut [f32],
     mut checkpoint: impl FnMut(),
 ) -> Result<(), Error> {
+    let plane = first.shape.input.height * first.shape.input.width;
+    let mut channels = 0usize;
+    for &s in sources {
+        if !s.len().is_multiple_of(plane) {
+            return Err(Error::Length);
+        }
+        channels = channels
+            .checked_add(s.len() / plane)
+            .ok_or(Error::SizeOverflow)?;
+    }
+    if channels != first.shape.input.channels {
+        return Err(Error::Length);
+    }
+    pair_rows(
+        first,
+        next,
+        PairInput::Resident(sources),
+        output,
+        rows,
+        scratch,
+        &mut checkpoint,
+    )
+}
+
+pub(crate) type ReadFloats<'a> = dyn FnMut(usize, &mut [f32]) -> Result<(), Error> + 'a;
+
+enum PairInput<'a> {
+    Resident(&'a [&'a [f32]]),
+    Reader {
+        read: &'a mut ReadFloats<'a>,
+        buffer: &'a mut [f32],
+    },
+}
+
+/// The row reader uses flat CHW element offsets, so mapped bytes, a file or a
+/// camera frame can supply the same original FP32 values. Halos may be reread.
+pub(crate) fn channel_pair_from_reader<'a, 'b>(
+    first: &Layer<'a, Fp32<'a>>,
+    next: &Layer<'b, Fp32<'b>>,
+    read: &mut ReadFloats<'_>,
+    output: &mut [f32],
+    rows: usize,
+    scratch: &mut [f32],
+    mut checkpoint: impl FnMut(),
+) -> Result<(), Error> {
+    let (a, b) = (first.shape, next.shape);
+    let middle = channel_pair_scratch(
+        a.output,
+        b.kernel[0],
+        b.stride[0],
+        rows.min(b.output.height),
+    )?;
+    let source = channel_pair_scratch(a.input, a.kernel[0], a.stride[0], middle / a.output.width)?
+        .checked_mul(a.input.channels)
+        .ok_or(Error::SizeOverflow)?;
+    let required = middle.checked_add(source).ok_or(Error::SizeOverflow)?;
+    let work = scratch
+        .get_mut(..required)
+        .ok_or(Error::ScratchTooSmall { required })?;
+    let (tile, buffer) = work.split_at_mut(middle);
+    pair_rows(
+        first,
+        next,
+        PairInput::Reader { read, buffer },
+        output,
+        rows,
+        tile,
+        &mut checkpoint,
+    )
+}
+
+fn pair_rows<'a, 'b>(
+    first: &Layer<'a, Fp32<'a>>,
+    next: &Layer<'b, Fp32<'b>>,
+    mut input: PairInput<'_>,
+    output: &mut [f32],
+    rows: usize,
+    scratch: &mut [f32],
+    checkpoint: &mut impl FnMut(),
+) -> Result<(), Error> {
     let (a, b) = (first.shape, next.shape);
     if a.output != b.input || output.len() != b.output.elements()? {
         return Err(Error::InvalidShape);
     }
-    let ip = a.input.width * a.input.height;
     let required = channel_pair_scratch(
         a.output,
         b.kernel[0],
@@ -656,18 +735,6 @@ pub(crate) fn channel_pair_with<'a, 'b>(
         rows.min(b.output.height),
     )?;
     let op = b.output.width * b.output.height;
-    let mut channels = 0usize;
-    for &s in sources {
-        if !s.len().is_multiple_of(ip) {
-            return Err(Error::Length);
-        }
-        channels = channels
-            .checked_add(s.len() / ip)
-            .ok_or(Error::SizeOverflow)?;
-    }
-    if channels != a.input.channels {
-        return Err(Error::Length);
-    }
     if scratch.len() < required {
         return Err(Error::ScratchTooSmall { required });
     }
@@ -688,6 +755,28 @@ pub(crate) fn channel_pair_with<'a, 'b>(
             continue;
         }
         let tile = &mut scratch[..(bottom - top) * a.output.width];
+        let loaded;
+        let (sources, input_y, ip) = match &mut input {
+            PairInput::Resident(sources) => (*sources, 0, a.input.height * a.input.width),
+            PairInput::Reader { read, buffer } => {
+                let start = (top * a.stride[0])
+                    .saturating_sub(a.padding[0])
+                    .min(a.input.height);
+                let stop = ((bottom - 1) * a.stride[0] + a.kernel[0])
+                    .saturating_sub(a.padding[0])
+                    .min(a.input.height);
+                let plane = (stop - start) * a.input.width;
+                let slab = &mut buffer[..plane * a.input.channels];
+                if plane != 0 {
+                    for (channel, dest) in slab.chunks_exact_mut(plane).enumerate() {
+                        read((channel * a.input.height + start) * a.input.width, dest)?;
+                    }
+                }
+                loaded = [&*slab];
+                // An entirely padded band contributes bias alone.
+                (&loaded[..usize::from(plane != 0)], start, plane)
+            }
+        };
         for c in 0..a.output.channels {
             checkpoint();
             tile.fill(first.math.bias[c]);
@@ -698,7 +787,7 @@ pub(crate) fn channel_pair_with<'a, 'b>(
                 let source_end = source_start + s.len() / ip;
                 for i in base.max(source_start)..(base + ig1).min(source_end) {
                     let index = (i - source_start) * ip;
-                    first.add_plane(c, i - base, &s[index..index + ip], 0, tile, top);
+                    first.add_plane(c, i - base, &s[index..index + ip], input_y, tile, top);
                 }
                 source_start = source_end;
             }

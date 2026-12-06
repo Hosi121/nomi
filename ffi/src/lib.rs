@@ -133,29 +133,69 @@ pub unsafe extern "C" fn nomi_run_with_callbacks(
     after_op: Option<extern "C" fn()>,
     checkpoint: Option<extern "C" fn()>,
 ) -> i32 {
-    if arena.is_null() || !arena.is_aligned() || arena_floats > (isize::MAX as usize) / 4 {
+    unsafe {
+        nomi_run_from_reader(
+            ptr,
+            len,
+            arena,
+            arena_floats,
+            core::ptr::null_mut(),
+            None,
+            after_op,
+            checkpoint,
+        )
+    }
+}
+
+/// # Safety
+/// Same mappings and hooks as nomi_run_with_callbacks. The reader must initialize
+/// exactly count destination floats from the requested CHW element offset and
+/// must not retain that slice or otherwise access the arena.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_run_from_reader(
+    ptr: *const u8,
+    len: usize,
+    arena: *mut f32,
+    arena_floats: usize,
+    user: *mut core::ffi::c_void,
+    reader: Option<unsafe extern "C" fn(*mut core::ffi::c_void, usize, *mut f32, usize) -> i32>,
+    after_op: Option<extern "C" fn()>,
+    checkpoint: Option<extern "C" fn()>,
+) -> i32 {
+    if arena.is_null() || !arena.is_aligned() || arena_floats > isize::MAX as usize / 4 {
         return -1;
     }
     let model = match unsafe { mapped(ptr, len) } {
-        Ok(v) => v,
+        Ok(m) => m,
         Err(e) => return e,
     };
     let arena = unsafe { slice::from_raw_parts_mut(arena, arena_floats) };
-    model
-        .run_with_callbacks(
+    let done = || {
+        if let Some(f) = after_op {
+            f()
+        }
+    };
+    let tick = || {
+        if let Some(f) = checkpoint {
+            f()
+        }
+    };
+    let result = match reader {
+        Some(read) => model.run_from_reader(
             arena,
-            || {
-                if let Some(f) = after_op {
-                    f()
+            |offset, dest| {
+                if unsafe { read(user, offset, dest.as_mut_ptr(), dest.len()) } == 0 {
+                    Ok(())
+                } else {
+                    Err(Error::ReadFailed)
                 }
             },
-            || {
-                if let Some(f) = checkpoint {
-                    f()
-                }
-            },
-        )
-        .map_or_else(status, |_| 0)
+            done,
+            tick,
+        ),
+        None => model.run_with_callbacks(arena, done, tick),
+    };
+    result.map_or_else(status, |_| 0)
 }
 
 #[repr(C)]
