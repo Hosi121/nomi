@@ -123,6 +123,47 @@ pub enum Op {
         dst: Span,
         offset: u32,
     },
+    GlobalAverage {
+        src: Span,
+        dst: Span,
+        factor: f32,
+    },
+    PRelu {
+        src: Span,
+        dst: Span,
+        alpha: Span,
+        positive: i8,
+        negative: i8,
+    },
+    Fill {
+        dst: Span,
+        value: i8,
+    },
+    Mul {
+        left: Span,
+        right: Span,
+        dst: Span,
+        shift: i8,
+    },
+    AveragePool {
+        src: Span,
+        dst: Span,
+        hwc: [u32; 3],
+        kernel: [u32; 2],
+        stride: [u32; 2],
+        factor: f32,
+    },
+    AddConstant {
+        src: Span,
+        dst: Span,
+        values: Span,
+    },
+    UpsampleNearest {
+        src: Span,
+        dst: Span,
+        hwc: [u32; 3],
+        factor: u8,
+    },
 }
 
 fn product(shape: &[usize]) -> Result<usize, Error> {
@@ -918,6 +959,115 @@ impl Op {
                     Ok(())
                 })?;
             }
+            Fill { dst, value } => separate(arena, dst)?.1.fill(value),
+            Mul {
+                left,
+                right,
+                dst,
+                shift,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let a = inputs.get(left)?;
+                let b = inputs.get(right)?;
+                if a.len() != out.len() || b.is_empty() || !a.len().is_multiple_of(b.len()) {
+                    return Err(Error::Length);
+                }
+                let q = Requant::new(shift, rounding)?;
+                for ((o, &x), &y) in out.iter_mut().zip(a).zip(b.iter().cycle()) {
+                    *o = q.apply(i32::from(x) * i32::from(y));
+                }
+            }
+            AveragePool {
+                src,
+                dst,
+                hwc,
+                kernel,
+                stride,
+                factor,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let [h, w, c] = hwc.map(|v| v as usize);
+                let [kh, kw] = kernel.map(|v| v as usize);
+                let [sy, sx] = stride.map(|v| v as usize);
+                if kh == 0
+                    || kw == 0
+                    || sy == 0
+                    || sx == 0
+                    || kh > h
+                    || kw > w
+                    || !factor.is_finite()
+                    || product(&[h, w, c])? != x.len()
+                {
+                    return Err(Error::InvalidShape);
+                }
+                let ow = (w - kw) / sx + 1;
+                let oh = (h - kh) / sy + 1;
+                if product(&[oh, ow, c])? != out.len() {
+                    return Err(Error::Length);
+                }
+                for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
+                    let start = (i / ow * sy * w + i % ow * sx) * c;
+                    for (ch, o) in pixel.iter_mut().enumerate() {
+                        let mut sum = 0i64;
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                sum += i64::from(x[start + (ky * w + kx) * c + ch]);
+                            }
+                        }
+                        *o = rounding.to_i8(sum as f32 * factor);
+                    }
+                }
+            }
+            GlobalAverage { src, dst, factor } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let input = inputs.get(src)?;
+                let channels = out.len();
+                if channels == 0
+                    || input.is_empty()
+                    || !input.len().is_multiple_of(channels)
+                    || !factor.is_finite()
+                {
+                    return Err(Error::InvalidShape);
+                }
+                for (c, value) in out.iter_mut().enumerate() {
+                    let sum: i64 = input[c..]
+                        .iter()
+                        .step_by(channels)
+                        .map(|&x| i64::from(x))
+                        .sum();
+                    *value = rounding.to_i8(sum as f32 * factor);
+                }
+            }
+            PRelu {
+                src,
+                dst,
+                alpha,
+                positive,
+                negative,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let alpha = as_i8(alpha.read(data)?);
+                if x.len() != out.len() || alpha.is_empty() || !x.len().is_multiple_of(alpha.len())
+                {
+                    return Err(Error::InvalidShape);
+                }
+                let pos = Requant::new(positive, rounding)?;
+                let neg = Requant::new(negative, rounding)?;
+                for (pixel, slopes) in out
+                    .chunks_exact_mut(alpha.len())
+                    .zip(x.chunks_exact(alpha.len()))
+                {
+                    for ((o, &v), &a) in pixel.iter_mut().zip(slopes).zip(alpha) {
+                        *o = if v >= 0 {
+                            pos.apply(i32::from(v))
+                        } else {
+                            neg.apply(i32::from(v) * i32::from(a))
+                        };
+                    }
+                }
+            }
             Lut { src, dst, table } => {
                 let (inputs, out) = separate(arena, dst)?;
                 let x = inputs.get(src)?;
@@ -1039,6 +1189,51 @@ impl Op {
                     }
                     Ok(())
                 })?;
+            }
+            AddConstant { src, dst, values } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let x = inputs.get(src)?;
+                let values = as_i8(values.read(data)?);
+                if values.is_empty()
+                    || x.len() != out.len()
+                    || !x.len().is_multiple_of(values.len())
+                {
+                    return Err(Error::Length);
+                }
+                for ((o, &x), &v) in out.iter_mut().zip(x).zip(values.iter().cycle()) {
+                    *o = x.saturating_add(v);
+                }
+            }
+            UpsampleNearest {
+                src,
+                dst,
+                hwc,
+                factor,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let input = inputs.get(src)?;
+                let [h, w, c] = hwc.map(|v| v as usize);
+                let factor = usize::from(factor);
+                if product(&[h, w, c])? != input.len()
+                    || product(&[h, w, c, factor, factor])? != out.len()
+                {
+                    return Err(Error::Length);
+                }
+                for (row, band) in input
+                    .chunks_exact(w * c)
+                    .zip(out.chunks_exact_mut(w * c * factor * factor))
+                {
+                    let (first, rest) = band.split_at_mut(w * c * factor);
+                    for (pixel, wide) in row.chunks_exact(c).zip(first.chunks_exact_mut(c * factor))
+                    {
+                        for o in wide.chunks_exact_mut(c) {
+                            o.copy_from_slice(pixel);
+                        }
+                    }
+                    for dest in rest.chunks_exact_mut(first.len()) {
+                        dest.copy_from_slice(first);
+                    }
+                }
             }
             Upsample2x { src, dst, hwc } => {
                 let (inputs, out) = separate(arena, dst)?;

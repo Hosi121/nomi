@@ -1,6 +1,7 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
 mod energy;
 mod insert_zeros;
+mod normalize;
 mod output_split;
 mod reader;
 mod shape;
@@ -125,10 +126,11 @@ fn joined_inputs(
                 exp(x).is_some() && exp(x) == exp(name),
                 "concat changes activation scale"
             );
-            if let Some(resize) = producers
-                .get(name)
-                .filter(|p| p.op == "Resize" && uses[name] == 1)
-            {
+            if let Some(resize) = producers.get(name).filter(|p| {
+                p.op == "Resize"
+                    && uses[name] == 1
+                    && shapes[&p.ins[0]][1].checked_mul(2) == Some(shapes[name][1])
+            }) {
                 let src = &resize.ins[0];
                 ensure!(exp(src) == exp(name), "resize changes activation scale");
                 upsample |= 1 << i;
@@ -260,39 +262,60 @@ impl Compiler<'_> {
         let table = |f: &dyn Fn(i8) -> i8| -> Vec<u8> {
             (-128i16..=127).map(|v| f(v as i8) as u8).collect()
         };
-        if matches!(n.op.as_str(), "Reshape" | "Transpose" | "Slice") {
+        if matches!(
+            n.op.as_str(),
+            "Reshape" | "Squeeze" | "Flatten" | "Transpose" | "Slice"
+        ) {
             ensure!(
                 self.exp(x)? == self.exp(y)?,
                 "layout operation changes scale"
             );
         }
         match n.op.as_str() {
-            "Conv" | "SubpixelConv2x" => {
+            "Conv" | "Gemm" | "SubpixelConv2x" => {
                 let subpixel = n.op == "SubpixelConv2x";
-                ensure!(n.ins.len() == 3);
+                ensure!(matches!(n.ins.len(), 2 | 3));
                 let relu = match n.text("activation")? {
                     "Relu" => true,
                     "Linear" => false,
                     name => bail!("unsupported convolution activation {name}"),
                 };
-                let (kernel, stride, pad) = geometry(n)?;
+                let gemm = n.op == "Gemm";
+                let (kernel, stride, pad) = if gemm {
+                    ([1, 1], [1, 1], [0, 0])
+                } else {
+                    geometry(n)?
+                };
                 let [kh, kw] = kernel;
-                let hwc = conv_hw()?;
-                let groups = usize::try_from(n.int("group")?)?;
-                let out = self.shapes[y][3];
-                let ic = shape[3];
+                let ic = *shape.last().context("missing channels")?;
+                let hwc = if shape.len() == 3 && !gemm {
+                    [1, shape[1].try_into()?, ic.try_into()?]
+                } else if gemm {
+                    [1, (elems(&shape)? / ic).try_into()?, ic.try_into()?]
+                } else {
+                    conv_hw()?
+                };
+                let groups = if gemm {
+                    1
+                } else {
+                    usize::try_from(n.int("group")?)?
+                };
+                let out = *self.shapes[y].last().context("missing filters")?;
                 ensure!(groups == 1 || (groups == ic && out == ic));
                 let input_exp = self.exp(x)?;
                 let output_exp = self.exp(&n.outs[0])?;
                 let w = &self.g.constants[&n.ins[1]];
-                let b = &self.g.constants[&n.ins[2]];
-                ensure!(
-                    w.dtype == 3
-                        && b.dtype == 6
-                        && b.dims == [out]
-                        && (w.exp.len() == 1 || w.exp.len() == out)
-                        && (b.exp.len() == 1 || b.exp.len() == out)
-                );
+                let b = n
+                    .ins
+                    .get(2)
+                    .map(|name| self.g.constants.get(name).context("nonconstant bias"))
+                    .transpose()?;
+                if let Some(b) = b {
+                    ensure!(
+                        b.dtype == 6 && b.dims == [out] && (b.exp.len() == 1 || b.exp.len() == out)
+                    );
+                }
+                ensure!(w.dtype == 3 && (w.exp.len() == 1 || w.exp.len() == out));
                 let ig = ic / groups;
                 ensure!(
                     w.dims
@@ -307,10 +330,14 @@ impl Compiler<'_> {
                     let e = w.exp[j % w.exp.len()]
                         .checked_add(input_exp)
                         .context("weight exponent")?;
-                    ensure!(e == b.exp[j % b.exp.len()], "unsupported bias exponent");
+                    if let Some(b) = b {
+                        ensure!(e == b.exp[j % b.exp.len()], "unsupported bias exponent");
+                    }
                     let shift = output_exp.checked_sub(e).context("output exponent")?;
-                    scale(shift, self.rounding)?;
-                    shifts.push((shift as i8) as u8);
+                    if shift <= 31 {
+                        scale(shift, self.rounding)?;
+                    }
+                    shifts.push(i8::try_from(shift)? as u8);
                 }
                 let taps = elems(&[kh, kw, ig])?;
                 let mut packed = if subpixel {
@@ -332,6 +359,42 @@ impl Compiler<'_> {
                         }
                     }
                 }
+                // Some P4 exporters store an extreme i32 bias. If even the worst-case
+                // dot product rounds to one value, encode that constant channel directly.
+                let mut constant_bias = b.map(|v| v.raw.to_vec()).unwrap_or_default();
+                if !subpixel {
+                    for (channel, word) in constant_bias.chunks_exact_mut(4).enumerate() {
+                        let bias = i64::from(i32::from_le_bytes((&*word).try_into()?));
+                        let radius = i64::try_from(taps)? * 16384;
+                        if shifts[channel] as i8 <= 31 && bias.abs() + radius <= i64::from(i32::MAX)
+                        {
+                            continue;
+                        }
+                        let shift = shifts[channel] as i8;
+                        let quant = |v: i64| {
+                            let scaled = v as f64 * 2f64.powi(-i32::from(shift));
+                            (if self.rounding == Rounding::HalfEven {
+                                scaled.round_ties_even()
+                            } else {
+                                (scaled + 0.5).floor()
+                            }) as i8
+                        };
+                        let value = quant(bias - radius);
+                        if value != quant(bias + radius) {
+                            continue;
+                        }
+                        let base = channel / 16 * 16;
+                        let lanes = (out - base).min(16);
+                        for tap in 0..taps {
+                            packed[base * taps + tap * lanes + (channel - base)] = 0;
+                        }
+                        word.copy_from_slice(&i32::from(value).to_le_bytes());
+                        shifts[channel] = 0;
+                    }
+                }
+                for &s in &shifts {
+                    scale(i32::from(s as i8), self.rounding)?;
+                }
                 let aligned = !subpixel
                     && groups == 1
                     && out <= 16
@@ -345,13 +408,20 @@ impl Compiler<'_> {
                     }
                     packed = padded;
                 }
+                let zeros;
+                let raw = if b.is_some() {
+                    constant_bias.as_slice()
+                } else {
+                    zeros = vec![0; out.checked_mul(4).context("bias size")?];
+                    &zeros
+                };
                 let repeated;
                 let b = if subpixel {
-                    repeated = b.raw.repeat(2);
+                    repeated = raw.repeat(2);
                     shifts.extend_from_within(..);
                     repeated.as_slice()
                 } else {
-                    b.raw
+                    raw
                 };
                 let biases = if self.rounding == Rounding::HalfUp
                     && [kh, kw] == [3, 3]
@@ -440,6 +510,67 @@ impl Compiler<'_> {
                     });
                 }
             }
+            "SpatialPad" => {
+                let p = n.ints("pads")?;
+                let write = strides(&self.shapes[y])?;
+                let offset = usize::try_from(p[0])? * write[1] + usize::try_from(p[1])? * write[2];
+                ops.push(Op::Fill {
+                    dst,
+                    value: n.int("value")?.try_into()?,
+                });
+                self.add_copy(
+                    &mut ops,
+                    (x, y),
+                    &shape,
+                    &strides(&shape)?,
+                    &write,
+                    (0, offset),
+                )?;
+            }
+            "AveragePool" => {
+                let (k, s, p) = geometry(n)?;
+                ensure!(p == [0, 0], "padded average pool");
+                ops.push(Op::AveragePool {
+                    src,
+                    dst,
+                    hwc: conv_hw()?,
+                    kernel: k.map(|v| v as u32),
+                    stride: s.map(|v| v as u32),
+                    factor: (1. / elems(&k)? as f32) * 2f32.powi(self.exp(x)? - self.exp(y)?),
+                });
+            }
+            "Mul" if !self.g.constants.contains_key(&n.ins[1]) => {
+                let b = &n.ins[1];
+                let shift = self.exp(y)? - self.exp(x)? - self.exp(b)?;
+                scale(shift, self.rounding)?;
+                ops.push(Op::Mul {
+                    left: src,
+                    right: self.spans[b],
+                    dst,
+                    shift: shift.try_into()?,
+                });
+            }
+            "GlobalAveragePool" | "ReduceMean" => {
+                let channels = *shape.last().context("pool channels")?;
+                let area = elems(&shape)? / channels;
+                let factor = (1. / area as f32) * 2f32.powi(self.exp(x)? - self.exp(y)?);
+                ensure!(factor.is_finite());
+                ops.push(Op::GlobalAverage { src, dst, factor });
+            }
+            "PRelu" => {
+                let alpha = &self.g.constants[&n.ins[1]];
+                let positive = self.exp(y)? - self.exp(x)?;
+                let negative = positive - alpha.exp[0];
+                scale(negative, self.rounding)?;
+                scale(positive, self.rounding)?;
+                ops.push(Op::PRelu {
+                    src,
+                    dst,
+                    alpha: self.store(alpha.raw, 1)?,
+                    positive: positive.try_into()?,
+                    negative: negative.try_into()?,
+                });
+            }
             "InsertZeros" => {
                 let (factors, _) = insert_zeros::geometry(n, shape.len())?;
                 let mut write = strides(&self.shapes[y])?;
@@ -457,7 +588,7 @@ impl Compiler<'_> {
                 });
                 self.add_copy(&mut ops, (x, y), &shape, &strides(&shape)?, &write, (0, 0))?;
             }
-            "Swish" => {
+            "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LUT" => {
                 let t = &self.g.constants[n.text("lut")?];
                 ensure!(t.dtype == 3 && t.raw.len() == 256);
                 let bytes = t.raw;
@@ -485,12 +616,22 @@ impl Compiler<'_> {
                 });
             }
             "Add" => {
-                ensure!(self.exp(x)? == self.exp(y)? && self.exp(&n.ins[1])? == self.exp(y)?);
-                ops.push(Op::Add {
-                    left: src,
-                    right: self.spans[&n.ins[1]],
-                    dst,
-                });
+                ensure!(
+                    self.exp(x)? == self.exp(&n.ins[1])?,
+                    "mixed Add input scales"
+                );
+                // ESP-DL elemwise_add adds the two integer codes with saturation,
+                // including when the exporter changes the output exponent.
+                if let Some(t) = self.g.constants.get(&n.ins[1]) {
+                    let values = self.store(t.raw, 1)?;
+                    ops.push(Op::AddConstant { src, dst, values });
+                } else {
+                    ops.push(Op::Add {
+                        left: src,
+                        right: self.spans[&n.ins[1]],
+                        dst,
+                    });
+                }
             }
             "Concat" | "Split" => {
                 let concat = n.op == "Concat";
@@ -525,7 +666,9 @@ impl Compiler<'_> {
                     offset += len;
                 }
             }
-            "Reshape" => self.add_copy(&mut ops, (x, y), &[elems(&shape)?], &[1], &[1], (0, 0))?,
+            "Reshape" | "Squeeze" | "Flatten" => {
+                self.add_copy(&mut ops, (x, y), &[elems(&shape)?], &[1], &[1], (0, 0))?
+            }
             "Transpose" => {
                 let s = strides(&shape)?;
                 let p = n
@@ -561,10 +704,20 @@ impl Compiler<'_> {
             }
             "Resize" => {
                 ensure!(self.exp(x)? == self.exp(y)?);
-                ops.push(Op::Upsample2x {
-                    src,
-                    dst,
-                    hwc: conv_hw()?,
+                let factor = (self.shapes[y][1] / shape[1]).try_into()?;
+                ops.push(if factor == 2 {
+                    Op::Upsample2x {
+                        src,
+                        dst,
+                        hwc: conv_hw()?,
+                    }
+                } else {
+                    Op::UpsampleNearest {
+                        src,
+                        dst,
+                        hwc: conv_hw()?,
+                        factor,
+                    }
                 });
             }
             "MatMul" => {
@@ -646,8 +799,9 @@ fn compile_graph(
         "p4" => Rounding::HalfEven,
         _ => bail!("target must be s3 or p4"),
     };
-    let shapes = shape::infer(&g)?;
     let imported_nodes = g.nodes.len();
+    normalize::normalize(&mut g)?;
+    let shapes = shape::infer(&g)?;
     insert_zeros::fuse(&mut g, &shapes)?;
     let (joined, skip) = joined_inputs(&g, &shapes)?;
     let steps: Vec<_> = steps(&g)

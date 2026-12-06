@@ -28,7 +28,10 @@ pub(super) fn fuse(g: &mut Graph<'_>, shapes: &HashMap<String, Vec<usize>>) -> R
     for n in &g.nodes {
         if n.op == "InsertZeros" && shapes[&n.ins[0]].len() == 4 {
             let (stride, padding) = geometry(n, 4)?;
-            if stride == [2, 2] && padding == [0, 0] {
+            if stride == [2, 2]
+                && padding == [0, 0]
+                && g.vals[&n.ins[0]].exp == g.vals[&n.outs[0]].exp
+            {
                 grids.insert(n.outs[0].clone(), n.ins[0].clone());
             }
         }
@@ -256,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_stride_and_changed_scale_fail_import() {
+    fn reject_invalid_stride_and_preserve_codes_when_the_exporter_changes_scale() {
         for stride in [&[0, 1][..], &[-1][..], &[][..], &[1, 1, 1][..]] {
             assert!(
                 compile_graph(
@@ -270,6 +273,17 @@ mod tests {
         }
         let mut g = graph(&[1, 2, 2, 1], &[2], &[0]);
         g.vals.get_mut("z").unwrap().exp += 1;
-        assert!(compile_graph(g, "s3", PlanMode::Full, None).is_err());
+        let plan = compile_graph(g, "s3", PlanMode::Full, None).unwrap();
+        let model = nomi::qgraph::Model::load(&plan).unwrap();
+        let mut arena = vec![0; model.arena_bytes()];
+        model
+            .input_mut(&mut arena)
+            .unwrap()
+            .copy_from_slice(&[1, -2, 3, -4]);
+        model.run(&mut arena).unwrap();
+        assert_eq!(
+            model.output(0).unwrap().0.read(&arena).unwrap(),
+            &[1, 0, -2, 0, 0, 0, 3, 0, -4]
+        );
     }
 }

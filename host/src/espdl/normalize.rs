@@ -1,0 +1,114 @@
+//! Express exporter variants in terms of the graph operations used by the planner.
+use super::reader::{Attr, Graph, Node};
+use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+
+pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
+    let mut nodes = Vec::with_capacity(g.nodes.len());
+    for mut n in std::mem::take(&mut g.nodes) {
+        if n.op == "Conv"
+            && n.attrs
+                .get("kernel_shape")
+                .is_some_and(|a| matches!(a,Attr::Ints(k) if k.len()==1))
+        {
+            // A temporal NWC convolution is an NHWC convolution of height one.
+            let w = g
+                .constants
+                .get(n.ins.get(1).context("missing filter")?)
+                .context("constant temporal filter")?;
+            ensure!(w.dims.len() == 3);
+            let mut w = w.clone();
+            w.dims.insert(0, 1);
+            let filter = format!("{}.temporal_filter", n.name);
+            ensure!(!g.constants.contains_key(&filter));
+            g.constants.insert(filter.clone(), w);
+            n.ins[1] = filter;
+            for k in ["kernel_shape", "strides", "dilations"] {
+                let v = n.ints(k)?;
+                ensure!(v.len() == 1);
+                n.attrs.insert(k.into(), Attr::Ints(vec![1, v[0]]));
+            }
+            let p = n.ints("pads")?;
+            ensure!(p.len() == 2 && p[0] == p[1]);
+            n.attrs
+                .insert("pads".into(), Attr::Ints(vec![0, p[0], 0, p[1]]));
+        }
+        if n.op == "MatMul"
+            && let [_, name] = &n.ins[..]
+            && let Some(w) = g.constants.get(name)
+        {
+            // ESP-DL runs a constant 2-D packed RHS as a bias-free 1x1 filter.
+            if w.dims.len() == 2
+                && w.dtype == 3
+                && n.text("quant_type")? == "S8"
+                && !matches!(n.attrs.get("input1_layout"), Some(Attr::Text(s)) if s != "packed")
+            {
+                let filter = format!("{}.packed_filter", n.name);
+                ensure!(!g.constants.contains_key(&filter) && !g.vals.contains_key(&filter));
+                let mut w = w.clone();
+                w.dims.splice(..0, [1, 1]);
+                g.constants.insert(filter.clone(), w);
+                n.ins[1] = filter;
+                n.op = "Gemm".into();
+            }
+        }
+        if matches!(n.op.as_str(), "Conv" | "MaxPool" | "AveragePool") {
+            if n.op == "Conv" && !n.attrs.contains_key("kernel_shape") {
+                let w = n
+                    .ins
+                    .get(1)
+                    .and_then(|v| g.constants.get(v))
+                    .context("missing convolution weights")?;
+                ensure!(w.dims.len() == 4, "expected a 2D convolution");
+                n.attrs.insert(
+                    "kernel_shape".into(),
+                    Attr::Ints(vec![w.dims[0].try_into()?, w.dims[1].try_into()?]),
+                );
+            }
+            if n.ints("kernel_shape")?.len() == 2 {
+                n.attrs
+                    .entry("dilations".into())
+                    .or_insert_with(|| Attr::Ints(vec![1, 1]));
+                n.attrs
+                    .entry("pads".into())
+                    .or_insert_with(|| Attr::Ints(vec![0; 4]));
+                let pads = n.ints("pads")?;
+                if pads.len() == 4 && pads[..2] != pads[2..] && n.op != "AveragePool" {
+                    // Leave the symmetric part on the kernel, and explicitly
+                    // materialize only the extra padding on either side.
+                    let h = pads[0].min(pads[2]);
+                    let w = pads[1].min(pads[3]);
+                    ensure!(h >= 0 && w >= 0);
+                    let extra = vec![pads[0] - h, pads[1] - w, pads[2] - h, pads[3] - w];
+                    let input = n.ins.first().context("missing padded input")?.clone();
+                    let padded = format!("{}.padded_input", n.name);
+                    ensure!(!g.vals.contains_key(&padded) && !g.constants.contains_key(&padded));
+                    let value = g.vals.get(&input).context("missing padding scale")?.clone();
+                    g.vals.insert(padded.clone(), value);
+                    nodes.push(Node {
+                        name: padded.clone(),
+                        op: "SpatialPad".into(),
+                        ins: vec![input],
+                        outs: vec![padded.clone()],
+                        attrs: HashMap::from([
+                            ("pads".into(), Attr::Ints(extra)),
+                            (
+                                "quant_type".into(),
+                                Attr::Text(n.text("quant_type")?.into()),
+                            ),
+                            (
+                                "value".into(),
+                                Attr::Int(if n.op == "MaxPool" { -128 } else { 0 }),
+                            ),
+                        ]),
+                    });
+                    n.ins[0] = padded;
+                    n.attrs.insert("pads".into(), Attr::Ints(vec![h, w, h, w]));
+                }
+            }
+        }
+        nodes.push(n);
+    }
+    g.nodes = nodes;
+    Ok(())
+}

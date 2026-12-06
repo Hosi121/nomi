@@ -147,7 +147,7 @@ pub enum Attr {
     Int(i64),
     Ints(Vec<i64>),
     Text(String),
-    Float,
+    Float(f32),
 }
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -209,7 +209,7 @@ pub fn parse(data: &[u8]) -> Result<Graph<'_>> {
         let mut attrs = HashMap::new();
         for a in t.refs(5)? {
             let value = match a.value_i32(3)? {
-                1 => Attr::Float,
+                1 => Attr::Float(f32::from_bits(a.value_i32(4)? as u32)),
                 2 => Attr::Int(a.value_i64(5)?),
                 3 => Attr::Text(std::str::from_utf8(a.vector(6, 1)?)?.to_string()),
                 7 => Attr::Ints(a.ints(11)?),
