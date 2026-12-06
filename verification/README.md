@@ -391,3 +391,29 @@ quint test verification/subpixel_conv.qnt --backend typescript
 10出力の SHA-256 は S3 が `6f6c45f41292eb092407e0ccd39bca162357326c02fff1a9d5dbdcf261c6ef3b`、P4 が `d0e1dd6ff830b36586d84437559a03a5495a3b6bd626cfdaf532cb4444c17063`。公式実装で再照合するには、上記の ESP-DL 検証アプリに `-D MODEL_PACK="$out/model.espdl" -D REF_PACK="$out/heads.i8"` を渡す。S3 の 8 MiB PSRAM 構成では `-D NOMI_PARITY_FLASH_WEIGHTS=ON` で重みを flash に置く。P4 rev3 の 32 MiB PSRAM では既定の配置を使った。
 
 Nomi の計時には `examples/esp-idf/sdkconfig.yolo32` に `CONFIG_NOMI_DUAL_CORE=y` と `CONFIG_NOMI_BENCHMARK_FRAMES=3` を追加する。P4 は `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n`。ビルドには `-D NOMI_YOLO_PACK="$out/model.q8" -D NOMI_YOLO_REFERENCE="$out/heads.i8"` を指定する。演算別の比較はフレーム数を1にして `CONFIG_NOMI_PROFILE_OPS=y` を追加し、[INT8 プロファイルの手順](#yolo-operator-profile)でトレースを読み出す。
+
+<a id="espdl-model-catalog"></a>
+## ESP-DL 配布モデルの照合
+
+対象は ESP-DL 3.3.16 の `models/*/models/{s3,p4}/*.espdl` 全52ファイル。同一モデルのチップ別・解像度別の配布物も1ファイルずつ数える。変更前の Nomi（`0a33904`）は21件を変換でき、固定入力に対する全出力が18件で一致した。現在は50件がホストとターゲット向けファームの両方で一致する。S3 は22/22件、P4 rev3 は28/30件。残る2件は P4 の LTDETRv2 512・640。各行にモデルの SHA-256、入力要素のバイト幅、出力バイト数、参照 SHA-256、検証状態を記録した。[モデル別の結果](espdl_catalog.json) · [対象のリビジョン](https://github.com/espressif/esp-dl/tree/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models)
+
+入力の第 `i` 要素は `(37 * i) % 65`。INT16 はリトルエンディアンで格納する。出力は宣言順に全テンソルを連結する。従来の6ヘッド検出器は公開 API の順序（box0、score0、box1、score1、box2、score2）を使う。参照値は各モデルを公式ランタイムで単一コア実行して採取した。ターゲットは ESP-EMU 1.4.0、ESP-IDF 5.5.2、S3 は PSRAM 8 MiB、P4 rev3 は32 MiB。この試験が確認するのは固定入力での数値互換性で、検出 AP、実機速度、消費電力には別の計測が必要になる。
+
+```sh
+git clone https://github.com/espressif/esp-dl /tmp/esp-dl-catalog
+git -C /tmp/esp-dl-catalog checkout 1fedcc4a67ce1dcedb7132526df2e089d2d6f798
+cargo build --locked --release -p nomi-host
+python3 tools/verify_espdl_catalog.py /tmp/esp-dl-catalog
+```
+
+ターゲットで再照合する場合は ESP-IDF の環境を読み込み、同じチップ用に2つのファームをビルドする。Nomi 用の Rust ツールチェーンは [ESP-IDF の手順](../docs/guide.ja.md) に従う。モデルは検証ごとに一時ファイルのパーティションへ書き込む。以下の例は P4 の話者照合モデルを検証する。`--filter` を省略すると指定チップの全件を検査する。`--try-pending` を加えると未対応のモデルについても成功を要求する。
+
+```sh
+idf.py -C verification/catalog -B /tmp/nomi-p4 -D SDKCONFIG=/tmp/nomi-p4.cfg -D IDF_TARGET=esp32p4 build merge-bin
+idf.py -C verification/catalog -B /tmp/ref-p4 -D SDKCONFIG=/tmp/ref-p4.cfg -D IDF_TARGET=esp32p4 \
+  -D NOMI_CATALOG_ESPDL=/tmp/esp-dl-catalog build merge-bin
+python3 tools/verify_espdl_catalog.py /tmp/esp-dl-catalog --chip p4 --filter sv_tdnn_tiny_3s \
+  --nomi-image /tmp/nomi-p4/merged-binary.bin --reference-image /tmp/ref-p4/merged-binary.bin
+```
+
+P4 の YOLO26n 512 では、Quint で237個の配置と参照を検査した。この実行順で同時に生存する領域の下限と、実際に予約した arena はともに 1,835,008 B。[配置を再検査する手順](#s3-の-20-ビット積和)

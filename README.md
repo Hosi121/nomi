@@ -61,6 +61,8 @@ On an ESP, add `esp-idf/` to the application's `EXTRA_COMPONENT_DIRS`, map the m
 
 ## Models and precision
 
+Nomi runs 50 of the 52 model files distributed for S3 and P4 in ESP-DL 3.3.16. On one deterministic input per file, the host and target firmware reproduced every output byte from ESP-DL for all 22 S3 exports and 28 of 30 P4 exports. These include mixed-precision YOLO26, PP-OCR text recognition and speaker verification. Both P4 LTDETRv2 exports are pending. The catalog records the input convention, source hashes and output digests so the comparison can be repeated. [Catalog and reproduction](verification/README.md#espdl-model-catalog)
+
 | Workload | Verified configuration | Reference |
 | --- | --- | --- |
 | YOLO11n, INT8 | S3 and P4 rev3, 320×320. Resident, tiled and streamed input plans, one or two cores | ESP-DL, all six raw heads |
@@ -70,4 +72,4 @@ On an ESP, add `esp-idf/` to the application's `EXTRA_COMPONENT_DIRS`, map the m
 | SmolLM2-135M | S3 and P4, BF16 weights streamed from SD | PyTorch, 245,760 logits |
 | Qwen2.5-0.5B-Instruct | Host, BF16 and W4, Japanese chat prompt | PyTorch, 12 greedy tokens per format |
 
-The ONNX importer covers the fixed-shape FP32 operators used by the detector. The INT8 importer accepts the supported subset of Espressif's model format. On the P4 emulator, the TinyStories W4 example took 1.71 s on one core and 0.88 s on two for a five-token prompt, four generated tokens and verification of all 128,000 logits. For SD-backed models, reading the weights for each token can dominate latency. [Model recipes, accuracy and storage requirements](docs/guide.ja.md) · [Reference results](verification/kernel_results.json)
+The ONNX importer covers the fixed-shape FP32 operators used by the detector. The ESP-DL importer preserves the signed 8-bit and 16-bit tensor types in supported exports. On the P4 emulator, the TinyStories W4 example took 1.71 s on one core and 0.88 s on two for a five-token prompt, four generated tokens and verification of all 128,000 logits. For SD-backed models, reading the weights for each token can dominate latency. [Model recipes, accuracy and storage requirements](docs/guide.ja.md) · [Reference results](verification/kernel_results.json)
