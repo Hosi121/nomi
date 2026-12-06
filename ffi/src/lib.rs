@@ -302,6 +302,38 @@ pub unsafe extern "C" fn nomi_i8_info(
     0
 }
 
+/// Returns the storage width of the resident or streamed input (-1) or a graph output.
+///
+/// # Safety
+/// The model mapping must remain readable and width must be writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_quant_element_bytes(
+    ptr: *const u8,
+    len: usize,
+    index: i32,
+    width: *mut u32,
+) -> i32 {
+    if width.is_null() || !width.is_aligned() || index < -1 {
+        return -1;
+    }
+    let model = match unsafe { quantized(ptr, len) } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let result = if index == -1 {
+        Ok(model.input_element_bytes())
+    } else {
+        model.output_element_bytes(index as usize)
+    };
+    match result {
+        Ok(n) => {
+            unsafe { width.write(n as u32) };
+            0
+        }
+        Err(e) => status(e),
+    }
+}
+
 /// # Safety
 /// The model must remain readable and count must be writable and disjoint.
 #[unsafe(no_mangle)]

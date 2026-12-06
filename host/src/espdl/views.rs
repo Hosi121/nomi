@@ -24,7 +24,7 @@ pub(super) fn same_bytes(
     let (Some(a), Some(b)) = (g.vals.get(input), g.vals.get(output)) else {
         return Ok(false);
     };
-    if a.dtype != 3 || b.dtype != 3 || a.exp != b.exp {
+    if !matches!(a.dtype, 3 | 5) || b.dtype != a.dtype || a.exp != b.exp {
         return Ok(false);
     }
     if node.op == "Transpose" {

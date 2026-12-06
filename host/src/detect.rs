@@ -83,6 +83,11 @@ fn int8(
     result: &mut [Detection],
 ) -> Result<usize> {
     let model = qgraph::Model::load(bytes).map_err(error)?;
+    ensure!(
+        model.input_element_bytes() == 1
+            && (0..model.output_count()).all(|i| model.output_element_bytes(i) == Ok(1)),
+        "detect expects INT8 YOLO11 heads"
+    );
     let (_, exponent) = model.input();
     let input_side = input_side(model.input_bytes(), model.output_count())?;
     let transform = Letterbox::new(width, height, input_side).map_err(error)?;

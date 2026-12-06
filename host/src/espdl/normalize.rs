@@ -6,6 +6,27 @@ use std::collections::HashMap;
 pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
     let mut nodes = Vec::with_capacity(g.nodes.len());
     for mut n in std::mem::take(&mut g.nodes) {
+        if n.op == "Resize" && n.text("mode")? == "nearest" {
+            let x = n.ins.first().context("missing resize source")?;
+            let y = n.outs.first().context("missing resize result")?;
+            let source = g.vals.get(x).context("resize source metadata")?;
+            let result = g.vals.get(y).context("resize result metadata")?;
+            if source.dtype == 3 && result.dtype == 3 && source.exp != result.exp {
+                let scaled = format!("{}.scaled_input", n.name);
+                ensure!(!g.vals.contains_key(&scaled) && !g.constants.contains_key(&scaled));
+                let mut value = source.clone();
+                value.exp = result.exp;
+                g.vals.insert(scaled.clone(), value);
+                nodes.push(Node {
+                    name: scaled.clone(),
+                    op: "RequantizeLinear".into(),
+                    ins: vec![x.clone()],
+                    outs: vec![scaled.clone()],
+                    attrs: HashMap::from([("quant_type".into(), Attr::Text("S8".into()))]),
+                });
+                n.ins[0] = scaled;
+            }
+        }
         if n.op == "Conv"
             && n.attrs
                 .get("kernel_shape")
@@ -28,6 +49,9 @@ pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
                 ensure!(v.len() == 1);
                 n.attrs.insert(k.into(), Attr::Ints(vec![1, v[0]]));
             }
+            if n.ints("dilations")?[1] != 1 {
+                n.op = "DilatedConv".into();
+            }
             let p = n.ints("pads")?;
             ensure!(p.len() == 2 && p[0] == p[1]);
             n.attrs
@@ -39,8 +63,7 @@ pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
         {
             // ESP-DL runs a constant 2-D packed RHS as a bias-free 1x1 filter.
             if w.dims.len() == 2
-                && w.dtype == 3
-                && n.text("quant_type")? == "S8"
+                && matches!((w.dtype, n.text("quant_type")?), (3, "S8") | (5, "S16"))
                 && !matches!(n.attrs.get("input1_layout"), Some(Attr::Text(s)) if s != "packed")
             {
                 let filter = format!("{}.packed_filter", n.name);

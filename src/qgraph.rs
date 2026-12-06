@@ -3,6 +3,7 @@
 mod block;
 mod rows;
 mod transpose;
+pub mod wide;
 pub use block::{
     ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
     RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
@@ -19,6 +20,8 @@ use serde::{Deserialize, Serialize};
 pub const MAGIC: &[u8; 8] = b"NOMIQ801";
 /// In a reader plan the input start word stores the extent in the external source.
 pub const STREAM_INPUT: u32 = 4;
+/// External tensor descriptors encode their element width in the upper 16 bits.
+pub const TYPED_IO: u32 = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
@@ -164,6 +167,7 @@ pub enum Op {
         hwc: [u32; 3],
         factor: u8,
     },
+    Wide(wide::WideOp),
 }
 
 fn product(shape: &[usize]) -> Result<usize, Error> {
@@ -524,6 +528,7 @@ impl Op {
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
+            Wide(op) => return op.execute(data, rounding, arena),
             ReadInput { .. } => return Err(Error::ReadFailed),
             PadCopy { src, dst, prefix } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -1424,7 +1429,7 @@ impl<'a> Model<'a> {
                     .ok_or(Error::SizeOverflow)?..,
             )
             .ok_or(Error::Length)?;
-        let rounding = match prefix[7] & !(2 | STREAM_INPUT) {
+        let rounding = match prefix[7] & !(2 | STREAM_INPUT | TYPED_IO) {
             0 => Rounding::HalfUp,
             1 => Rounding::HalfEven,
             _ => return Err(Error::InvalidModel),
@@ -1435,7 +1440,8 @@ impl<'a> Model<'a> {
             weights,
             rounding,
         };
-        if (model.streams_input() && (prefix[1] == 0 || prefix[2] != 0))
+        if !(model.input_bytes() as usize).is_multiple_of(model.element_bytes(words[3])?)
+            || (model.streams_input() && (prefix[1] == 0 || prefix[2] != 0))
             || weights.len() != prefix[6] as usize
             || !(-126..=126).contains(&model.input().1)
             || model.input().0.range()?.end > model.arena_bytes()
@@ -1444,7 +1450,10 @@ impl<'a> Model<'a> {
         }
         for i in 0..n {
             let (span, exponent) = model.output(i)?;
-            if !(-126..=126).contains(&exponent) || span.range()?.end > model.arena_bytes() {
+            if !(span.len as usize).is_multiple_of(model.output_element_bytes(i)?)
+                || !(-126..=126).contains(&exponent)
+                || span.range()?.end > model.arena_bytes()
+            {
                 return Err(Error::InvalidModel);
             }
         }
@@ -1456,6 +1465,32 @@ impl<'a> Model<'a> {
     pub fn arena_bytes(&self) -> usize {
         self.words[0] as usize
     }
+    fn exponent(&self, descriptor: u32) -> i32 {
+        if self.words[7] & TYPED_IO == 0 {
+            descriptor as i32
+        } else {
+            i32::from(descriptor as i16)
+        }
+    }
+    fn element_bytes(&self, descriptor: u32) -> Result<usize, Error> {
+        if self.words[7] & TYPED_IO == 0 {
+            return Ok(1);
+        }
+        match descriptor >> 16 {
+            0 => Ok(1),
+            1 => Ok(2),
+            _ => Err(Error::InvalidModel),
+        }
+    }
+    pub fn input_element_bytes(&self) -> usize {
+        self.element_bytes(self.words[3]).unwrap_or(1)
+    }
+    pub fn output_element_bytes(&self, i: usize) -> Result<usize, Error> {
+        if i >= self.output_count() {
+            return Err(Error::Length);
+        }
+        self.element_bytes(self.words[8 + 3 * i + 2])
+    }
     pub fn input(&self) -> (Span, i32) {
         (
             Span {
@@ -1466,7 +1501,7 @@ impl<'a> Model<'a> {
                 },
                 len: self.words[2],
             },
-            self.words[3] as i32,
+            self.exponent(self.words[3]),
         )
     }
     /// Logical input length, including when only a band resides in the arena.
@@ -1494,7 +1529,7 @@ impl<'a> Model<'a> {
                 start: self.words[j],
                 len: self.words[j + 1],
             },
-            self.words[j + 2] as i32,
+            self.exponent(self.words[j + 2]),
         ))
     }
     pub fn input_mut<'b>(&self, arena: &'b mut [i8]) -> Result<&'b mut [i8], Error> {

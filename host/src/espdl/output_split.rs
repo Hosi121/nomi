@@ -21,6 +21,7 @@ pub(super) fn candidates(
             continue;
         };
         if producer.n.op != "Conv"
+            || producer.n.text("quant_type")? != "S8"
             || split.op != "Split"
             || split.ins.first() != Some(whole)
             || uses.get(whole.as_str()) != Some(&1)

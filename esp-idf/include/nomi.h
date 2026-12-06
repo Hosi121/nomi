@@ -33,13 +33,16 @@ typedef int32_t (*nomi_read_f32_t)(void *user, size_t offset, float *dest, size_
 int32_t nomi_run_from_reader(const uint8_t *model, size_t bytes, float *arena, size_t arena_floats,
                              void *user, nomi_read_f32_t read, void (*after_op)(void), void (*checkpoint)(void));
 
-// INT8 spans are measured in bytes. Scales are 2^exponent.
+// Quantized spans are measured in bytes. Scales are 2^exponent.
+// INT16 elements use two little-endian bytes in the same arena.
 typedef struct {
     uint32_t arena_bytes, input_offset, input_bytes;
     int32_t input_exponent;
     uint32_t outputs;
 } nomi_i8_info_t;
 int32_t nomi_i8_info(const uint8_t *model, size_t bytes, nomi_i8_info_t *info);
+// Pass -1 for the input or a zero-based output index. Width is 1 (INT8) or 2 (INT16).
+int32_t nomi_quant_element_bytes(const uint8_t *model, size_t bytes, int32_t index, uint32_t *width);
 int32_t nomi_i8_output(const uint8_t *model, size_t bytes, uint32_t index,
                        uint32_t *offset, uint32_t *count, int32_t *exponent);
 int32_t nomi_i8_run(const uint8_t *model, size_t bytes, int8_t *arena,

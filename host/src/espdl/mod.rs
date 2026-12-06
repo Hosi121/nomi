@@ -7,6 +7,7 @@ mod reader;
 mod shape;
 mod tiles;
 mod views;
+mod wide;
 use crate::arena::{self, Lifetime};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::{
@@ -102,7 +103,11 @@ fn joined_inputs(
     }
     let mut joined = HashMap::new();
     let mut skip = HashSet::new();
-    for conv in g.nodes.iter().filter(|n| n.op == "Conv") {
+    for conv in g
+        .nodes
+        .iter()
+        .filter(|n| n.op == "Conv" && n.text("quant_type").ok() == Some("S8"))
+    {
         let x = &conv.ins[0];
         let Some(cat) = producers.get(x) else {
             continue;
@@ -225,19 +230,48 @@ impl Compiler<'_> {
             }
             Ok(a)
         };
-        ops.push(Op::Copy {
-            src: self.spans[names.0],
-            dst: self.spans[names.1],
-            dims: array(dims, 1)?,
-            read: array(read, 0)?,
-            write: array(write, 0)?,
-            from: offset.0.try_into()?,
-            to: offset.1.try_into()?,
-        });
+        let wide = self.g.vals[names.0].dtype == 5;
+        ensure!(self.g.vals[names.0].dtype == self.g.vals[names.1].dtype);
+        let width = if wide { 2 } else { 1 };
+        let bytes = |v: usize| v.checked_mul(width).context("byte stride");
+        let mut dims = array(dims, 1)?;
+        let mut read = array(
+            &read.iter().map(|&v| bytes(v)).collect::<Result<Vec<_>>>()?,
+            0,
+        )?;
+        let mut write = array(
+            &write
+                .iter()
+                .map(|&v| bytes(v))
+                .collect::<Result<Vec<_>>>()?,
+            0,
+        )?;
+        let mut copies = width;
+        if wide && read[4] == 2 && write[4] == 2 {
+            read[4] = 1;
+            write[4] = 1;
+            dims[4] = dims[4].checked_mul(2).context("byte extent")?;
+            copies = 1;
+        }
+        for lane in 0..copies {
+            ops.push(Op::Copy {
+                src: self.spans[names.0],
+                dst: self.spans[names.1],
+                dims,
+                read,
+                write,
+                from: (bytes(offset.0)? + lane).try_into()?,
+                to: (bytes(offset.1)? + lane).try_into()?,
+            });
+        }
         Ok(())
     }
 
     fn lower(&mut self, n: &Node, fused: Option<&Node>) -> Result<Vec<Op>> {
+        if let Some(op) = self.wide_op(n)? {
+            ensure!(fused.is_none());
+            return Ok(vec![op]);
+        }
         let x = n.ins.first().context("input")?;
         let y = fused.unwrap_or(n).outs.first().context("output")?;
         let src = if self.joined.contains_key(x) {
@@ -828,11 +862,22 @@ fn compile_graph(
     for v in &g.outputs {
         ends.insert(v.clone(), steps.len());
     }
+    let tensor_bytes = |v: &str| -> Result<u32> {
+        let width = match g.vals.get(v).context("missing tensor metadata")?.dtype {
+            3 => 1,
+            5 => 2,
+            _ => bail!("unsupported materialized tensor type for {v}"),
+        };
+        Ok(elems(&shapes[v])?
+            .checked_mul(width)
+            .context("tensor bytes")?
+            .try_into()?)
+    };
     let mut names = vec![g.input.clone()];
     let mut life = vec![Lifetime {
         first: 0,
         last: *ends.get(&g.input).context("unused input")?,
-        len: elems(&shapes[&g.input])?.try_into()?,
+        len: tensor_bytes(&g.input)?,
     }];
     for (i, s) in steps.iter().enumerate() {
         for v in s.outputs() {
@@ -840,7 +885,7 @@ fn compile_graph(
             life.push(Lifetime {
                 first: i,
                 last: *ends.get(v).unwrap_or(&i),
-                len: elems(&shapes[v])?.try_into()?,
+                len: tensor_bytes(v)?,
             });
         }
     }
@@ -1129,16 +1174,27 @@ fn compile_graph(
     } else {
         c.spans[&c.g.input]
     };
+    let typed = c.g.vals[&c.g.input].dtype == 5 || outs.iter().any(|v| c.g.vals[v].dtype == 5);
+    let descriptor = |name: &str| -> Result<u32> {
+        let exp = c.exp(name)?;
+        ensure!((-126..=126).contains(&exp));
+        Ok(if typed {
+            (exp as u16 as u32) | (u32::from(c.g.vals[name].dtype == 5) << 16)
+        } else {
+            exp as u32
+        })
+    };
     let mut blob = MAGIC.to_vec();
     for v in [
         peak,
         input.start,
         input.len,
-        c.exp(&c.g.input)? as u32,
+        descriptor(&c.g.input)?,
         outs.len().try_into()?,
         ops.len().try_into()?,
         c.weights.len().try_into()?,
         2 | u32::from(chip == "p4")
+            | if typed { nomi::qgraph::TYPED_IO } else { 0 }
             | if stream {
                 nomi::qgraph::STREAM_INPUT
             } else {
@@ -1149,7 +1205,7 @@ fn compile_graph(
     }
     for name in &outs {
         let s = c.spans[name];
-        for v in [s.start, s.len, c.exp(name)? as u32] {
+        for v in [s.start, s.len, descriptor(name)?] {
             blob.extend(v.to_le_bytes());
         }
     }

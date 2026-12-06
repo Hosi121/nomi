@@ -74,6 +74,8 @@ impl Pair {
         let (a, b) = (&pair[0], &pair[1]);
         if a.n.op != "Conv"
             || b.n.op != "Conv"
+            || a.n.text("quant_type")? != "S8"
+            || b.n.text("quant_type")? != "S8"
             || a.outputs().len() != 1
             || b.outputs().len() != 1
             || b.n.ins[0] != a.outputs()[0]

@@ -25,7 +25,8 @@ pub(super) fn geometry(n: &Node) -> Result<([usize; 2], [usize; 2], [usize; 2])>
             && s.len() == 2
             && p.len() == 4
             && p[..2] == p[2..]
-            && n.ints("dilations")? == [1, 1]
+            && (n.ints("dilations")? == [1, 1]
+                || (n.op == "DilatedConv" && matches!(n.ints("dilations")?,[1,d] if *d>0)))
     );
     Ok((
         [k[0].try_into()?, k[1].try_into()?],
@@ -37,7 +38,7 @@ pub(super) fn geometry(n: &Node) -> Result<([usize; 2], [usize; 2], [usize; 2])>
 pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
     let input = g.vals.get(&g.input).context("missing input")?;
     ensure!(
-        input.dtype == 3
+        matches!(input.dtype, 3 | 5)
             && (1..=5).contains(&input.dims.len())
             && elems(&input.dims)? <= u32::MAX as usize
     );
@@ -56,7 +57,7 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     .and_then(|v| g.vals.get(v))
                     .is_some_and(|v| v.dtype == 3);
             ensure!(
-                quant == "S8"
+                matches!(quant, "S8" | "S16" | "W8A16")
                     || byte_requant
                     || (quant == "F32"
                         && n.op == "QuantizeLinear"
@@ -80,15 +81,20 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
             };
             let mut y = x.clone();
             match n.op.as_str() {
-                "Conv" | "MaxPool" | "AveragePool" => {
-                    ensure!(x[0] == 1 && (x.len() == 4 || (n.op == "Conv" && x.len() == 3)));
+                "Conv" | "DilatedConv" | "MaxPool" | "AveragePool" => {
+                    ensure!(
+                        x[0] == 1
+                            && (x.len() == 4
+                                || (matches!(n.op.as_str(), "Conv" | "DilatedConv")
+                                    && x.len() == 3))
+                    );
                     let (height, width, channels) = if x.len() == 4 {
                         (x[1], x[2], x[3])
                     } else {
                         (1, x[1], x[2])
                     };
                     let (k, s, p) = geometry(n)?;
-                    let (oc, groups) = if n.op == "Conv" {
+                    let (oc, groups) = if matches!(n.op.as_str(), "Conv" | "DilatedConv") {
                         let w = constant(1)?;
                         ensure!(w.dims.len() == 4);
                         let groups = usize::try_from(n.int("group")?)?;
@@ -96,6 +102,14 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     } else {
                         (channels, channels)
                     };
+                    let mut k = k;
+                    if n.op == "DilatedConv" {
+                        k[1] = k[1]
+                            .checked_sub(1)
+                            .and_then(|v| v.checked_mul(n.ints("dilations").ok()?[1] as usize))
+                            .and_then(|v| v.checked_add(1))
+                            .context("dilated kernel")?;
+                    }
                     let c = nomi::conv::Conv2d::new(
                         nomi::Image {
                             channels,
@@ -164,15 +178,18 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                 }
                 "GlobalAveragePool" | "ReduceMean" => {
                     if n.op == "ReduceMean" {
+                        let axes = constant(1)?.ints()?;
                         ensure!(
-                            x.len() == 4
-                                && constant(1)?.ints()? == [1, 2]
-                                && n.int("keepdims")? == 1,
+                            (x.len() == 4 && axes == [1, 2]) || (x.len() == 3 && axes == [1]),
                             "spatial ReduceMean required"
                         );
                     }
                     ensure!(matches!(x.len(), 3 | 4) && x[0] == 1);
-                    y[1..x.len() - 1].fill(1);
+                    if n.op == "ReduceMean" && n.int("keepdims")? == 0 {
+                        y = vec![1, *x.last().unwrap()];
+                    } else {
+                        y[1..x.len() - 1].fill(1);
+                    }
                 }
                 "PRelu" => {
                     let a = constant(1)?;
@@ -205,16 +222,16 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                             .context("InsertZeros shape overflow")?;
                     }
                 }
-                "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LUT" => {
+                "Sqrt" | "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LUT" => {
                     ensure!(
                         g.constants.contains_key(n.text("lut")?),
                         "undefined INT8 lookup table"
                     );
                 }
                 "RequantizeLinear" | "QuantizeLinear" | "Softmax" => {}
-                "Mul" => {
+                "Sub" | "Div" | "Mul" => {
                     if let Ok(t) = constant(1) {
-                        ensure!(t.raw.len() == 1);
+                        ensure!(elems(&t.dims)? == 1);
                     } else {
                         let b = rhs()?;
                         ensure!(
@@ -228,7 +245,7 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                 "Add" => {
                     if let Ok(t) = constant(1) {
                         ensure!(
-                            t.dtype == 3
+                            matches!(t.dtype, 3 | 5)
                                 && x.ends_with(
                                     &t.dims[t.dims.iter().take_while(|&&v| v == 1).count()..]
                                 )

@@ -241,6 +241,7 @@ pub fn parse(data: &[u8]) -> Result<Graph<'_>> {
         let width = match dtype {
             1 | 6 => 4,
             3 => 1,
+            5 => 2,
             7 => 8,
             x => bail!("unsupported constant type {x}"),
         };

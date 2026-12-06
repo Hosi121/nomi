@@ -70,12 +70,21 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
     if &magic == qgraph::MAGIC {
         let m = qgraph::Model::load(&bytes).map_err(error)?;
         println!(
-            "weights=I8 rounding={:?} arena_bytes={} input_bytes={} outputs={}",
+            "format=quantized rounding={:?} arena_bytes={} input_bytes={} outputs={}",
             m.rounding(),
             m.arena_bytes(),
             m.input_bytes(),
             m.output_count()
         );
+        println!("input_element_bytes={}", m.input_element_bytes());
+        for i in 0..m.output_count() {
+            println!(
+                "output[{i}] element_bytes={} bytes={} exponent={}",
+                m.output_element_bytes(i).map_err(error)?,
+                m.output(i).map_err(error)?.0.len,
+                m.output(i).map_err(error)?.1
+            );
+        }
         if m.streams_input() {
             println!("input_mode=stream");
         }
