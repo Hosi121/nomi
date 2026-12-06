@@ -267,7 +267,12 @@ impl Compiler<'_> {
         }
         match n.op.as_str() {
             "Conv" => {
-                ensure!(n.ins.len() == 3 && n.text("activation")? == "Linear");
+                ensure!(n.ins.len() == 3);
+                let relu = match n.text("activation")? {
+                    "Relu" => true,
+                    "Linear" => false,
+                    name => bail!("unsupported convolution activation {name}"),
+                };
                 let (kernel, stride, pad) = geometry(n)?;
                 let [kh, kw] = kernel;
                 let hwc = conv_hw()?;
@@ -355,8 +360,16 @@ impl Compiler<'_> {
                 let lut = if let Some(f) = fused {
                     let t = &self.g.constants[f.text("lut")?];
                     ensure!(t.dtype == 3 && t.raw.len() == 256);
-                    let bytes = t.raw;
-                    Some(self.store_table(bytes)?)
+                    if relu {
+                        // Every negative intermediate reaches the next lookup at zero.
+                        let mut bytes = t.raw.to_vec();
+                        bytes[..128].fill(t.raw[128]);
+                        Some(self.store_table(&bytes)?)
+                    } else {
+                        Some(self.store_table(t.raw)?)
+                    }
+                } else if relu {
+                    Some(self.store_table(&table(&|v| v.max(0)))?)
                 } else {
                     None
                 };
