@@ -105,3 +105,21 @@ nomi_join16:
     nomi_finish
     retw
     .size nomi_join16, .-nomi_join16
+
+.macro nomi_binary name, instruction
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    entry sp, 16
+    loopnez a5, 2f
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a3, 16
+    \instruction q2, q0, q1
+1:  ee.vst.128.ip q2, a4, 16
+2:  retw
+    .size \name, .-\name
+.endm
+nomi_binary nomi_add_i8, ee.vadds.s8
+nomi_binary nomi_max_i8, ee.vmax.s8

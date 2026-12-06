@@ -226,6 +226,14 @@ fn scales(
 /// to select the portable implementation.
 pub trait BlockKernel {
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool;
+    /// Saturating signed byte addition. Return false before writing to fall back.
+    fn add(&self, _left: &[i8], _right: &[i8], _out: &mut [i8]) -> bool {
+        false
+    }
+    /// Merge a row of signed maxima. Return false before writing to fall back.
+    fn max_assign(&self, _out: &mut [i8], _input: &[i8]) -> bool {
+        false
+    }
     /// Run a complete 16-channel block when the target can fuse its convolution
     /// and requantization. Return false before modifying any output to fall back.
     fn convolve(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
@@ -727,6 +735,9 @@ impl Op {
                 if a.len() != out.len() || b.len() != out.len() {
                     return Err(Error::Length);
                 }
+                if backend.add(a, b, out) {
+                    return Ok(());
+                }
                 for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
                     *o = a.saturating_add(b);
                 }
@@ -786,8 +797,11 @@ impl Op {
                     cell.fill(i8::MIN);
                     for iy in top.saturating_sub(py)..(top + kh).saturating_sub(py).min(h) {
                         for ix in left.saturating_sub(px)..(left + kw).saturating_sub(px).min(w) {
-                            for (v, &s) in cell.iter_mut().zip(&x[(iy * w + ix) * c..][..c]) {
-                                *v = (*v).max(s);
+                            let sample = &x[(iy * w + ix) * c..][..c];
+                            if !backend.max_assign(cell, sample) {
+                                for (v, &s) in cell.iter_mut().zip(sample) {
+                                    *v = (*v).max(s);
+                                }
                             }
                         }
                     }

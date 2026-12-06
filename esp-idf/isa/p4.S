@@ -132,3 +132,20 @@ nomi_join16:
     nomi_finish
     ret
     .size nomi_join16, .-nomi_join16
+
+.macro nomi_binary name, instruction
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    esp.lp.setup 0, a3, 1f
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q1, a1, 16
+    \instruction q2, q0, q1
+1:  esp.vst.128.ip q2, a2, 16
+2:  ret
+    .size \name, .-\name
+.endm
+nomi_binary nomi_add_i8, esp.vadd.s8
+nomi_binary nomi_max_i8, esp.vmax.s8

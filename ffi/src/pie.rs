@@ -6,6 +6,8 @@ pub struct Pie;
 struct Aligned([u32; 16]);
 
 unsafe extern "C" {
+    fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *const Segment, weights: *const i8, out: *mut i8);
     fn nomi_depth16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -15,6 +17,44 @@ unsafe extern "C" {
 }
 
 impl BlockKernel for Pie {
+    fn add(&self, a: &[i8], b: &[i8], out: &mut [i8]) -> bool {
+        if a.len() != out.len()
+            || b.len() != out.len()
+            || out.len() < 16
+            || (a.as_ptr() as usize | b.as_ptr() as usize | out.as_ptr() as usize) & 15 != 0
+        {
+            return false;
+        }
+        let bulk = out.len() / 16 * 16;
+        // The kernel accesses exactly bulk bytes from each aligned slice.
+        unsafe {
+            nomi_add_i8(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), bulk / 16);
+        }
+        for ((o, &l), &r) in out[bulk..].iter_mut().zip(&a[bulk..]).zip(&b[bulk..]) {
+            *o = l.saturating_add(r);
+        }
+        true
+    }
+    fn max_assign(&self, out: &mut [i8], input: &[i8]) -> bool {
+        if out.len() != input.len()
+            || out.len() < 16
+            || !out.len().is_multiple_of(16)
+            || (out.as_ptr() as usize | input.as_ptr() as usize) & 15 != 0
+        {
+            return false;
+        }
+        // Each pair of source vectors is loaded before the in-place write.
+        unsafe {
+            nomi_max_i8(
+                out.as_ptr(),
+                input.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() / 16,
+            );
+        }
+        true
+    }
+
     fn convolve(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
         if !block.supports_aligned_strips(out) {
             return false;
