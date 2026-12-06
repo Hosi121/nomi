@@ -425,9 +425,7 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
                 Precision::W4 | Precision::W8 => {
                     for (values, block) in dest.chunks_mut(32).zip(b.chunks_exact(unit)) {
                         let scale = bf16([block[0], block[1]]);
-                        for (i, v) in values.iter_mut().enumerate() {
-                            *v = f32::from(quant_value(&block[2..], i, dtype)) * scale;
-                        }
+                        unpack_quantized(values, &block[2..], dtype, |q| q * scale);
                     }
                 }
             }
@@ -438,26 +436,28 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         match self.layout.header.precision {
             Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
             Precision::Bf16 => self.matrix(r, x, out, bf16),
-            p @ (Precision::W4 | Precision::W8) => self.quantized_matrix(r, x, out, p),
+            Precision::W4 => self.quantized_matrix::<18>(r, x, out, dot_w4),
+            Precision::W8 => self.quantized_matrix::<34>(r, x, out, |values, bytes| {
+                values
+                    .iter()
+                    .zip(bytes)
+                    .fold(0., |sum, (&v, &b)| sum + v * f32::from(b as i8))
+            }),
         }
     }
-    fn quantized_matrix(
+    fn quantized_matrix<const UNIT: usize>(
         &mut self,
         r: Region,
         x: &[f32],
         out: &mut [f32],
-        dtype: Precision,
+        block_dot: impl Fn(&[f32], &[u8]) -> f32,
     ) -> Result<(), Error> {
-        let unit = dtype.block().1;
-        let bytes = r.rows as u64 * dtype.row_bytes(r.cols)?;
+        let bytes = mul(r.rows as u64, mul(r.cols.div_ceil(32) as u64, UNIT as u64)?)?;
         let (mut row, mut col, mut sum) = (0, 0, 0.);
-        self.chunks(r.offset, bytes, unit, |data| {
-            for block in data.chunks_exact(unit) {
+        self.chunks(r.offset, bytes, UNIT, |data| {
+            for block in data.as_chunks::<UNIT>().0 {
                 let n = (x.len() - col).min(32);
-                let mut dot = 0.;
-                for (i, &v) in x[col..col + n].iter().enumerate() {
-                    dot += v * f32::from(quant_value(&block[2..], i, dtype));
-                }
+                let dot = block_dot(&x[col..col + n], &block[2..]);
                 sum += dot * bf16([block[0], block[1]]);
                 col += n;
                 if col == x.len() {
@@ -498,18 +498,48 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         })
     }
 }
+// One byte supplies a consecutive pair of signed four-bit weights.
+// Apply the block scale only after the ordered FP32 dot product.
 #[inline]
-fn quant_value(data: &[u8], i: usize, dtype: Precision) -> i8 {
+fn dot_w4(values: &[f32], bytes: &[u8]) -> f32 {
+    #[inline]
+    fn add_pair(dot: &mut f32, [a, b]: [f32; 2], byte: u8) {
+        *dot += a * f32::from(((byte << 4) as i8) >> 4);
+        *dot += b * f32::from((byte as i8) >> 4);
+    }
+    let (pairs, tail) = values.as_chunks::<2>();
+    let (blocks, remainder) = pairs.as_chunks::<4>();
+    let (weights, remaining_bytes) = bytes.split_at(blocks.len() * 4);
+    let mut dot = 0.;
+    for (inputs, packed) in blocks.iter().zip(weights.as_chunks::<4>().0) {
+        for (&pair, &byte) in inputs.iter().zip(packed) {
+            add_pair(&mut dot, pair, byte);
+        }
+    }
+    for (&pair, &byte) in remainder.iter().zip(remaining_bytes) {
+        add_pair(&mut dot, pair, byte);
+    }
+    if let Some(&last) = tail.first() {
+        dot += last * f32::from(((bytes[pairs.len()] << 4) as i8) >> 4);
+    }
+    dot
+}
+
+#[inline]
+fn unpack_quantized(out: &mut [f32], bytes: &[u8], dtype: Precision, scale: impl Fn(f32) -> f32) {
     if dtype == Precision::W8 {
-        data[i] as i8
+        for (v, &b) in out.iter_mut().zip(bytes) {
+            *v = scale(f32::from(b as i8));
+        }
     } else {
-        let packed = data[i / 2];
-        let v = if i.is_multiple_of(2) {
-            packed & 15
-        } else {
-            packed >> 4
-        };
-        ((v << 4) as i8) >> 4
+        let (pairs, last) = out.as_chunks_mut::<2>();
+        for (pair, &b) in pairs.iter_mut().zip(bytes) {
+            pair[0] = scale(f32::from(((b << 4) as i8) >> 4));
+            pair[1] = scale(f32::from((b as i8) >> 4));
+        }
+        if let Some(v) = last.first_mut() {
+            *v = scale(f32::from(((bytes[pairs.len()] << 4) as i8) >> 4));
+        }
     }
 }
 
@@ -603,9 +633,7 @@ impl<R: ReadAt> Weights for StreamWeights<'_, R> {
                 let mut w = [0.; 32];
                 let scale = match dtype {
                     Precision::W4 | Precision::W8 => {
-                        for (i, v) in w[..n].iter_mut().enumerate() {
-                            *v = f32::from(quant_value(&raw[2..], i, dtype));
-                        }
+                        unpack_quantized(&mut w[..n], &raw[2..], dtype, |q| q);
                         bf16([raw[0], raw[1]])
                     }
                     Precision::F32 => {
@@ -641,5 +669,36 @@ impl<R: ReadAt> Weights for StreamWeights<'_, R> {
             }
         })?;
         self.add_bias(t, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Precision, dot_w4, unpack_quantized};
+
+    #[test]
+    fn every_packed_nibble_and_odd_row_tail_preserves_ordered_dots() {
+        let x: [f32; 32] = core::array::from_fn(|i| ((i * 23 % 41) as f32 - 18.) / 13.);
+        for offset in 0..=255u8 {
+            let packed: [u8; 16] = core::array::from_fn(|i| offset.wrapping_add((i * 29) as u8));
+            let signed = |i: usize| {
+                let code = (packed[i / 2] >> (i % 2 * 4)) & 15;
+                if code >= 8 {
+                    f32::from(code) - 16.
+                } else {
+                    f32::from(code)
+                }
+            };
+            for n in 1..=32 {
+                let mut decoded = [0.; 32];
+                unpack_quantized(&mut decoded[..n], &packed, Precision::W4, |q| q);
+                let mut sum = 0.;
+                for i in 0..n {
+                    assert_eq!(decoded[i], signed(i));
+                    sum += x[i] * signed(i);
+                }
+                assert_eq!(dot_w4(&x[..n], &packed).to_bits(), sum.to_bits());
+            }
+        }
     }
 }
