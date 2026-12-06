@@ -499,6 +499,50 @@ impl Op {
                     } else {
                         1
                     };
+                    if count == 2 && upsample.count_ones() == 1 {
+                        let low = upsample.trailing_zeros() as usize;
+                        let high = 1 - low;
+                        let channel0 = channels[0];
+                        let (f0, f1) = filter.split_at(channel0 * lanes);
+                        let filters = [f0, f1];
+                        let limits = [limit, aligned_limit(limit, channel0)];
+                        let mut bias = [0; 16];
+                        bias[..lanes].copy_from_slice(bs);
+                        let cw = w / 2;
+                        for (i, coarse) in views[low].chunks_exact(channels[low]).enumerate() {
+                            // All four nearest neighbours have the same low-resolution dot.
+                            // The checked INT32 bound permits adding the operands in either order.
+                            let mut shared = bias;
+                            dot_block(
+                                backend,
+                                &mut shared,
+                                coarse,
+                                filters[low],
+                                lanes,
+                                limits[low],
+                            );
+                            let top = i / cw * 2 * w + i % cw * 2;
+                            for cell in [top, top + 1, top + w, top + w + 1] {
+                                let mut sums = shared;
+                                let c = channels[high];
+                                dot_block(
+                                    backend,
+                                    &mut sums,
+                                    &views[high][cell * c..][..c],
+                                    filters[high],
+                                    lanes,
+                                    limits[high],
+                                );
+                                finish_block(
+                                    &mut out[cell * oc + base..][..lanes],
+                                    &sums,
+                                    &scales,
+                                    lut,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     for y in 0..h {
                         for x in 0..w {
                             let cell = y * w + x;

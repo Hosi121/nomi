@@ -95,3 +95,39 @@ fn s3_qacc_tiles_cover_worst_case_inputs_without_a_twenty_bit_overflow() {
         assert!(sums.into_iter().max().unwrap() <= 524287);
     }
 }
+
+#[test]
+fn nearest_projection_preserves_both_source_orders_across_row_boundaries() {
+    let mut constants = [0u32; 2];
+    let data = bytemuck::cast_slice_mut::<_, u8>(&mut constants);
+    data[..4].copy_from_slice(&3i32.to_le_bytes());
+    data[6] = 1;
+    let coarse = [2, -5, 7, 11, -17, 19];
+    let dense: Vec<i8> = (0..24).map(|i| (i * 3 - 32) as i8).collect();
+    for low in [0, 1] {
+        let mut sources = [span(0, 6), span(6, 24), span(0, 0), span(0, 0)];
+        data[4 + low] = 5;
+        data[5 - low] = (-3i8) as u8;
+        sources.swap(0, low);
+        let op = Op::JoinedPointwise {
+            sources,
+            channels: [1, 1, 0, 0],
+            upsample: 1 << low,
+            spatial: [4, 6],
+            dst: span(30, 24),
+            weights: span(4, 2),
+            bias: span(0, 4),
+            shifts: span(6, 1),
+            lut: None,
+        };
+        let mut arena = [0; 54];
+        arena[..6].copy_from_slice(&coarse);
+        arena[6..30].copy_from_slice(&dense);
+        op.execute(data, Rounding::HalfUp, &mut arena).unwrap();
+        for (p, &v) in arena[30..].iter().enumerate() {
+            let c = coarse[(p / 6 / 2) * 3 + p % 6 / 2];
+            let sum = 3 + 5 * i32::from(c) - 3 * i32::from(dense[p]);
+            assert_eq!(i32::from(v), ((sum + 1) >> 1).clamp(-128, 127));
+        }
+    }
+}
