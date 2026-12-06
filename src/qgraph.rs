@@ -559,11 +559,7 @@ impl Op {
                     return Err(Error::InvalidShape);
                 }
                 let row_bytes = o.width * oc;
-                let work = RowWork {
-                    row_bytes,
-                    rows_per_group: 1,
-                    macs_per_output: taps,
-                };
+                let work = RowWork::new(row_bytes, taps);
                 executor.run(backend, out, work, |backend, first_row, out| {
                     if aligned {
                         let scales = scales(bias, shifts, taps, rounding)?;
@@ -736,7 +732,7 @@ impl Op {
                 let work = RowWork {
                     row_bytes,
                     rows_per_group: if upsample == 0 { 1 } else { 2 },
-                    macs_per_output: taps,
+                    cost_per_output: taps,
                 };
                 executor.run(backend, out, work, |backend, first_row, out| {
                     let h = out.len() / row_bytes;
@@ -877,11 +873,15 @@ impl Op {
                 if x.len() != out.len() {
                     return Err(Error::Length);
                 }
-                if !backend.lookup(t, x, out) {
-                    for (o, &v) in out.iter_mut().zip(x) {
-                        *o = t.apply(v);
+                executor.run(backend, out, RowWork::new(16, 4), |backend, first, out| {
+                    let x = &x[first * 16..][..out.len()];
+                    if !backend.lookup(t, x, out) {
+                        for (o, &v) in out.iter_mut().zip(x) {
+                            *o = t.apply(v);
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
             Add { left, right, dst } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -890,12 +890,17 @@ impl Op {
                 if a.len() != out.len() || b.len() != out.len() {
                     return Err(Error::Length);
                 }
-                if backend.add(a, b, out) {
-                    return Ok(());
-                }
-                for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-                    *o = a.saturating_add(b);
-                }
+                executor.run(backend, out, RowWork::new(16, 1), |backend, first, out| {
+                    let a = &a[first * 16..][..out.len()];
+                    let b = &b[first * 16..][..out.len()];
+                    if backend.add(a, b, out) {
+                        return Ok(());
+                    }
+                    for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                        *o = a.saturating_add(b);
+                    }
+                    Ok(())
+                })?;
             }
             Copy {
                 src,
@@ -962,21 +967,26 @@ impl Op {
                 if x.len() != s.input().elements()? || out.len() != s.output().elements()? {
                     return Err(Error::Length);
                 }
-                for (i, cell) in out.chunks_exact_mut(c).enumerate() {
-                    let top = i / s.output().width * sy;
-                    let left = i % s.output().width * sx;
-                    cell.fill(i8::MIN);
-                    for iy in top.saturating_sub(py)..(top + kh).saturating_sub(py).min(h) {
-                        for ix in left.saturating_sub(px)..(left + kw).saturating_sub(px).min(w) {
-                            let sample = &x[(iy * w + ix) * c..][..c];
-                            if !backend.max_assign(cell, sample) {
-                                for (v, &s) in cell.iter_mut().zip(sample) {
-                                    *v = (*v).max(s);
+                let work = RowWork::new(s.output().width * c, kh * kw);
+                executor.run(backend, out, work, |backend, first, out| {
+                    for (i, cell) in out.chunks_exact_mut(c).enumerate() {
+                        let top = (first + i / s.output().width) * sy;
+                        let left = i % s.output().width * sx;
+                        cell.fill(i8::MIN);
+                        for iy in top.saturating_sub(py)..(top + kh).saturating_sub(py).min(h) {
+                            for ix in left.saturating_sub(px)..(left + kw).saturating_sub(px).min(w)
+                            {
+                                let sample = &x[(iy * w + ix) * c..][..c];
+                                if !backend.max_assign(cell, sample) {
+                                    for (v, &s) in cell.iter_mut().zip(sample) {
+                                        *v = (*v).max(s);
+                                    }
                                 }
                             }
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             Upsample2x { src, dst, hwc } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -1023,71 +1033,75 @@ impl Op {
                     .zip(b.chunks_exact(nb))
                     .zip(out.chunks_exact_mut(no))
                 {
-                    if packed {
-                        let scales = OutputScales::uniform(shift, rounding);
-                        for base in (0..aligned).step_by(16) {
-                            let filter = &b[base * k..][..k * 16];
-                            let limit = backend.tile_limit(filter);
-                            for (input, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
-                                let mut sums = Aligned([0; 16]);
-                                // Packed panels are tap-major, exactly like 1x1 filters.
-                                // A partial final group has only its actual weight rows.
-                                let bulk = k / 16 * 16;
-                                if input.as_ptr() as usize & 15 == 0 {
-                                    dot_block(
-                                        backend,
-                                        &mut sums.0,
-                                        &input[..bulk],
-                                        &filter[..bulk * 16],
-                                        16,
-                                        limit,
-                                    );
-                                } else {
-                                    let mut tile = Aligned([0i8; 128]);
-                                    for (x, w) in input[..bulk]
-                                        .chunks(128)
-                                        .zip(filter[..bulk * 16].chunks(128 * 16))
-                                    {
-                                        tile.0[..x.len()].copy_from_slice(x);
+                    executor.run(backend, o, RowWork::new(n, k), |backend, first, o| {
+                        let a = &a[first * k..][..o.len() / n * k];
+                        if packed {
+                            let scales = OutputScales::uniform(shift, rounding);
+                            for base in (0..aligned).step_by(16) {
+                                let filter = &b[base * k..][..k * 16];
+                                let limit = backend.tile_limit(filter);
+                                for (input, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
+                                    let mut sums = Aligned([0; 16]);
+                                    // Packed panels are tap-major, exactly like 1x1 filters.
+                                    // A partial final group has only its actual weight rows.
+                                    let bulk = k / 16 * 16;
+                                    if input.as_ptr() as usize & 15 == 0 {
                                         dot_block(
                                             backend,
                                             &mut sums.0,
-                                            &tile.0[..x.len()],
-                                            w,
+                                            &input[..bulk],
+                                            &filter[..bulk * 16],
                                             16,
                                             limit,
                                         );
+                                    } else {
+                                        let mut tile = Aligned([0i8; 128]);
+                                        for (x, w) in input[..bulk]
+                                            .chunks(128)
+                                            .zip(filter[..bulk * 16].chunks(128 * 16))
+                                        {
+                                            tile.0[..x.len()].copy_from_slice(x);
+                                            dot_block(
+                                                backend,
+                                                &mut sums.0,
+                                                &tile.0[..x.len()],
+                                                w,
+                                                16,
+                                                limit,
+                                            );
+                                        }
                                     }
-                                }
-                                for (&a, w) in input[bulk..]
-                                    .iter()
-                                    .zip(filter[bulk * 16..].chunks_exact(16))
-                                {
-                                    for (s, &v) in sums.0.iter_mut().zip(w) {
-                                        *s += i32::from(a) * i32::from(v);
+                                    for (&a, w) in input[bulk..]
+                                        .iter()
+                                        .zip(filter[bulk * 16..].chunks_exact(16))
+                                    {
+                                        for (s, &v) in sums.0.iter_mut().zip(w) {
+                                            *s += i32::from(a) * i32::from(v);
+                                        }
                                     }
+                                    finish_block(
+                                        backend,
+                                        &mut row[base..base + 16],
+                                        &sums.0,
+                                        &scales,
+                                        None,
+                                    );
                                 }
-                                finish_block(
-                                    backend,
-                                    &mut row[base..base + 16],
-                                    &sums.0,
-                                    &scales,
-                                    None,
-                                );
                             }
                         }
-                    }
-                    let start = if packed { aligned } else { 0 };
-                    for (input, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
-                        for (j, value) in row.iter_mut().enumerate().skip(start) {
-                            let mut sum = 0;
-                            for (i, &v) in input.iter().enumerate() {
-                                let idx = if packed { j * k + i } else { i * n + j };
-                                sum += i32::from(v) * i32::from(b[idx]);
+                        let start = if packed { aligned } else { 0 };
+                        for (input, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
+                            for (j, value) in row.iter_mut().enumerate().skip(start) {
+                                let mut sum = 0;
+                                for (i, &v) in input.iter().enumerate() {
+                                    let idx = if packed { j * k + i } else { i * n + j };
+                                    sum += i32::from(v) * i32::from(b[idx]);
+                                }
+                                *value = scale.apply(sum);
                             }
-                            *value = scale.apply(sum);
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             }
             Softmax {
@@ -1110,15 +1124,19 @@ impl Op {
                 {
                     return Err(Error::Length);
                 }
-                for (row, o) in x.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
-                    let max = i16::from(*row.iter().max().unwrap());
-                    let e = |v| table[(max - i16::from(v)) as usize];
-                    let inv = 1. / row.iter().map(|&v| e(v)).sum::<f32>();
-                    for (v, &x) in o.iter_mut().zip(row) {
-                        let y = e(x) * inv * inv_output_scale;
-                        *v = rounding.to_i8(y);
+                executor.run(backend, out, RowWork::new(width, 8), |_, first, out| {
+                    let x = &x[first * width..][..out.len()];
+                    for (row, o) in x.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
+                        let max = i16::from(*row.iter().max().unwrap());
+                        let e = |v| table[(max - i16::from(v)) as usize];
+                        let inv = 1. / row.iter().map(|&v| e(v)).sum::<f32>();
+                        for (v, &x) in o.iter_mut().zip(row) {
+                            let y = e(x) * inv * inv_output_scale;
+                            *v = rounding.to_i8(y);
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
         Ok(())

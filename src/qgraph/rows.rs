@@ -1,23 +1,31 @@
-//! Independent horizontal bands of one validated NHWC operator.
+//! Independent horizontal bands of one validated operator.
 use crate::Error;
 
 /// Nearest-neighbour joins need pairs of output rows; ordinary convolutions need one.
-/// The work estimate counts multiply-accumulates before clipping at the image edge.
+/// Work per output is a scheduling estimate in scalar MAC equivalents.
 #[derive(Clone, Copy)]
 pub struct RowWork {
     pub row_bytes: usize,
     pub rows_per_group: usize,
-    pub macs_per_output: usize,
+    pub cost_per_output: usize,
 }
 
 impl RowWork {
+    pub(super) fn new(row_bytes: usize, cost_per_output: usize) -> Self {
+        Self {
+            row_bytes,
+            rows_per_group: 1,
+            cost_per_output,
+        }
+    }
+
     /// Starting row and byte offset of the second half. Reject tiny jobs or
     /// bands with no complete row group on one side.
-    pub fn midpoint(self, bytes: usize, minimum_macs: usize) -> Option<(usize, usize)> {
+    pub fn midpoint(self, bytes: usize, minimum_cost: usize) -> Option<(usize, usize)> {
         let group = self.row_bytes.checked_mul(self.rows_per_group)?;
         if group == 0
             || !bytes.is_multiple_of(group)
-            || bytes.saturating_mul(self.macs_per_output) < minimum_macs
+            || bytes.saturating_mul(self.cost_per_output) < minimum_cost
         {
             return None;
         }
