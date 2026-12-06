@@ -145,6 +145,7 @@ struct Compiler<'a> {
     shapes: HashMap<String, Vec<usize>>,
     spans: HashMap<String, Span>,
     weights: Vec<u8>,
+    shifts: HashMap<Vec<u8>, Span>,
     tables: HashMap<[u8; 256], Span>,
     table_group: u32,
     rounding: Rounding,
@@ -332,7 +333,13 @@ impl Compiler<'_> {
                 let b = b.raw;
                 let biases = self.store(b, 4)?;
                 let weights = self.store(&packed, 16)?;
-                let shifts = self.store(&shifts, 1)?;
+                let shifts = if let Some(&span) = self.shifts.get(&shifts) {
+                    span
+                } else {
+                    let span = self.store(&shifts, 1)?;
+                    self.shifts.insert(shifts, span);
+                    span
+                };
                 let lut = if let Some(f) = fused {
                     let t = &self.g.constants[f.text("lut")?];
                     ensure!(t.dtype == 3 && t.raw.len() == 256);
@@ -721,6 +728,7 @@ pub fn compile(
         shapes,
         spans: names.into_iter().zip(spans).collect(),
         weights: vec![],
+        shifts: HashMap::new(),
         tables: HashMap::new(),
         table_group: 0,
         rounding,
