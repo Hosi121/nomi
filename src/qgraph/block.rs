@@ -7,11 +7,28 @@ pub struct ConvBlock<'a> {
     pub(super) spec: Conv2d,
     pub(super) base: usize,
     pub(super) input: &'a [i8],
+    pub channels: ChannelBlock<'a>,
+}
+
+/// Parameters for sixteen output channels. Each tap contributes a row of
+/// sixteen weights in lane order.
+#[derive(Clone, Copy)]
+pub struct ChannelBlock<'a> {
     pub weights: &'a [i8],
     pub bias: &'a [i32; 16],
     pub shifts: &'a [i8; 16],
     pub rounding: Rounding,
     pub lut: Option<&'a [u8; 256]>,
+}
+
+/// Fused pointwise projection over full-resolution NHWC inputs. Each view
+/// contains the same number of pixels and can have its own channel count.
+pub struct JoinedBlock<'a> {
+    pub sources: &'a [&'a [i8]],
+    pub input_channels: &'a [usize],
+    pub output_channels: usize,
+    pub base: usize,
+    pub channels: ChannelBlock<'a>,
 }
 
 /// A horizontal run whose pixels see the same clipped filter rectangle.
@@ -50,7 +67,7 @@ impl ConvBlock<'_> {
             && py < kh
             && px < kw
             && (self.input.as_ptr() as usize
-                | self.weights.as_ptr() as usize
+                | self.channels.weights.as_ptr() as usize
                 | output.as_ptr() as usize)
                 & 15
                 == 0
@@ -109,7 +126,7 @@ impl ConvBlock<'_> {
                 visit(
                     ConvStrip {
                         input: &self.input[input_start..][..input_len],
-                        weights: &self.weights[weight_start..][..weight_len],
+                        weights: &self.channels.weights[weight_start..][..weight_len],
                         pixels,
                         rows,
                         columns,

@@ -1,7 +1,7 @@
 //! Compact symmetric INT8 execution plans. Activations use the layout of the
 //! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
 mod block;
-pub use block::{ConvBlock, ConvStrip, pack_s3_bias};
+pub use block::{ChannelBlock, ConvBlock, ConvStrip, JoinedBlock, pack_s3_bias};
 
 use crate::{
     Error, Image,
@@ -219,6 +219,11 @@ pub trait BlockKernel {
     fn convolve(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
         false
     }
+    /// Project multiple aligned NHWC sources without materializing their concatenation.
+    fn joined_pointwise(&self, _block: &JoinedBlock<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
+
     /// Requantize 16 sums with validated shifts in 0..=31. Return false
     /// without modifying it for unsupported alignments, shifts or tie modes.
     fn requantize(
@@ -468,11 +473,13 @@ impl Op {
                                 spec,
                                 base,
                                 input: x,
-                                weights: block_weights,
-                                bias,
-                                shifts: &scales.shifts.0,
-                                rounding,
-                                lut,
+                                channels: ChannelBlock {
+                                    weights: block_weights,
+                                    bias,
+                                    shifts: &scales.shifts.0,
+                                    rounding,
+                                    lut,
+                                },
                             },
                             out,
                         )
@@ -585,6 +592,27 @@ impl Op {
                     let lanes = bs.len();
                     let scales = scales(bs, &shifts[base..], taps, rounding)?;
                     let filter = &weights[base * taps..][..lanes * taps];
+                    if upsample == 0
+                        && let Ok(bias) = bs.try_into()
+                        && backend.joined_pointwise(
+                            &JoinedBlock {
+                                sources: &views[..count],
+                                input_channels: &channels[..count],
+                                output_channels: oc,
+                                base,
+                                channels: ChannelBlock {
+                                    weights: filter,
+                                    bias,
+                                    shifts: &scales.shifts.0,
+                                    rounding,
+                                    lut,
+                                },
+                            },
+                            out,
+                        )
+                    {
+                        continue;
+                    }
                     let limit = if lanes == 16 {
                         backend.tile_limit(filter)
                     } else {

@@ -59,18 +59,32 @@ nomi_requant16:
     ret
     .size nomi_requant16, .-nomi_requant16
 
-.macro nomi_project name, depthwise
-    .section .text.\name, "ax", @progbits
-    .p2align 2
-    .global \name
-    .type \name, @function
-\name:
+.macro nomi_load_bias
     mv t4, a0
     esp.ld.qacc.l.l.128.ip t4, 16
     esp.ld.qacc.l.h.128.ip t4, 16
     esp.ld.qacc.h.l.128.ip t4, 16
     esp.ld.qacc.h.h.128.ip t4, 16
     esp.vld.128.ip q3, t4, 16
+.endm
+
+.macro nomi_finish
+    esp.movx.r.cfg t5
+    andi t6, t5, -241
+    ori t6, t6, 96
+    esp.movx.w.cfg t6
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    esp.vst.128.ip q0, a3, 16
+    esp.movx.w.cfg t5
+.endm
+
+.macro nomi_project name, depthwise
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    nomi_load_bias
     lw a4, 80(a0)
     lw t2, 88(a0)
     lw a6, 92(a0)
@@ -93,16 +107,28 @@ nomi_requant16:
     add a2, t1, a6
     addi a4, a4, -1
     bnez a4, 3b
-    esp.movx.r.cfg t5
-    andi t6, t5, -241
-    ori t6, t6, 96
-    esp.movx.w.cfg t6
-    esp.srcmb.s8.q.qacc q0, q3, 1
-    esp.vst.128.ip q0, a3, 16
-    esp.movx.w.cfg t5
+    nomi_finish
     ret
     .size \name, .-\name
 .endm
 
 nomi_project nomi_dense16, 0
 nomi_project nomi_depth16, 1
+
+    .section .text.nomi_join16, "ax", @progbits
+    .p2align 2
+    .global nomi_join16
+    .type nomi_join16, @function
+nomi_join16:
+    nomi_load_bias
+    mv t0, a1
+    lw a4, 80(a0)
+3:  lw a1, 0(t0)
+    lw a5, 4(t0)
+    nomi_dense_row a5
+    addi t0, t0, 8
+    addi a4, a4, -1
+    bnez a4, 3b
+    nomi_finish
+    ret
+    .size nomi_join16, .-nomi_join16

@@ -7,6 +7,7 @@ struct Aligned([u32; 16]);
 
 unsafe extern "C" {
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_join16(param: &Projection, inputs: *const Segment, weights: *const i8, out: *mut i8);
     fn nomi_depth16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
@@ -18,7 +19,7 @@ impl BlockKernel for Pie {
         if !block.supports_aligned_strips(out) {
             return false;
         }
-        let Some(mut params) = Projection::new(block) else {
+        let Some(mut params) = Projection::new(&block.channels) else {
             return false;
         };
         let depthwise = block.is_depthwise();
@@ -53,13 +54,89 @@ impl BlockKernel for Pie {
                         );
                     }
                 }
-                if let Some(table) = block.lut {
+                if let Some(table) = block.channels.lut {
                     for v in &mut cell[..16] {
                         *v = table[usize::from(*v as u8 ^ 128)] as i8;
                     }
                 }
             }
         })
+    }
+
+    fn joined_pointwise(&self, block: &nomi::qgraph::JoinedBlock<'_>, out: &mut [i8]) -> bool {
+        let parts = block.sources.len();
+        let oc = block.output_channels;
+        if !(2..=4).contains(&parts)
+            || oc == 0
+            || !oc.is_multiple_of(16)
+            || !out.len().is_multiple_of(oc)
+            || block.base.checked_add(16).is_none_or(|end| end > oc)
+            || (out.as_ptr() as usize + block.base | block.channels.weights.as_ptr() as usize) & 15
+                != 0
+            || block.input_channels.len() != parts
+        {
+            return false;
+        }
+        let pixels = out.len() / oc;
+        let mut segments = [Segment {
+            input: core::ptr::null(),
+            tiles: 0,
+        }; 4];
+        let mut expected_weights = 0usize;
+        for ((dest, &source), &n) in segments
+            .iter_mut()
+            .zip(block.sources)
+            .zip(block.input_channels)
+        {
+            if n == 0
+                || !n.is_multiple_of(16)
+                || source.as_ptr() as usize & 15 != 0
+                || n.checked_mul(pixels) != Some(source.len())
+            {
+                return false;
+            }
+            let Some(total) = n
+                .checked_mul(16)
+                .and_then(|len| expected_weights.checked_add(len))
+            else {
+                return false;
+            };
+            expected_weights = total;
+            *dest = Segment {
+                input: source.as_ptr(),
+                tiles: (n / 16) as u32,
+            };
+        }
+        if block.channels.weights.len() != expected_weights {
+            return false;
+        }
+        let Some(mut params) = Projection::new(&block.channels) else {
+            return false;
+        };
+        params.rows = parts as u32;
+        for pixel in out.chunks_exact_mut(oc) {
+            let cell = &mut pixel[block.base..][..16];
+            // Each validated segment contains one aligned vector per input tile.
+            // Weights are contiguous across segments, and the last increment
+            // places each input at its slice's one-past-the-end address.
+            unsafe {
+                nomi_join16(
+                    &params,
+                    segments.as_ptr(),
+                    block.channels.weights.as_ptr(),
+                    cell.as_mut_ptr(),
+                );
+            }
+            if let Some(table) = block.channels.lut {
+                for v in cell {
+                    *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                }
+            }
+            for part in &mut segments[..parts] {
+                part.input = part.input.wrapping_add(part.tiles as usize * 16);
+            }
+        }
+        true
     }
 
     #[cfg(target_arch = "riscv32")]
@@ -172,7 +249,7 @@ const _: () = {
 };
 
 impl Projection {
-    fn new(block: &nomi::qgraph::ConvBlock<'_>) -> Option<Self> {
+    fn new(block: &nomi::qgraph::ChannelBlock<'_>) -> Option<Self> {
         #[cfg(target_arch = "riscv32")]
         let bias = {
             if block.rounding != nomi::quant::Rounding::HalfEven
@@ -204,3 +281,11 @@ impl Projection {
         })
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Segment {
+    input: *const i8,
+    tiles: u32,
+}
+const _: () = assert!(core::mem::size_of::<Segment>() == 8);

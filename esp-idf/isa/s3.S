@@ -34,6 +34,20 @@ nomi_mac16:
     retw
     .size nomi_mac16, .-nomi_mac16
 
+.macro nomi_load_bias
+    mov a8, a2
+    ee.ld.qacc_l.l.128.ip a8, 16
+    ee.ld.qacc_l.h.32.ip a8, 16
+    ee.ld.qacc_h.l.128.ip a8, 16
+    ee.ld.qacc_h.h.32.ip a8, 0
+.endm
+
+.macro nomi_finish
+    l8ui a8, a2, 64
+    ee.srcmb.s8.qacc q0, a8, 0
+    ee.vst.128.ip q0, a5, 16
+.endm
+
 .macro nomi_project name, depthwise
     .section .text.\name, "ax", @progbits
     .align 4
@@ -41,11 +55,7 @@ nomi_mac16:
     .type \name, @function
 \name:
     entry sp, 16
-    mov a8, a2
-    ee.ld.qacc_l.l.128.ip a8, 16
-    ee.ld.qacc_l.h.32.ip a8, 16
-    ee.ld.qacc_h.l.128.ip a8, 16
-    ee.ld.qacc_h.h.32.ip a8, 0
+    nomi_load_bias
     l32i a6, a2, 80
     l32i a11, a2, 88
     l32i a12, a2, 92
@@ -69,12 +79,29 @@ nomi_mac16:
     add a4, a10, a12
     addi a6, a6, -1
     bnez a6, 3b
-    l8ui a8, a2, 64
-    ee.srcmb.s8.qacc q0, a8, 0
-    ee.vst.128.ip q0, a5, 16
+    nomi_finish
     retw
     .size \name, .-\name
 .endm
 
 nomi_project nomi_dense16, 0
 nomi_project nomi_depth16, 1
+
+    .section .text.nomi_join16, "ax", @progbits
+    .p2align 2
+    .global nomi_join16
+    .type nomi_join16, @function
+nomi_join16:
+    entry sp, 16
+    nomi_load_bias
+    mov a9, a3
+    l32i a6, a2, 80
+3:  l32i a3, a9, 0
+    l32i a7, a9, 4
+    nomi_dense_row a7
+    addi a9, a9, 8
+    addi a6, a6, -1
+    bnez a6, 3b
+    nomi_finish
+    retw
+    .size nomi_join16, .-nomi_join16
