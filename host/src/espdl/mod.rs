@@ -501,7 +501,7 @@ impl Compiler<'_> {
     }
 }
 
-pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
+pub fn compile(data: &[u8], chip: &str, report_path: Option<&std::path::Path>) -> Result<Vec<u8>> {
     let rounding = match chip {
         "s3" => Rounding::HalfUp,
         "p4" => Rounding::HalfEven,
@@ -551,6 +551,22 @@ pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
         }
     }
     let (peak, spans) = arena::plan(&life)?;
+    let report = report_path.map(|path| {
+        let rows: Vec<_> = names
+            .iter()
+            .zip(&life)
+            .zip(&spans)
+            .enumerate()
+            .map(|(owner, ((name, &life), &span))| arena::Binding {
+                name,
+                owner,
+                offset: 0,
+                span,
+                life,
+            })
+            .collect();
+        (path, arena::report("i8", peak, &rows))
+    });
     let mut c = Compiler {
         g,
         shapes,
@@ -602,5 +618,8 @@ pub fn compile(data: &[u8], chip: &str) -> Result<Vec<u8>> {
         ops.len(),
         c.weights.len()
     );
+    if let Some((path, report)) = report {
+        std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
     Ok(blob)
 }

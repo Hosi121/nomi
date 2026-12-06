@@ -13,6 +13,13 @@ fn elements(d: &[u32]) -> Result<u32> {
 
 const PAIR_ROWS: u32 = 16;
 
+#[derive(Copy, Clone)]
+pub enum Mode {
+    Standard,
+    Compact,
+    Budget(u64),
+}
+
 #[derive(Clone)]
 struct View {
     owner: String,
@@ -86,6 +93,7 @@ impl Layout {
         resizes: &HashMap<String, String>,
         pairs: &HashSet<usize>,
         enabled_views: &HashSet<String>,
+        tile_rows: u32,
     ) -> Result<Self> {
         ensure!(
             g.inputs.len() == 1 && !g.outputs.is_empty(),
@@ -197,7 +205,7 @@ impl Layout {
                     },
                     vertical("kernel_shape", 1)?,
                     vertical("strides", 1)?,
-                    PAIR_ROWS.min(shapes[name][2]) as usize,
+                    tile_rows.min(shapes[name][2]) as usize,
                 )
                 .map_err(|e| anyhow!("{e:?}"))?;
                 len.checked_add(scratch.try_into()?)
@@ -253,7 +261,6 @@ impl Layout {
         let mut names: Vec<_> = self.lifetimes.keys().collect();
         names.sort_unstable();
         let mut bindings = Vec::with_capacity(names.len());
-        let mut peak_live = 0;
         for (id, &name) in names.iter().enumerate() {
             let life = self.lifetimes[name];
             let span = self.spans[name];
@@ -264,22 +271,15 @@ impl Layout {
                     .map_err(|_| anyhow!("missing owner"))?,
                 None => id,
             };
-            let live: u64 = self
-                .lifetimes
-                .values()
-                .filter(|r| r.first <= life.first && life.first <= r.last)
-                .map(|r| u64::from(r.len))
-                .sum();
-            peak_live = peak_live.max(live);
-            bindings.push(serde_json::json!({
-                "name": name, "owner": owner, "offset": view.map_or(0, |v| v.offset),
-                "start": span.start, "length": span.len, "reserved": life.len,
-                "first": life.first, "last": life.last,
-            }));
+            bindings.push(crate::arena::Binding {
+                name,
+                owner,
+                offset: view.map_or(0, |v| v.offset),
+                span,
+                life,
+            });
         }
-        Ok(
-            serde_json::json!({"unit":"f32","capacity":self.peak, "peak_live":peak_live,"bindings":bindings}),
-        )
+        Ok(crate::arena::report("f32", self.peak, &bindings))
     }
 }
 
@@ -961,6 +961,8 @@ fn compact_layout(
     joins: &HashMap<String, Vec<String>>,
     resizes: &HashMap<String, String>,
     base: Layout,
+    tile_rows: u32,
+    budget: Option<u32>,
 ) -> Result<(Layout, HashSet<usize>)> {
     use std::cmp::Reverse;
     let mut uses = HashMap::new();
@@ -1000,13 +1002,14 @@ fn compact_layout(
             pairs.insert(i);
         }
     }
-    let mut best = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new())?;
+    let mut best = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new(), tile_rows)?;
     // Drop fused pairs which do not help the high-water mark. This keeps the
     // ordinary contiguous kernel on the rest of the graph.
     for &(_, i) in candidates.iter().rev() {
         if pairs.remove(&i) {
-            let trial = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new())?;
-            if trial.peak <= best.peak {
+            let trial =
+                Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new(), tile_rows)?;
+            if trial.peak <= budget.unwrap_or(0).max(best.peak) {
                 best = trial;
             } else {
                 pairs.insert(i);
@@ -1020,7 +1023,7 @@ fn compact_layout(
     }
 }
 
-fn pair_op(operations: &[Op], chw: [u32; 3]) -> Result<Op> {
+fn pair_op(operations: &[Op], chw: [u32; 3], rows: u32) -> Result<Op> {
     fn fields(op: &Op) -> Result<(Span, Span, ConvParams)> {
         match *op {
             Op::Conv {
@@ -1081,7 +1084,7 @@ fn pair_op(operations: &[Op], chw: [u32; 3]) -> Result<Op> {
         *slot = fields(op)?.0;
     }
     Ok(Op::ConvPairRows {
-        rows: PAIR_ROWS,
+        rows,
         sources,
         dst,
         chw,
@@ -1092,7 +1095,7 @@ fn pair_op(operations: &[Op], chw: [u32; 3]) -> Result<Op> {
 
 pub fn compile(
     model: onnx::Model,
-    compact: bool,
+    mode: Mode,
     report: Option<&std::path::Path>,
 ) -> Result<Vec<u8>> {
     ensure!(
@@ -1110,18 +1113,71 @@ pub fn compile(
     let nodes = fused_nodes(&g);
     let joins = pointwise_joins(&g, &nodes);
     let resizes = joined_resizes(&g, &nodes, &joins);
-    let layout = Layout::build(
+    let empty = HashSet::new();
+    let base = Layout::build(
         &g,
         &nodes,
         &joins,
         &resizes,
+        &empty,
         &HashSet::new(),
-        &HashSet::new(),
+        PAIR_ROWS,
     )?;
-    let (layout, pairs) = if compact {
-        compact_layout(&g, &nodes, &joins, &resizes, layout)?
-    } else {
-        (layout, HashSet::new())
+    let (layout, pairs, tile_rows) = match mode {
+        Mode::Standard => (base, empty, PAIR_ROWS),
+        Mode::Compact => {
+            let (layout, pairs) =
+                compact_layout(&g, &nodes, &joins, &resizes, base, PAIR_ROWS, None)?;
+            (layout, pairs, PAIR_ROWS)
+        }
+        Mode::Budget(bytes) => {
+            let limit = u32::try_from(bytes / 4).unwrap_or(u32::MAX);
+            if base.peak <= limit {
+                (base, empty, PAIR_ROWS)
+            } else {
+                let (mut best, pairs) =
+                    compact_layout(&g, &nodes, &joins, &resizes, base, 1, Some(limit))?;
+                let heights: Vec<_> = pairs
+                    .iter()
+                    .map(|&i| best.shapes[&nodes[i + 1].0.output[0]][2])
+                    .collect();
+                let height = heights.iter().copied().max().unwrap_or(1);
+                let strips = |rows: u32| {
+                    heights
+                        .iter()
+                        .map(|&h| u64::from(h.div_ceil(rows)))
+                        .sum::<u64>()
+                };
+                let mut best_rows = 1;
+                let mut best_cost = (strips(1), best.peak);
+                // Only evaluate row counts that reduce the number of strips. For
+                // unusually tall inputs, bound host search with geometric samples.
+                let mut rows = 1u32;
+                while rows < height {
+                    rows = if height <= 1024 {
+                        heights
+                            .iter()
+                            .filter_map(|&h| {
+                                let n = h.div_ceil(rows);
+                                (n > 1).then(|| h.div_ceil(n - 1))
+                            })
+                            .min()
+                            .unwrap_or(height)
+                    } else {
+                        rows.saturating_mul(2).min(height)
+                    };
+                    let trial =
+                        Layout::build(&g, &nodes, &joins, &resizes, &pairs, &HashSet::new(), rows)?;
+                    let cost = (strips(rows), trial.peak);
+                    if trial.peak <= limit && (best.peak > limit || cost < best_cost) {
+                        best_cost = cost;
+                        best = trial;
+                        best_rows = rows;
+                    }
+                }
+                (best, pairs, best_rows)
+            }
+        }
     };
     // A long-lived subview can pin its entire owner. Prefer views when they fit
     // the original schedule's RAM budget. Fall back to the most valuable groups.
@@ -1139,7 +1195,8 @@ pub fn compile(
         )
     });
     let all = candidates.iter().flat_map(|g| g.iter().cloned()).collect();
-    let trial = |set: &HashSet<String>| Layout::build(&g, &nodes, &joins, &resizes, &pairs, set);
+    let trial =
+        |set: &HashSet<String>| Layout::build(&g, &nodes, &joins, &resizes, &pairs, set, tile_rows);
     let full = trial(&all)?;
     let layout = if full.peak <= layout.peak {
         full
@@ -1160,6 +1217,13 @@ pub fn compile(
         }
         best
     };
+    if let Mode::Budget(bytes) = mode {
+        ensure!(
+            u64::from(layout.peak) * 4 <= bytes,
+            "no candidate fits {bytes} bytes; selected plan needs {} bytes",
+            u64::from(layout.peak) * 4
+        );
+    }
     let constants = g
         .initializers
         .iter()
@@ -1202,7 +1266,7 @@ pub fn compile(
         if i.checked_sub(1).is_some_and(|prev| pairs.contains(&prev)) {
             let input = &nodes[i - 1].0.input[0];
             let shape = &c.layout.shapes[input];
-            let op = pair_op(&c.ops[first_op..], shape[1..].try_into()?)?;
+            let op = pair_op(&c.ops[first_op..], shape[1..].try_into()?, tile_rows)?;
             c.ops.truncate(first_op);
             c.ops.push(op);
         }

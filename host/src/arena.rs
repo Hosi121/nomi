@@ -66,6 +66,32 @@ pub fn plan(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
     })
 }
 
+pub struct Binding<'a> {
+    pub name: &'a str,
+    pub owner: usize,
+    pub offset: u32,
+    pub span: Span,
+    pub life: Lifetime,
+}
+
+pub fn report(unit: &str, capacity: u32, bindings: &[Binding<'_>]) -> serde_json::Value {
+    let mut peak_live = 0;
+    let rows: Vec<_> = bindings
+        .iter()
+        .map(|b| {
+            let live: u64 = bindings
+                .iter()
+                .filter(|r| r.life.first <= b.life.first && b.life.first <= r.life.last)
+                .map(|r| u64::from(r.life.len))
+                .sum();
+            peak_live = peak_live.max(live);
+            serde_json::json!({"name":b.name,"owner":b.owner,"offset":b.offset,"start":b.span.start,
+            "length":b.span.len,"reserved":b.life.len,"first":b.life.first,"last":b.life.last})
+        })
+        .collect();
+    serde_json::json!({"unit":unit,"capacity":capacity,"peak_live":peak_live,"bindings":rows})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

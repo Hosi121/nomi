@@ -74,9 +74,12 @@ void app_main(void) {
         ESP_LOGE("nomi", "unexpected model");
         goto done;
     }
-    arena = heap_caps_aligned_calloc(16, capacity, sizeof(value_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    size_t largest = heap_caps_get_largest_free_block(caps);
+    arena = heap_caps_aligned_calloc(16, capacity, sizeof(value_t), caps);
     if (!arena) {
-        ESP_LOGE("nomi", "cannot allocate inference arena");
+        ESP_LOGE("nomi", "cannot allocate %u arena bytes; largest PSRAM block=%u",
+                 (unsigned)(capacity*sizeof(value_t)), (unsigned)largest);
         goto done;
     }
     value_t *input = arena + info.input_offset;

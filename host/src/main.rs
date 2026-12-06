@@ -13,6 +13,23 @@ use nomi::graph::Model;
 use prost::Message;
 use std::{env, fs, time::Instant};
 
+fn report_path<'a>(
+    options: &'a [String],
+    src: &str,
+    dst: &str,
+) -> Result<Option<&'a std::path::Path>> {
+    let report = match options {
+        [] => None,
+        [flag, path] if flag == "--arena-report" => Some(std::path::Path::new(path)),
+        _ => bail!("expected --arena-report FILE"),
+    };
+    ensure!(
+        report != Some(std::path::Path::new(dst)) && report != Some(std::path::Path::new(src)),
+        "arena report requires its own path"
+    );
+    Ok(report)
+}
+
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let (kv, args) = match args.as_slice() {
@@ -36,22 +53,20 @@ fn main() -> Result<()> {
     match args {
         [cmd, path] if cmd == "inspect" => inspect::run(path, None)?,
         [cmd, path, option] if cmd == "inspect" => inspect::run(path, Some(option))?,
-        [cmd, src, dst, options @ ..] if cmd == "compile" || cmd == "compile-small" => {
-            let report = match options {
-                [] => None,
-                [flag, path] if flag == "--arena-report" => Some(std::path::Path::new(path)),
-                _ => bail!("expected --arena-report FILE"),
+        [cmd, src, dst, options @ ..]
+            if matches!(cmd.as_str(), "compile" | "compile-small" | "compile-budget") =>
+        {
+            let (mode, options) = match (cmd.as_str(), options) {
+                ("compile-budget", [bytes, rest @ ..]) => {
+                    (compile::Mode::Budget(bytes.parse()?), rest)
+                }
+                ("compile-budget", _) => bail!("expected arena budget in bytes"),
+                ("compile-small", rest) => (compile::Mode::Compact, rest),
+                (_, rest) => (compile::Mode::Standard, rest),
             };
-            ensure!(
-                report != Some(std::path::Path::new(dst))
-                    && report != Some(std::path::Path::new(src)),
-                "arena report requires its own path"
-            );
+            let report = report_path(options, src, dst)?;
             let model = onnx::Model::decode(fs::read(src)?.as_slice()).context("decode ONNX")?;
-            fs::write(
-                dst,
-                compile::compile(model, cmd == "compile-small", report)?,
-            )?;
+            fs::write(dst, compile::compile(model, mode, report)?)?;
         }
         [cmd, path, input, dst] if cmd == "run" => {
             let bytes = fs::read(path)?;
@@ -93,8 +108,11 @@ fn main() -> Result<()> {
             llm::generate(model, tokenizer, prompt, count.parse()?)?
         }
         [cmd, model, tokens, dest] if cmd == "logits" => llm::logits(model, tokens, dest)?,
-        [cmd, chip, src, dst] if cmd == "compile-espdl" => {
-            fs::write(dst, espdl::compile(&fs::read(src)?, chip)?)?;
+        [cmd, chip, src, dst, options @ ..] if cmd == "compile-espdl" => {
+            fs::write(
+                dst,
+                espdl::compile(&fs::read(src)?, chip, report_path(options, src, dst)?)?,
+            )?;
         }
         [cmd, src, dst] if cmd == "pack-v0" => stream::pack_v0(src.as_ref(), dst.as_ref(), None)?,
         [cmd, src, dst, mode] if cmd == "pack-v0" => {
@@ -162,7 +180,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())
