@@ -2,9 +2,13 @@
     .p2align 2
     .global nomi_mac16
     .type nomi_mac16, @function
-// a0 = aligned 16x32-bit result, a1 = input, a2 = weights, a3 = tile count.
+// a0 = aligned 16x32-bit running sums, a1 = input, a2 = weights, a3 = tile count.
 nomi_mac16:
-    esp.zero.qacc
+    mv a4, a0
+    esp.ld.qacc.l.l.128.ip a4, 16
+    esp.ld.qacc.l.h.128.ip a4, 16
+    esp.ld.qacc.h.l.128.ip a4, 16
+    esp.ld.qacc.h.h.128.ip a4, 16
 1:
     esp.vld.128.ip q0, a1, 16
     esp.vld.128.ip q1, a2, 16

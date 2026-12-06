@@ -53,6 +53,7 @@ impl BlockKernel for Pie {
         {
             return false;
         }
+        #[cfg(target_arch = "xtensa")]
         let mut raw = Aligned([0; 16]);
         #[cfg(target_arch = "xtensa")]
         for (index, tile) in x.chunks(_limit.clamp(1, 4095) * 16).enumerate() {
@@ -81,17 +82,17 @@ impl BlockKernel for Pie {
         }
         #[cfg(target_arch = "riscv32")]
         {
-            // The graph has already checked the signed 32-bit accumulator bound.
-            unsafe {
-                nomi_mac16(
-                    raw.0.as_mut_ptr(),
-                    x.as_ptr(),
-                    weights.as_ptr(),
-                    x.len() / 16,
-                )
+            // The graph checks the signed 32-bit bound including bias. Keep the
+            // running sums in QACC instead of adding a spilled partial in Rust.
+            let run = |dst: *mut u32| unsafe {
+                nomi_mac16(dst, x.as_ptr(), weights.as_ptr(), x.len() / 16);
             };
-            for (sum, v) in sums.iter_mut().zip(raw.0) {
-                *sum += v as i32;
+            if sums.as_ptr() as usize & 15 == 0 {
+                run(sums.as_mut_ptr().cast());
+            } else {
+                let mut aligned = Aligned(sums.map(|s| s as u32));
+                run(aligned.0.as_mut_ptr());
+                *sums = aligned.0.map(|v| v as i32);
             }
         }
         true
