@@ -45,6 +45,17 @@ int32_t nomi_i8_output(const uint8_t *model, size_t bytes, uint32_t index,
 int32_t nomi_i8_run(const uint8_t *model, size_t bytes, int8_t *arena,
                     size_t arena_bytes, void (*after_op)(void));
 
+// CONFIG_NOMI_DUAL_CORE. Create on the inference task; the persistent worker
+// is pinned to the opposite core and reserves a 4096-byte stack. Independent
+// callers can share a worker; callbacks run on the caller and must not reenter
+// the same worker. Destroy only after all uses have returned.
+typedef struct nomi_worker nomi_worker_t;
+nomi_worker_t *nomi_worker_create(void);
+int32_t nomi_i8_run_dual(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
+                         int8_t *arena, size_t arena_bytes, void (*after_op)(void));
+void nomi_worker_stats(nomi_worker_t *worker, uint32_t *jobs, uint32_t *free_stack_bytes);
+void nomi_worker_destroy(nomi_worker_t *worker);
+
 // Greedy generation for external NOMILM01 files and mapped llama2.c v0 models.
 typedef struct {
     uint64_t file_bytes;

@@ -5,6 +5,7 @@ use crate::{conv::Conv2d, quant::Rounding};
 /// sixteen adjacent output lanes. Depthwise blocks have one tap per kernel cell.
 pub struct ConvBlock<'a> {
     pub(super) spec: Conv2d,
+    pub(super) first_row: usize,
     pub(super) base: usize,
     pub input: &'a [i8],
     pub range_cache: &'a RangeCache,
@@ -36,6 +37,7 @@ pub struct JoinedBlock<'a> {
 /// Small filters whose flattened input and output channels were padded by the compiler.
 pub struct GatheredBlock<'a> {
     pub(super) spec: Conv2d,
+    pub(super) first_row: usize,
     pub(super) input: &'a [i8],
     pub(super) padded: usize,
     pub channels: ChannelBlock<'a>,
@@ -113,7 +115,8 @@ impl GatheredBlock<'_> {
             0
         };
         let pitch = i.width * i.channels;
-        for (y, dest) in out.chunks_exact_mut(o.width * o.channels).enumerate() {
+        for (local_y, dest) in out.chunks_exact_mut(o.width * o.channels).enumerate() {
+            let y = self.first_row + local_y;
             let ky0 = py.saturating_sub(y * sy).min(kh);
             let ky1 = (i.height + py).saturating_sub(y * sy).min(kh);
             let mut col = 0;
@@ -238,8 +241,12 @@ impl ConvBlock<'_> {
         output: &mut [i8],
         mut visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
     ) -> bool {
+        let shape = self.spec.output();
+        let row_bytes = shape.width * shape.channels;
+        let rows = output.len() / row_bytes;
         if !self.supports_aligned_strips(output)
-            || self.spec.output().elements() != Ok(output.len())
+            || !output.len().is_multiple_of(row_bytes)
+            || rows > shape.height.saturating_sub(self.first_row)
         {
             return false;
         }
@@ -254,7 +261,8 @@ impl ConvBlock<'_> {
         let read_channels = if depthwise { 16 } else { i.channels };
         let interior_end = ((i.width + px - kw) / sx + 1).min(o.width);
         let interior_start = px.div_ceil(sx);
-        for y in 0..o.height {
+        for local_y in 0..rows {
+            let y = self.first_row + local_y;
             let top = y * sy;
             let ky = py.saturating_sub(top);
             let rows = (i.height + py - top).min(kh) - ky;
@@ -271,7 +279,7 @@ impl ConvBlock<'_> {
                 let input_start =
                     ((top + ky - py) * i.width + left + kx - px) * i.channels + input_offset;
                 let weight_start = (ky * kw + kx) * weight_tap;
-                let output_start = (y * o.width + x) * o.channels + self.base;
+                let output_start = (local_y * o.width + x) * o.channels + self.base;
                 // Avoid multiplying an unconstrained stride for a singleton run.
                 let pixel_stride = if pixels > 1 { sx * i.channels } else { 0 };
                 let input_len = (rows - 1) * i.width * i.channels
@@ -377,6 +385,7 @@ mod tests {
                 };
                 let spec = Conv2d::new(image, 16, [3, 3], [stride; 2], [1; 2], 1).unwrap();
                 let block = GatheredBlock {
+                    first_row: 0,
                     spec,
                     input: &input.0[..image.elements().unwrap()],
                     padded: 32,
@@ -426,6 +435,7 @@ mod tests {
                 };
                 let spec = Conv2d::new(shape, 7, [3, 3], [stride; 2], [pad; 2], 1).unwrap();
                 let block = GatheredBlock {
+                    first_row: 0,
                     spec,
                     input: &input[..shape.elements().unwrap()],
                     padded: (9 * ic).next_multiple_of(16),

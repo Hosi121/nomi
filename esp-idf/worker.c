@@ -1,0 +1,99 @@
+// The model and tensor arithmetic live in Rust. This bridge owns the RTOS task
+// and the two synchronization edges that bound each borrowed Rust job.
+#include "nomi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
+
+typedef struct {
+    void (*run)(void *);
+    void *arg;
+} band_t;
+
+struct nomi_worker {
+    QueueHandle_t queue;
+    SemaphoreHandle_t done;
+    SemaphoreHandle_t lock;
+    StaticQueue_t queue_storage;
+    StaticSemaphore_t done_storage, lock_storage;
+    uint8_t item_storage[sizeof(band_t)];
+    TaskHandle_t task;
+    uint32_t calls;
+};
+
+static void worker_main(void *arg) {
+    nomi_worker_t *worker = arg;
+    for (;;) {
+        band_t band;
+        xQueueReceive(worker->queue, &band, portMAX_DELAY);
+        if (band.run == NULL) {
+            xSemaphoreGive(worker->done);
+            vTaskDelete(NULL);
+            return;
+        }
+        band.run(band.arg);
+        xSemaphoreGive(worker->done);
+    }
+}
+
+nomi_worker_t *nomi_worker_create(void) {
+    nomi_worker_t *w = heap_caps_calloc(1, sizeof(*w), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!w) return NULL;
+    w->queue = xQueueCreateStatic(1, sizeof(band_t), w->item_storage, &w->queue_storage);
+    w->done = xSemaphoreCreateBinaryStatic(&w->done_storage);
+    w->lock = xSemaphoreCreateMutexStatic(&w->lock_storage);
+    const BaseType_t core = xPortGetCoreID() ^ 1;
+    if (xTaskCreatePinnedToCore(worker_main, "nomi-rows", 4096, w, uxTaskPriorityGet(NULL),
+                                &w->task, core) != pdPASS) {
+        vQueueDelete(w->queue);
+        vSemaphoreDelete(w->done);
+        vSemaphoreDelete(w->lock);
+        heap_caps_free(w);
+        return NULL;
+    }
+    return w;
+}
+
+// Called only during one locked inference. The queue publishes the remote
+// descriptor; the semaphore joins its output and result before Rust returns.
+void nomi_fork_join(nomi_worker_t *w, void (*run)(void *), void *local, void *remote) {
+    const band_t band = {run, remote};
+    xQueueSend(w->queue, &band, portMAX_DELAY);
+    run(local);
+    xSemaphoreTake(w->done, portMAX_DELAY);
+    ++w->calls;
+}
+
+extern int32_t nomi_i8_run_dispatched(nomi_worker_t *, const uint8_t *, size_t, int8_t *,
+                                      size_t, void (*)(void));
+
+int32_t nomi_i8_run_dual(nomi_worker_t *w, const uint8_t *model, size_t bytes, int8_t *arena,
+                         size_t arena_bytes, void (*after_op)(void)) {
+    if (!w) return -1;
+    xSemaphoreTake(w->lock, portMAX_DELAY);
+    w->calls = 0;
+    int32_t result = nomi_i8_run_dispatched(w, model, bytes, arena, arena_bytes, after_op);
+    xSemaphoreGive(w->lock);
+    return result;
+}
+
+void nomi_worker_stats(nomi_worker_t *w, uint32_t *jobs, uint32_t *free_stack_bytes) {
+    if (!w) return;
+    xSemaphoreTake(w->lock, portMAX_DELAY);
+    if (jobs) *jobs = w->calls;
+    if (free_stack_bytes) *free_stack_bytes = uxTaskGetStackHighWaterMark(w->task);
+    xSemaphoreGive(w->lock);
+}
+
+void nomi_worker_destroy(nomi_worker_t *w) {
+    if (!w) return;
+    const band_t stop = {0};
+    xQueueSend(w->queue, &stop, portMAX_DELAY);
+    xSemaphoreTake(w->done, portMAX_DELAY);
+    vQueueDelete(w->queue);
+    vSemaphoreDelete(w->done);
+    vSemaphoreDelete(w->lock);
+    heap_caps_free(w);
+}

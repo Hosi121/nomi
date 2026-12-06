@@ -1,8 +1,9 @@
-// Compare the same byte bank and inputs using the upstream single-core engine.
+// Compare the same byte bank and inputs using the upstream engine.
 #include "dl_model_base.hpp"
 #include "check_input.h"
 #include "esp_cpu.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -32,8 +33,11 @@ extern "C" void app_main(void) {
         return;
     }
     size_t failures = 0;
-    for (int run = 0; run < (photo ? 7 : 6); ++run) {
-        const int pattern = run < 3 ? 0 : run - 2;
+    const int frames = photo ? (COMPARE_CORES ? 9 : 7) : 6;
+    for (int trial = 0; trial < frames * (COMPARE_CORES ? 2 : 1); ++trial) {
+        const bool dual = trial >= frames;
+        const int run = trial % frames;
+        const int pattern = run < 3 ? 0 : (run < 6 ? run - 2 : 4);
         auto *dest = input->get_element_ptr<int8_t>();
         if (pattern == 4) {
             std::memcpy(dest, bank + 5 * output_bytes, input_bytes);
@@ -41,9 +45,11 @@ extern "C" void app_main(void) {
             uint32_t state = 0x6d2b79f5;
             for (size_t i = 0; i < input_bytes; ++i) dest[i] = nomi_check_input(i, pattern, &state);
         }
+        const int64_t start_us = esp_timer_get_time();
         const uint32_t start = esp_cpu_get_cycle_count();
-        model.run(dl::RUNTIME_MODE_SINGLE_CORE);
+        model.run(dual ? dl::RUNTIME_MODE_MULTI_CORE : dl::RUNTIME_MODE_SINGLE_CORE);
         const uint32_t cycles = esp_cpu_get_cycle_count() - start;
+        const int64_t elapsed_us = esp_timer_get_time() - start_us;
         size_t offset = 0, mismatches = 0;
         for (const char *name : {"box0", "score0", "box1", "score1", "box2", "score2"}) {
             auto *head = model.get_output(name);
@@ -57,8 +63,8 @@ extern "C" void app_main(void) {
             }
         }
         failures += mismatches + (offset != output_bytes);
-        ESP_LOGI("nomi", "official pattern=%d bytes=%u differing=%u cycles=%" PRIu32,
-                 pattern, (unsigned)offset, (unsigned)mismatches, cycles);
+        ESP_LOGI("nomi", "official pattern=%d bytes=%u differing=%u cycles=%" PRIu32 " cores=%u elapsed_us=%" PRId64,
+                 pattern, (unsigned)offset, (unsigned)mismatches, cycles, dual ? 2u : 1u, elapsed_us);
         vTaskDelay(1);
     }
     esp_partition_munmap(map);

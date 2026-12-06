@@ -7,6 +7,13 @@ config NOMI_INT8_TEST_PATTERN
     int "INT8 verification input (0 original, 1 signed random, 2 extrema, 3 zeros, 4 appended input)"
     range 0 4
     default 0
+config NOMI_BENCHMARK_FRAMES
+    int "Number of timed INT8 frames (0 uses per-op checkpoints)"
+    range 0 100
+    default 0
+    help
+        Restore the input and verify all outputs after each timed inference.
+        With a dual-core worker, run this many frames in each mode.
 config NOMI_PROFILE_OPS
     bool "Print guest cycle counts per INT8 graph operation"
     default n

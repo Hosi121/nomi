@@ -11,6 +11,7 @@ doctest = false
 
 [features]
 esp-pie = []
+esp-dual-core = []
 
 [dependencies]
 nomi = { path = ".." }

@@ -1,10 +1,12 @@
 //! Compact symmetric INT8 execution plans. Activations use the layout of the
 //! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
 mod block;
+mod rows;
 pub use block::{
     ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
     RgbStrip, pack_s3_bias, rounded_bias,
 };
+pub use rows::{RowExecutor, RowWork};
 
 use crate::{
     Error, Image,
@@ -456,14 +458,15 @@ fn finish_block(
 
 impl Op {
     pub fn execute(&self, data: &[u8], rounding: Rounding, arena: &mut [i8]) -> Result<(), Error> {
-        self.execute_with(data, rounding, arena, &Portable)
+        self.execute_with(data, rounding, arena, &Portable, &rows::Serial)
     }
-    fn execute_with(
+    fn execute_with<K: BlockKernel>(
         &self,
         data: &[u8],
         rounding: Rounding,
         arena: &mut [i8],
-        backend: &impl BlockKernel,
+        backend: &K,
+        executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
@@ -555,107 +558,128 @@ impl Op {
                 {
                     return Err(Error::InvalidShape);
                 }
-                if aligned {
-                    let scales = scales(bias, shifts, taps, rounding)?;
-                    let mut biases = [0; 16];
-                    biases[..oc].copy_from_slice(bias);
-                    let block = GatheredBlock {
-                        spec,
-                        input: x,
-                        padded,
-                        channels: ChannelBlock {
-                            weights,
-                            bias: &biases,
-                            shifts: &scales.shifts.0,
-                            rounding,
-                            lut,
-                        },
-                    };
-                    if !backend.gathered(&block, out) {
-                        let limit = backend.tile_limit(weights);
-                        block.visit_patches(out, |patch, output| {
-                            let mut sums = Aligned(biases);
-                            dot_block(backend, &mut sums.0, patch, weights, 16, limit);
-                            finish_block(backend, output, &sums.0, &scales, lut);
-                        });
-                    }
-                    return Ok(());
-                }
-                let ig = ic / groups;
-                let taps = kh * kw * ig;
-                let range_cache = RangeCache::new();
-                for (block, biases) in bias.chunks(16).enumerate() {
-                    let base = block * 16;
-                    let lanes = biases.len();
-                    let scales = scales(biases, &shifts[base..], taps, rounding)?;
-                    let block_weights = &weights[base * taps..][..lanes * taps];
-                    if let Ok(bias) = biases.try_into()
-                        && backend.convolve(
-                            &ConvBlock {
-                                range_cache: &range_cache,
-                                spec,
-                                base,
-                                input: x,
-                                channels: ChannelBlock {
-                                    weights: block_weights,
-                                    bias,
-                                    shifts: &scales.shifts.0,
-                                    rounding,
-                                    lut,
-                                },
+                let row_bytes = o.width * oc;
+                let work = RowWork {
+                    row_bytes,
+                    rows_per_group: 1,
+                    macs_per_output: taps,
+                };
+                executor.run(backend, out, work, |backend, first_row, out| {
+                    if aligned {
+                        let scales = scales(bias, shifts, taps, rounding)?;
+                        let mut biases = [0; 16];
+                        biases[..oc].copy_from_slice(bias);
+                        let block = GatheredBlock {
+                            spec,
+                            first_row,
+                            input: x,
+                            padded,
+                            channels: ChannelBlock {
+                                weights,
+                                bias: &biases,
+                                shifts: &scales.shifts.0,
+                                rounding,
+                                lut,
                             },
-                            out,
-                        )
-                    {
-                        continue;
+                        };
+                        if !backend.gathered(&block, out) {
+                            let limit = backend.tile_limit(weights);
+                            block.visit_patches(out, |patch, output| {
+                                let mut sums = Aligned(biases);
+                                dot_block(backend, &mut sums.0, patch, weights, 16, limit);
+                                finish_block(backend, output, &sums.0, &scales, lut);
+                            });
+                        }
+                        return Ok(());
                     }
-                    let limit = if groups == 1 && lanes == 16 {
-                        backend.tile_limit(block_weights)
-                    } else {
-                        1
-                    };
-                    for y in 0..o.height {
-                        let ky0 = py.saturating_sub(y * sy).min(kh);
-                        let ky1 = (h + py).saturating_sub(y * sy).min(kh);
-                        for col in 0..o.width {
-                            let kx0 = px.saturating_sub(col * sx).min(kw);
-                            let kx1 = (w + px).saturating_sub(col * sx).min(kw);
-                            let mut accum = Aligned([0; 16]);
-                            let sums = &mut accum.0;
-                            sums[..lanes].copy_from_slice(biases);
-                            for ky in ky0..ky1 {
-                                if kx0 >= kx1 {
-                                    continue;
-                                }
-                                let pixel = ((y * sy + ky - py) * w + col * sx + kx0 - px) * ic;
-                                let count = (kx1 - kx0) * ig;
-                                let start = (ky * kw + kx0) * ig * lanes;
-                                let filters = &block_weights[start..][..count * lanes];
-                                if groups == 1 {
-                                    dot_block(
-                                        backend,
-                                        sums,
-                                        &x[pixel..][..count],
-                                        filters,
-                                        lanes,
-                                        aligned_limit(limit, start / lanes),
-                                    );
-                                } else {
-                                    for (kx, filter) in filters.chunks_exact(lanes).enumerate() {
-                                        let start = pixel + kx * ic + base;
-                                        for ((sum, &a), &w) in
-                                            sums.iter_mut().zip(&x[start..][..lanes]).zip(filter)
+                    let ig = ic / groups;
+                    let taps = kh * kw * ig;
+                    let range_cache = RangeCache::new();
+                    for (block, biases) in bias.chunks(16).enumerate() {
+                        let base = block * 16;
+                        let lanes = biases.len();
+                        let scales = scales(biases, &shifts[base..], taps, rounding)?;
+                        let block_weights = &weights[base * taps..][..lanes * taps];
+                        if let Ok(bias) = biases.try_into()
+                            && backend.convolve(
+                                &ConvBlock {
+                                    range_cache: &range_cache,
+                                    spec,
+                                    first_row,
+                                    base,
+                                    input: x,
+                                    channels: ChannelBlock {
+                                        weights: block_weights,
+                                        bias,
+                                        shifts: &scales.shifts.0,
+                                        rounding,
+                                        lut,
+                                    },
+                                },
+                                out,
+                            )
+                        {
+                            continue;
+                        }
+                        let limit = if groups == 1 && lanes == 16 {
+                            backend.tile_limit(block_weights)
+                        } else {
+                            1
+                        };
+                        for local_y in 0..out.len() / row_bytes {
+                            let y = first_row + local_y;
+                            let ky0 = py.saturating_sub(y * sy).min(kh);
+                            let ky1 = (h + py).saturating_sub(y * sy).min(kh);
+                            for col in 0..o.width {
+                                let kx0 = px.saturating_sub(col * sx).min(kw);
+                                let kx1 = (w + px).saturating_sub(col * sx).min(kw);
+                                let mut accum = Aligned([0; 16]);
+                                let sums = &mut accum.0;
+                                sums[..lanes].copy_from_slice(biases);
+                                for ky in ky0..ky1 {
+                                    if kx0 >= kx1 {
+                                        continue;
+                                    }
+                                    let pixel = ((y * sy + ky - py) * w + col * sx + kx0 - px) * ic;
+                                    let count = (kx1 - kx0) * ig;
+                                    let start = (ky * kw + kx0) * ig * lanes;
+                                    let filters = &block_weights[start..][..count * lanes];
+                                    if groups == 1 {
+                                        dot_block(
+                                            backend,
+                                            sums,
+                                            &x[pixel..][..count],
+                                            filters,
+                                            lanes,
+                                            aligned_limit(limit, start / lanes),
+                                        );
+                                    } else {
+                                        for (kx, filter) in filters.chunks_exact(lanes).enumerate()
                                         {
-                                            *sum += i32::from(a) * i32::from(w);
+                                            let start = pixel + kx * ic + base;
+                                            for ((sum, &a), &w) in sums
+                                                .iter_mut()
+                                                .zip(&x[start..][..lanes])
+                                                .zip(filter)
+                                            {
+                                                *sum += i32::from(a) * i32::from(w);
+                                            }
                                         }
                                     }
                                 }
+                                let index = (local_y * o.width + col) * oc + base;
+                                finish_block(
+                                    backend,
+                                    &mut out[index..][..lanes],
+                                    sums,
+                                    &scales,
+                                    lut,
+                                );
                             }
-                            let index = (y * o.width + col) * oc + base;
-                            finish_block(backend, &mut out[index..][..lanes], sums, &scales, lut);
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             JoinedPointwise {
                 sources,
@@ -706,81 +730,131 @@ impl Op {
                 {
                     return Err(Error::Length);
                 }
-                let range_cache = RangeCache::new();
-                for (block, bs) in biases.chunks(16).enumerate() {
-                    let base = block * 16;
-                    let lanes = bs.len();
-                    let scales = scales(bs, &shifts[base..], taps, rounding)?;
-                    let filter = &weights[base * taps..][..lanes * taps];
-                    if let Ok(bias) = bs.try_into() {
-                        let block = JoinedBlock {
-                            range_cache: &range_cache,
-                            sources: &views[..count],
-                            input_channels: &channels[..count],
-                            output_channels: oc,
-                            base,
-                            channels: ChannelBlock {
-                                weights: filter,
-                                bias,
-                                shifts: &scales.shifts.0,
-                                rounding,
-                                lut,
-                            },
-                        };
-                        let projected = match (count, upsample) {
-                            (_, 0) => backend.joined_pointwise(&block, out),
-                            (2, 1 | 2) => backend.joined_nearest(
-                                &block,
-                                upsample.trailing_zeros() as usize,
-                                w,
-                                out,
-                            ),
-                            _ => false,
-                        };
-                        if projected {
-                            continue;
-                        }
+                let row_bytes = w * oc;
+                let work = RowWork {
+                    row_bytes,
+                    rows_per_group: if upsample == 0 { 1 } else { 2 },
+                    macs_per_output: taps,
+                };
+                executor.run(backend, out, work, |backend, first_row, out| {
+                    let h = out.len() / row_bytes;
+                    let mut views = views;
+                    for i in 0..count {
+                        let divisor = if upsample & (1 << i) != 0 { 4 } else { 1 };
+                        let start = first_row * w / divisor * channels[i];
+                        let length = h * w / divisor * channels[i];
+                        views[i] = &views[i][start..start + length];
                     }
-                    let limit = if lanes == 16 {
-                        backend.tile_limit(filter)
-                    } else {
-                        1
-                    };
-                    if count == 2 && upsample.count_ones() == 1 {
-                        let low = upsample.trailing_zeros() as usize;
-                        let high = 1 - low;
-                        let channel0 = channels[0];
-                        let (f0, f1) = filter.split_at(channel0 * lanes);
-                        let filters = [f0, f1];
-                        let limits = [limit, aligned_limit(limit, channel0)];
-                        let mut bias = [0; 16];
-                        bias[..lanes].copy_from_slice(bs);
-                        let cw = w / 2;
-                        for (i, coarse) in views[low].chunks_exact(channels[low]).enumerate() {
-                            // All four nearest neighbours have the same low-resolution dot.
-                            // The checked INT32 bound permits adding the operands in either order.
-                            let mut shared = bias;
-                            dot_block(
-                                backend,
-                                &mut shared,
-                                coarse,
-                                filters[low],
-                                lanes,
-                                limits[low],
-                            );
-                            let top = i / cw * 2 * w + i % cw * 2;
-                            for cell in [top, top + 1, top + w, top + w + 1] {
-                                let mut accum = Aligned(shared);
-                                let sums = &mut accum.0;
-                                let c = channels[high];
+                    let range_cache = RangeCache::new();
+                    for (block, bs) in biases.chunks(16).enumerate() {
+                        let base = block * 16;
+                        let lanes = bs.len();
+                        let scales = scales(bs, &shifts[base..], taps, rounding)?;
+                        let filter = &weights[base * taps..][..lanes * taps];
+                        if let Ok(bias) = bs.try_into() {
+                            let block = JoinedBlock {
+                                range_cache: &range_cache,
+                                sources: &views[..count],
+                                input_channels: &channels[..count],
+                                output_channels: oc,
+                                base,
+                                channels: ChannelBlock {
+                                    weights: filter,
+                                    bias,
+                                    shifts: &scales.shifts.0,
+                                    rounding,
+                                    lut,
+                                },
+                            };
+                            let projected = match (count, upsample) {
+                                (_, 0) => backend.joined_pointwise(&block, out),
+                                (2, 1 | 2) => backend.joined_nearest(
+                                    &block,
+                                    upsample.trailing_zeros() as usize,
+                                    w,
+                                    out,
+                                ),
+                                _ => false,
+                            };
+                            if projected {
+                                continue;
+                            }
+                        }
+                        let limit = if lanes == 16 {
+                            backend.tile_limit(filter)
+                        } else {
+                            1
+                        };
+                        if count == 2 && upsample.count_ones() == 1 {
+                            let low = upsample.trailing_zeros() as usize;
+                            let high = 1 - low;
+                            let channel0 = channels[0];
+                            let (f0, f1) = filter.split_at(channel0 * lanes);
+                            let filters = [f0, f1];
+                            let limits = [limit, aligned_limit(limit, channel0)];
+                            let mut bias = [0; 16];
+                            bias[..lanes].copy_from_slice(bs);
+                            let cw = w / 2;
+                            for (i, coarse) in views[low].chunks_exact(channels[low]).enumerate() {
+                                // All four nearest neighbours have the same low-resolution dot.
+                                // The checked INT32 bound permits adding the operands in either order.
+                                let mut shared = bias;
                                 dot_block(
                                     backend,
-                                    sums,
-                                    &views[high][cell * c..][..c],
-                                    filters[high],
+                                    &mut shared,
+                                    coarse,
+                                    filters[low],
                                     lanes,
-                                    limits[high],
+                                    limits[low],
                                 );
+                                let top = i / cw * 2 * w + i % cw * 2;
+                                for cell in [top, top + 1, top + w, top + w + 1] {
+                                    let mut accum = Aligned(shared);
+                                    let sums = &mut accum.0;
+                                    let c = channels[high];
+                                    dot_block(
+                                        backend,
+                                        sums,
+                                        &views[high][cell * c..][..c],
+                                        filters[high],
+                                        lanes,
+                                        limits[high],
+                                    );
+                                    finish_block(
+                                        backend,
+                                        &mut out[cell * oc + base..][..lanes],
+                                        sums,
+                                        &scales,
+                                        lut,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        for y in 0..h {
+                            for x in 0..w {
+                                let cell = y * w + x;
+                                let mut accum = Aligned([0; 16]);
+                                let sums = &mut accum.0;
+                                sums[..lanes].copy_from_slice(bs);
+                                let mut start = 0;
+                                for i in 0..count {
+                                    let p = if upsample & (1 << i) != 0 {
+                                        y / 2 * (w / 2) + x / 2
+                                    } else {
+                                        cell
+                                    };
+                                    let c = channels[i];
+                                    dot_block(
+                                        backend,
+                                        sums,
+                                        &views[i][p * c..][..c],
+                                        &filter[start..][..c * lanes],
+                                        lanes,
+                                        aligned_limit(limit, start / lanes),
+                                    );
+                                    start += c * lanes;
+                                }
                                 finish_block(
                                     backend,
                                     &mut out[cell * oc + base..][..lanes],
@@ -790,42 +864,9 @@ impl Op {
                                 );
                             }
                         }
-                        continue;
                     }
-                    for y in 0..h {
-                        for x in 0..w {
-                            let cell = y * w + x;
-                            let mut accum = Aligned([0; 16]);
-                            let sums = &mut accum.0;
-                            sums[..lanes].copy_from_slice(bs);
-                            let mut start = 0;
-                            for i in 0..count {
-                                let p = if upsample & (1 << i) != 0 {
-                                    y / 2 * (w / 2) + x / 2
-                                } else {
-                                    cell
-                                };
-                                let c = channels[i];
-                                dot_block(
-                                    backend,
-                                    sums,
-                                    &views[i][p * c..][..c],
-                                    &filter[start..][..c * lanes],
-                                    lanes,
-                                    aligned_limit(limit, start / lanes),
-                                );
-                                start += c * lanes;
-                            }
-                            finish_block(
-                                backend,
-                                &mut out[cell * oc + base..][..lanes],
-                                sums,
-                                &scales,
-                                lut,
-                            );
-                        }
-                    }
-                }
+                    Ok(())
+                })?;
             }
             Lut { src, dst, table } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -1187,8 +1228,19 @@ impl<'a> Model<'a> {
     pub fn run_with_kernel(
         &self,
         arena: &mut [i8],
-        mut completed: impl FnMut(),
+        completed: impl FnMut(),
         backend: &impl BlockKernel,
+    ) -> Result<(), Error> {
+        self.run_scheduled(arena, completed, backend, &rows::Serial)
+    }
+
+    /// Complete all spatial bands of an operator before its output can be reused.
+    pub fn run_scheduled<K: BlockKernel>(
+        &self,
+        arena: &mut [i8],
+        mut completed: impl FnMut(),
+        backend: &K,
+        executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         let arena = arena
             .get_mut(..self.arena_bytes())
@@ -1196,7 +1248,7 @@ impl<'a> Model<'a> {
                 required: self.arena_bytes(),
             })?;
         for op in self.operations() {
-            op?.execute_with(self.weights, self.rounding, arena, backend)?;
+            op?.execute_with(self.weights, self.rounding, arena, backend, executor)?;
             completed();
         }
         Ok(())

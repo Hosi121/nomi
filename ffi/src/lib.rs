@@ -287,6 +287,45 @@ pub unsafe extern "C" fn nomi_i8_run(
     arena_bytes: usize,
     after_op: Option<extern "C" fn()>,
 ) -> i32 {
+    unsafe {
+        run_i8(
+            core::ptr::null_mut(),
+            ptr,
+            len,
+            arena,
+            arena_bytes,
+            after_op,
+        )
+    }
+}
+
+#[cfg(feature = "esp-dual-core")]
+mod rows;
+
+/// # Safety
+/// Called by the ESP-IDF component with an exclusively acquired, live worker.
+/// The model, arena and callback follow the same contract as nomi_i8_run.
+#[cfg(feature = "esp-dual-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_run_dispatched(
+    worker: *mut core::ffi::c_void,
+    ptr: *const u8,
+    len: usize,
+    arena: *mut i8,
+    arena_bytes: usize,
+    after_op: Option<extern "C" fn()>,
+) -> i32 {
+    unsafe { run_i8(worker, ptr, len, arena, arena_bytes, after_op) }
+}
+
+unsafe fn run_i8(
+    _worker: *mut core::ffi::c_void,
+    ptr: *const u8,
+    len: usize,
+    arena: *mut i8,
+    arena_bytes: usize,
+    after_op: Option<extern "C" fn()>,
+) -> i32 {
     if arena.is_null() || arena_bytes > isize::MAX as usize {
         return -1;
     }
@@ -304,16 +343,17 @@ pub unsafe extern "C" fn nomi_i8_run(
         any(target_arch = "xtensa", target_arch = "riscv32")
     )))]
     let backend = nomi::qgraph::Portable;
-    m.run_with_kernel(
-        unsafe { slice::from_raw_parts_mut(arena, arena_bytes) },
-        || {
-            if let Some(f) = after_op {
-                f();
-            }
-        },
-        &backend,
-    )
-    .map_or_else(status, |_| 0)
+    let arena = unsafe { slice::from_raw_parts_mut(arena, arena_bytes) };
+    let completed = || {
+        if let Some(f) = after_op {
+            f();
+        }
+    };
+    #[cfg(feature = "esp-dual-core")]
+    let result = m.run_scheduled(arena, completed, &backend, &rows::DeviceRows(_worker));
+    #[cfg(not(feature = "esp-dual-core"))]
+    let result = m.run_with_kernel(arena, completed, &backend);
+    result.map_or_else(status, |_| 0)
 }
 mod llm;
 #[cfg(all(

@@ -77,6 +77,9 @@ void app_main(void) {
     uint32_t capacity = err ? 0 : info.arena_floats;
 #endif
     value_t *arena = NULL;
+#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+    nomi_worker_t *worker = NULL;
+#endif
     if (err || !capacity || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
         ESP_LOGE("nomi", "unexpected model");
         goto done;
@@ -89,70 +92,123 @@ void app_main(void) {
                  (unsigned)(capacity*sizeof(value_t)), (unsigned)largest);
         goto done;
     }
-    size_t expected_count = REFERENCE_BYTES / sizeof(value_t);
-    value_t *input = arena + info.input_offset;
-#ifdef NOMI_INT8
-#if CONFIG_NOMI_INT8_TEST_PATTERN == 4
-    if (expected_count < input_count) {
-        ESP_LOGE("nomi", "missing input bytes after reference");
+    unsigned frames = 1;
+#if defined(NOMI_INT8) && CONFIG_NOMI_BENCHMARK_FRAMES
+    frames = CONFIG_NOMI_BENCHMARK_FRAMES;
+#endif
+#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+    const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    size_t before_worker = heap_caps_get_free_size(internal);
+    worker = nomi_worker_create();
+    if (!worker) {
+        ESP_LOGE("nomi", "cannot create inference worker");
         goto done;
     }
-    expected_count -= input_count;
-    memcpy(input, (const int8_t *)ref + expected_count, input_count);
-#else
-    uint32_t input_state = 0x6d2b79f5;
-    for (size_t i = 0; i < input_count; ++i)
-        input[i] = nomi_check_input(i, CONFIG_NOMI_INT8_TEST_PATTERN, &input_state);
-#endif
-#else
-    if (input_count) read_input(NULL, 0, input, input_count);
+    ESP_LOGI("nomi", "worker_internal_heap_bytes=%u",
+             (unsigned)(before_worker - heap_caps_get_free_size(internal)));
+    if (CONFIG_NOMI_BENCHMARK_FRAMES) frames *= 2;
 #endif
     ESP_LOGI("nomi", "YOLO start model=%u arena=%u", MODEL_BYTES, (unsigned)(capacity*sizeof(value_t)));
-    int64_t start = esp_timer_get_time();
-    op_start = esp_cpu_get_cycle_count();
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        active_cycles = 0;
+        size_t expected_count = REFERENCE_BYTES / sizeof(value_t);
+        value_t *input = arena + info.input_offset;
 #ifdef NOMI_INT8
-    err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, after_op);
-#else
-    last_yield_us = start;
-    err = input_count ? nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, checkpoint, checkpoint)
-                      : nomi_run_from_reader(model, MODEL_BYTES, arena, capacity, NULL, read_input, checkpoint, checkpoint);
-#endif
-    active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
-    int64_t elapsed = esp_timer_get_time() - start;
-    if (err) {
-        ESP_LOGE("nomi", "execution failed (%d)", err);
-        goto done;
-    }
-    const value_t *expected = ref;
-    size_t pos = 0, failures = 0;
-    float worst = 0.f;
-    for (uint32_t i = 0; i < info.outputs; ++i) {
-        uint32_t offset, n;
-#ifdef NOMI_INT8
-        int32_t exponent;
-        err = nomi_i8_output(model, MODEL_BYTES, i, &offset, &n, &exponent);
-#else
-        err = nomi_output_span(model, MODEL_BYTES, i, &offset, &n);
-#endif
-        if (err || n > expected_count - pos) {
-            ESP_LOGE("nomi", "invalid output span");
+#if CONFIG_NOMI_INT8_TEST_PATTERN == 4
+        if (expected_count < input_count) {
+            ESP_LOGE("nomi", "missing input bytes after reference");
             goto done;
         }
-        for (uint32_t j = 0; j < n; ++j, ++pos) {
-            float diff = fabsf((float)arena[offset+j]-(float)expected[pos]);
-            worst = fmaxf(worst, diff);
-#ifdef NOMI_INT8
-            if (diff != 0.f) ++failures;
+        expected_count -= input_count;
+        memcpy(input, (const int8_t *)ref + expected_count, input_count);
 #else
-            if (!(diff <= 1e-4f + 1e-5f*fabsf(expected[pos]))) ++failures;
+        uint32_t input_state = 0x6d2b79f5;
+        for (size_t i = 0; i < input_count; ++i)
+            input[i] = nomi_check_input(i, CONFIG_NOMI_INT8_TEST_PATTERN, &input_state);
 #endif
+#else
+        if (input_count) read_input(NULL, 0, input, input_count);
+#endif
+        int64_t start = esp_timer_get_time();
+        op_start = esp_cpu_get_cycle_count();
+#ifdef NOMI_INT8
+        void (*completed)(void) = CONFIG_NOMI_BENCHMARK_FRAMES ? NULL : after_op;
+#if defined(CONFIG_NOMI_DUAL_CORE)
+        const bool dual = !CONFIG_NOMI_BENCHMARK_FRAMES || frame >= CONFIG_NOMI_BENCHMARK_FRAMES;
+        if (dual)
+            err = nomi_i8_run_dual(worker, model, MODEL_BYTES, arena, capacity, completed);
+        else
+#endif
+            err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, completed);
+#else
+        last_yield_us = start;
+        err = input_count ? nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, checkpoint, checkpoint)
+                          : nomi_run_from_reader(model, MODEL_BYTES, arena, capacity, NULL, read_input, checkpoint, checkpoint);
+#endif
+        active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
+        int64_t elapsed = esp_timer_get_time() - start;
+        if (err) {
+            ESP_LOGE("nomi", "execution failed (%d)", err);
+            goto done;
+        }
+        const value_t *expected = ref;
+        size_t pos = 0, failures = 0;
+        float worst = 0.f;
+        for (uint32_t i = 0; i < info.outputs; ++i) {
+            uint32_t offset, n;
+#ifdef NOMI_INT8
+            int32_t exponent;
+            err = nomi_i8_output(model, MODEL_BYTES, i, &offset, &n, &exponent);
+#else
+            err = nomi_output_span(model, MODEL_BYTES, i, &offset, &n);
+#endif
+            if (err || n > expected_count - pos) {
+                ESP_LOGE("nomi", "invalid output span");
+                goto done;
+            }
+            for (uint32_t j = 0; j < n; ++j, ++pos) {
+                float diff = fabsf((float)arena[offset+j]-(float)expected[pos]);
+                worst = fmaxf(worst, diff);
+#ifdef NOMI_INT8
+                if (diff != 0.f) ++failures;
+#else
+                if (!(diff <= 1e-4f + 1e-5f*fabsf(expected[pos]))) ++failures;
+#endif
+            }
+        }
+        if (pos != expected_count) ++failures;
+        ESP_LOGI("nomi", "main_stack_remaining_bytes=%u", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        if (failures) {
+            ESP_LOGE("nomi", "YOLO FAIL values=%u failures=%u max_abs=%.7f", (unsigned)pos, (unsigned)failures, worst);
+            goto done;
+        }
+#if defined(NOMI_INT8) && CONFIG_NOMI_BENCHMARK_FRAMES
+        unsigned cores = 1;
+        uint32_t jobs = 0, free_stack = 0;
+#if defined(CONFIG_NOMI_DUAL_CORE)
+        if (dual) {
+            cores = 2;
+            nomi_worker_stats(worker, &jobs, &free_stack);
+        }
+#endif
+        ESP_LOGI("nomi", "frame=%u cores=%u jobs=%u worker_stack_free=%u elapsed_us=%" PRId64 " cycles=%" PRIu64,
+                 frame, cores, (unsigned)jobs, (unsigned)free_stack, elapsed, active_cycles);
+#endif
+        if (frame + 1 == frames) {
+#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+            nomi_worker_destroy(worker);
+            worker = NULL;
+#endif
+            ESP_LOGI("nomi", "YOLO PASS values=%u failures=0 max_abs=%.7f elapsed_us=%" PRId64 " active_cycles=%" PRIu64,
+                     (unsigned)pos, worst, elapsed, active_cycles);
+        } else {
+            vTaskDelay(1);
         }
     }
-    if (pos != expected_count) ++failures;
-    ESP_LOGI("nomi", "main_stack_remaining_bytes=%u", (unsigned)uxTaskGetStackHighWaterMark(NULL));
-    ESP_LOGI("nomi", "YOLO %s values=%u failures=%u max_abs=%.7f elapsed_us=%" PRId64 " active_cycles=%" PRIu64,
-             failures ? "FAIL" : "PASS", (unsigned)pos, (unsigned)failures, worst, elapsed, active_cycles);
 done:
+#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+    nomi_worker_destroy(worker);
+#endif
     free(arena);
     esp_partition_munmap(reference_map);
     esp_partition_munmap(model_map);
