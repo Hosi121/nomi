@@ -1,0 +1,765 @@
+{
+  "measured_jst": "2026-12-06",
+  "board": false,
+  "environment": {
+    "emulator": "espressif/esp-emulator v1.4.0",
+    "sdk": "ESP-IDF v5.5.2",
+    "baseline": "b62690d",
+    "int8_device": "52906b6",
+    "int8_compiler": "09bff9e",
+    "fp32_reader": "cec41f8",
+    "llm_projection": "ecd21a1",
+    "int8_s3": "8 MiB PSRAM",
+    "int8_p4": "rev3, 32 MiB PSRAM",
+    "int8_flash_mib": 4,
+    "nomi_model": "mapped flash parameters, one inference task, 3584-byte main task stack",
+    "int8_cycles": "sum of unsigned 32-bit per-operator cycle deltas; sample yields excluded",
+    "espdl": "3.3.16 @ 1fedcc4a67ce1dcedb7132526df2e089d2d6f798, default parameter copying, single-core run() elapsed cycles, 8 MiB verifier flash",
+    "repetitions": "nomi resets for each run; official runs three pattern-0 passes in one process then patterns 1..4",
+    "size_profile": "release opt levels 3/2/s/z checked on 08ae8e7 before S3 shift interning; default 3 and size-opt s repeated on final packs",
+    "application_sizes": "linked .bin including ESP-IDF verification app; excludes model, bootloader, partition table and reference data",
+    "quint": "0.35.0, TypeScript tests and real-plan certificates"
+  },
+  "int8": {
+    "output_bytes_per_pattern": 302400,
+    "input_bytes": 307200,
+    "patterns": [
+      "(i*37)%65",
+      "xorshift32 signed",
+      "alternating signed extrema in runs of 33",
+      "zeros",
+      "810x1080 bus photo letterboxed to 320; NHWC input, scale 1/64, chip-specific rounding"
+    ],
+    "photo_rgb_sha256": "8739ae2c34b8713bcc185201414014011b601159d5ec717275e4a2625f9fbded",
+    "official_variable_tensor_bytes": 1024000,
+    "chips": {
+      "s3": {
+        "baseline_pack": {
+          "bytes": 2681760,
+          "sha256": "fdfa927e60b8127f122dee34ad89ca467cdab5d1cae0d8fbb64217d515ce8889"
+        },
+        "export": {
+          "bytes": 2858512,
+          "sha256": "69a2125826430a46dca7edeb9193324da12758be7bcfa34d862ce31f34152986"
+        },
+        "full_frame_pack": {
+          "bytes": 2656608,
+          "sha256": "3842bed319ddafc45be6840256c53b4f2af9611f856c3f1266def8d10ecbf058"
+        },
+        "row_tiled_pack": {
+          "bytes": 2657216,
+          "sha256": "d5efe70e7b1508ab8807251ab4cd6cf56f6567c9247a6322450e6c90a05a689a"
+        },
+        "row_tiled_arena": {
+          "bindings": 167,
+          "capacity_bytes": 512000,
+          "simultaneously_reserved_bytes": 512000
+        },
+        "full_frame_arena_bytes": 716800,
+        "official_output_sha256": [
+          "94699dc1f7a3b5cf195ffc21b7431852269a6708e22cfe203b197cc3172de226",
+          "a1286427ecff14d2833fe328123a16c4e53f790e4f1c799c4e592849f588973c",
+          "67972b31e009457709533bf4ca2ec8a1953c3ae2265d83c0efc273a1bf52da49",
+          "b1e2032b5de10472277e6315065f636ca6dd2ecc3939da854a3cda3664247c43",
+          "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2"
+        ],
+        "photo_input_sha256": "f2ab4a2c85d2818a77423698f3d5cae291e67b6889750130184368d41d5a2c22",
+        "baseline_original_app_bytes": 196000,
+        "baseline_with_stack_report": {
+          "app_bytes": 196144,
+          "main_stack_remaining_bytes": 2228,
+          "cycles": [
+            579347409,
+            579347409,
+            579347409
+          ]
+        },
+        "size_profile_experiment_before_shift_interning": {
+          "3": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              107534960,
+              117522478
+            ],
+            "app_bytes": 216064,
+            "minimum_free_main_task_stack_bytes": [
+              484,
+              584
+            ]
+          },
+          "2": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              108670464,
+              119008110
+            ],
+            "app_bytes": 210864,
+            "minimum_free_main_task_stack_bytes": [
+              872,
+              872
+            ]
+          },
+          "s": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              113114404,
+              130731443
+            ],
+            "app_bytes": 204512,
+            "minimum_free_main_task_stack_bytes": [
+              1096,
+              996
+            ]
+          },
+          "z": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              119007287,
+              138454437
+            ],
+            "app_bytes": 206304,
+            "minimum_free_main_task_stack_bytes": [
+              1012,
+              1012
+            ]
+          }
+        },
+        "default": {
+          "patterns": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "active_cycles": [
+            106862314,
+            111582967,
+            113873373,
+            101871069,
+            116850490
+          ],
+          "app_bytes": 216064,
+          "minimum_free_main_task_stack_bytes": [
+            484,
+            584,
+            584,
+            584,
+            584
+          ],
+          "pattern0_cold_boot_repeats": [
+            106862314,
+            106862314,
+            106862314
+          ]
+        },
+        "small": {
+          "patterns": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "active_cycles": [
+            107534735,
+            112255388,
+            114545794,
+            102542716,
+            117522253
+          ],
+          "app_bytes": 216064,
+          "minimum_free_main_task_stack_bytes": [
+            484,
+            584,
+            584,
+            584,
+            584
+          ],
+          "pattern0_cold_boot_repeats": [
+            107534735,
+            107534735,
+            107534735
+          ]
+        },
+        "small_with_size_opt": {
+          "patterns": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "active_cycles": [
+            113114104,
+            122964725,
+            126513445,
+            104553006,
+            130731143
+          ],
+          "app_bytes": 204512,
+          "minimum_free_main_task_stack_bytes": [
+            1096,
+            1096,
+            1096,
+            1096,
+            996
+          ]
+        },
+        "legacy_pack_original_input_cycles": 106940938,
+        "official_pattern0_repeats": [
+          110855861,
+          110523305,
+          110523305
+        ],
+        "official_by_pattern": [
+          110523305,
+          110522090,
+          110522069,
+          110522195,
+          110522510
+        ],
+        "portable_small_before_input_reuse": {
+          "arena_bytes": 589120,
+          "cycles": 8273986363,
+          "revision": "S3"
+        },
+        "portable_small": {
+          "arena_bytes": 512000,
+          "cycles": 8269797384,
+          "app_bytes": 203952,
+          "revision": "S3"
+        }
+      },
+      "p4": {
+        "baseline_pack": {
+          "bytes": 2681760,
+          "sha256": "fd775f263920b9de33569b14c8551ca73d3c4413f9f74a547f7536358eef8b0d"
+        },
+        "export": {
+          "bytes": 2989296,
+          "sha256": "383b67556c491b7f5ded02f1f9542d512f454f6339cbd12528048f0ce64977a6"
+        },
+        "full_frame_pack": {
+          "bytes": 2661776,
+          "sha256": "ab92ea78710f5a8b9459d3a91ed5fffcc17fd320abe4b6e3fd7e12102b23ba05"
+        },
+        "row_tiled_pack": {
+          "bytes": 2662384,
+          "sha256": "c77e6b5efeadc9d0066808134be9ae05c977edf0fbbd190272d0718d70048ba5"
+        },
+        "row_tiled_arena": {
+          "bindings": 167,
+          "capacity_bytes": 512000,
+          "simultaneously_reserved_bytes": 512000
+        },
+        "full_frame_arena_bytes": 716800,
+        "official_output_sha256": [
+          "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3",
+          "2264ede5f362a2751006121191fa0c287fdf2af021e51f90fc21f95460c19f17",
+          "1f221db010a8a4ed9fea3097836a92ac9e16bd4424dd2f35b05c83288729fc74",
+          "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
+          "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625"
+        ],
+        "photo_input_sha256": "422bfcdd0d724e8d672cb5ac526ed7d060d05091885f267041ed66e88390dfa2",
+        "baseline_original_app_bytes": 210048,
+        "baseline_with_stack_report": {
+          "app_bytes": 210192,
+          "main_stack_remaining_bytes": 2352,
+          "cycles": [
+            449566684,
+            449566684,
+            449566684
+          ]
+        },
+        "size_profile_experiment_before_shift_interning": {
+          "3": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              84125192,
+              84138146
+            ],
+            "app_bytes": 227536,
+            "minimum_free_main_task_stack_bytes": [
+              1448,
+              1448
+            ]
+          },
+          "2": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              84678194,
+              84691148
+            ],
+            "app_bytes": 223040,
+            "minimum_free_main_task_stack_bytes": [
+              1896,
+              1896
+            ]
+          },
+          "s": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              85716991,
+              85728168
+            ],
+            "app_bytes": 217536,
+            "minimum_free_main_task_stack_bytes": [
+              1976,
+              1976
+            ]
+          },
+          "z": {
+            "patterns": [
+              0,
+              4
+            ],
+            "active_cycles": [
+              90773593,
+              90781122
+            ],
+            "app_bytes": 218352,
+            "minimum_free_main_task_stack_bytes": [
+              1784,
+              1784
+            ]
+          }
+        },
+        "default": {
+          "patterns": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "active_cycles": [
+            83743331,
+            83741258,
+            83743519,
+            83739913,
+            83756197
+          ],
+          "app_bytes": 227536,
+          "minimum_free_main_task_stack_bytes": [
+            1448,
+            1448,
+            1448,
+            1448,
+            1448
+          ],
+          "pattern0_cold_boot_repeats": [
+            83743331,
+            83743331,
+            83743331
+          ]
+        },
+        "small": {
+          "patterns": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "active_cycles": [
+            84125192,
+            84123119,
+            84125380,
+            84121862,
+            84138146
+          ],
+          "app_bytes": 227536,
+          "minimum_free_main_task_stack_bytes": [
+            1448,
+            1448,
+            1448,
+            1448,
+            1448
+          ],
+          "pattern0_cold_boot_repeats": [
+            84125192,
+            84125192,
+            84125192
+          ]
+        },
+        "small_with_size_opt": {
+          "patterns": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "active_cycles": [
+            85716991,
+            85713168,
+            85717059,
+            85712866,
+            85728168
+          ],
+          "app_bytes": 217536,
+          "minimum_free_main_task_stack_bytes": [
+            1976,
+            1976,
+            1976,
+            1976,
+            1976
+          ]
+        },
+        "legacy_pack_original_input_cycles": 107674722,
+        "official_pattern0_repeats": [
+          90390697,
+          90356155,
+          90356155
+        ],
+        "official_by_pattern": [
+          90356155,
+          90356479,
+          90357169,
+          90356851,
+          90357636
+        ],
+        "portable_small_before_input_reuse": {
+          "arena_bytes": 589120,
+          "cycles": 6836015175,
+          "revision": "P4 rev1.3, external rev0 ROM"
+        },
+        "portable_small": {
+          "arena_bytes": 512000,
+          "cycles": 6842847169,
+          "app_bytes": 216704,
+          "revision": "P4 rev1.3, external rev0 ROM"
+        }
+      }
+    },
+    "host_differential": {
+      "rows": {
+        "s3": {
+          "images": 32,
+          "compared_output_bytes": 9676800,
+          "concatenated_output_sha256": "40902e52bdb66dd6f17e5facf3da1b722e654851c2712e00c4a51ac097c5ea91"
+        },
+        "p4": {
+          "images": 32,
+          "compared_output_bytes": 9676800,
+          "concatenated_output_sha256": "24c189c7fd8c7240629112e328504f76a858a98b281fdf3afe89bfe2f95fd2a0"
+        }
+      },
+      "cases": "per-chip PCG64 seed 20261206, 16 signed random full frames, 8 random constant rows, 8 sparse changes on extrema; compare prior and row-tiled outputs"
+    }
+  },
+  "fp32": {
+    "reference": "ONNX Runtime, elementwise abs_err <= 1e-4 + 1e-5*abs(reference)",
+    "chips": {
+      "s3": {
+        "320": {
+          "elements": 302400,
+          "max_abs": 0.0001297,
+          "baseline_cycles": 9230533940,
+          "full_input_cycles": 4652019508
+        },
+        "640": {
+          "elements": 1209600,
+          "max_abs": 0.0001335,
+          "baseline_cycles": 35550727241,
+          "full_input_cycles": 18278990203,
+          "streamed_cycles": 18368716028
+        }
+      },
+      "p4": {
+        "320": {
+          "elements": 302400,
+          "max_abs": 0.0001297,
+          "baseline_cycles": 9188368186,
+          "full_input_cycles": 3857029280
+        },
+        "640": {
+          "elements": 1209600,
+          "max_abs": 0.0001335,
+          "baseline_cycles": 35836291626,
+          "full_input_cycles": 14881982291,
+          "streamed_cycles": 14964489226
+        }
+      }
+    },
+    "streamed_arena": {
+      "320": {
+        "bindings": 150,
+        "capacity_bytes": 1740800,
+        "simultaneously_reserved_bytes": 1740800
+      },
+      "640": {
+        "bindings": 150,
+        "capacity_bytes": 6963200,
+        "simultaneously_reserved_bytes": 6963200
+      }
+    },
+    "photo_640_detection_rows": [
+      "5 0.939638 11 228 799 735",
+      "0 0.902022 48 398 243 904",
+      "0 0.849029 670 392 809 879",
+      "0 0.833413 223 405 345 859",
+      "0 0.395523 0 550 66 871"
+    ],
+    "host_photo_comparison_to_onnxruntime": [
+      {
+        "side": 320,
+        "horizontally_flipped": false,
+        "values": 302400,
+        "max_abs": 0.0001697540283203125,
+        "exceeding_tolerance": 1,
+        "bits_different_from_prior_compact": 0,
+        "outliers": [
+          {
+            "index": 294452,
+            "reference": -3.702205181121826,
+            "current": -3.7023749351501465,
+            "baseline": -3.7023749351501465
+          }
+        ]
+      },
+      {
+        "side": 320,
+        "horizontally_flipped": true,
+        "values": 302400,
+        "max_abs": 0.00011277198791503906,
+        "exceeding_tolerance": 0,
+        "bits_different_from_prior_compact": 0,
+        "outliers": []
+      },
+      {
+        "side": 640,
+        "horizontally_flipped": false,
+        "values": 1209600,
+        "max_abs": 8.20159912109375e-05,
+        "exceeding_tolerance": 0,
+        "bits_different_from_prior_compact": 0,
+        "outliers": []
+      },
+      {
+        "side": 640,
+        "horizontally_flipped": true,
+        "values": 1209600,
+        "max_abs": 0.0001735687255859375,
+        "exceeding_tolerance": 1,
+        "bits_different_from_prior_compact": 0,
+        "outliers": [
+          {
+            "index": 1179789,
+            "reference": 0.13351154327392578,
+            "current": 0.13340210914611816,
+            "baseline": 0.13340210914611816
+          }
+        ]
+      }
+    ],
+    "host_photo_reference": "letterboxed bus image and horizontal reflection, one ONNX Runtime CPU thread, same tolerance as deterministic device input",
+    "photo_reference_graph_optimizations": [
+      {
+        "side": 320,
+        "optimization": "disable",
+        "outliers": 0,
+        "reference_at_index": -3.702287197113037,
+        "nomi_at_index": -3.7023749351501465,
+        "index": 294452,
+        "onnxruntime": "1.24.2"
+      },
+      {
+        "side": 320,
+        "optimization": "basic",
+        "outliers": 0,
+        "reference_at_index": -3.702287197113037,
+        "nomi_at_index": -3.7023749351501465,
+        "index": 294452,
+        "onnxruntime": "1.24.2"
+      },
+      {
+        "side": 320,
+        "optimization": "extended",
+        "outliers": 0,
+        "reference_at_index": -3.702287197113037,
+        "nomi_at_index": -3.7023749351501465,
+        "index": 294452,
+        "onnxruntime": "1.24.2"
+      },
+      {
+        "side": 320,
+        "optimization": "all",
+        "outliers": 1,
+        "reference_at_index": -3.702205181121826,
+        "nomi_at_index": -3.7023749351501465,
+        "index": 294452,
+        "onnxruntime": "1.24.2"
+      },
+      {
+        "side": 640,
+        "optimization": "disable",
+        "outliers": 0,
+        "reference_at_index": 0.1334819793701172,
+        "nomi_at_index": 0.13340210914611816,
+        "index": 1179789,
+        "onnxruntime": "1.24.2"
+      },
+      {
+        "side": 640,
+        "optimization": "basic",
+        "outliers": 0,
+        "reference_at_index": 0.1334819793701172,
+        "nomi_at_index": 0.13340210914611816,
+        "index": 1179789,
+        "onnxruntime": "1.24.2"
+      },
+      {
+        "side": 640,
+        "optimization": "extended",
+        "outliers": 0,
+        "reference_at_index": 0.1334819793701172,
+        "nomi_at_index": 0.13340210914611816,
+        "index": 1179789,
+        "onnxruntime": "1.24.2"
+      },
+      {
+        "side": 640,
+        "optimization": "all",
+        "outliers": 1,
+        "reference_at_index": 0.13351154327392578,
+        "nomi_at_index": 0.13340210914611816,
+        "index": 1179789,
+        "onnxruntime": "1.24.2"
+      }
+    ]
+  },
+  "tinystories15m": {
+    "flash_mib": {
+      "w4": 16,
+      "w8": 32
+    },
+    "psram_bytes": 0,
+    "arena_bytes": 288528,
+    "prompt_ids": [
+      1,
+      9038,
+      2501,
+      263,
+      931
+    ],
+    "generated_tokens": 16,
+    "device_logits_per_run": 512000,
+    "host_oracle_logits_per_mode": 640000,
+    "oracle_c_sha256": "9c4f2d5c6ae01b71726d1cc37530d71e60bff0ec7cc012565f16a43c1ca658bd",
+    "original_checkpoint_sha256": "cd590644d963867a2b6e5a1107f51fad663c41d79c149fbecbbb1f95fa81f49a",
+    "chips": {
+      "s3": {
+        "w4": {
+          "before": {
+            "guest_elapsed_us": 32669225,
+            "app_bytes": 205792,
+            "max_abs": 3.15e-05
+          },
+          "after": {
+            "guest_elapsed_us": 16119226,
+            "app_bytes": 206848,
+            "max_abs": 3.15e-05
+          }
+        },
+        "w8": {
+          "before": {
+            "guest_elapsed_us": 22649218,
+            "app_bytes": 205792,
+            "max_abs": 3.05e-05
+          },
+          "after": {
+            "guest_elapsed_us": 18559217,
+            "app_bytes": 206976,
+            "max_abs": 3.05e-05
+          }
+        }
+      },
+      "p4": {
+        "w4": {
+          "before": {
+            "guest_elapsed_us": 12989039,
+            "app_bytes": 210624,
+            "max_abs": 3.15e-05
+          },
+          "after": {
+            "guest_elapsed_us": 5429041,
+            "app_bytes": 211488,
+            "max_abs": 3.15e-05
+          }
+        },
+        "w8": {
+          "before": {
+            "guest_elapsed_us": 8379032,
+            "app_bytes": 210624,
+            "max_abs": 3.05e-05
+          },
+          "after": {
+            "guest_elapsed_us": 6129031,
+            "app_bytes": 211520,
+            "max_abs": 3.05e-05
+          }
+        }
+      }
+    },
+    "w4": {
+      "pack": {
+        "bytes": 8558272,
+        "sha256": "3564512a4ca12a99126e024e76c6dcffd50b6282a326cf2162f767525650e0c3"
+      },
+      "host_oracle_max_abs": 3.1471252e-05,
+      "device_reference_sha256": "73b16e16c172cb140f74c25f2c31227aca36e33701fbbf66f92d3e74e67fe552"
+    },
+    "w8": {
+      "pack": {
+        "bytes": 16152256,
+        "sha256": "82d658be2320d1058201751f8cec55d74391002f45c6f7cfbf05caa922a7573f"
+      },
+      "host_oracle_max_abs": 3.3378601e-05,
+      "device_reference_sha256": "e95c0d3f2f233b045aa7c7842a77648aba86b5ffe20dbc9a7972763a4d1266f9"
+    },
+    "f32": {
+      "host_oracle_max_abs": 2.8610229e-05,
+      "greedy": [
+        29892,
+        727,
+        471,
+        263,
+        2217,
+        7826,
+        4257,
+        365,
+        2354,
+        29889,
+        2296,
+        18012,
+        304,
+        1708,
+        5377,
+        297
+      ]
+    }
+  }
+}

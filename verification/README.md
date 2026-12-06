@@ -67,6 +67,66 @@ python3 tools/evaluate_coco.py yolo640.onnx yolo640.nomi /data/instances_val2017
 
 WikiText の比較は保存済みスコアのうち全方式に共通の区間だけを使用した。窓は 0～163、1192～1354（両端を含む）。評価のコマンドは `tools/score_wikitext.py --help` を参照。perplexity は全対象トークンの負の対数尤度の和をトークン数で割って指数化する。
 
-## 次の速度改善で測る箇所
+## 初期の演算別プロファイル
 
-INT8 全体の演算別計測では、通常の 3×3 畳み込みとチャネル結合を融合した 1×1 畳み込みが、S3 で 28.38% と 25.97%、P4 で 26.12% と 24.68% を占めた。次の比較候補は、この二種類で隣接する出力画素をまとめて処理し、同じフィルタを読み出す回数を減らす実装。効果は両ターゲットの全モデルサイクル、丸め後の全出力バイト、必要な一時領域で評価する。
+INT8 全体の演算別計測では、通常の 3×3 畳み込みとチャネル結合を融合した 1×1 畳み込みが、S3 で 28.38% と 25.97%、P4 で 26.12% と 24.68% を占めた。現在は両方を PIE の横方向のループで実行する。
+
+## 現行のカーネルとメモリ配置
+
+`compile-espdl-small` は同時に必要な領域が大きい畳み込みの組を選ぶ。8 出力行から始め、推論全体のピークを増やさずに帯の数を減らせる範囲で幅を倍増する。YOLO11n 320 では最初の畳み込みペアは 32 行、結合を含むペアは 8 行になり、実行する演算数が 196 から 182 に減る。帯の境界に必要な入力行を再読し、画像外の中間値はゼロで埋める。カメラ画像の先頭に結果を上書きする場合は、完了した帯の書き込み終端が次の帯の最初の読み出しを越えないことをコンパイラが全境界で確かめる。二段の畳み込みはそれぞれ元の丸めと活性化を適用する。
+
+YOLO11n 320 の INT8 証明書は 167 項目。行分割版は両機種とも 512,000 B、通常版は 716,800 B。FP32 の行入力版は 150 項目で、320 が 1,740,800 B、640 が 6,963,200 B。それぞれの配置が報告した寿命・予約の下限と一致した。演算順や入力の保持方法を変えると下限も変わる。
+
+```sh
+nomi-host compile-espdl-small s3 model.espdl compact.q8 --arena-report int8.json
+nomi-host compile-stream model.onnx compact.nomi --arena-report fp32.json
+python3 tools/verify_arena.py int8.json --quint quint
+python3 tools/verify_arena.py fp32.json --quint quint
+for spec in qacc signed_projection conv_strips nearest_projection input_rows lookup_columns; do
+  quint test "verification/$spec.qnt" --backend typescript
+done
+```
+
+`input_rows.qnt` は読み出し範囲、二段の halo と上書き済みの領域を調べる。`lookup_columns.qnt` は P4 の 4 列の表について全 256 入力のアドレスを検査する。Rust のテストと実行用 fixture では正負の入力、全列、16 レーンに満たない端数も照合する。ESP-IDF の 6 出力サンプルで `cargo run -p nomi-host --example requant_fixture -- p4 target/rounding` が生成する 4,357 出力を検証できる。
+
+スカラ経路でも同じ入力を検証した。S3 の PIE 無効設定と P4 rev1.3 の rev0 ROM 設定で、現行の 512,000 B 行分割プランが全 302,400 出力を再現した。ホストでは、符号付き乱数、行ごとに異なる一定値、極値に少数の異なる画素を重ねた入力の計 32 枚について、各機種の行分割版と改善前の出力が全 9,676,800 B 一致した。
+
+## 公式 ESP-DL を使った INT8 の照合
+
+`verification/espdl` は Espressif の固定版 3.3.16 を単一コアで実行する独立の検証アプリ。Flash から元の `.espdl` を読み、6 ヘッドをモデル名で取り出して参照バイト列と照合する。順序は `box0, score0, box1, score1, box2, score2`。最初の入力を 3 回実行し、符号付き乱数、極値の帯、ゼロ入力を続ける。
+
+```sh
+chip=s3
+out="$PWD/target/parity-$chip"
+for pattern in 0 1 2 3; do
+  python3 tools/verify_int8.py "$chip" "target/fixtures/$chip.espdl" "$out" --pattern "$pattern" --small
+done
+cat "$out/$chip-verified.i8" "$out/$chip-p1-verified.i8" "$out/$chip-p2-verified.i8" "$out/$chip-p3-verified.i8" > "$out/reference.bin"
+idf.py -C verification/espdl -B "$out/build" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$out/build/sdkconfig" -D EXTRA_COMPONENT_DIRS="/path/to/esp-dl/esp-dl" \
+  -D MODEL_PACK="$PWD/target/fixtures/$chip.espdl" -D REF_PACK="$out/reference.bin" build merge-bin
+python3 tools/check_qemu.py "$out/build" --esp-emu esp-emu --chip "esp32$chip" --psram-mib 8 --marker 'nomi: official PASS'
+```
+
+P4 rev3 は `chip=p4`、32 MiB PSRAM と `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n` を使う。Espressif のソースは `1fedcc4a67ce1dcedb7132526df2e089d2d6f798`、検証時の依存は `dl_fft 0.8.0` と `esp_new_jpeg 1.0.2`。写真も含める場合、公式用の参照ファイルには第 5 の参照出力（302,400 B）と NHWC の写真入力（307,200 B）を順に追記する。nomi 側は第 5 の参照出力と写真入力だけを同じ順に連結して `CONFIG_NOMI_INT8_TEST_PATTERN=4` を使う。
+
+検証アプリのサイズには ESP-IDF と比較コードを含む。モデルと参照は別パーティションに置く。`merged-binary.bin` はこれらに加え、ブートローダー、パーティション表、オフセット間の詰め物を含む。サイズやサイクルを再計測するときは、同じボードと設定で同じビルドディレクトリを使い、`nomi_inference.bin` とモデルを個別に比較する。測定結果にはメインタスクの最少空きスタックも記録した。[カーネル測定結果](kernel_results.json)
+
+### Flash に載る量
+
+同じ ESP-IDF v5.5.2 の検証アプリでリンク後のサイズを比較した。単位はバイト。改善前は `b62690d`。通常版と行分割版は同じファームウェアを使える。
+
+| 対象 | S3 | P4 rev3 |
+|---|---:|---:|
+| 改善前のアプリ本体 | 196,000 | 210,048 |
+| 現在のアプリ本体 | 216,064 | 227,536 |
+| 現在のアプリ本体、容量優先（固定入力） | 204,512 | 217,536 |
+| 改善前のモデル | 2,681,760 | 2,681,760 |
+| 現在のモデル、通常版 | 2,656,608 | 2,661,776 |
+| 現在のモデル、行分割版 | 2,657,216 | 2,662,384 |
+
+同じシフト列を複数の畳み込みが使うときは、モデル内に 1 コピーを置く。S3 のパラメータ領域で 5,168 B を節約し、端末は従来と同じ形式で参照する。モデルを含めた通常版の合計は改善前に比べて S3 が 5,088 B 減、P4 が 2,496 B 減。容量優先と行分割モデルを組み合わせると S3 が 16,032 B 減、P4 が 11,888 B 減になる。行分割の固定入力を容量優先で実行すると、速度優先に比べて S3 は 5.2%、P4 は 1.9% 多くゲストサイクルを使った。アプリとモデルは別パーティションに置くため、各パーティションに個別に収まる必要がある。同じ行分割モデルを Rust の最適化レベル `3`、`2`、`s`、`z` でリンクして比較した。両機種とも `s` が最小で、`z` より固定入力のサイクルも少なかった。リンク後の両 ELF の公開シンボルを調べると、nomi の C API は INT8 用の `nomi_i8_info`、`nomi_i8_run`、`nomi_i8_output` の 3 個のみだった。
+
+### 写真を使った FP32 検証
+
+バス写真とその左右反転を 320・640 に letterbox して比較した。行入力版と改善前の compact 版はホスト上で全 3,024,000 要素がビット単位で一致した。ONNX Runtime に対しては、320 の元写真と 640 の反転写真で、それぞれ 1 要素が既定の許容誤差を超えた。残りの 3,023,998 要素は許容誤差内。同じ画像を ONNX Runtime 1.24.2 の 4 つのグラフ最適化レベルで再計算したところ、超過は既定の `ORT_ENABLE_ALL` でのみ生じ、他の 3 レベルでは全要素が元の許容誤差内に収まった。640 の元写真は以前と同じ 5 件の検出枠とスコアを返した。`tools/verify_yolo.py MODEL.onnx --stream --input INPUT.f32` で任意の CHW 入力について 6 ヘッドを比較できる。個別の誤差、添字、参照値は測定結果に収録した。[測定値](kernel_results.json)
