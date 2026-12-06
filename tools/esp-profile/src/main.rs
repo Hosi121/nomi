@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
     env,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -19,6 +19,34 @@ fn option<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
             a.strip_prefix(key)?.strip_prefix('=')
         }
     })
+}
+
+// UARTs may emit binary data, split a marker between reads, or omit a
+// newline. Keep only the suffix that could begin a subsequent match.
+fn forward_uart(mut uart: impl Read, mut output: impl Write, marker: &[u8]) -> io::Result<bool> {
+    let mut chunk = [0; 8192];
+    let mut window = Vec::new();
+    let mut seen = false;
+    let mut mirror = true;
+    loop {
+        let count = uart.read(&mut chunk)?;
+        if count == 0 {
+            return Ok(seen);
+        }
+        let bytes = &chunk[..count];
+        if mirror && let Err(e) = output.write_all(bytes) {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                return Err(e);
+            }
+            mirror = false;
+        }
+        if !seen {
+            window.extend_from_slice(bytes);
+            seen = window.windows(marker.len()).any(|part| part == marker);
+            let drop = window.len().saturating_sub(marker.len() - 1);
+            window.drain(..drop);
+        }
+    }
 }
 
 fn record(path: &Path, args: &[String]) -> Result<()> {
@@ -44,23 +72,13 @@ fn record(path: &Path, args: &[String]) -> Result<()> {
         .stdout(Stdio::piped())
         .spawn()
         .context("launching esp-emu")?;
-    let mut seen = false;
-    let mut line = Vec::new();
-    let mut uart = BufReader::new(child.stdout.take().context("guest UART")?);
-    let read = (|| -> std::io::Result<()> {
-        while uart.read_until(b'\n', &mut line)? != 0 {
-            let text = String::from_utf8_lossy(&line);
-            seen |= text.contains(marker);
-            io::stdout().lock().write_all(&line)?;
-            line.clear();
-        }
-        Ok(())
-    })();
-    if read.is_err() {
+    let uart = child.stdout.take().context("guest UART")?;
+    let captured = forward_uart(uart, io::stdout().lock(), marker.as_bytes());
+    if captured.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
-    read?;
+    let seen = captured?;
     ensure!(
         status.success() && seen,
         "emulator exited {status}, UART marker observed={seen}"
@@ -272,6 +290,14 @@ mod tests {
         ];
         let (elapsed, own) = exclusive(spans).unwrap();
         assert_eq!((elapsed, own["outer"], own["child"]), (13., 6., 6.));
+    }
+    #[test]
+    fn marker_can_cross_reads_without_a_newline() {
+        let mut bytes = vec![0xff; 8190];
+        bytes.extend_from_slice(b"SUCCESS");
+        let mut output = Vec::new();
+        assert!(forward_uart(&bytes[..], &mut output, b"SUCCESS").unwrap());
+        assert_eq!(bytes, output);
     }
     #[test]
     fn reject_crossing_regions() {
