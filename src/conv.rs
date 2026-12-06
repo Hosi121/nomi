@@ -400,6 +400,69 @@ impl<'a> Layer<'a, Fp32<'a>> {
         Ok(())
     }
 
+    pub(crate) fn run_in_place(
+        &self,
+        data: &mut [f32],
+        scratch: &mut [f32],
+        schedule: &mut Schedule,
+    ) -> Result<(), Error> {
+        let s = self.shape;
+        if s.input != s.output || s.stride != [1, 1] || s.input.elements()? != data.len() {
+            return Err(Error::InvalidShape);
+        }
+        let channels = s.input.channels;
+        let plane = s.input.height * s.input.width;
+        match (s.kernel, s.padding, s.groups) {
+            ([1, 1], [0, 0], 1) => {
+                let tile = (scratch.len() / channels).min(plane);
+                if tile == 0 {
+                    return Err(Error::ScratchTooSmall { required: channels });
+                }
+                for first in (0..plane).step_by(tile) {
+                    let n = tile.min(plane - first);
+                    let inputs = &mut scratch[..channels * n];
+                    for (src, dst) in data.chunks_exact(plane).zip(inputs.chunks_exact_mut(n)) {
+                        dst.copy_from_slice(&src[first..first + n]);
+                    }
+                    schedule.executor.for_each(
+                        data,
+                        plane,
+                        channels * n,
+                        schedule.checkpoint,
+                        &|c, row| {
+                            let dest = &mut row[first..first + n];
+                            dest.fill(self.math.bias[c]);
+                            add_pointwise(dest, &self.weights[c * channels..][..channels], inputs);
+                            if self.math.use_silu {
+                                for v in dest {
+                                    *v = silu(*v);
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+            ([3, 3], [1, 1], groups) if groups == channels => {
+                let input = scratch
+                    .get_mut(..plane)
+                    .ok_or(Error::ScratchTooSmall { required: plane })?;
+                for (c, dest) in data.chunks_exact_mut(plane).enumerate() {
+                    (schedule.checkpoint)();
+                    input.copy_from_slice(dest);
+                    dest.fill(self.math.bias[c]);
+                    accumulate_spatial_plane(s, &self.weights[c * 9..][..9], input, 0, dest, 0);
+                    if self.math.use_silu {
+                        for v in dest {
+                            *v = silu(*v);
+                        }
+                    }
+                }
+            }
+            _ => return Err(Error::InvalidShape),
+        }
+        Ok(())
+    }
+
     fn add_plane(
         &self,
         output_channel: usize,

@@ -211,6 +211,13 @@ pub enum Op {
         next: ConvParams,
         rows: u32,
     },
+    /// Reuse a private input after snapshotting a spatial block or depthwise plane.
+    InPlaceConv {
+        data: Span,
+        scratch: Span,
+        chw: [u32; 3],
+        params: ConvParams,
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -283,6 +290,18 @@ impl Op {
         use Op::*;
         match *self {
             InputConvPairRows { .. } => return Err(Error::ReadFailed),
+            InPlaceConv {
+                data,
+                scratch,
+                chw,
+                params,
+            } => {
+                let layer = params.layer(image(chw), weights)?;
+                let [values, work] = arena
+                    .get_disjoint_mut([data.range()?, scratch.range()?])
+                    .map_err(|_| Error::InvalidModel)?;
+                layer.run_in_place(values, work, schedule)?;
+            }
             Conv {
                 src,
                 dst,

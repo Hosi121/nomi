@@ -204,3 +204,87 @@ fn streamed_convolutions_reread_halos_and_can_retry_after_a_read_error() {
     assert_eq!(done, 1);
     assert_eq!(model.output(0).unwrap().read(&arena).unwrap(), want);
 }
+
+#[test]
+fn in_place_projection_matches_resident_bits_across_tail_tiles_and_plane_edges() {
+    use nomi::graph::{ConvParams, Op, Span};
+    for (c, h, w) in [(1, 1, 1), (3, 1, 9), (4, 5, 7)] {
+        let n = c * h * w;
+        let src = Span { start: 0, len: n };
+        let dst = Span { start: n, len: n };
+        for (kernel, pad, groups, work) in [([1, 1], [0, 0], 1, 3 * c), ([3, 3], [1, 1], c, h * w)]
+        {
+            let weights = Span {
+                start: 0,
+                len: c * c / groups * kernel[0] * kernel[1],
+            };
+            let bias = Span {
+                start: weights.len,
+                len: c,
+            };
+            let values: Vec<_> = (0..n).map(|i| (i as f32 - 17.) / 11.).collect();
+            let bank: Vec<_> = (0..weights.len + c)
+                .map(|i| ((i * 17 % 41) as f32 - 21.) / 19.)
+                .collect();
+            for silu in [false, true] {
+                let params = ConvParams {
+                    weights,
+                    bias,
+                    kernel,
+                    stride: [1, 1],
+                    pad,
+                    groups,
+                    silu,
+                };
+                let chw = [c, h, w];
+                let mut separate = [values.as_slice(), &vec![0.; n as usize]].concat();
+                Op::Conv {
+                    src,
+                    dst,
+                    weights,
+                    bias,
+                    chw,
+                    kernel,
+                    stride: [1, 1],
+                    pad,
+                    groups,
+                    silu,
+                }
+                .execute(&bank, &mut separate)
+                .unwrap();
+                let scratch = Span {
+                    start: n + 1,
+                    len: work,
+                };
+                let mut shared = values.clone();
+                shared.resize((n + work + 2) as usize, 789.);
+                Op::InPlaceConv {
+                    data: src,
+                    scratch,
+                    chw,
+                    params,
+                }
+                .execute(&bank, &mut shared)
+                .unwrap();
+                assert!(
+                    shared[..n as usize]
+                        .iter()
+                        .zip(&separate[n as usize..])
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                assert_eq!(shared[n as usize], 789.);
+                assert_eq!(shared.last(), Some(&789.));
+                assert!(
+                    Op::InPlaceConv {
+                        data: src,
+                        scratch: src,
+                        chw,
+                        params
+                    }
+                    .execute(&bank, &mut shared)
+                    .is_err()
+                );
+            }
+        }
+    }
+}

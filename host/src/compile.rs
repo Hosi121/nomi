@@ -18,6 +18,7 @@ pub enum Mode {
     Standard,
     Compact,
     StreamInput,
+    StreamBudget(u64),
     Budget(u64),
 }
 
@@ -93,6 +94,7 @@ impl Tiling {
 }
 
 struct Layout {
+    donations: HashMap<String, Span>,
     input_scratch: Option<(Span, crate::arena::Lifetime)>,
     lifetimes: HashMap<String, crate::arena::Lifetime>,
     views: HashMap<String, View>,
@@ -302,6 +304,7 @@ impl Layout {
             .zip(lifetimes)
             .collect();
         Ok(Self {
+            donations: HashMap::new(),
             input_scratch,
             lifetimes,
             views,
@@ -701,6 +704,23 @@ impl Compiler<'_> {
                     }
                     let weights = self.weight(input(1)?)?;
                     let bias = self.weight(input(2)?)?;
+                    if let Some(&scratch) = self.layout.donations.get(y) {
+                        self.ops.push(Op::InPlaceConv {
+                            data: dst,
+                            scratch,
+                            chw,
+                            params: ConvParams {
+                                weights,
+                                bias,
+                                kernel,
+                                stride,
+                                pad,
+                                groups,
+                                silu,
+                            },
+                        });
+                        return Ok(());
+                    }
                     if !parts.is_empty() {
                         for (src, first_channel, plane, upsample_width) in parts {
                             self.ops.push(if let Some(width) = upsample_width {
@@ -1164,30 +1184,24 @@ fn pair_op(operations: &[Op], chw: [u32; 3], rows: u32) -> Result<Op> {
     })
 }
 
-pub fn compile(
-    model: onnx::Model,
-    mode: Mode,
-    report: Option<&std::path::Path>,
-) -> Result<Vec<u8>> {
-    ensure!(
-        model
-            .opset
-            .iter()
-            .any(|o| o.domain.is_empty() && o.version == 13),
-        "requires ONNX opset 13"
-    );
-    let g = model.graph.context("missing graph")?;
-    ensure!(
-        g.nodes.iter().all(|n| n.kind != "NomiAttention"),
-        "reserved compiler operation"
-    );
-    let nodes = fused_nodes(&g);
-    let joins = pointwise_joins(&g, &nodes);
-    let resizes = joined_resizes(&g, &nodes, &joins);
+mod heads;
+mod inplace;
+
+struct Plan {
+    layout: Layout,
+    pairs: HashSet<usize>,
+    rows: u32,
+    joins: HashMap<String, Vec<String>>,
+    resizes: HashMap<String, String>,
+}
+
+fn plan(g: &Graph, nodes: &[(Node, bool)], mode: Mode) -> Result<Plan> {
+    let joins = pointwise_joins(g, nodes);
+    let resizes = joined_resizes(g, nodes, &joins);
     let empty = HashSet::new();
     let base = Layout::build(
-        &g,
-        &nodes,
+        g,
+        nodes,
         &joins,
         &resizes,
         &empty,
@@ -1196,16 +1210,16 @@ pub fn compile(
     )?;
     let (layout, pairs, tile_rows) = match mode {
         Mode::Standard => (base, empty, PAIR_ROWS),
-        Mode::Compact | Mode::StreamInput => {
+        Mode::Compact | Mode::StreamInput | Mode::StreamBudget(_) => {
             let (layout, pairs) = compact_layout(
-                &g,
-                &nodes,
+                g,
+                nodes,
                 &joins,
                 &resizes,
                 base,
                 Tiling {
                     rows: PAIR_ROWS,
-                    stream_input: matches!(mode, Mode::StreamInput),
+                    stream_input: matches!(mode, Mode::StreamInput | Mode::StreamBudget(_)),
                 },
                 None,
             )?;
@@ -1217,8 +1231,8 @@ pub fn compile(
                 (base, empty, PAIR_ROWS)
             } else {
                 let (mut best, pairs) = compact_layout(
-                    &g,
-                    &nodes,
+                    g,
+                    nodes,
                     &joins,
                     &resizes,
                     base,
@@ -1255,8 +1269,8 @@ pub fn compile(
                         rows.saturating_mul(2).min(height)
                     };
                     let trial = Layout::build(
-                        &g,
-                        &nodes,
+                        g,
+                        nodes,
                         &joins,
                         &resizes,
                         &pairs,
@@ -1274,7 +1288,7 @@ pub fn compile(
             }
         }
     };
-    let stream_input = matches!(mode, Mode::StreamInput);
+    let stream_input = matches!(mode, Mode::StreamInput | Mode::StreamBudget(_));
     let tiling = Tiling {
         rows: tile_rows,
         stream_input,
@@ -1296,7 +1310,7 @@ pub fn compile(
     });
     let all = candidates.iter().flat_map(|g| g.iter().cloned()).collect();
     let trial =
-        |set: &HashSet<String>| Layout::build(&g, &nodes, &joins, &resizes, &pairs, set, tiling);
+        |set: &HashSet<String>| Layout::build(g, nodes, &joins, &resizes, &pairs, set, tiling);
     let full = trial(&all)?;
     let layout = if full.peak <= layout.peak {
         full
@@ -1317,7 +1331,57 @@ pub fn compile(
         }
         best
     };
-    if let Mode::Budget(bytes) = mode {
+    Ok(Plan {
+        layout,
+        pairs,
+        rows: tile_rows,
+        joins,
+        resizes,
+    })
+}
+
+pub fn compile(
+    model: onnx::Model,
+    mode: Mode,
+    report: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        model
+            .opset
+            .iter()
+            .any(|o| o.domain.is_empty() && o.version == 13),
+        "requires ONNX opset 13"
+    );
+    let g = model.graph.context("missing graph")?;
+    ensure!(
+        g.nodes.iter().all(|n| n.kind != "NomiAttention"),
+        "reserved compiler operation"
+    );
+    let mut nodes = fused_nodes(&g);
+    let mut chosen = plan(&g, &nodes, mode)?;
+    if let Mode::Budget(bytes) | Mode::StreamBudget(bytes) = mode
+        && u64::from(chosen.layout.peak) * 4 > bytes
+    {
+        if let Some(candidate) = heads::smallest_first(&g, &nodes, &chosen.layout.shapes)
+            && let Ok(alternative) = plan(&g, &candidate, mode)
+            && alternative.layout.peak < chosen.layout.peak
+        {
+            nodes = candidate;
+            chosen = alternative;
+        }
+        if u64::from(chosen.layout.peak) * 4 > bytes {
+            inplace::fit(&mut chosen, &g, &nodes, bytes)?;
+        }
+    }
+    let Plan {
+        layout,
+        pairs,
+        rows: tile_rows,
+        joins,
+        resizes,
+    } = chosen;
+    let stream_input = matches!(mode, Mode::StreamInput | Mode::StreamBudget(_));
+    if let Mode::Budget(bytes) | Mode::StreamBudget(bytes) = mode {
         ensure!(
             u64::from(layout.peak) * 4 <= bytes,
             "no candidate fits {bytes} bytes; selected plan needs {} bytes",
