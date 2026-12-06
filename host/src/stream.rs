@@ -440,19 +440,15 @@ fn pack_to(root: &Path, mode: Option<&str>, writer: impl Write) -> Result<u64> {
 
 struct Reader {
     file: ModelFile,
-    pos: u64,
     count: u64,
     reads: u64,
 }
 impl ReadAt for &mut Reader {
     fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error> {
-        if self.pos != offset {
-            self.file
-                .seek(SeekFrom::Start(offset))
-                .map_err(|_| Error::ReadFailed)?;
-        }
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| Error::ReadFailed)?;
         self.file.read_exact(dest).map_err(|_| Error::ReadFailed)?;
-        self.pos = offset + dest.len() as u64;
         self.count += dest.len() as u64;
         self.reads += 1;
         Ok(())
@@ -514,7 +510,6 @@ fn run_ids(
 ) -> Result<()> {
     let mut reader = Reader {
         file: ModelFile::open(path.as_ref())?,
-        pos: 0,
         count: 0,
         reads: 0,
     };
@@ -603,7 +598,6 @@ pub fn score(
         .collect();
     let mut reader = Reader {
         file: ModelFile::open(path.as_ref())?,
-        pos: 0,
         count: 0,
         reads: 0,
     };

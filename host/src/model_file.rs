@@ -17,6 +17,7 @@ pub struct PartWriter<'a> {
     dir: &'a Path,
     capacity: u64,
     file: Option<File>,
+    remaining: u64,
     pub bytes: u64,
 }
 
@@ -30,6 +31,7 @@ impl<'a> PartWriter<'a> {
             dir,
             capacity,
             file: None,
+            remaining: 0,
             bytes: 0,
         })
     }
@@ -40,20 +42,21 @@ impl Write for PartWriter<'_> {
         if data.is_empty() {
             return Ok(0);
         }
-        let local = self.bytes % self.capacity;
-        if local == 0 {
+        if self.remaining == 0 {
             let index = self.bytes / self.capacity;
             if index >= MAX_PARTS as u64 {
                 return Err(io::Error::other("model exceeds 1000 SD parts"));
             }
             self.file = Some(File::create_new(part(self.dir, index as usize))?);
+            self.remaining = self.capacity;
         }
-        let max = (self.capacity - local) as usize;
+        let max = self.remaining as usize;
         let n = self
             .file
             .as_mut()
             .unwrap()
             .write(&data[..data.len().min(max)])?;
+        self.remaining -= n as u64;
         self.bytes += n as u64;
         Ok(n)
     }
