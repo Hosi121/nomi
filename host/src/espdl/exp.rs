@@ -44,3 +44,26 @@ pub(super) fn p4_exp_neg(x: f32) -> f32 {
             * f32::from_bits(0x0d800000)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::p4_exp_neg;
+
+    #[test]
+    fn matches_p4_newlib_samples_through_underflow() {
+        // expf with volatile binary32 inputs on ESP-IDF 5.5.2, P4 rev3.
+        for (x, expected_bits) in [
+            (-0.0, 0x3f800000),
+            (-42. / 4096., 0x3f7d636f),
+            (-182. / 4096., 0x3f74dfbf),
+            (-73. / 128., 0x3f10bab2),
+            (-1., 0x3ebc5ab2),
+            (-28., 0x2b429f81),
+            (-90., 0x0008ec28),
+            (-103., 1),
+            (-104., 0),
+        ] {
+            assert_eq!(p4_exp_neg(x).to_bits(), expected_bits, "expf({x})");
+        }
+    }
+}
