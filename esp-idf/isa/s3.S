@@ -3,11 +3,16 @@
     .global nomi_mac16
     .type nomi_mac16, @function
 // a2 = aligned 64-byte result, a3 = inputs, a4 = weights, a5 = safe tile count.
-.macro nomi_mac14
-    .irp lane,0,2,4,6,8,10,12
+.macro nomi_mac12
+    .irp lane,2,4,6,8,10,12
         ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
         ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
     .endr
+.endm
+.macro nomi_mac14
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 0
+    ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 1
+    nomi_mac12
 .endm
 .macro nomi_dense_row count, input=a3
     ee.vld.128.ip q0, \input, 16
@@ -54,6 +59,7 @@ nomi_mac16:
 .endm
 
 // q0 holds the sixteen rounded outputs; a6 is the table, a5 the destination.
+// Lookup preserves q4/q5 (cached weights) and a11 (strip geometry).
 // The last vector store of the linear case can be omitted on this path.
 .macro nomi_lookup
     // call0 needs the return register in the current window. a13 is free
@@ -70,19 +76,19 @@ nomi_mac16:
         extui a8, a7, 0, 8
         extui a9, a7, 8, 8
         extui a10, a7, 16, 8
-        extui a11, a7, 24, 8
+        extui a7, a7, 24, 8
         add a8, a8, a6
         add a9, a9, a6
         add a10, a10, a6
-        add a11, a11, a6
+        add a7, a7, a6
         l8ui a8, a8, 0
         l8ui a9, a9, 0
         l8ui a10, a10, 0
-        l8ui a11, a11, 0
+        l8ui a7, a7, 0
         s8i a8, a5, 4*\lane
         s8i a9, a5, 4*\lane+1
         s8i a10, a5, 4*\lane+2
-        s8i a11, a5, 4*\lane+3
+        s8i a7, a5, 4*\lane+3
 .endm
 .Lnomi_lookup_bytes:
     ee.xorq q0, q0, q7
@@ -185,8 +191,78 @@ nomi_lut16:
 .endm
 
 nomi_project nomi_dense16, 0
-nomi_project nomi_strip16, 0, 1
 nomi_project nomi_depth_strip16, 1, 1
+
+// Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
+// in q1/q2. Leave the final two MACs to the caller at the row boundary.
+.macro nomi_strip_tiles count
+    loopnez \count, .Lstrip_last_tile\@
+    nomi_mac12
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
+    ee.vsmulas.s8.qacc.ld.incp q0, a3, q2, q0, 15
+    ee.vld.128.ip q2, a4, 16
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 0
+    ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 1
+.Lstrip_last_tile\@:
+    nomi_mac12
+.endm
+.macro nomi_strip_first
+    ee.vld.128.ip q0, a3, 16
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q4, q0, 0
+    ee.vsmulas.s8.qacc.ld.incp q2, a4, q5, q0, 1
+.endm
+
+// Carry two filter vectors across every output pixel of this strip. At a
+// row boundary the last two MACs fetch the next row's first two vectors.
+// The terminal row has no successor and performs plain MACs instead.
+    .section .text.nomi_strip16, "ax", @progbits
+    .align 4
+    .global nomi_strip16
+    .type nomi_strip16, @function
+nomi_strip16:
+    entry sp, 16
+    nomi_prepare_lut
+    mov a14, a3
+    ee.vld.128.ip q4, a4, 16
+    ee.vld.128.ip q5, a4, 16
+    mov a15, a4
+    l32i a12, a2, 92
+    l32i a11, a2, 88
+.Lstrip_pixel:
+    nomi_load_bias
+    l32i a6, a2, 80
+    l32i a9, a2, 84
+    addi a9, a9, -1
+    nomi_strip_first
+.Lstrip_tiles:
+    nomi_strip_tiles a9
+    addi a6, a6, -1
+    beqz a6, .Lstrip_last_row
+    add a3, a3, a11
+    add a4, a4, a12
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
+    ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 15
+    ee.vld.128.ip q0, a3, 16
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 0
+    ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 1
+    j .Lstrip_tiles
+.Lstrip_last_row:
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
+    nomi_finish
+    l32i a8, a2, 108
+    beq a5, a8, .Lstrip_done
+    l32i a8, a2, 100
+    add a14, a14, a8
+    mov a3, a14
+    mov a4, a15
+    l32i a8, a2, 104
+    add a5, a5, a8
+    j .Lstrip_pixel
+.Lstrip_done:
+    retw
+    .size nomi_strip16, .-nomi_strip16
+
 
     .section .text.nomi_prefix16, "ax", @progbits
     .p2align 2
@@ -491,10 +567,15 @@ nomi_point_strip16:
     slli a8, a11, 4
     sub a12, a12, a8
     l32i a14, a2, 108
+    ee.vld.128.ip q4, a4, 16
+    ee.vld.128.ip q5, a4, 16
+    addi a11, a11, -1
     mov a15, a4
 5:  nomi_load_bias
-    l32i a7, a2, 84
-    nomi_dense_row a7
+    nomi_strip_first
+    nomi_strip_tiles a11
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
     nomi_finish
     beq a5, a14, 6f
     add a3, a3, a12

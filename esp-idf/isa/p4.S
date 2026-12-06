@@ -3,11 +3,16 @@
     .global nomi_mac16
     .type nomi_mac16, @function
 // a0 = aligned 16x32-bit running sums, a1 = input, a2 = weights, a3 = tile count.
-.macro nomi_mac14
-    .irp lane,0,2,4,6,8,10,12
+.macro nomi_mac12
+    .irp lane,2,4,6,8,10,12
         esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
         esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
     .endr
+.endm
+.macro nomi_mac14
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
+    nomi_mac12
 .endm
 .macro nomi_dense_row count, input=a1
     esp.vld.128.ip q0, \input, 16
@@ -61,19 +66,22 @@ nomi_requant16:
 
 // Each byte of q0 indexes one aligned four-byte record. The record holds
 // one byte from each of four independent tables. Unzip the selected column
-// while retaining q3 (per-channel output shifts) across projected pixels.
+// while retaining q3 (per-channel shifts) and q6/q7 (cached weights).
     .section .text.nomi_lookup_bytes, "ax", @progbits
     .p2align 2
 .Lnomi_lookup_bytes:
     esp.vext.u8 q4, q5, q0
+    // Finish reading q4 offsets before reusing q4 as a gather destination.
     .irp lane,0,1,2,3
         esp.ldxq.32 q0, q4, t4, \lane, \lane
         esp.ldxq.32 q1, q4, t4, \lane, (\lane+4)
+    .endr
+    .irp lane,0,1,2,3
         esp.ldxq.32 q2, q5, t4, \lane, \lane
-        esp.ldxq.32 q6, q5, t4, \lane, (\lane+4)
+        esp.ldxq.32 q4, q5, t4, \lane, (\lane+4)
     .endr
     esp.vunzip.16 q0, q1
-    esp.vunzip.16 q2, q6
+    esp.vunzip.16 q2, q4
     andi a4, a5, 2
     bnez a4, .Lupper
     esp.vunzip.8 q0, q2
@@ -81,13 +89,13 @@ nomi_requant16:
     esp.orq q0, q2, q2
     j .Lselected
 .Lupper:
-    esp.vunzip.8 q1, q6
+    esp.vunzip.8 q1, q4
     andi a4, a5, 1
     bnez a4, .Llast
     esp.orq q0, q1, q1
     j .Lselected
 .Llast:
-    esp.orq q0, q6, q6
+    esp.orq q0, q4, q4
 .Lselected:
     jr t0
 
@@ -195,8 +203,90 @@ nomi_lut16:
 .endm
 
 nomi_project nomi_dense16, 0
-nomi_project nomi_strip16, 0, 1
 nomi_project nomi_depth_strip16, 1, 1
+
+// Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
+// in q1/q2. Leave the final two MACs to the caller at the row boundary.
+.macro nomi_strip_tiles count
+    beqz \count, .Lstrip_last_tile\@
+    esp.lp.setup 0, \count, 1f
+    nomi_mac12
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+    esp.vsmulas.s8.qacc.ld.incp q0, a1, q2, q0, 15
+    esp.vld.128.ip q2, a2, 16
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 0
+1:  esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
+.Lstrip_last_tile\@:
+    nomi_mac12
+.endm
+.macro nomi_strip_first
+    esp.vld.128.ip q0, a1, 16
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q6, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp q2, a2, q7, q0, 1
+.endm
+
+// Carry two filter vectors across every output pixel of this strip. At a
+// row boundary the last two MACs fetch the next row's first two vectors.
+// The terminal row has no successor and performs plain MACs instead.
+    .section .text.nomi_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_strip16
+    .type nomi_strip16, @function
+nomi_strip16:
+    mv t3, a1
+    esp.vld.128.ip q6, a2, 16
+    esp.vld.128.ip q7, a2, 16
+    mv t6, a2
+    lw t2, 88(a0)
+    lw a6, 92(a0)
+    lw a7, 84(a0)
+    addi a7, a7, -1
+    addi t4, a0, 64
+    esp.vld.128.ip q3, t4, 0
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+.Lstrip_pixel:
+    mv t4, a0
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 0
+    lw a4, 80(a0)
+    nomi_strip_first
+.Lstrip_tiles:
+    nomi_strip_tiles a7
+    addi a4, a4, -1
+    beqz a4, .Lstrip_last_row
+    add a1, a1, t2
+    add a2, a2, a6
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+    esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 15
+    esp.vld.128.ip q0, a1, 16
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
+    j .Lstrip_tiles
+.Lstrip_last_row:
+    esp.vsmulas.s8.qacc q1, q0, 14
+    esp.vsmulas.s8.qacc q2, q0, 15
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
+    esp.vst.128.ip q0, a3, 16
+    lw t4, 108(a0)
+    beq a3, t4, .Lstrip_done
+    lw t4, 100(a0)
+    add t3, t3, t4
+    mv a1, t3
+    mv a2, t6
+    lw t4, 104(a0)
+    add a3, a3, t4
+    j .Lstrip_pixel
+.Lstrip_done:
+    esp.movx.w.cfg t5
+    ret
+    .size nomi_strip16, .-nomi_strip16
+
 
     .section .text.nomi_prefix16, "ax", @progbits
     .p2align 2
@@ -410,14 +500,19 @@ nomi_point_strip16:
     lw a7, 104(a0)
     addi t4, a0, 64
     esp.vld.128.ip q3, t4, 0
+    esp.vld.128.ip q6, a2, 16
+    esp.vld.128.ip q7, a2, 16
+    addi t2, t2, -1
     mv t6, a2
 5:  mv t4, a0
     esp.ld.qacc.l.l.128.ip t4, 16
     esp.ld.qacc.l.h.128.ip t4, 16
     esp.ld.qacc.h.l.128.ip t4, 16
     esp.ld.qacc.h.h.128.ip t4, 0
-    mv a5, t2
-    nomi_dense_row a5
+    nomi_strip_first
+    nomi_strip_tiles t2
+    esp.vsmulas.s8.qacc q1, q0, 14
+    esp.vsmulas.s8.qacc q2, q0, 15
     esp.srcmb.s8.q.qacc q0, q3, 1
     nomi_fused_lut
     esp.vst.128.ip q0, a3, 16

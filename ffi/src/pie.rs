@@ -198,6 +198,11 @@ impl BlockKernel for Pie {
                         dest.as_mut_ptr(),
                     );
                 } else {
+                    // The dense row loop consumes all visited input and weight
+                    // vectors. Advance only across the gap to the next row.
+                    let row_bytes = (strip.columns * strip.input_channels) as u32;
+                    params.input_row_stride -= row_bytes;
+                    params.weight_row_stride -= row_bytes * 16;
                     nomi_strip16(
                         &params,
                         strip.input.as_ptr(),
@@ -549,6 +554,8 @@ struct Projection {
     shifts: [i8; 16],
     rows: u32,
     tiles: u32,
+    // Dense multi-row strips step from the end of the consumed row.
+    // Depthwise strips and single-pixel projections step from its start.
     input_row_stride: u32,
     weight_row_stride: u32,
     channels: u32,
