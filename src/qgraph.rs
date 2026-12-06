@@ -3,7 +3,7 @@
 mod block;
 pub use block::{
     ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
-    pack_s3_bias, rounded_bias,
+    RgbStrip, pack_s3_bias, rounded_bias,
 };
 
 use crate::{

@@ -274,3 +274,45 @@ nomi_weight_sums:
     nomi_sum_sign ee.vmin.s8
     retw
     .size nomi_weight_sums, .-nomi_weight_sums
+
+// Direct interior RGB 3x3 convolution. Form an unaligned vector from two
+// aligned loads and consume only its first nine lanes, advancing exactly
+// nine filter vectors per row. Border pixels use the padded patch path.
+    .section .text.nomi_rgb_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_rgb_strip16
+    .type nomi_rgb_strip16, @function
+nomi_rgb_strip16:
+    entry sp, 16
+    nomi_prepare_lut
+    l32i a14, a3, 0
+    l32i a5, a3, 12
+    mov a15, a4
+5:  nomi_load_bias
+    mov a12, a14
+    mov a4, a15
+    l32i a8, a3, 4
+    movi a13, 3
+3:  mov a9, a12
+    ee.ld.128.usar.ip q1, a9, 16
+    ee.ld.128.usar.ip q2, a9, 0
+    ee.src.q q0, q1, q2
+    ee.vld.128.ip q1, a4, 16
+    ee.vld.128.ip q2, a4, 16
+    .irp lane,0,2,4
+        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
+        ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
+    .endr
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 6
+    ee.vsmulas.s8.qacc q2, q0, 7
+    ee.vsmulas.s8.qacc q1, q0, 8
+    add a12, a12, a8
+    addi a13, a13, -1
+    bnez a13, 3b
+    nomi_finish
+    l32i a8, a3, 8
+    add a14, a14, a8
+    l32i a8, a3, 16
+    bne a5, a8, 5b
+    retw
+    .size nomi_rgb_strip16, .-nomi_rgb_strip16

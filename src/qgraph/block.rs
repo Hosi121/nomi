@@ -41,6 +41,14 @@ pub struct GatheredBlock<'a> {
     pub channels: ChannelBlock<'a>,
 }
 
+/// A run of RGB pixels with checked two-vector loads on each of three rows.
+pub struct RgbStrip<'a> {
+    pub input: &'a [i8],
+    pub offset: usize,
+    pub pitch: usize,
+    pub step: usize,
+}
+
 // The three source rows of an interior 3x3 patch have a fixed byte width.
 // Trailing padded taps retain the zeros set when the patch was allocated.
 fn gather_rows<const BYTES: usize>(
@@ -63,7 +71,19 @@ fn gather_rows<const BYTES: usize>(
 
 impl GatheredBlock<'_> {
     /// Visit aligned, zero-padded inputs and their exact output-channel slices.
-    pub fn visit_patches(&self, out: &mut [i8], mut visit: impl FnMut(&[i8], &mut [i8])) {
+    pub fn visit_patches(&self, out: &mut [i8], visit: impl FnMut(&[i8], &mut [i8])) {
+        self.visit_with_rgb(out, |_, _| false, visit);
+    }
+
+    /// An RGB strip contains full 3×3 windows producing sixteen channels.
+    /// The complete input starts on a vector boundary, and both aligned
+    /// 16-byte loads covering each row of every window stay inside the input.
+    pub fn visit_with_rgb(
+        &self,
+        out: &mut [i8],
+        mut rgb: impl FnMut(RgbStrip<'_>, &mut [i8]) -> bool,
+        mut visit: impl FnMut(&[i8], &mut [i8]),
+    ) {
         let i = self.spec.input();
         let o = self.spec.output();
         let [kh, kw] = self.spec.kernel;
@@ -97,6 +117,29 @@ impl GatheredBlock<'_> {
                     } else {
                         0
                     };
+                    if i.channels == 3
+                        && o.channels == 16
+                        && self.input.as_ptr() as usize & 15 == 0
+                        && cells.as_ptr() as usize & 15 == 0
+                    {
+                        // The final logical row is in bounds by construction.
+                        // Check the rounded-down second vector separately.
+                        let last = start + 2 * pitch + (inner_end - col - 1) * step;
+                        if self.input.len() - (last & !15) >= 32
+                            && rgb(
+                                RgbStrip {
+                                    input: self.input,
+                                    offset: start,
+                                    pitch,
+                                    step,
+                                },
+                                cells,
+                            )
+                        {
+                            col = inner_end;
+                            continue;
+                        }
+                    }
                     let patch = &mut work.0[..self.padded];
                     match kw * i.channels {
                         9 => gather_rows::<9>(
@@ -312,6 +355,56 @@ pub fn rounded_bias(bias: &[i32; 16], shift: u8) -> Option<([i32; 16], [u32; 16]
 mod tests {
     use super::*;
     use crate::Image;
+
+    #[test]
+    fn rgb_strips_match_individual_patches_and_keep_aligned_loads_inside_the_image() {
+        let input =
+            super::super::Aligned(core::array::from_fn::<_, { 19 * 21 * 3 }, _>(|i| i as i8));
+        for width in 3..=21 {
+            for stride in [1, 2, 3] {
+                let image = Image {
+                    channels: 3,
+                    height: 19,
+                    width,
+                };
+                let spec = Conv2d::new(image, 16, [3, 3], [stride; 2], [1; 2], 1).unwrap();
+                let block = GatheredBlock {
+                    spec,
+                    input: &input.0[..image.elements().unwrap()],
+                    padded: 32,
+                    channels: ChannelBlock {
+                        weights: &[],
+                        bias: &[0; 16],
+                        shifts: &[0; 16],
+                        rounding: Rounding::HalfUp,
+                        lut: None,
+                    },
+                };
+                let mut expected = super::super::Aligned([0i8; 19 * 21 * 16]);
+                let mut actual = expected;
+                let len = spec.output().elements().unwrap();
+                let sum = |x: &[i8]| x.iter().fold(0i8, |s, &v| s.wrapping_add(v));
+                block.visit_patches(&mut expected.0[..len], |patch, out| out.fill(sum(patch)));
+                block.visit_with_rgb(
+                    &mut actual.0[..len],
+                    |run, cells| {
+                        for (pixel, out) in cells.chunks_exact_mut(16).enumerate() {
+                            let mut value = 0i8;
+                            for row in 0..3 {
+                                let offset = run.offset + pixel * run.step + row * run.pitch;
+                                assert!((offset & !15) + 32 <= run.input.len());
+                                value = value.wrapping_add(sum(&run.input[offset..offset + 9]));
+                            }
+                            out.fill(value);
+                        }
+                        true
+                    },
+                    |patch, out| out.fill(sum(patch)),
+                );
+                assert_eq!(expected.0[..len], actual.0[..len]);
+            }
+        }
+    }
 
     #[test]
     fn gathered_patches_match_clipped_nhwc_rows_and_zero_tails() {

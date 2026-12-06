@@ -258,3 +258,50 @@ nomi_join16:
 .endm
 nomi_binary nomi_add_i8, esp.vadd.s8
 nomi_binary nomi_max_i8, esp.vmax.s8
+
+// Direct interior RGB 3x3 convolution. Form an unaligned vector from two
+// aligned loads and consume only its first nine lanes, advancing exactly
+// nine filter vectors per row. Border pixels use the padded patch path.
+    .section .text.nomi_rgb_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_rgb_strip16
+    .type nomi_rgb_strip16, @function
+nomi_rgb_strip16:
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+    lw t3, 0(a1)
+    lw a3, 12(a1)
+    mv t6, a2
+5:  nomi_load_bias
+    mv a6, t3
+    mv a2, t6
+    lw t2, 4(a1)
+    li a7, 3
+3:  mv a4, a6
+    esp.ld.128.usar.ip q1, a4, 16
+    esp.ld.128.usar.ip q2, a4, 0
+    esp.src.q q0, q1, q2
+    esp.vld.128.ip q1, a2, 16
+    esp.vld.128.ip q2, a2, 16
+    .irp lane,0,2,4
+        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
+        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
+    .endr
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 6
+    esp.vsmulas.s8.qacc q2, q0, 7
+    esp.vsmulas.s8.qacc q1, q0, 8
+    add a6, a6, t2
+    addi a7, a7, -1
+    bnez a7, 3b
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
+    esp.vst.128.ip q0, a3, 16
+    lw a4, 8(a1)
+    add t3, t3, a4
+    lw a4, 16(a1)
+    bne a3, a4, 5b
+    esp.movx.w.cfg t5
+    ret
+    .size nomi_rgb_strip16, .-nomi_rgb_strip16

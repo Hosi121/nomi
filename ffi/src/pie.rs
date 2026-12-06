@@ -4,6 +4,16 @@ use nomi::qgraph::{BlockKernel, Lookup};
 mod s3;
 
 pub struct Pie;
+
+#[repr(C)]
+struct RgbStrip {
+    input: *const i8,
+    pitch: usize,
+    step: usize,
+    output: *mut i8,
+    end: *mut i8,
+}
+
 #[repr(C, align(16))]
 struct Aligned([u32; 16]);
 
@@ -11,6 +21,7 @@ unsafe extern "C" {
     fn nomi_lut16(bank: *const u8, input: *const i8, out: *mut i8, blocks: usize, column: u32);
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    fn nomi_rgb_strip16(param: &Projection, strip: &RgbStrip, w: *const i8);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
@@ -159,25 +170,47 @@ impl BlockKernel for Pie {
         #[repr(align(16))]
         struct Lanes([i8; 16]);
         let mut result = Lanes([0; 16]);
-        block.visit_patches(out, |patch, cell| {
-            // Each packed tap supplies 16 aligned weights and the output has
-            // room for all sixteen lanes, including unused classifier lanes.
-            unsafe {
-                nomi_dense16(
-                    &params,
-                    patch.as_ptr(),
-                    weights.as_ptr(),
-                    result.0.as_mut_ptr(),
-                );
-            }
-            if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
-                for (v, &lane) in cell.iter_mut().zip(&result.0) {
-                    *v = table.apply(lane);
+        block.visit_with_rgb(
+            out,
+            |region, cells| {
+                let strip = RgbStrip {
+                    input: region.input.as_ptr().wrapping_add(region.offset),
+                    pitch: region.pitch,
+                    step: region.step,
+                    output: cells.as_mut_ptr(),
+                    end: cells.as_mut_ptr_range().end,
+                };
+                // Geometry covers both aligned loads in the original allocation.
+                unsafe {
+                    nomi_rgb_strip16(&params, &strip, weights.as_ptr());
                 }
-            } else {
-                cell.copy_from_slice(&result.0[..cell.len()]);
-            }
-        });
+                if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
+                    for v in cells {
+                        *v = table.apply(*v);
+                    }
+                }
+                true
+            },
+            |patch, cell| {
+                // Each packed tap supplies 16 aligned weights and the output has
+                // room for all sixteen lanes, including unused classifier lanes.
+                unsafe {
+                    nomi_dense16(
+                        &params,
+                        patch.as_ptr(),
+                        weights.as_ptr(),
+                        result.0.as_mut_ptr(),
+                    );
+                }
+                if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
+                    for (v, &lane) in cell.iter_mut().zip(&result.0) {
+                        *v = table.apply(lane);
+                    }
+                } else {
+                    cell.copy_from_slice(&result.0[..cell.len()]);
+                }
+            },
+        );
         true
     }
 
