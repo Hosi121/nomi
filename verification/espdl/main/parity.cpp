@@ -7,13 +7,9 @@
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <algorithm>
 #include <cinttypes>
 #include <cstring>
-
-static constexpr size_t output_bytes = 302400;
-static constexpr size_t input_bytes = 320 * 320 * 3;
-static constexpr bool photo = REFERENCE_BYTES == 5 * output_bytes + input_bytes;
-static_assert(photo || REFERENCE_BYTES == 4 * output_bytes);
 
 extern "C" void app_main(void) {
     const auto *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "reference");
@@ -25,15 +21,39 @@ extern "C" void app_main(void) {
     }
 
     const auto *bank = static_cast<const int8_t *>(ptr);
-    dl::Model model("model", fbs::MODEL_LOCATION_IN_FLASH_PARTITION);
+    dl::Model model("model", fbs::MODEL_LOCATION_IN_FLASH_PARTITION, 0,
+                    dl::MEMORY_MANAGER_GREEDY, nullptr, !FLASH_WEIGHTS);
+    if (!model.is_built() || model.get_inputs().size() != 1) {
+        ESP_LOGE("nomi", "cannot build single-input model");
+        esp_partition_munmap(map);
+        return;
+    }
     auto *input = model.get_inputs().begin()->second;
-    if (input->get_size() != input_bytes) {
-        ESP_LOGE("nomi", "unexpected input shape");
+    const size_t input_bytes = input->get_size();
+    auto names = model.get_fbs_model()->get_graph_outputs();
+    const std::vector<std::string> detector = {"box0", "score0", "box1", "score1", "box2", "score2"};
+    if (std::is_permutation(names.begin(), names.end(), detector.begin(), detector.end())) names = detector;
+    size_t output_bytes = 0;
+    for (const auto &name : names) {
+        auto *head = model.get_output(name);
+        if (!head || head->dtype != dl::DATA_TYPE_INT8 || head->get_size() <= 0 ||
+            static_cast<size_t>(head->get_size()) > REFERENCE_BYTES - output_bytes) {
+            ESP_LOGE("nomi", "invalid INT8 reference extent for %s", name.c_str());
+            esp_partition_munmap(map);
+            return;
+        }
+        output_bytes += head->get_size();
+    }
+    const bool single = REFERENCE_BYTES == output_bytes;
+    const bool photo = REFERENCE_BYTES == 5ULL * output_bytes + input_bytes;
+    if (input->dtype != dl::DATA_TYPE_INT8 || !output_bytes ||
+        !(single || photo || REFERENCE_BYTES == 4ULL * output_bytes)) {
+        ESP_LOGE("nomi", "unexpected reference bank size");
         esp_partition_munmap(map);
         return;
     }
     size_t failures = 0;
-    const int frames = photo ? (COMPARE_CORES ? 9 : 7) : 6;
+    const int frames = single ? 1 : (photo ? (COMPARE_CORES ? 9 : 7) : 6);
     for (int trial = 0; trial < frames * (COMPARE_CORES ? 2 : 1); ++trial) {
         const bool dual = trial >= frames;
         const int run = trial % frames;
@@ -51,7 +71,7 @@ extern "C" void app_main(void) {
         const uint32_t cycles = esp_cpu_get_cycle_count() - start;
         const int64_t elapsed_us = esp_timer_get_time() - start_us;
         size_t offset = 0, mismatches = 0;
-        for (const char *name : {"box0", "score0", "box1", "score1", "box2", "score2"}) {
+        for (const auto &name : names) {
             auto *head = model.get_output(name);
             if (!head || static_cast<size_t>(head->get_size()) > output_bytes - offset) {
                 ++mismatches;

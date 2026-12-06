@@ -6,6 +6,7 @@ foreach(input MODEL_PACK REF_PACK)
     endif()
 endforeach()
 file(SIZE "${REF_PACK}" reference_bytes)
-target_compile_definitions(${COMPONENT_LIB} PRIVATE REFERENCE_BYTES=${reference_bytes} COMPARE_CORES=$<BOOL:${NOMI_COMPARE_CORES}>)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE REFERENCE_BYTES=${reference_bytes} COMPARE_CORES=$<BOOL:${NOMI_COMPARE_CORES}>
+    FLASH_WEIGHTS=$<BOOL:${NOMI_PARITY_FLASH_WEIGHTS}>)
 esptool_py_flash_to_partition(flash model "${MODEL_PACK}")
 esptool_py_flash_to_partition(flash reference "${REF_PACK}")
