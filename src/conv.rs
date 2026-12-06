@@ -169,6 +169,81 @@ fn add_row3<const STEP: usize>(input: &[f32], out: &mut [f32], [a, b, c]: [f32; 
     }
 }
 
+// Keep a full 3x3 sum in one output register whenever all vertical taps exist.
+fn add_plane3<const STEP: usize>(
+    s: Conv2d,
+    filter: &[f32],
+    input: &[f32],
+    input_y: usize,
+    out: &mut [f32],
+    output_y: usize,
+) {
+    let width = s.input.width;
+    let end_x = ((width - 2) / STEP + 1).min(s.output.width);
+    let coeffs = filter.as_chunks::<3>().0;
+    for (dy, row) in out.chunks_exact_mut(s.output.width).enumerate() {
+        let top = (dy + output_y) * s.stride[0];
+        let py = s.padding[0];
+        let ky0 = py.saturating_sub(top).min(3);
+        let ky1 = (s.input.height + py).saturating_sub(top).min(3);
+        if ky0 == 0 && ky1 == 3 {
+            let at = (top - py - input_y) * width;
+            let r = [
+                &input[at..][..width],
+                &input[at + width..][..width],
+                &input[at + width * 2..][..width],
+            ];
+            let (bulk, right) = row.split_at_mut(end_x);
+            for (ky, &[_, b, c]) in coeffs.iter().enumerate() {
+                bulk[0] += b * r[ky][0];
+                bulk[0] += c * r[ky][1];
+            }
+            let mut start = STEP - 1;
+            let [wa, wb, wc] = coeffs[0];
+            let [wd, we, wf] = coeffs[1];
+            let [wg, wh, wi] = coeffs[2];
+            let (tiles, tail) = bulk[1..].as_chunks_mut::<4>();
+            for tile in tiles {
+                let [xa, xb, xc] = r.map(|row| &row[start..][..3 * STEP + 3]);
+                for (i, o) in tile.iter_mut().enumerate() {
+                    let j = i * STEP;
+                    let mut sum = *o;
+                    sum += wa * xa[j];
+                    sum += wb * xa[j + 1];
+                    sum += wc * xa[j + 2];
+                    sum += wd * xb[j];
+                    sum += we * xb[j + 1];
+                    sum += wf * xb[j + 2];
+                    sum += wg * xc[j];
+                    sum += wh * xc[j + 1];
+                    sum += wi * xc[j + 2];
+                    *o = sum;
+                }
+                start += 4 * STEP;
+            }
+            for o in tail {
+                for ky in 0..3 {
+                    let x = &r[ky][start..][..3];
+                    let [a, b, c] = coeffs[ky];
+                    *o = ((*o + a * x[0]) + b * x[1]) + c * x[2];
+                }
+                start += STEP;
+            }
+            if let Some(o) = right.first_mut() {
+                for (ky, &[a, b, _]) in coeffs.iter().enumerate() {
+                    *o += a * r[ky][width - 2];
+                    *o += b * r[ky][width - 1];
+                }
+            }
+        } else {
+            for (ky, &w) in coeffs.iter().enumerate().take(ky1).skip(ky0) {
+                let at = (top + ky - py - input_y) * width;
+                add_row3::<STEP>(&input[at..][..width], row, w);
+            }
+        }
+    }
+}
+
 // Keep the output in a register across four input channels, in OIHW order.
 // The caller supplies one contiguous input plane per weight.
 pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
@@ -205,6 +280,13 @@ fn accumulate_spatial_plane(
     let kw = s.kernel[1];
     let [sy, sx] = s.stride;
     let [py, px] = s.padding;
+    if s.kernel == [3, 3] && px == 1 && s.input.width >= 3 {
+        match sx {
+            1 => return add_plane3::<1>(s, filter, plane, input_y, out, output_y),
+            2 => return add_plane3::<2>(s, filter, plane, input_y, out, output_y),
+            _ => {}
+        }
+    }
     for (ky, weights) in filter.chunks_exact(kw).enumerate() {
         let y0 = py.saturating_sub(ky).div_ceil(sy).max(output_y);
         let y1 = (s.input.height + py)
