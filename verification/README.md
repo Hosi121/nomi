@@ -1,5 +1,7 @@
 # 推論プランの検証
 
+検証時は Java 21 と Quint 0.35.0 を使用した。Node.js 環境では `npm exec --yes --package=@informalsystems/quint@0.35.0 -- quint --version` で固定版を呼び出せる。以下の `quint` は同じ版の CLI を指す。
+
 ## テンソルの共有と寿命
 
 FP32 コンパイラは、連続する Split の部分領域と Reshape を、元のテンソルの開始位置・オフセット・長さで表せる。元の領域が大きく、その一部だけが長く生存するとピークが増える。そこで元のコピー版の arena を上限に候補を選ぶ。読み取りと書き込みが同じ演算に属する場合は、その演算の終了まで入力を生存させる。グラフ出力は最後まで保持する。
@@ -31,3 +33,36 @@ cargo test --workspace
 ```
 
 Quint と Java は開発時の検証ツールとして使う。ファームウェアへの追加依存はない。
+
+同じ証明書形式を INT8 の ESP-DL インポーターからも出力できる。
+
+```sh
+nomi-host compile-espdl s3 detector.espdl detector.q8 --arena-report placement.json
+python3 tools/verify_arena.py placement.json
+```
+
+S3 / P4 の実モデルは各 202 テンソル。どちらも同時に必要な 716,800 B と実際の arena が一致した。証明書が表す寿命を変えれば下限も変わる。
+
+## SD とストリームの読み取り
+
+`check_sd_parts.c` は SD サンプルと同じ C のコードを使い、4 GiB 境界をまたぐ読み取り、手前のファイルへのシーク、終端を検査する。ホストのスパースファイルを使うのでディスクへの書き込みは数ページで済む。P4 エミュレーターでは TinyStories 15M W4 を 9 個に分けた FAT カードから読み、32,000 logits が単一ファイルのホスト参照と完全一致した。
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -Iexamples/llm-sd/main \
+  verification/check_sd_parts.c examples/llm-sd/main/model_file.c -o /tmp/check-nomi-sd
+/tmp/check-nomi-sd
+```
+
+## 比較条件と再現
+
+モデル・arena・予測対象の数、ゲストサイクル、評価したデータ範囲は [results.json](results.json) に保存している。FP32 の 640×640 は固定版 320 の学習済み重みを維持し、サイズと注意層の空間形状を変換したもの。比較用ファイルの内容は SHA-256 で識別する。ホストでは同じ入力と二つのプランで検出行を比較し、COCO 全 5,000 枚のクラス・スコア・座標・順序が一致した。対象のファームはモデルの 6 個の出力テンソルも独立の参照と比較する。
+
+```sh
+python3 tools/resize_yolo.py yolo11n_320.onnx 640 yolo640.onnx
+nomi-host compile-small yolo640.onnx yolo640.nomi --arena-report placement.json
+python3 tools/verify_arena.py placement.json
+python3 tools/verify_yolo.py yolo640.onnx --compact
+python3 tools/evaluate_coco.py yolo640.onnx yolo640.nomi /data/instances_val2017.json /data/val2017.zip target/coco640-rerun
+```
+
+WikiText の比較は保存済みスコアのうち全方式に共通の区間だけを使用した。窓は 0～163、1192～1354（両端を含む）。評価のコマンドは `tools/score_wikitext.py --help` を参照。perplexity は全対象トークンの負の対数尤度の和をトークン数で割って指数化する。
