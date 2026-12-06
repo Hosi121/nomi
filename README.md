@@ -16,6 +16,8 @@ On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector
 
 ## Benchmark
 
+To profile an ESP-IDF application, `esp-profile` samples program counters against its ELF and ranks hot functions. Its wall-time report also accepts named spans from other programs. On YOLO11n 320, dense 3×3 convolutions account for 42.6% of two-core inference time on S3 and 47.7% on P4 in ESP-EMU. Doubling the speed of those layers would speed up the complete detector by 1.27× and 1.31× respectively. [Standalone profiler](tools/esp-profile) · [Operator timings and assumptions](verification/README.md#yolo-operator-profile)
+
 YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with its own quantization scales and rounding. The input is the same letterboxed bus photograph. Both programs run under ESP-EMU 1.4.0 and ESP-IDF 5.5.2. The tables use Nomi at `fba902a` and report median guest milliseconds for three inferences per core mode, with input preparation, output comparison and NMS outside the timer.
 
 | Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | Nomi 1→2 cores |

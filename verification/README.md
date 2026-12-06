@@ -179,6 +179,41 @@ quint test verification/projection_energy.qnt --backend typescript
 quint test verification/output_filters.qnt --backend typescript
 ```
 
+<a id="yolo-operator-profile"></a>
+
+## YOLO の推論時間を演算と関数に分解する
+
+YOLO11n 320 INT8 の通常プランを、上と同じ写真・同じ公式参照値で測った。2コアの計測付きフレームは S3 が313.667 ms、P4 が100.378 ms。下表の比率は呼び出し側が見た推論時間に対する割合で、各演算にワーカーの終了待ちを含む。右端はその演算群だけが2倍速くなり、ほかが同じだけかかる場合の全体速度比。全153演算・各フレームの時間と入力ハッシュを記録した。[生データ](yolo_profile_results.json)
+
+| 演算群 | S3 時間・比率 | P4 rev3 時間・比率 | 局所2倍時の全体速度比（S3 / P4） |
+| --- | ---: | ---: | ---: |
+| 通常の密な3×3畳み込み | 133.637 ms・42.60% | 47.913 ms・47.73% | 1.271× / 1.313× |
+| 結合する複数の入力を直接読む1×1畳み込み | 70.731 ms・22.55% | 21.447 ms・21.37% | 1.127× / 1.120× |
+| 通常の密な1×1畳み込み | 45.914 ms・14.64% | 13.129 ms・13.08% | 1.079× / 1.070× |
+| 入力を整列させる3×3畳み込み | 21.907 ms・6.98% | 6.774 ms・6.75% | 1.036× / 1.035× |
+| 明示的なコピー | 3.624 ms・1.16% | 1.215 ms・1.21% | 1.006× / 1.006× |
+
+最も長いのは両機種とも演算9（80×80×64、3×3、ストライド2、64出力チャネル）。次の2層は演算106・108（40×40×64、3×3、ストライド1、64出力チャネル）。入力を符号付き乱数に替えても、通常の密な3×3が S3 で44.33%、P4 で47.75%を占めた。計測の有無だけを変えた同一ファームの写真3回の中央値は、S3 が313.585 → 313.667 ms、P4 が100.348 → 100.378 ms。全フレームで302,400個の出力がバイト単位で公式値と一致した。
+
+ELF を使って起動から照合完了までプログラムカウンタ（PC）をサンプリングすると、両機種で最も多く観測された Nomi 関数は `nomi_strip16` だった。4ティック周期でこの関数に帰属したサンプルの約87%が、積和と次のベクトルのロードをまとめる命令にあった。命令内のメモリ待ちと演算の内訳はこの観測では決まらない。現在は出力画素ごとにフィルタ先頭へ戻るので、次に比較する候補は隣接出力での重み再利用。対象3×3だけを仮に無コストにしても、写真全体の上限は S3 で1.74倍、P4 で1.91倍になる。[S3の内側ループ](../esp-idf/isa/s3.S) · [P4の内側ループ](../esp-idf/isa/p4.S)
+
+再現には「1コアと2コアの YOLO を比較する」の設定に `CONFIG_NOMI_PROFILE_OPS=y` を追加し、新しいビルドディレクトリで `build merge-bin` する。最初の1回で演算数を数え、以降は計測なし・ありを交互に実行する。演算終了時に呼び出し側の時計をPSRAMに記録し、出力照合後にまとめて出力する。追加バッファは1演算4 B、153演算で612 B。プロファイルを有効にした検証アプリの増加は S3 が704 B、P4 が768 B。無効時は同じツールチェーンによる変更前のビルドと両機種とも同じバイト数だった。
+
+```sh
+cargo build --locked --release -p esp-profile -p nomi-host
+target/release/esp-profile record "$out/cpu.json" --chip "esp32$chip" \
+  --firmware "$out/build/merged-binary.bin" --elf "$out/build/nomi_inference.elf" \
+  --psram-size "${psram}M" --trace-pc-period 4 --timeout 600s \
+  --exit-on 'nomi: YOLO PASS' > "$out/uart.log"
+target/release/esp-profile functions "$out/cpu.json"
+target/release/esp-profile pcs "$out/cpu.json" nomi_strip16
+python3 tools/profile_int8.py "$out/$chip.q8" "$out/uart.log" "$out/frame.json" --cores 2
+target/release/esp-profile wall "$out/frame.json" 1 1 category
+target/release/esp-profile wall "$out/frame.json" 1 1 name
+```
+
+PCの集計には起動・出力照合・アイドルも含む。アムダールの計算には、1回の推論に区間を限定した `frame.json` を使う。1コアを見る場合は `--cores 1` を選ぶ。PCトレースと演算トレースはそれぞれPerfettoでも開ける。汎用の収集・集計にはNomiのモデルも演算名も必要ない。[esp-profile の使い方と通常のCプログラムでの例](../tools/esp-profile/README.md)
+
 <a id="int8-column-benchmark"></a>
 
 ## 1行の畳み込みと7×7の点ごとの畳み込みを2コアで測る
