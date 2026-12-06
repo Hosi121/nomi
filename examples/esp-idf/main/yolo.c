@@ -91,8 +91,6 @@ void app_main(void) {
     value_t *input = arena + info.input_offset;
 #ifdef NOMI_INT8
     uint32_t input_state = 0x6d2b79f5;
-#endif
-#ifdef NOMI_INT8
     for (size_t i = 0; i < input_count; ++i)
         input[i] = nomi_check_input(i, CONFIG_NOMI_INT8_TEST_PATTERN, &input_state);
 #else
@@ -130,7 +128,7 @@ void app_main(void) {
             goto done;
         }
         for (uint32_t j = 0; j < n; ++j, ++pos) {
-            float diff = fabsf(arena[offset+j]-expected[pos]);
+            float diff = fabsf((float)arena[offset+j]-(float)expected[pos]);
             worst = fmaxf(worst, diff);
 #ifdef NOMI_INT8
             if (diff != 0.f) ++failures;
@@ -140,6 +138,7 @@ void app_main(void) {
         }
     }
     if (pos != REFERENCE_BYTES/sizeof(value_t)) ++failures;
+    ESP_LOGI("nomi", "main_stack_remaining_bytes=%u", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     ESP_LOGI("nomi", "YOLO %s values=%u failures=%u max_abs=%.7f elapsed_us=%" PRId64 " active_cycles=%" PRIu64,
              failures ? "FAIL" : "PASS", (unsigned)pos, (unsigned)failures, worst, elapsed, active_cycles);
 done:
