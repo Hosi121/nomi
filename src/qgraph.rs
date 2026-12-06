@@ -1,7 +1,10 @@
 //! Compact symmetric INT8 execution plans. Activations use the layout of the
 //! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
 mod block;
-pub use block::{ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, pack_s3_bias};
+pub use block::{
+    ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
+    pack_s3_bias, rounded_bias,
+};
 
 use crate::{
     Error, Image,
@@ -480,6 +483,7 @@ impl Op {
                 }
                 let ig = ic / groups;
                 let taps = kh * kw * ig;
+                let range_cache = RangeCache::new();
                 for (block, biases) in bias.chunks(16).enumerate() {
                     let base = block * 16;
                     let lanes = biases.len();
@@ -488,6 +492,7 @@ impl Op {
                     if let Ok(bias) = biases.try_into()
                         && backend.convolve(
                             &ConvBlock {
+                                range_cache: &range_cache,
                                 spec,
                                 base,
                                 input: x,
@@ -605,6 +610,7 @@ impl Op {
                 {
                     return Err(Error::Length);
                 }
+                let range_cache = RangeCache::new();
                 for (block, bs) in biases.chunks(16).enumerate() {
                     let base = block * 16;
                     let lanes = bs.len();
@@ -614,6 +620,7 @@ impl Op {
                         && let Ok(bias) = bs.try_into()
                         && backend.joined_pointwise(
                             &JoinedBlock {
+                                range_cache: &range_cache,
                                 sources: &views[..count],
                                 input_channels: &channels[..count],
                                 output_channels: oc,

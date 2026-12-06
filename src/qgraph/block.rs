@@ -6,7 +6,8 @@ use crate::{conv::Conv2d, quant::Rounding};
 pub struct ConvBlock<'a> {
     pub(super) spec: Conv2d,
     pub(super) base: usize,
-    pub(super) input: &'a [i8],
+    pub input: &'a [i8],
+    pub range_cache: &'a RangeCache,
     pub channels: ChannelBlock<'a>,
 }
 
@@ -24,6 +25,7 @@ pub struct ChannelBlock<'a> {
 /// Fused pointwise projection over full-resolution NHWC inputs. Each view
 /// contains the same number of pixels and can have its own channel count.
 pub struct JoinedBlock<'a> {
+    pub range_cache: &'a RangeCache,
     pub sources: &'a [&'a [i8]],
     pub input_channels: &'a [usize],
     pub output_channels: usize,
@@ -188,6 +190,18 @@ impl ConvBlock<'_> {
     }
 }
 
+/// Extrema per input channel modulo 16. Including zero in each interval
+/// covers clipped filters and every prefix before the QACC spill.
+#[derive(Default)]
+#[repr(C, align(16))]
+pub struct LaneBounds {
+    pub low: [i8; 16],
+    pub high: [i8; 16],
+}
+
+/// Shared only by output blocks of the current immutable operator input.
+pub type RangeCache = core::cell::OnceCell<LaneBounds>;
+
 /// Pack rounded biases only when every partial sum of a full or clipped
 /// receptive field fits in the S3's signed 20-bit lanes. The half-unit folds
 /// nearest-half-up into the final arithmetic shift.
@@ -195,23 +209,8 @@ pub fn pack_s3_bias(weights: &[i8], bias: &[i32; 16], shift: u8) -> Option<[u32;
     if shift > 19 || !weights.len().is_multiple_of(16) {
         return None;
     }
-    let half = (1i32 << shift) / 2;
-    let mut budget = [0i32; 16];
-    let mut packed = [0u32; 16];
-    for (i, &b) in bias.iter().enumerate() {
-        let initial = b.checked_add(half)?;
-        if !(-524287..=524287).contains(&initial) {
-            return None;
-        }
-        budget[i] = (524287 - initial.abs()) / 128;
-        let bits = initial as u32 & 0xfffff;
-        let offset = (i % 8) * 20;
-        let word = (i / 8) * 8 + offset / 32;
-        packed[word] |= bits << (offset % 32);
-        if offset % 32 > 12 {
-            packed[word + 1] |= bits >> (32 - offset % 32);
-        }
-    }
+    let (initial, packed) = rounded_bias(bias, shift)?;
+    let mut budget = initial.map(|v| (524287 - v.abs()) / 128);
     for tap in weights.chunks_exact(16) {
         for (left, &w) in budget.iter_mut().zip(tap) {
             *left -= i32::from(w.unsigned_abs());
@@ -221,4 +220,29 @@ pub fn pack_s3_bias(weights: &[i8], bias: &[i32; 16], shift: u8) -> Option<[u32;
         }
     }
     Some(packed)
+}
+
+/// Return the initial signed sums and their packed 20-bit memory layout.
+pub fn rounded_bias(bias: &[i32; 16], shift: u8) -> Option<([i32; 16], [u32; 16])> {
+    if shift > 19 {
+        return None;
+    }
+    let half = (1i32 << shift) / 2;
+    let mut values = [0i32; 16];
+    let mut packed = [0u32; 16];
+    for (i, &b) in bias.iter().enumerate() {
+        let initial = b.checked_add(half)?;
+        if !(-524287..=524287).contains(&initial) {
+            return None;
+        }
+        values[i] = initial;
+        let bits = initial as u32 & 0xfffff;
+        let offset = (i % 8) * 20;
+        let word = (i / 8) * 8 + offset / 32;
+        packed[word] |= bits << (offset % 32);
+        if offset % 32 > 12 {
+            packed[word + 1] |= bits >> (32 - offset % 32);
+        }
+    }
+    Some((values, packed))
 }

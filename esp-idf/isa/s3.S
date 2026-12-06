@@ -123,3 +123,50 @@ nomi_join16:
 .endm
 nomi_binary nomi_add_i8, ee.vadds.s8
 nomi_binary nomi_max_i8, ee.vmax.s8
+
+    .section .text.nomi_range_i8, "ax", @progbits
+    .align 4
+    .global nomi_range_i8
+    .type nomi_range_i8, @function
+nomi_range_i8:
+    entry sp, 16
+    mov a5, a2
+    ee.vld.128.ip q0, a5, 16
+    ee.vld.128.ip q1, a5, 16
+    loopnez a4, 1f
+    ee.vld.128.ip q2, a3, 16
+    ee.vmin.s8 q0, q0, q2
+    ee.vmax.s8 q1, q1, q2
+1:  ee.vst.128.ip q0, a2, 16
+    ee.vst.128.ip q1, a2, 16
+    retw
+    .size nomi_range_i8, .-nomi_range_i8
+
+    .section .text.nomi_weight_sums, "ax", @progbits
+    .align 4
+    .global nomi_weight_sums
+    .type nomi_weight_sums, @function
+// Two signed vectors of filter sums. Each pass visits at most 4096 taps.
+.macro nomi_sum_sign instruction
+    mov a6, a2
+    ee.zero.qacc
+    loopnez a3, 1f
+    ee.vld.128.ip q1, a6, 0
+    \instruction q1, q1, q0
+    ee.vsmulas.s8.qacc q1, q2, 0
+    add a6, a6, a4
+1:  ee.st.qacc_l.l.128.ip a5, 16
+    ee.st.qacc_l.h.32.ip a5, 16
+    ee.st.qacc_h.l.128.ip a5, 16
+    ee.st.qacc_h.h.32.ip a5, 16
+.endm
+nomi_weight_sums:
+    entry sp, 16
+    ee.zero.q q0
+    ee.zero.q q2
+    movi a7, 1
+    ee.movi.32.q q2, a7, 0
+    nomi_sum_sign ee.vmax.s8
+    nomi_sum_sign ee.vmin.s8
+    retw
+    .size nomi_weight_sums, .-nomi_weight_sums

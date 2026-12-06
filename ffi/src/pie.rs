@@ -1,5 +1,7 @@
 //! ESP-IDF supplies the chip's short PIE multiply-accumulate entry point.
 use nomi::qgraph::BlockKernel;
+#[cfg(target_arch = "xtensa")]
+mod s3;
 
 pub struct Pie;
 #[repr(C, align(16))]
@@ -59,7 +61,9 @@ impl BlockKernel for Pie {
         if !block.supports_aligned_strips(out) {
             return false;
         }
-        let Some(mut params) = Projection::new(&block.channels) else {
+        let sources = [block.input];
+        let measured = (!block.is_depthwise()).then_some((block.range_cache, &sources[..]));
+        let Some(mut params) = Projection::new(&block.channels, measured) else {
             return false;
         };
         let depthwise = block.is_depthwise();
@@ -108,7 +112,7 @@ impl BlockKernel for Pie {
         if weights.as_ptr() as usize & 15 != 0 {
             return false;
         }
-        let Some(mut params) = Projection::new(&block.channels) else {
+        let Some(mut params) = Projection::new(&block.channels, None) else {
             return false;
         };
         params.rows = 1;
@@ -185,7 +189,9 @@ impl BlockKernel for Pie {
         if block.channels.weights.len() != expected_weights {
             return false;
         }
-        let Some(mut params) = Projection::new(&block.channels) else {
+        let Some(mut params) =
+            Projection::new(&block.channels, Some((block.range_cache, block.sources)))
+        else {
             return false;
         };
         params.rows = parts as u32;
@@ -324,7 +330,10 @@ const _: () = {
 };
 
 impl Projection {
-    fn new(block: &nomi::qgraph::ChannelBlock<'_>) -> Option<Self> {
+    fn new(
+        block: &nomi::qgraph::ChannelBlock<'_>,
+        _measured: Option<(&nomi::qgraph::RangeCache, &[&[i8]])>,
+    ) -> Option<Self> {
         #[cfg(target_arch = "riscv32")]
         let bias = {
             if block.rounding != nomi::quant::Rounding::HalfEven
@@ -335,16 +344,7 @@ impl Projection {
             block.bias.map(|b| b as u32)
         };
         #[cfg(target_arch = "xtensa")]
-        let bias = {
-            let shift = block.shifts[0];
-            if block.rounding != nomi::quant::Rounding::HalfUp
-                || !(0..=19).contains(&shift)
-                || block.shifts.iter().any(|&s| s != shift)
-            {
-                return None;
-            }
-            nomi::qgraph::pack_s3_bias(block.weights, block.bias, shift as u8)?
-        };
+        let bias = s3::projection_bias(block, _measured)?;
         Some(Self {
             bias,
             shifts: *block.shifts,
