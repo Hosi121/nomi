@@ -1,4 +1,5 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
+mod energy;
 mod output_split;
 mod reader;
 mod shape;
@@ -333,7 +334,16 @@ impl Compiler<'_> {
                     packed = padded;
                 }
                 let b = b.raw;
-                let biases = self.store(b, 4)?;
+                let biases = if self.rounding == Rounding::HalfUp
+                    && [kh, kw] == [3, 3]
+                    && groups == 1
+                    && ic.is_multiple_of(16)
+                    && out.is_multiple_of(16)
+                {
+                    self.store(&energy::bias_records(b, &packed, &shifts), 4)?
+                } else {
+                    self.store(b, 4)?
+                };
                 let weights = self.store(&packed, 16)?;
                 let shifts = if let Some(&span) = self.shifts.get(&shifts) {
                     span

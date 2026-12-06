@@ -153,6 +153,9 @@ pub(super) fn energy_bias(block: &nomi::qgraph::ConvBlock<'_>, input: &[i8]) -> 
         };
         row.saturating_mul(kh as u32)
     });
+    if let Some(limit) = block.energy_limit {
+        return (input_sq <= limit).then_some(packed);
+    }
     let mut sums = [0u32; 16];
     for chunk in weights.chunks(31 * 16) {
         let mut raw = MaybeUninit::<Packed>::uninit();

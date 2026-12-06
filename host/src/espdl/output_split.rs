@@ -67,14 +67,19 @@ pub(super) fn emit(producer: &Op, parts: &[(Span, u32)], bytes: &mut Vec<u8>) ->
             total != 0 && channels != 0 && first.checked_add(channels).is_some_and(|v| v <= total)
         );
         let cut = |s: Span| -> Result<Span> {
-            ensure!(s.len.is_multiple_of(total));
-            let pitch = s.len / total;
+            let blocks = total / 16;
+            ensure!(
+                total.is_multiple_of(16)
+                    && channels.is_multiple_of(16)
+                    && s.len.is_multiple_of(blocks)
+            );
+            let pitch = s.len / blocks;
             Ok(Span {
                 start: s
                     .start
-                    .checked_add(first * pitch)
+                    .checked_add(first / 16 * pitch)
                     .context("parameter offset")?,
-                len: channels * pitch,
+                len: channels / 16 * pitch,
             })
         };
         *dst = part;

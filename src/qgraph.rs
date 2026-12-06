@@ -525,7 +525,7 @@ impl Op {
                 let shifts = as_i8(shifts.read(data)?);
                 let lut = lut.map(|s| Lookup::load(data, s)).transpose()?;
                 let [h, w, ic] = hwc.map(|v| v as usize);
-                let oc = bias.len();
+                let oc = shifts.len();
                 let groups = groups as usize;
                 let [kh, kw] = kernel.map(|v| v as usize);
                 let [sy, sx] = stride.map(|v| v as usize);
@@ -556,10 +556,22 @@ impl Op {
                 } else {
                     spec.weight_elements()
                 };
+                // S3 dense 3×3 records optionally append a weight-energy limit to
+                // each sixteen bias words. Original packs have only bias words.
+                let has_limits = bias.len() != oc;
+                if has_limits
+                    && !(rounding == Rounding::HalfUp
+                        && !aligned
+                        && groups == 1
+                        && [kh, kw] == [3, 3]
+                        && oc.is_multiple_of(16)
+                        && bias.len().checked_sub(oc) == Some(oc / 16))
+                {
+                    return Err(Error::InvalidShape);
+                }
                 if x.len() != spec.input().elements()?
                     || out.len() != o.elements()?
                     || weights.len() != weight_count
-                    || shifts.len() != oc
                     || (groups != 1 && (groups != ic || ic != oc))
                 {
                     return Err(Error::InvalidShape);
@@ -598,7 +610,8 @@ impl Op {
                     let taps = kh * kw * ig;
                     let range_cache = RangeCache::new();
                     let energy_cache = core::cell::OnceCell::new();
-                    for (block, biases) in bias.chunks(16).enumerate() {
+                    for (block, record) in bias.chunks(16 + usize::from(has_limits)).enumerate() {
+                        let biases = &record[..record.len().min(16)];
                         let base = block * 16;
                         let lanes = biases.len();
                         let scales = scales(biases, &shifts[base..], taps, rounding)?;
@@ -608,6 +621,7 @@ impl Op {
                                 &ConvBlock {
                                     range_cache: &range_cache,
                                     energy_cache: &energy_cache,
+                                    energy_limit: record.get(16).map(|&n| n as u32),
                                     spec,
                                     first_row,
                                     base,

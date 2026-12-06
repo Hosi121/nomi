@@ -9,6 +9,8 @@ pub struct ConvBlock<'a> {
     pub(super) base: usize,
     pub input: &'a [i8],
     pub energy_cache: &'a core::cell::OnceCell<u32>,
+    /// Maximum input energy certified for this immutable group of filters.
+    pub energy_limit: Option<u32>,
     pub range_cache: &'a RangeCache,
     pub channels: ChannelBlock<'a>,
 }
