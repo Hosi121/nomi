@@ -1,0 +1,121 @@
+//! Complete matrix transposes embedded in a five-dimensional copy. Folding
+//! axes removes singleton dimensions and treats shared leading axes as batches.
+pub(super) fn shape(
+    dims: &[usize; 5],
+    read: &[usize; 5],
+    write: &[usize; 5],
+) -> Option<[usize; 3]> {
+    let mut axes = [(0usize, 0usize, 0usize); 5];
+    let mut count = 0;
+    for ((&dim, &r), &w) in dims.iter().zip(read).zip(write) {
+        if dim == 0 {
+            return None;
+        }
+        if dim == 1 {
+            continue;
+        }
+        if count > 0 {
+            let (prev, rs, ws) = &mut axes[count - 1];
+            if Some(*rs) == dim.checked_mul(r) && Some(*ws) == dim.checked_mul(w) {
+                *prev = prev.checked_mul(dim)?;
+                *rs = r;
+                *ws = w;
+                continue;
+            }
+        }
+        axes[count] = (dim, r, w);
+        count += 1;
+    }
+    let (batch, matrix) = match &axes[..count] {
+        [a, b] => (1, [*a, *b]),
+        [(batch, rs, ws), a, b] if *rs == a.0.checked_mul(b.0)? && rs == ws => (*batch, [*a, *b]),
+        _ => return None,
+    };
+    let [(rows, r1, w1), (cols, r2, w2)] = matrix;
+    (r1 == 1 && w1 == cols && r2 == rows && w2 == 1).then_some([batch, rows, cols])
+}
+
+/// Four source words become four destination words. Each unsigned operation
+/// moves entire bytes; signed values retain their bit patterns.
+pub(super) fn copy(input: &[i8], output: &mut [i8], [batch, rows, cols]: [usize; 3]) -> bool {
+    if !cfg!(target_endian = "little") || (rows | cols) & 3 != 0 {
+        return false;
+    }
+    let (Ok(input), Ok(output)) = (
+        bytemuck::try_cast_slice::<i8, u32>(input),
+        bytemuck::try_cast_slice_mut::<i8, u32>(output),
+    ) else {
+        return false;
+    };
+    let words = rows / 4 * cols;
+    if input.len() / words < batch || output.len() / words < batch {
+        return false;
+    }
+    let src_stride = rows / 4;
+    let dst_stride = cols / 4;
+    for (src, dst) in input
+        .chunks_exact(words)
+        .zip(output.chunks_exact_mut(words))
+        .take(batch)
+    {
+        for (y, four) in dst.chunks_exact_mut(cols).enumerate() {
+            let mut dest = four.chunks_exact_mut(dst_stride);
+            let [row0, row1, row2, row3] = core::array::from_fn(|_| dest.next().unwrap());
+            for (x, block) in src.chunks_exact(rows).enumerate() {
+                let [a, b, c, d] = core::array::from_fn(|i| block[i * src_stride + y]);
+                let interleave = |a: u32, b: u32| {
+                    const EVEN: u32 = 0x00ff00ff;
+                    (
+                        (a & EVEN) | ((b & EVEN) << 8),
+                        ((a >> 8) & EVEN) | (b & !EVEN),
+                    )
+                };
+                let (ac, bd) = interleave(a, b);
+                let (eg, fh) = interleave(c, d);
+                row0[x] = (ac & 0xffff) | (eg << 16);
+                row1[x] = (bd & 0xffff) | (fh << 16);
+                row2[x] = (ac >> 16) | (eg & 0xffff0000);
+                row3[x] = (bd >> 16) | (fh & 0xffff0000);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn matrix_tiles_match_padded_batch_destinations_and_reject_nontransposes() {
+        let dims = [2, 1, 3, 8, 12];
+        assert_eq!(
+            shape(&dims, &[288, 0, 96, 1, 8], &[288, 0, 96, 12, 1]),
+            Some([6, 8, 12])
+        );
+        assert_eq!(
+            shape(&dims, &[287, 0, 96, 1, 8], &[288, 0, 96, 12, 1]),
+            None
+        );
+        assert_eq!(
+            shape(&[1, 1, 8, 2, 6], &[0, 0, 1, 48, 8], &[0, 0, 12, 6, 1]),
+            Some([1, 8, 12])
+        );
+        let storage = super::super::Aligned(core::array::from_fn::<_, { 6 * 8 * 12 }, _>(|i| {
+            (i * 37) as i8
+        }));
+        let mut result = super::super::Aligned([0i8; 6 * 8 * 12 + 4]);
+        assert!(copy(&storage.0, &mut result.0[4..], [6, 8, 12]));
+        for b in 0..6 {
+            for r in 0..8 {
+                for c in 0..12 {
+                    assert_eq!(
+                        result.0[4 + b * 96 + r * 12 + c],
+                        storage.0[b * 96 + c * 8 + r]
+                    );
+                }
+            }
+        }
+        assert_eq!(&result.0[..4], &[0; 4]);
+        assert!(!copy(&storage.0, &mut result.0, [1, 8, 11]));
+    }
+}

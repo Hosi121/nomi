@@ -2,6 +2,7 @@
 //! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
 mod block;
 mod rows;
+mod transpose;
 pub use block::{
     ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
     RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
@@ -162,6 +163,11 @@ fn strided_copy(
 ) -> Result<(), Error> {
     copy_bounds(&dims, &read, from, input.len())?;
     copy_bounds(&dims, &write, to, out.len())?;
+    if let Some(shape) = transpose::shape(&dims, &read, &write)
+        && transpose::copy(&input[from..], &mut out[to..], shape)
+    {
+        return Ok(());
+    }
     for a in 0..dims[0] {
         for b in 0..dims[1] {
             for c in 0..dims[2] {
