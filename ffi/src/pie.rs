@@ -12,6 +12,20 @@ unsafe extern "C" {
 impl BlockKernel for Pie {
     #[inline]
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
+        self.accumulate_bounded(sums, x, weights, 1)
+    }
+    #[cfg(target_arch = "xtensa")]
+    fn tile_limit(&self, weights: &[i8]) -> usize {
+        nomi::qgraph::s3_tile_limit(weights)
+    }
+    #[inline]
+    fn accumulate_bounded(
+        &self,
+        sums: &mut [i32; 16],
+        x: &[i8],
+        weights: &[i8],
+        _limit: usize,
+    ) -> bool {
         if x.is_empty()
             || !x.len().is_multiple_of(16)
             || x.len().checked_mul(16) != Some(weights.len())
@@ -21,14 +35,17 @@ impl BlockKernel for Pie {
         }
         let mut raw = Aligned([0; 16]);
         #[cfg(target_arch = "xtensa")]
-        for (tile, w) in x
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .zip(weights.as_chunks::<256>().0)
-        {
-            // SAFETY: the checked tile extents and aligned result cover every vector access.
-            unsafe { nomi_mac16(raw.0.as_mut_ptr(), tile.as_ptr(), w.as_ptr(), 1) };
+        for (index, tile) in x.chunks(_limit.clamp(1, 4095) * 16).enumerate() {
+            let start = index * _limit.clamp(1, 4095) * 256;
+            // Each call reads tile.len() inputs and 16 times as many weights.
+            unsafe {
+                nomi_mac16(
+                    raw.0.as_mut_ptr(),
+                    tile.as_ptr(),
+                    weights[start..].as_ptr(),
+                    tile.len() / 16,
+                )
+            };
             for (half, out) in raw.0.chunks_exact(8).zip(sums.chunks_exact_mut(8)) {
                 for (i, s) in out.iter_mut().enumerate() {
                     let bit = i * 20;

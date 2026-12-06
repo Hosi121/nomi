@@ -2,11 +2,11 @@
     .align 4
     .global nomi_mac16
     .type nomi_mac16, @function
-// a2 = 16-byte-aligned 64-byte result, a3 = 16 inputs, a4 = 16x16 weights.
-// One tile raises a lane by at most 16*16384, within signed 20-bit QACC.
+// a2 = aligned 64-byte result, a3 = inputs, a4 = weights, a5 = safe tile count.
 nomi_mac16:
     entry sp, 16
     ee.zero.qacc
+1:
     ee.vld.128.ip q0, a3, 16
     ee.vld.128.ip q1, a4, 16
     ee.vld.128.ip q2, a4, 16
@@ -16,6 +16,8 @@ nomi_mac16:
     .endr
     ee.vsmulas.s8.qacc q1, q0, 14
     ee.vsmulas.s8.qacc q2, q0, 15
+    addi a5, a5, -1
+    bnez a5, 1b
     ee.st.qacc_l.l.128.ip a2, 16
     ee.st.qacc_l.h.32.ip a2, 16
     ee.st.qacc_h.l.128.ip a2, 16

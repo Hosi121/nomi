@@ -72,3 +72,26 @@ fn pointwise_reads_nearest_and_dense_parts_then_requantizes_once() {
     op.execute(raw, Rounding::HalfEven, &mut arena).unwrap();
     assert_eq!(&arena[6..], &[63, 64, 126, 127]);
 }
+
+#[test]
+fn s3_qacc_tiles_cover_worst_case_inputs_without_a_twenty_bit_overflow() {
+    use nomi::qgraph::s3_tile_limit;
+    assert_eq!(s3_tile_limit(&[-128; 256]), 1);
+    assert_eq!(s3_tile_limit(&[127; 256]), 2);
+    let weights: Vec<i8> = (0..37 * 256)
+        .map(|i| ((i * 17 + i / 41) % 79) as i8 - 39)
+        .collect();
+    let limit = s3_tile_limit(&weights);
+    assert!(limit > 2);
+    for offset in 0..37 * 16 {
+        let tiles = if offset % 16 == 0 { limit } else { limit - 1 };
+        let n = (tiles * 16).min(37 * 16 - offset);
+        let mut sums = [0i32; 16];
+        for tap in weights[offset * 16..][..n * 16].chunks_exact(16) {
+            for (sum, &w) in sums.iter_mut().zip(tap) {
+                *sum += 128 * i32::from(w.unsigned_abs());
+            }
+        }
+        assert!(sums.into_iter().max().unwrap() <= 524287);
+    }
+}

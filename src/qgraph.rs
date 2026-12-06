@@ -189,6 +189,20 @@ fn scales(
 /// to select the portable implementation.
 pub trait BlockKernel {
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool;
+    /// Number of consecutive 16-tap tiles that fit in each lane. Implementations
+    /// may use a weight-dependent bound for narrow hardware accumulators.
+    fn tile_limit(&self, _weights: &[i8]) -> usize {
+        1
+    }
+    fn accumulate_bounded(
+        &self,
+        sums: &mut [i32; 16],
+        x: &[i8],
+        weights: &[i8],
+        _limit: usize,
+    ) -> bool {
+        self.accumulate(sums, x, weights)
+    }
 }
 pub struct Portable;
 impl BlockKernel for Portable {
@@ -198,6 +212,33 @@ impl BlockKernel for Portable {
     }
 }
 
+// An unaligned group of n tiles can touch n+1 of the measured tiles.
+#[inline]
+fn aligned_limit(limit: usize, tap: usize) -> usize {
+    if tap.is_multiple_of(16) {
+        limit
+    } else {
+        limit.saturating_sub(1).max(1)
+    }
+}
+
+/// Maximum absolute weight sum over 16 taps of any one output lane.
+/// Each input contributes at most 128 times its absolute weight. Signed S3
+/// QACC has 19 magnitude bits, including intermediate prefixes.
+pub fn s3_tile_limit(weights: &[i8]) -> usize {
+    let mut maximum = 0u32;
+    for tile in weights.chunks(256) {
+        let mut sums = [0u32; 16];
+        for tap in tile.chunks(16) {
+            for (sum, &w) in sums.iter_mut().zip(tap) {
+                *sum += u32::from(w.unsigned_abs());
+            }
+        }
+        maximum = maximum.max(sums.into_iter().max().unwrap_or(0));
+    }
+    ((524287 / 128) / maximum.max(1)) as usize
+}
+
 #[inline]
 fn dot_block(
     kernel: &impl BlockKernel,
@@ -205,8 +246,9 @@ fn dot_block(
     x: &[i8],
     weights: &[i8],
     lanes: usize,
+    limit: usize,
 ) {
-    if lanes == 16 && kernel.accumulate(sums, x, weights) {
+    if lanes == 16 && kernel.accumulate_bounded(sums, x, weights, limit) {
         return;
     }
     for (&a, f) in x.iter().zip(weights.chunks_exact(lanes)) {
@@ -316,6 +358,7 @@ impl Op {
                     #[repr(align(16))]
                     struct Patch([i8; 144]);
                     let mut work = Patch([0; 144]);
+                    let limit = backend.tile_limit(weights);
                     for y in 0..o.height {
                         let ky0 = py.saturating_sub(y * sy).min(kh);
                         let ky1 = (h + py).saturating_sub(y * sy).min(kh);
@@ -335,7 +378,7 @@ impl Op {
                             }
                             let mut sums = [0; 16];
                             sums[..oc].copy_from_slice(bias);
-                            dot_block(backend, &mut sums, &work.0[..padded], weights, 16);
+                            dot_block(backend, &mut sums, &work.0[..padded], weights, 16, limit);
                             let dst = (y * o.width + col) * oc;
                             finish_block(&mut out[dst..dst + oc], &sums, &scales, lut);
                         }
@@ -349,6 +392,11 @@ impl Op {
                     let lanes = biases.len();
                     let scales = scales(biases, &shifts[base..], taps, rounding)?;
                     let block_weights = &weights[base * taps..][..lanes * taps];
+                    let limit = if groups == 1 && lanes == 16 {
+                        backend.tile_limit(block_weights)
+                    } else {
+                        1
+                    };
                     for y in 0..o.height {
                         let ky0 = py.saturating_sub(y * sy).min(kh);
                         let ky1 = (h + py).saturating_sub(y * sy).min(kh);
@@ -372,6 +420,7 @@ impl Op {
                                         &x[pixel..][..count],
                                         filters,
                                         lanes,
+                                        aligned_limit(limit, start / lanes),
                                     );
                                 } else {
                                     for (kx, filter) in filters.chunks_exact(lanes).enumerate() {
@@ -445,6 +494,11 @@ impl Op {
                     let lanes = bs.len();
                     let scales = scales(bs, &shifts[base..], taps, rounding)?;
                     let filter = &weights[base * taps..][..lanes * taps];
+                    let limit = if lanes == 16 {
+                        backend.tile_limit(filter)
+                    } else {
+                        1
+                    };
                     for y in 0..h {
                         for x in 0..w {
                             let cell = y * w + x;
@@ -464,6 +518,7 @@ impl Op {
                                     &views[i][p * c..][..c],
                                     &filter[start..][..c * lanes],
                                     lanes,
+                                    aligned_limit(limit, start / lanes),
                                 );
                                 start += c * lanes;
                             }
