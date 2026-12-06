@@ -1,3 +1,4 @@
+use crate::model_file::{ModelFile, PartWriter};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nomi::{
     Error,
@@ -6,6 +7,7 @@ use nomi::{
 };
 use serde_json::Value;
 use std::{
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -211,22 +213,125 @@ pub fn pack_v0(source: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Pack a single Hugging Face safetensors shard. Transfer original tensor payload bytes.
+/// Read tensor headers up front. Payloads are copied one tensor at a time.
+struct Shard {
+    file: File,
+    payload: u64,
+    bytes: u64,
+}
+struct Checkpoint {
+    shards: Vec<Shard>,
+    index: HashMap<String, (usize, Value)>,
+}
+impl Checkpoint {
+    fn open(root: &Path) -> Result<Self> {
+        let mut files = BTreeMap::<String, Vec<String>>::new();
+        let manifest = root.join("model.safetensors.index.json");
+        if manifest.try_exists()? {
+            let index: Value = serde_json::from_slice(&fs::read(manifest)?)?;
+            for (name, path) in index["weight_map"]
+                .as_object()
+                .context("missing shard weight_map")?
+            {
+                let path = path.as_str().context("invalid shard name")?;
+                ensure!(
+                    !path.is_empty()
+                        && Path::new(path)
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    "expected relative checkpoint shard path"
+                );
+                files.entry(path.into()).or_default().push(name.clone());
+            }
+        } else {
+            files.insert("model.safetensors".into(), Vec::new());
+        }
+        let mut result = Self {
+            shards: vec![],
+            index: HashMap::new(),
+        };
+        for (name, tensors) in files {
+            let mut file =
+                File::open(root.join(&name)).with_context(|| format!("open shard {name}"))?;
+            let total = file.metadata()?.len();
+            let mut size = [0; 8];
+            file.read_exact(&mut size)?;
+            let len = u64::from_le_bytes(size);
+            ensure!(
+                len <= 100_000_000 && len <= total.saturating_sub(8),
+                "invalid safetensors header length"
+            );
+            let mut bytes = vec![0; len.try_into()?];
+            file.read_exact(&mut bytes)?;
+            let mut index: HashMap<String, Value> = serde_json::from_slice(&bytes)?;
+            index.remove("__metadata__");
+            let assigned = if tensors.is_empty() {
+                index.keys().cloned().collect()
+            } else {
+                tensors
+            };
+            for tensor in assigned {
+                let meta = index
+                    .remove(&tensor)
+                    .with_context(|| format!("missing {tensor} in {name}"))?;
+                ensure!(
+                    result
+                        .index
+                        .insert(tensor, (result.shards.len(), meta))
+                        .is_none(),
+                    "duplicate tensor in checkpoint"
+                );
+            }
+            result.shards.push(Shard {
+                file,
+                payload: 8 + len,
+                bytes: total - 8 - len,
+            });
+        }
+        Ok(result)
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
-    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    let mut f = File::open(root.join("model.safetensors"))?;
-    let total = f.metadata()?.len();
-    let mut sz = [0u8; 8];
-    f.read_exact(&mut sz)?;
-    let len = u64::from_le_bytes(sz);
+    let mut file = NamedTempFile::new_in(parent(dest))?;
+    let expected = pack_to(root, mode, file.as_file_mut())?;
     ensure!(
-        len <= 100_000_000 && len <= total.saturating_sub(8),
-        "invalid safetensors header length"
+        file.as_file().metadata()?.len() == expected,
+        "incomplete packed checkpoint"
     );
-    let mut raw = vec![0; len.try_into()?];
-    f.read_exact(&mut raw)?;
-    let index: Value = serde_json::from_slice(&raw)?;
-    let dtype = index["model.embed_tokens.weight"]["dtype"]
+    file.persist(dest)?;
+    Ok(())
+}
+
+pub fn pack_parts(root: &Path, dest: &Path, part_mib: u64, mode: Option<&str>) -> Result<()> {
+    ensure!(!dest.try_exists()?, "output directory already exists");
+    ensure!(
+        (1..=1024).contains(&part_mib),
+        "expected a part size in 1..=1024 MiB"
+    );
+    let temp = tempfile::tempdir_in(parent(dest))?;
+    let mut out = PartWriter::new(temp.path(), part_mib << 20)?;
+    let expected = pack_to(root, mode, &mut out)?;
+    ensure!(out.bytes == expected, "incomplete packed checkpoint");
+    drop(out);
+    fs::rename(temp.path(), dest)?;
+    Ok(())
+}
+
+fn pack_to(root: &Path, mode: Option<&str>, writer: impl Write) -> Result<u64> {
+    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    let mut checkpoint = Checkpoint::open(root)?;
+    let dtype = checkpoint
+        .index
+        .get("model.embed_tokens.weight")
+        .context("missing embedding")?
+        .1["dtype"]
         .as_str()
         .context("embedding dtype")?;
     let mut h = header(&config, dtype)?;
@@ -248,9 +353,11 @@ pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
             } else {
                 vec![r.rows, r.cols]
             };
-            let value = index
+            let (shard, value) = checkpoint
+                .index
                 .get(&name)
                 .with_context(|| format!("missing {name}"))?;
+            let source = &checkpoint.shards[*shard];
             ensure!(value["dtype"] == dtype, "{name}: inconsistent dtype");
             let shape = value["shape"].as_array().context("tensor shape")?;
             ensure!(
@@ -270,10 +377,10 @@ pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
             let width = source_precision.block().1 as u64;
             let bytes = r.rows as u64 * r.cols as u64 * width;
             ensure!(
-                to <= total - 8 - len && to.checked_sub(from) == Some(bytes),
+                to <= source.bytes && to.checked_sub(from) == Some(bytes),
                 "{name}: payload extent"
             );
-            ranges.push((len + 8 + from, bytes, r, precision));
+            ranges.push((*shard, source.payload + from, bytes, r, precision));
             Ok(())
         };
     for t in packed_tensors(h) {
@@ -296,17 +403,13 @@ pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
             }
         }
     }
-    let mut file = NamedTempFile::new_in(
-        dest.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
     {
-        let mut out = BufWriter::new(file.as_file_mut());
+        let mut out = BufWriter::with_capacity(65536, writer);
         out.write_all(&h.encode().map_err(error)?)?;
-        for (start, bytes, r, dest_precision) in ranges {
+        for (shard, start, bytes, r, dest_precision) in ranges {
+            let f = &mut checkpoint.shards[shard].file;
             f.seek(SeekFrom::Start(start))?;
-            let mut input = (&mut f).take(bytes);
+            let mut input = f.take(bytes);
             if source_precision == dest_precision {
                 ensure!(
                     io::copy(&mut input, &mut out)? == bytes,
@@ -325,8 +428,6 @@ pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
         }
         out.flush()?;
     }
-    ensure!(file.as_file().metadata()?.len() == layout.size());
-    file.persist(dest)?;
     eprintln!(
         "{:?} weights, {} bytes, {} layers, tied embeddings={}",
         h.precision,
@@ -334,11 +435,11 @@ pub fn pack(root: &Path, dest: &Path, mode: Option<&str>) -> Result<()> {
         h.config.layers,
         h.tied
     );
-    Ok(())
+    Ok(layout.size())
 }
 
 struct Reader {
-    file: File,
+    file: ModelFile,
     pos: u64,
     count: u64,
     reads: u64,
@@ -412,12 +513,12 @@ fn run_ids(
     mut emit: impl FnMut(u32) -> Result<bool>,
 ) -> Result<()> {
     let mut reader = Reader {
-        file: File::open(path)?,
+        file: ModelFile::open(path.as_ref())?,
         pos: 0,
         count: 0,
         reads: 0,
     };
-    let size = reader.file.metadata()?.len();
+    let size = reader.file.len();
     let mut io_buffer = [0u8; 8192];
     let m = StreamWeights::open(&mut reader, size, &mut io_buffer).map_err(error)?;
     let c = m.config();
@@ -501,12 +602,12 @@ pub fn score(
         .map(|a| u32::from_le_bytes(*a))
         .collect();
     let mut reader = Reader {
-        file: File::open(path)?,
+        file: ModelFile::open(path.as_ref())?,
         pos: 0,
         count: 0,
         reads: 0,
     };
-    let size = reader.file.metadata()?.len();
+    let size = reader.file.len();
     let mut buffer = [0u8; 8192];
     let model = StreamWeights::open(&mut reader, size, &mut buffer).map_err(error)?;
     let c = model.config();

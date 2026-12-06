@@ -1,5 +1,6 @@
 // Stream Llama and Qwen2 inference weights from an SD card.
 #include "nomi.h"
+#include "model_file.h"
 #include "driver/sdmmc_host.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -9,7 +10,6 @@
 #include "freertos/task.h"
 #include "sdmmc_cmd.h"
 #include <inttypes.h>
-#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +21,7 @@ static const uint32_t default_ids[] = {504, 3575, 282, 4649, 314}; // The capita
 static const uint32_t expected[] = {7042, 30, 7042, 314, 260}; // Paris. Paris is the
 #define COUNT(a) (sizeof(a)/sizeof((a)[0]))
 
-struct sd_reader { FILE *file; uint64_t pos, total, reads, next_yield; };
+struct sd_reader { struct model_file storage; uint64_t total, reads, next_yield; };
 struct result {
     struct sd_reader *model;
     uint64_t previous_bytes, previous_reads;
@@ -46,9 +46,7 @@ static struct result result;
 
 static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) {
     struct sd_reader *s = ctx;
-    if (offset != s->pos && (offset > LONG_MAX || fseek(s->file, (long)offset, SEEK_SET))) return -1;
-    if (fread(dest, 1, bytes, s->file) != bytes) return -1;
-    s->pos = offset + bytes;
+    if (!model_file_read(&s->storage, offset, dest, bytes)) return -1;
     s->total += bytes;
     ++s->reads;
     if (s->total >= s->next_yield) {
@@ -86,8 +84,8 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
         if (!ok) return false;
         prompt.custom = true;
     } else if (errno != ENOENT) return false;
-    tok->file = fopen("/sd/TOKEN.TOK", "rb");
-    if (!tok->file) {
+    tok->storage.file = fopen("/sd/TOKEN.TOK", "rb");
+    if (!tok->storage.file) {
         if (errno != ENOENT || prompt.custom) return false;
         memcpy(prompt.ids, default_ids, sizeof(default_ids));
         prompt.count = COUNT(default_ids);
@@ -96,6 +94,7 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
     struct stat meta;
     if (stat("/sd/TOKEN.TOK", &meta) || meta.st_size <= 0 || (uint64_t)meta.st_size > SIZE_MAX) return false;
     size_t size = (size_t)meta.st_size;
+    tok->storage.size = size;
     uint8_t *mapped = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!mapped) return false;
     // Canonical decomposition fits at most four Unicode scalars per input scalar.
@@ -163,12 +162,11 @@ void app_main(void) {
         ESP_LOGE("nomi", "SD mount failed (%s)", esp_err_to_name(rc));
         return;
     }
-    struct sd_reader source = { .file=fopen("/sd/MODEL.LM","rb") };
+    struct sd_reader source = {0};
     struct sd_reader tok = {0};
     nomi_lm_source_t vocab = {0};
     result.reference = fopen("/sd/LOGITS.F32","rb");
     uint8_t header[64];
-    struct stat st;
     nomi_lm_info_t info;
     nomi_lm_buffers_t b = {0};
     nomi_lm_batch_t batch = { .tokens=CONFIG_NOMI_PREFILL_BATCH };
@@ -189,12 +187,12 @@ void app_main(void) {
     const uint32_t kv = NOMI_KV_F32;
 #endif
     const size_t context = prompt.count + CONFIG_NOMI_GENERATE_TOKENS - 1;
-    if (!source.file || stat("/sd/MODEL.LM",&st) || st.st_size < 0 ||
+    if (!model_file_open(&source.storage, "/sd") ||
         read_at(&source,0,header,sizeof(header)) || nomi_lm_info_kv(header,context,&info,kv) ||
-        (uint64_t)st.st_size != info.file_bytes || (!prompt.custom && info.vocab != 49152) ||
+        source.storage.size != info.file_bytes || (!prompt.custom && info.vocab != 49152) ||
         info.arena_floats > SIZE_MAX/sizeof(float) || nomi_lm_prefill_space(header,batch.tokens,&scratch_floats) ||
         scratch_floats > SIZE_MAX/sizeof(float)) {
-        ESP_LOGE("nomi", "expected a compatible packed Llama checkpoint at /sd/MODEL.LM");
+        ESP_LOGE("nomi", "invalid checkpoint: expected MODEL.LM or MODEL.000 onward");
         goto done;
     }
     b.arena_floats = info.arena_floats;
@@ -228,7 +226,7 @@ done:
     free(b.arena);
     free(b.io);
     if (result.reference) fclose(result.reference);
-    if (source.file) fclose(source.file);
-    if (tok.file) fclose(tok.file);
+    if (source.storage.file) fclose(source.storage.file);
+    if (tok.storage.file) fclose(tok.storage.file);
     esp_vfs_fat_sdcard_unmount("/sd",card);
 }

@@ -3,7 +3,6 @@ use anyhow::{Result, anyhow, ensure};
 use nomi::{Error, graph, llm::KvPrecision, qgraph, stream};
 use std::{
     fmt::Debug,
-    fs::File,
     io::{Read, Seek},
 };
 
@@ -25,8 +24,8 @@ fn operations<T: Debug>(ops: impl Iterator<Item = Result<T, Error>>, verbose: bo
 }
 
 pub fn run(path: &str, option: Option<&str>) -> Result<()> {
-    let mut file = File::open(path)?;
-    let file_bytes = file.metadata()?.len();
+    let mut file = crate::model_file::ModelFile::open(path.as_ref())?;
+    let file_bytes = file.len();
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
     file.rewind()?;

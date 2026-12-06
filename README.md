@@ -266,3 +266,9 @@ python3 tools/yolo_reference.py target/yolo640.onnx target/yolo640-reference.f32
 Qwen 用の辞書は `pack-tokenizer` で作れる。15万語彙を扱う BPE と NFC 正規化をデバイス側で実行する。辞書は 3,451,743 バイト、Unicode の表は辞書に格納する。Hugging Face tokenizers 0.22.2 と、Unicode 17 の正規化テストに含まれる文字列・WikiText・日本語・制御文字を合わせて 105,539 件、全 612,301 トークン ID および全 151,665 語彙のデコードが一致した。ホストの `stream-text` は EOS で止まり、SD サンプルは `PROMPT.TXT` から直接入力できる。
 
 SD 推論の UART ログには、最初のトークンまでと、それ以降の各ステップについて、モデルから読み込んだバイト数・読み出し回数・経過マイクロ秒が出る。`CONFIG_NOMI_PREFILL_BATCH` は 1～128 で、実際の入力トークン数が上限になる。バッチを大きくした分だけ追加の作業領域を確保する。
+
+### FAT のファイルサイズを超えるモデル
+
+`nomi-host pack-llm-parts HF_DIR NEW_DIR 1024` は、元の BF16 / FP32 の重みを最大 1 GiB ずつ `MODEL.000`、`MODEL.001` の順に直接書き出す。末尾に `w4` または `w8` を付けると量子化できる。Hugging Face の分割 safetensors はインデックスから読み、単一ファイルへの結合は不要。ホストの `inspect` と `stream-text` には出力ディレクトリを指定できる。SD には連番ファイルを直下に置く。サンプルは `MODEL.LM` があればそちらを優先する。
+
+Qwen2.5-3B-Instruct の分割チェックポイントの変換で原版 BF16 が 6,172,061,760 バイト、W4 が 1,736,671,296 バイトになった。BF16 のホスト生成では「日本の首都は」に続く 3 ID は PyTorch と一致した。入力 3 位置の 455,808 logits のうち 31,348 値が既定の許容誤差を超えた（最大絶対誤差 0.004752）。このモデルの数値一致と ESP での生成完了は未確認。
