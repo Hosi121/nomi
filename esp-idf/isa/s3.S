@@ -391,3 +391,31 @@ nomi_weight_squares:
     ee.st.qacc_h.h.32.ip a4, 0
     retw
     .size nomi_weight_squares, .-nomi_weight_squares
+
+// All taps within a single input row are contiguous. Carry the input cursor
+// forward from the last vector and keep the strip geometry across pixels.
+    .section .text.nomi_point_strip16, "ax", @progbits
+    .align 4
+    .global nomi_point_strip16
+    .type nomi_point_strip16, @function
+nomi_point_strip16:
+    entry sp, 16
+    nomi_prepare_lut
+    l32i a11, a2, 84
+    l32i a12, a2, 100
+    slli a8, a11, 4
+    sub a12, a12, a8
+    l32i a14, a2, 108
+    mov a15, a4
+5:  nomi_load_bias
+    l32i a7, a2, 84
+    nomi_dense_row a7
+    nomi_finish
+    beq a5, a14, 6f
+    add a3, a3, a12
+    mov a4, a15
+    l32i a8, a2, 104
+    add a5, a5, a8
+    j 5b
+6:  retw
+    .size nomi_point_strip16, .-nomi_point_strip16

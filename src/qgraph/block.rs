@@ -287,6 +287,26 @@ impl ConvBlock<'_> {
         let weight_tap = if depthwise { 16 } else { 16 * i.channels };
         let input_offset = if depthwise { self.base } else { 0 };
         let read_channels = if depthwise { 16 } else { i.channels };
+        if [kh, kw] == [1, 1] && [sy, sx] == [1, 1] && [py, px] == [0, 0] && rows != 0 {
+            let pixels = rows * o.width;
+            let start = self.first_row * i.width * i.channels + input_offset;
+            visit(
+                ConvStrip {
+                    input: &self.input[start..][..(pixels - 1) * i.channels + read_channels],
+                    weights: self.channels.weights,
+                    pixels,
+                    rows: 1,
+                    columns: 1,
+                    input_channels: i.channels,
+                    input_row_stride: i.width * i.channels,
+                    weight_row_stride: weight_tap,
+                    input_pixel_stride: i.channels,
+                    output_pixel_stride: o.channels,
+                },
+                &mut output[self.base..][..(pixels - 1) * o.channels + 16],
+            );
+            return true;
+        }
         let interior_end = ((i.width + px - kw) / sx + 1).min(o.width);
         let interior_start = px.div_ceil(sx);
         for local_y in 0..rows {

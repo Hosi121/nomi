@@ -329,3 +329,41 @@ nomi_copy_rows:
     bnez a3, 1b
     ret
     .size nomi_copy_rows, .-nomi_copy_rows
+
+// Keep the tile count, pixel increments, shifts and end cursor across pixels.
+    .section .text.nomi_point_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_point_strip16
+    .type nomi_point_strip16, @function
+nomi_point_strip16:
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+    lw t2, 84(a0)
+    lw t3, 100(a0)
+    slli t4, t2, 4
+    sub t3, t3, t4
+    lw a6, 108(a0)
+    lw a7, 104(a0)
+    addi t4, a0, 64
+    esp.vld.128.ip q3, t4, 0
+    mv t6, a2
+5:  mv t4, a0
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 0
+    mv a5, t2
+    nomi_dense_row a5
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
+    esp.vst.128.ip q0, a3, 16
+    beq a3, a6, 6f
+    add a1, a1, t3
+    mv a2, t6
+    add a3, a3, a7
+    j 5b
+6:  esp.movx.w.cfg t5
+    ret
+    .size nomi_point_strip16, .-nomi_point_strip16

@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
+    fn nomi_point_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
@@ -182,6 +183,13 @@ impl BlockKernel for Pie {
                         strip.weights.as_ptr(),
                         dest.as_mut_ptr(),
                     );
+                } else if strip.rows == 1 {
+                    nomi_point_strip16(
+                        &params,
+                        strip.input.as_ptr(),
+                        strip.weights.as_ptr(),
+                        dest.as_mut_ptr(),
+                    );
                 } else {
                     nomi_strip16(
                         &params,
@@ -271,8 +279,14 @@ impl BlockKernel for Pie {
         };
         params.rows = parts as u32;
         params.output_gap = (oc - 16) as u32;
-        // Cap the scatter span so a following activation still sees hot output.
-        for group in out.chunks_mut(oc.saturating_mul(32)) {
+        // Keep the legacy scalar activation close to its producer. A fused
+        // projection can follow the segment cursors across this entire band.
+        let chunk = if block.channels.lut.is_some() && params.lookup.is_null() {
+            oc.saturating_mul(32)
+        } else {
+            out.len().max(1)
+        };
+        for group in out.chunks_mut(chunk) {
             let end = group.len() - oc + block.base + 16;
             let cells = &mut group[block.base..end];
             params.output_end = cells.as_ptr_range().end;
