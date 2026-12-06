@@ -6,12 +6,12 @@ config NOMI_PIE
     help
         Accelerates 16-channel blocks. Other lengths and alignments use Rust scalar kernels.
 config NOMI_DUAL_CORE
-    bool "Enable a persistent second core for INT8 inference"
+    bool "Enable a persistent second core for inference"
     depends on !FREERTOS_UNICORE
     default n
     help
-        Adds an explicit worker API for running large convolution and pointwise
-        output bands concurrently. Create one worker for successive frames.
+        Runs independent INT8 output bands, FP32 planes and mapped language-model
+        projections on both cores. Reuse the worker across inference calls.
 config NOMI_SIZE_OPT
     bool "Optimize Rust firmware code for flash size"
     default n

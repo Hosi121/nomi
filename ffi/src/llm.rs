@@ -406,6 +406,46 @@ pub unsafe extern "C" fn nomi_lm_generate_mapped_tiled(
     kv: u32,
     tiles: *const LogitTiles,
 ) -> i32 {
+    unsafe { mapped_generation(&nomi::conv::SerialPlanes, ptr, len, b, g, batch, kv, tiles) }
+}
+
+#[cfg(feature = "esp-dual-core")]
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nomi_lm_generate_mapped_dispatched(
+    worker: *mut core::ffi::c_void,
+    ptr: *const u8,
+    len: usize,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+    tiles: *const LogitTiles,
+) -> i32 {
+    unsafe {
+        mapped_generation(
+            &crate::rows::DeviceRows(worker),
+            ptr,
+            len,
+            b,
+            g,
+            batch,
+            kv,
+            tiles,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn mapped_generation(
+    executor: &dyn nomi::conv::PlaneExecutor,
+    ptr: *const u8,
+    len: usize,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+    tiles: *const LogitTiles,
+) -> i32 {
     if !tiles.is_null() && !tiles.is_aligned() {
         return -1;
     }
@@ -426,7 +466,7 @@ pub unsafe extern "C" fn nomi_lm_generate_mapped_tiled(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let m = match MappedWeights::mapped(mapping) {
+    let m = match MappedWeights::mapped_scheduled(mapping, executor) {
         Ok(m) => m,
         Err(e) => return status(e),
     };

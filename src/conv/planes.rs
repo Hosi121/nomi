@@ -15,6 +15,19 @@ pub trait PlaneExecutor {
     );
 }
 
+impl<E: PlaneExecutor + ?Sized> PlaneExecutor for &E {
+    fn for_each(
+        &self,
+        out: &mut [f32],
+        plane: usize,
+        cost: usize,
+        checkpoint: &mut dyn FnMut(),
+        job: &PlaneJob<'_>,
+    ) {
+        (**self).for_each(out, plane, cost, checkpoint, job);
+    }
+}
+
 pub struct SerialPlanes;
 impl PlaneExecutor for SerialPlanes {
     fn for_each(

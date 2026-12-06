@@ -1,3 +1,5 @@
+mod common;
+use common::TwoThreads;
 use nomi::{
     Error,
     graph::{Op, Span},
@@ -183,31 +185,6 @@ fn streamed_convolutions_reread_halos_and_can_retry_after_a_read_error() {
         .unwrap();
     assert_eq!(model.output(0).unwrap().read(&arena).unwrap(), want);
 
-    struct TwoThreads;
-    impl nomi::conv::PlaneExecutor for TwoThreads {
-        fn for_each(
-            &self,
-            out: &mut [f32],
-            plane: usize,
-            _: usize,
-            checkpoint: &mut dyn FnMut(),
-            job: &nomi::conv::PlaneJob<'_>,
-        ) {
-            checkpoint();
-            let mid = out.len() / plane / 2;
-            let (left, right) = out.split_at_mut(mid * plane);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    for (i, dst) in right.chunks_exact_mut(plane).enumerate() {
-                        job(mid + i, dst);
-                    }
-                });
-                for (i, dst) in left.chunks_exact_mut(plane).enumerate() {
-                    job(i, dst);
-                }
-            });
-        }
-    }
     let caller = std::thread::current().id();
     let mut done = 0;
     arena.fill(f32::NAN);

@@ -94,6 +94,21 @@ int32_t nomi_fp32_run_dual(nomi_worker_t *w, const uint8_t *model, size_t bytes,
     return result;
 }
 
+extern int32_t nomi_lm_generate_mapped_dispatched(nomi_worker_t *, const uint8_t *, size_t,
+    const nomi_lm_buffers_t *, const nomi_generation_t *, const nomi_lm_batch_t *,
+    uint32_t, const nomi_logit_tiles_t *);
+
+int32_t nomi_lm_generate_mapped_dual(nomi_worker_t *w, const uint8_t *model, size_t bytes,
+    const nomi_lm_buffers_t *buffers, const nomi_generation_t *request, const nomi_lm_batch_t *batch,
+    uint32_t kv, const nomi_logit_tiles_t *tiles) {
+    if (!w) return -1;
+    xSemaphoreTake(w->lock, portMAX_DELAY);
+    w->calls = 0;
+    int32_t result = nomi_lm_generate_mapped_dispatched(w, model, bytes, buffers, request, batch, kv, tiles);
+    xSemaphoreGive(w->lock);
+    return result;
+}
+
 void nomi_worker_stats(nomi_worker_t *w, uint32_t *jobs, uint32_t *free_stack_bytes) {
     if (!w) return;
     xSemaphoreTake(w->lock, portMAX_DELAY);

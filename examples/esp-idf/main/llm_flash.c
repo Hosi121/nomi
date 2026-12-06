@@ -64,6 +64,9 @@ void app_main(void) {
     const char prompt[]="Once upon a time";
     struct mapping model={0},tok={0},ref={0};
     nomi_lm_buffers_t b={0};
+#if CONFIG_NOMI_DUAL_CORE
+    nomi_worker_t *worker=NULL;
+#endif
     uint32_t ids[sizeof(prompt)+2]={0};
     uint16_t scratch[sizeof(ids)/sizeof(ids[0])]={0};
     size_t n=0;
@@ -87,16 +90,40 @@ void app_main(void) {
         goto done;
     }
     ESP_LOGI("nomi","FLASH LLM start arena=%u model=%u tokens=%u",(unsigned)(4*b.arena_floats),MODEL_BYTES,(unsigned)steps);
-    struct output result={.tokenizer={tok.size,&tok,read_piece},.reference=(const float *)ref.data, .vocab=info.vocab};
-    nomi_generation_t request={ids,n,steps,&result,emit};
-    int64_t begin=esp_timer_get_time();
-    fputs(prompt,stdout);
-    int rc=nomi_lm_generate_mapped_tiled(model.data,model.size,&b,&request,NULL,NOMI_KV_F32,tiles.rows ? &tiles : NULL);
-    putchar('\n');
-    ESP_LOGI("nomi","FLASH LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f elapsed_us=%" PRId64,
-        rc || result.mismatches || result.step!=steps || result.checked!=steps*result.vocab ? "FAIL":"PASS",(unsigned)result.step,(unsigned)result.checked,
-        (unsigned)result.mismatches,result.max_error,esp_timer_get_time()-begin);
+    unsigned runs=CONFIG_NOMI_BENCHMARK_FRAMES ? CONFIG_NOMI_BENCHMARK_FRAMES : 1;
+#if CONFIG_NOMI_DUAL_CORE
+    worker=nomi_worker_create();
+    if (!worker) { ESP_LOGE("nomi","cannot create worker"); goto done; }
+    if (CONFIG_NOMI_BENCHMARK_FRAMES) runs*=2;
+#endif
+    for (unsigned run=0;run<runs;++run) {
+        struct output result={.tokenizer={tok.size,&tok,read_piece},.reference=(const float *)ref.data,.vocab=info.vocab};
+        nomi_generation_t request={ids,n,steps,&result,emit};
+        uint32_t cores=1,jobs=0,free_stack=0;
+        int64_t begin=esp_timer_get_time();
+        fputs(prompt,stdout);
+        int rc;
+#if CONFIG_NOMI_DUAL_CORE
+        if (!CONFIG_NOMI_BENCHMARK_FRAMES || run>=CONFIG_NOMI_BENCHMARK_FRAMES) {
+            cores=2;
+            rc=nomi_lm_generate_mapped_dual(worker,model.data,model.size,&b,&request,NULL,NOMI_KV_F32,tiles.rows ? &tiles : NULL);
+            nomi_worker_stats(worker,&jobs,&free_stack);
+        } else
+#endif
+            rc=nomi_lm_generate_mapped_tiled(model.data,model.size,&b,&request,NULL,NOMI_KV_F32,tiles.rows ? &tiles : NULL);
+        int64_t elapsed=esp_timer_get_time()-begin;
+        putchar('\n');
+        bool failed=rc || result.mismatches || result.step!=steps || result.checked!=steps*result.vocab;
+        ESP_LOGI("nomi","FLASH LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f elapsed_us=%" PRId64
+                 " cores=%u jobs=%u worker_stack_free=%u",
+            failed ? "FAIL" : (run+1==runs ? "PASS" : "verified"),(unsigned)result.step,(unsigned)result.checked,
+            (unsigned)result.mismatches,result.max_error,elapsed,(unsigned)cores,(unsigned)jobs,(unsigned)free_stack);
+        if (failed) break;
+    }
 done:
+#if CONFIG_NOMI_DUAL_CORE
+    nomi_worker_destroy(worker);
+#endif
     free(b.arena);
     if (model.data) esp_partition_munmap(model.handle);
     if (tok.data) esp_partition_munmap(tok.handle);

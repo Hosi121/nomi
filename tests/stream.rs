@@ -1,3 +1,4 @@
+mod common;
 use nomi::{
     Error,
     llm::{Config, Decoder, Llama, Tensor},
@@ -171,6 +172,18 @@ fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
         let input = (0..34 * 3)
             .map(|i| ((i * 11 % 13) as f32 - 5.) / 7.)
             .collect::<Vec<_>>();
+        let mut mapped = StreamWeights::mapped_scheduled(&raw, common::TwoThreads).unwrap();
+        for a in input.chunks_exact(34) {
+            let mut serial = [0.; 3];
+            w.project(Tensor::Classifier, a, &mut serial).unwrap();
+            let mut parallel = [0.; 3];
+            mapped
+                .project(Tensor::Classifier, a, &mut parallel)
+                .unwrap();
+            assert_eq!(parallel.map(f32::to_bits), serial.map(f32::to_bits));
+            mapped.classifier_rows(a, 1, &mut parallel[..2]).unwrap();
+            assert_eq!(parallel[..2], serial[1..]);
+        }
         let mut tiled = [0.; 9];
         w.project_many(Tensor::Classifier, &input, &mut tiled, 3)
             .unwrap();

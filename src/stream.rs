@@ -2,6 +2,7 @@
 //! are 64-bit so external media can address files larger than the device RAM.
 use crate::{
     Error,
+    conv::{PlaneExecutor, SerialPlanes},
     llm::{Config, Tensor, Weights},
 };
 
@@ -313,22 +314,32 @@ impl ReadAt for &[u8] {
     }
 }
 
-pub struct StreamWeights<'a, R> {
+pub struct StreamWeights<'a, R, E = SerialPlanes> {
+    executor: E,
     layout: Layout,
     storage: Storage<'a, R>,
 }
 
 /// Access packed flash/ROM weights in place, with no read buffer.
-pub type MappedWeights<'a> = StreamWeights<'a, &'a [u8]>;
+pub type MappedWeights<'a, E = SerialPlanes> = StreamWeights<'a, &'a [u8], E>;
 impl<'a> MappedWeights<'a> {
     pub fn mapped(data: &'a [u8]) -> Result<Self, Error> {
+        Self::mapped_scheduled(data, SerialPlanes)
+    }
+    /// Schedule independent rows of each mapped projection. All readers,
+    /// token callbacks and batched prefill remain on the inference task.
+    pub fn mapped_scheduled<E: PlaneExecutor>(
+        data: &'a [u8],
+        executor: E,
+    ) -> Result<MappedWeights<'a, E>, Error> {
         let h = data.first_chunk::<HEADER_BYTES>().ok_or(Error::Length)?;
         let layout = Layout::new(Header::decode(h)?)?;
         if layout.size() != data.len() as u64 {
             return Err(Error::Length);
         }
-        Ok(Self {
+        Ok(StreamWeights {
             layout,
+            executor,
             storage: Storage::Mapped(data),
         })
     }
@@ -349,8 +360,12 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         Ok(Self {
             layout,
             storage: Storage::Stream { reader, buffer },
+            executor: SerialPlanes,
         })
     }
+}
+
+impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
     fn chunks(
         &mut self,
         mut offset: u64,
@@ -432,6 +447,29 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
             written += count;
         })
     }
+    fn mapped_rows(
+        &self,
+        region: Region,
+        row_bytes: u64,
+        out: &mut [f32],
+        dot: impl Fn(&[u8]) -> f32 + Sync,
+    ) -> Result<bool, Error> {
+        let Storage::Mapped(data) = self.storage else {
+            return Ok(false);
+        };
+        let stride = usize::try_from(row_bytes).map_err(|_| Error::SizeOverflow)?;
+        let start = usize::try_from(region.offset).map_err(|_| Error::SizeOverflow)?;
+        let len = stride.checked_mul(region.rows).ok_or(Error::SizeOverflow)?;
+        let rows = data
+            .get(start..)
+            .and_then(|s| s.get(..len))
+            .ok_or(Error::Length)?;
+        self.executor
+            .for_each(out, 1, region.cols, &mut || {}, &|row, dest| {
+                dest[0] = dot(&rows[row * stride..(row + 1) * stride]);
+            });
+        Ok(true)
+    }
     fn project_region(&mut self, r: Region, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
         match self.layout.header.precision {
             Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
@@ -450,9 +488,19 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         r: Region,
         x: &[f32],
         out: &mut [f32],
-        block_dot: impl Fn(&[f32], &[u8]) -> f32,
+        block_dot: impl Fn(&[f32], &[u8]) -> f32 + Sync,
     ) -> Result<(), Error> {
-        let bytes = mul(r.rows as u64, mul(r.cols.div_ceil(32) as u64, UNIT as u64)?)?;
+        let row_bytes = mul(r.cols.div_ceil(32) as u64, UNIT as u64)?;
+        if self.mapped_rows(r, row_bytes, out, |raw| {
+            x.chunks(32)
+                .zip(raw.as_chunks::<UNIT>().0)
+                .fold(0., |sum, (values, block)| {
+                    sum + block_dot(values, &block[2..]) * bf16([block[0], block[1]])
+                })
+        })? {
+            return Ok(());
+        }
+        let bytes = mul(r.rows as u64, row_bytes)?;
         let (mut row, mut col, mut sum) = (0, 0, 0.);
         self.chunks(r.offset, bytes, UNIT, |data| {
             for block in data.as_chunks::<UNIT>().0 {
@@ -474,9 +522,19 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         r: Region,
         x: &[f32],
         out: &mut [f32],
-        decode: impl Fn([u8; N]) -> f32,
+        decode: impl Fn([u8; N]) -> f32 + Sync,
     ) -> Result<(), Error> {
-        let bytes = r.rows as u64 * r.cols as u64 * N as u64;
+        let row_bytes = mul(r.cols as u64, N as u64)?;
+        if self.mapped_rows(r, row_bytes, out, |raw| {
+            raw.as_chunks::<N>()
+                .0
+                .iter()
+                .zip(x)
+                .fold(0., |sum, (&v, &a)| sum + decode(v) * a)
+        })? {
+            return Ok(());
+        }
+        let bytes = mul(r.rows as u64, row_bytes)?;
         let (mut row, mut col, mut sum) = (0, 0, 0.);
         self.chunks(r.offset, bytes, N, |b| {
             let mut vals = b.as_chunks::<N>().0;
@@ -548,7 +606,7 @@ fn bf16(b: [u8; 2]) -> f32 {
     f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
 }
 
-impl<R: ReadAt> Weights for StreamWeights<'_, R> {
+impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
     fn config(&self) -> Config {
         self.layout.header.config
     }
