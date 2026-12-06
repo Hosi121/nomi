@@ -9,14 +9,12 @@
         ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
     .endr
 .endm
-nomi_mac16:
-    entry sp, 16
-    ee.zero.qacc
+.macro nomi_dense_row count
     ee.vld.128.ip q0, a3, 16
     ee.vld.128.ip q1, a4, 16
     ee.vld.128.ip q2, a4, 16
-    addi a5, a5, -1
-    loopnez a5, 2f
+    addi \count, \count, -1
+    loopnez \count, 2f
     nomi_mac14
     ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
     ee.vsmulas.s8.qacc.ld.incp q0, a3, q2, q0, 15
@@ -24,9 +22,59 @@ nomi_mac16:
 2:  nomi_mac14
     ee.vsmulas.s8.qacc q1, q0, 14
     ee.vsmulas.s8.qacc q2, q0, 15
+.endm
+nomi_mac16:
+    entry sp, 16
+    ee.zero.qacc
+    nomi_dense_row a5
     ee.st.qacc_l.l.128.ip a2, 16
     ee.st.qacc_l.h.32.ip a2, 16
     ee.st.qacc_h.l.128.ip a2, 16
     ee.st.qacc_h.h.32.ip a2, 4
     retw
     .size nomi_mac16, .-nomi_mac16
+
+.macro nomi_project name, depthwise
+    .section .text.\name, "ax", @progbits
+    .align 4
+    .global \name
+    .type \name, @function
+\name:
+    entry sp, 16
+    mov a8, a2
+    ee.ld.qacc_l.l.128.ip a8, 16
+    ee.ld.qacc_l.h.32.ip a8, 16
+    ee.ld.qacc_h.l.128.ip a8, 16
+    ee.ld.qacc_h.h.32.ip a8, 0
+    l32i a6, a2, 80
+    l32i a11, a2, 88
+    l32i a12, a2, 92
+    .if \depthwise
+        l32i a13, a2, 96
+    .endif
+3:  mov a9, a3
+    mov a10, a4
+    l32i a7, a2, 84
+    .if \depthwise
+        loopnez a7, 4f
+        ee.vld.128.ip q0, a3, 0
+        ee.vld.128.ip q1, a4, 16
+        ee.vmulas.s8.qacc q0, q1
+        add a3, a3, a13
+4:
+    .else
+        nomi_dense_row a7
+    .endif
+    add a3, a9, a11
+    add a4, a10, a12
+    addi a6, a6, -1
+    bnez a6, 3b
+    l8ui a8, a2, 64
+    ee.srcmb.s8.qacc q0, a8, 0
+    ee.vst.128.ip q0, a5, 16
+    retw
+    .size \name, .-\name
+.endm
+
+nomi_project nomi_dense16, 0
+nomi_project nomi_depth16, 1

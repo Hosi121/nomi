@@ -6,12 +6,62 @@ pub struct Pie;
 struct Aligned([u32; 16]);
 
 unsafe extern "C" {
+    fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_depth16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
 }
 
 impl BlockKernel for Pie {
+    fn convolve(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
+        if !block.supports_aligned_strips(out) {
+            return false;
+        }
+        let Some(mut params) = Projection::new(block) else {
+            return false;
+        };
+        let depthwise = block.is_depthwise();
+        block.visit_strips(out, |strip, dest| {
+            params.rows = strip.rows as u32;
+            params.tiles = if depthwise {
+                strip.columns
+            } else {
+                strip.columns * (strip.input_channels / 16)
+            } as u32;
+            params.input_row_stride = strip.input_row_stride as u32;
+            params.weight_row_stride = strip.weight_row_stride as u32;
+            params.channels = strip.input_channels as u32;
+            for (p, cell) in dest.chunks_mut(strip.output_pixel_stride).enumerate() {
+                let input = &strip.input[p * strip.input_pixel_stride..];
+                // The validated strip contains all rows of this receptive field.
+                // No kernel fetches past the last filter or input vector.
+                unsafe {
+                    if depthwise {
+                        nomi_depth16(
+                            &params,
+                            input.as_ptr(),
+                            strip.weights.as_ptr(),
+                            cell.as_mut_ptr(),
+                        );
+                    } else {
+                        nomi_dense16(
+                            &params,
+                            input.as_ptr(),
+                            strip.weights.as_ptr(),
+                            cell.as_mut_ptr(),
+                        );
+                    }
+                }
+                if let Some(table) = block.lut {
+                    for v in &mut cell[..16] {
+                        *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                    }
+                }
+            }
+        })
+    }
+
     #[cfg(target_arch = "riscv32")]
     #[inline]
     fn requantize(
@@ -96,5 +146,61 @@ impl BlockKernel for Pie {
             }
         }
         true
+    }
+}
+
+// The assembler offsets are checked below. Bias and shifts stay aligned even
+// when the caller's model contains unaligned or partial parameter banks.
+#[repr(C, align(16))]
+struct Projection {
+    bias: [u32; 16],
+    shifts: [i8; 16],
+    rows: u32,
+    tiles: u32,
+    input_row_stride: u32,
+    weight_row_stride: u32,
+    channels: u32,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Projection, shifts) == 64);
+    assert!(core::mem::offset_of!(Projection, rows) == 80);
+    assert!(core::mem::offset_of!(Projection, tiles) == 84);
+    assert!(core::mem::offset_of!(Projection, input_row_stride) == 88);
+    assert!(core::mem::offset_of!(Projection, weight_row_stride) == 92);
+    assert!(core::mem::offset_of!(Projection, channels) == 96);
+};
+
+impl Projection {
+    fn new(block: &nomi::qgraph::ConvBlock<'_>) -> Option<Self> {
+        #[cfg(target_arch = "riscv32")]
+        let bias = {
+            if block.rounding != nomi::quant::Rounding::HalfEven
+                || block.shifts.iter().any(|&s| !(0..=31).contains(&s))
+            {
+                return None;
+            }
+            block.bias.map(|b| b as u32)
+        };
+        #[cfg(target_arch = "xtensa")]
+        let bias = {
+            let shift = block.shifts[0];
+            if block.rounding != nomi::quant::Rounding::HalfUp
+                || !(0..=19).contains(&shift)
+                || block.shifts.iter().any(|&s| s != shift)
+            {
+                return None;
+            }
+            nomi::qgraph::pack_s3_bias(block.weights, block.bias, shift as u8)?
+        };
+        Some(Self {
+            bias,
+            shifts: *block.shifts,
+            rows: 0,
+            tiles: 0,
+            input_row_stride: 0,
+            weight_row_stride: 0,
+            channels: 0,
+        })
     }
 }

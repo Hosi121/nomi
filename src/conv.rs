@@ -5,10 +5,10 @@ use crate::{Error, Image, quant::Requant, silu};
 pub struct Conv2d {
     input: Image,
     output: Image,
-    kernel: [usize; 2],
-    stride: [usize; 2],
-    padding: [usize; 2],
-    groups: usize,
+    pub(crate) kernel: [usize; 2],
+    pub(crate) stride: [usize; 2],
+    pub(crate) padding: [usize; 2],
+    pub(crate) groups: usize,
     weight_len: usize,
 }
 

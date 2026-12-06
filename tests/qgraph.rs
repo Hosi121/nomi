@@ -131,3 +131,21 @@ fn nearest_projection_preserves_both_source_orders_across_row_boundaries() {
         }
     }
 }
+
+#[test]
+fn packed_s3_bias_accounts_for_rounding_and_every_signed_lane() {
+    use nomi::qgraph::pack_s3_bias;
+    let bias = core::array::from_fn(|i| (i as i32 - 7) * 55555);
+    let packed = pack_s3_bias(&[0; 16], &bias, 3).unwrap();
+    for (lane, b) in bias.into_iter().enumerate() {
+        let bit = lane % 8 * 20;
+        let word = lane / 8 * 8 + bit / 32;
+        let pair = u64::from(packed[word]) | (u64::from(packed[word + 1]) << 32);
+        let decoded = (((pair >> (bit % 32)) as u32) << 12) as i32 >> 12;
+        assert_eq!(decoded, b + 4);
+    }
+    assert!(pack_s3_bias(&[-128; 16], &[524287 - 16384 - 1; 16], 1).is_some());
+    assert!(pack_s3_bias(&[-128; 16], &[524287 - 16384; 16], 1).is_none());
+    assert!(pack_s3_bias(&[1; 16], &[i32::MIN; 16], 0).is_none());
+    assert!(pack_s3_bias(&[0; 16], &[i32::MAX; 16], 1).is_none());
+}

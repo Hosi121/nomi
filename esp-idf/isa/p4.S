@@ -9,18 +9,13 @@
         esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
     .endr
 .endm
-nomi_mac16:
-    mv a4, a0
-    esp.ld.qacc.l.l.128.ip a4, 16
-    esp.ld.qacc.l.h.128.ip a4, 16
-    esp.ld.qacc.h.l.128.ip a4, 16
-    esp.ld.qacc.h.h.128.ip a4, 16
+.macro nomi_dense_row count
     esp.vld.128.ip q0, a1, 16
     esp.vld.128.ip q1, a2, 16
     esp.vld.128.ip q2, a2, 16
-    addi a3, a3, -1
-    beqz a3, 2f
-    esp.lp.setup 0, a3, 1f
+    addi \count, \count, -1
+    beqz \count, 2f
+    esp.lp.setup 0, \count, 1f
     nomi_mac14
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
     esp.vsmulas.s8.qacc.ld.incp q0, a1, q2, q0, 15
@@ -28,6 +23,14 @@ nomi_mac16:
 2:  nomi_mac14
     esp.vsmulas.s8.qacc q1, q0, 14
     esp.vsmulas.s8.qacc q2, q0, 15
+.endm
+nomi_mac16:
+    mv a4, a0
+    esp.ld.qacc.l.l.128.ip a4, 16
+    esp.ld.qacc.l.h.128.ip a4, 16
+    esp.ld.qacc.h.l.128.ip a4, 16
+    esp.ld.qacc.h.h.128.ip a4, 16
+    nomi_dense_row a3
     esp.st.qacc.l.l.128.ip a0, 16
     esp.st.qacc.l.h.128.ip a0, 16
     esp.st.qacc.h.l.128.ip a0, 16
@@ -55,3 +58,51 @@ nomi_requant16:
     esp.movx.w.cfg a3
     ret
     .size nomi_requant16, .-nomi_requant16
+
+.macro nomi_project name, depthwise
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    mv t4, a0
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 16
+    esp.vld.128.ip q3, t4, 16
+    lw a4, 80(a0)
+    lw t2, 88(a0)
+    lw a6, 92(a0)
+    .if \depthwise
+        lw a7, 96(a0)
+    .endif
+3:  mv t0, a1
+    mv t1, a2
+    lw a5, 84(a0)
+    .if \depthwise
+        esp.lp.setup 0, a5, 4f
+        esp.vld.128.ip q0, a1, 0
+        esp.vld.128.ip q1, a2, 16
+        esp.vmulas.s8.qacc q0, q1
+4:      add a1, a1, a7
+    .else
+        nomi_dense_row a5
+    .endif
+    add a1, t0, t2
+    add a2, t1, a6
+    addi a4, a4, -1
+    bnez a4, 3b
+    esp.movx.r.cfg t5
+    andi t6, t5, -241
+    ori t6, t6, 96
+    esp.movx.w.cfg t6
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    esp.vst.128.ip q0, a3, 16
+    esp.movx.w.cfg t5
+    ret
+    .size \name, .-\name
+.endm
+
+nomi_project nomi_dense16, 0
+nomi_project nomi_depth16, 1

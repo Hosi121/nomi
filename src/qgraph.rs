@@ -1,5 +1,8 @@
 //! Compact symmetric INT8 execution plans. Activations use the layout of the
 //! exported ESP-DL graph. Convolutions operate on NHWC and blocked weights.
+mod block;
+pub use block::{ConvBlock, ConvStrip, pack_s3_bias};
+
 use crate::{
     Error, Image,
     conv::Conv2d,
@@ -211,6 +214,11 @@ fn scales(
 /// to select the portable implementation.
 pub trait BlockKernel {
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool;
+    /// Run a complete 16-channel block when the target can fuse its convolution
+    /// and requantization. Return false before modifying any output to fall back.
+    fn convolve(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
     /// Requantize 16 sums with validated shifts in 0..=31. Return false
     /// without modifying it for unsupported alignments, shifts or tie modes.
     fn requantize(
@@ -454,6 +462,23 @@ impl Op {
                     let lanes = biases.len();
                     let scales = scales(biases, &shifts[base..], taps, rounding)?;
                     let block_weights = &weights[base * taps..][..lanes * taps];
+                    if let Ok(bias) = biases.try_into()
+                        && backend.convolve(
+                            &ConvBlock {
+                                spec,
+                                base,
+                                input: x,
+                                weights: block_weights,
+                                bias,
+                                shifts: &scales.shifts.0,
+                                rounding,
+                                lut,
+                            },
+                            out,
+                        )
+                    {
+                        continue;
+                    }
                     let limit = if groups == 1 && lanes == 16 {
                         backend.tile_limit(block_weights)
                     } else {
