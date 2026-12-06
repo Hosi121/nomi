@@ -291,6 +291,8 @@ impl BlockKernel for Pie {
             return false;
         };
         params.rows = parts as u32;
+        // Three single-tile residual branches can keep their cursors in registers.
+        params.tiles = u32::from(block.input_channels == [16, 16, 16]);
         params.output_gap = (oc - 16) as u32;
         // Keep the legacy scalar activation close to its producer. A fused
         // projection can follow the segment cursors across this entire band.

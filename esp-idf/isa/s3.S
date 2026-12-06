@@ -209,10 +209,12 @@ nomi_prefix16:
     .global nomi_join16
     .type nomi_join16, @function
 nomi_join16:
-    entry sp, 16
+    entry sp, 32
     nomi_prepare_lut
     mov a14, a3
     mov a15, a4
+    l32i a8, a2, 84
+    bnez a8, .Ljoin_three
 5:  nomi_load_bias
     mov a9, a14
     mov a4, a15
@@ -231,6 +233,38 @@ nomi_join16:
     add a5, a5, a8
     j 5b
 6:  retw
+.Ljoin_three:
+    s32i a3, sp, 0
+    l32i a12, a3, 8
+    l32i a14, a3, 16
+    l32i a3, a3, 0
+.Ljoin_pixel:
+    nomi_load_bias
+    mov a4, a15
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a4, 16
+    ee.vld.128.ip q2, a4, 16
+    .irp next,a12,a14
+        nomi_mac14
+        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
+        ee.vsmulas.s8.qacc.ld.incp q0, \next, q2, q0, 15
+        ee.vld.128.ip q2, a4, 16
+    .endr
+    nomi_mac14
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
+    nomi_finish
+    l32i a8, a2, 108
+    beq a5, a8, .Ljoin_end
+    l32i a8, a2, 104
+    add a5, a5, a8
+    j .Ljoin_pixel
+.Ljoin_end:
+    l32i a8, sp, 0
+    s32i a3, a8, 0
+    s32i a12, a8, 8
+    s32i a14, a8, 16
+    retw
     .size nomi_join16, .-nomi_join16
 
 .macro nomi_binary name, instruction

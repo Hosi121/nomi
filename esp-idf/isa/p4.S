@@ -224,6 +224,8 @@ nomi_join16:
     andi t4, t5, -241
     ori t4, t4, 96
     esp.movx.w.cfg t4
+    lw t4, 84(a0)
+    bnez t4, .Ljoin_three
 5:  nomi_load_bias
     mv t0, t3
     mv a2, t6
@@ -244,6 +246,41 @@ nomi_join16:
     add a3, a3, t4
     j 5b
 6:  esp.movx.w.cfg t5
+    ret
+.Ljoin_three:
+    lw a6, 8(t3)
+    lw a7, 16(t3)
+    lw a1, 0(t3)
+.Ljoin_pixel:
+    nomi_load_bias
+    mv a2, t6
+    esp.vld.128.ip q0, a1, 16
+    esp.vld.128.ip q1, a2, 16
+    esp.vld.128.ip q2, a2, 16
+    .irp next,a6,a7
+        nomi_mac14
+        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+        mv a5, \next
+        esp.vsmulas.s8.qacc.ld.incp q0, a5, q2, q0, 15
+        mv \next, a5
+        esp.vld.128.ip q2, a2, 16
+    .endr
+    nomi_mac14
+    esp.vsmulas.s8.qacc q1, q0, 14
+    esp.vsmulas.s8.qacc q2, q0, 15
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
+    esp.vst.128.ip q0, a3, 16
+    lw t4, 108(a0)
+    beq a3, t4, .Ljoin_end
+    lw t4, 104(a0)
+    add a3, a3, t4
+    j .Ljoin_pixel
+.Ljoin_end:
+    sw a1, 0(t3)
+    sw a6, 8(t3)
+    sw a7, 16(t3)
+    esp.movx.w.cfg t5
     ret
     .size nomi_join16, .-nomi_join16
 
