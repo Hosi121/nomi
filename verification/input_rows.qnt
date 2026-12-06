@@ -23,4 +23,27 @@ module input_rows {
   run allBandsTest = assert(1.to(9).forall(h => 1.to(4).forall(k =>
     1.to(3).forall(s => 0.to(3).forall(p => band(h,k,s,p))))))
   run haloWitnessTest = assert(first(2,2,1,8) == 3 and stop(2,1,3,2,1,8) == 6)
+  // A consumer band reads its virtual producer image including zero halo.
+  // The source coordinate obtained via the local two-layer window must agree
+  // with applying both stride-two filters in full-frame coordinates.
+  pure def nested(h, y, n) = {
+    val midH = (h+1)/2
+    val virtualMid = 2*y-1
+    val begin = first(y,2,1,midH)
+    val end = stop(y,n,3,2,1,midH)
+    val virtualInput = 2*begin-1
+    0.to(n-1).forall(pixel => 0.to(2).forall(b => {
+      val mid = virtualMid+2*pixel+b
+      val valid = 0 <= mid and mid < midH
+      all {
+        valid == (begin <= mid and mid < end),
+        not(valid) or 0.to(2).forall(a =>
+          virtualInput+2*(mid-begin)+a == 2*(2*(y+pixel)-1+b)-1+a)
+      }
+    }))
+  }
+  run nestedTilesTest = assert(3.to(50).forall(h => {
+    val output = ((h+1)/2+1)/2
+    0.to(output-1).forall(y => 1.to(output-y).forall(n => nested(h,y,n)))
+  }))
 }
