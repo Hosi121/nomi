@@ -28,4 +28,33 @@ module conv_strips {
   run narrowRowsTest = assert(Set(0,8).forall(offset =>
     offset+24 <= 32 and 0.to(7).forall(lane =>
       offset+16+lane == 16 + (offset+lane)%16)))
+
+  // Addresses below count 16-byte filter vectors. Track the operands of
+  // the next even and odd MACs and the post-incrementing load cursor.
+  // Reload the first pair from the cached registers at each pixel.
+  pure def filterPipeline(tiles, rows, gap, pixels) = {
+    val width = 16 * tiles
+    val pitch = width + gap
+    val extent = (rows - 1) * pitch + width
+    val start = { even: 0, odd: 1, cursor: 2, valid: true }
+    range(0, pixels * rows * width).foldl(start, (s, i) => {
+      val row = (i / width) % rows
+      val lane = i % width
+      val operand = if (lane % 2 == 0) s.even else s.odd
+      val valid = s.valid and operand == row * pitch + lane
+      if (lane >= width - 2 and row == rows - 1) {
+        // The last two MACs of a pixel have no memory operand.
+        if (lane == width - 1) start.with("valid", valid) else s.with("valid", valid)
+      } else {
+        val addr = s.cursor + (if (lane == width - 2) gap else 0)
+        { even: if (lane % 2 == 0) addr else s.even,
+          odd: if (lane % 2 == 1) addr else s.odd,
+          cursor: addr + 1, valid: valid and addr < extent and addr % pitch < width }
+      }
+    }).valid
+  }
+
+  run filterPipelineTest = assert(1.to(4).forall(tiles => 1.to(3).forall(rows =>
+    Set(0, 16, 32).forall(gap => 1.to(3).forall(pixels =>
+      filterPipeline(tiles, rows, gap, pixels))))))
 }

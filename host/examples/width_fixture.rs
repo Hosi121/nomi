@@ -11,7 +11,8 @@ fn main() -> Result<()> {
         Some("p4") => true,
         _ => bail!("expected s3 or p4"),
     };
-    let (height, width, channels, kernel, filters) = match args.next().as_deref() {
+    let fixture = args.next();
+    let (height, width, channels, kernel, filters) = match fixture.as_deref() {
         Some("tdnn5") => (1, 300, 80, 5, 256),
         Some("tdnn1") => (1, 286, 256, 1, 256),
         Some("mobile7") => (7, 7, 576, 1, 160),
@@ -26,11 +27,19 @@ fn main() -> Result<()> {
         Some("four") => (1, 4, 128, 1, 256),
         Some("eight") => (1, 8, 128, 1, 256),
         Some("below") => (1, 3, 128, 1, 128),
+        Some("clipped3") => (5, 7, 16, 3, 32),
         _ => bail!("unknown convolution fixture"),
+    };
+    // Padding by two exposes every 1..3 row/column combination, including
+    // a single 16-channel tile and singleton output strips at the boundary.
+    let (kernel_rows, pad) = if fixture.as_deref() == Some("clipped3") {
+        (3, 2)
+    } else {
+        (1, 0)
     };
     let dir = PathBuf::from(args.next().context("output directory")?);
     anyhow::ensure!(args.next().is_none());
-    let taps = channels * kernel;
+    let taps = channels * kernel * kernel_rows;
     let weight = |f: usize, tap: usize| ((f * 7 + tap * 13 + f * tap) % 15) as i32 - 7;
     let bias = |f: usize| (f * 11 % 251) as i32 - 125;
     let input = |i: usize| (i * 37 % 65) as i32;
@@ -52,8 +61,9 @@ fn main() -> Result<()> {
         len: len as u32,
     };
     let inputs = height * width * channels;
-    let cols = width - kernel + 1;
-    let outputs = height * cols * filters;
+    let rows = height + 2 * pad - kernel_rows + 1;
+    let cols = width + 2 * pad - kernel + 1;
+    let outputs = rows * cols * filters;
     let plan = postcard::to_allocvec(&Op::Conv {
         src: span(0, inputs),
         dst: span(inputs, outputs),
@@ -61,9 +71,9 @@ fn main() -> Result<()> {
         bias: span(bias_at, filters * 4),
         shifts: span(shift_at, filters),
         hwc: [height as u32, width as u32, channels as u32],
-        kernel: [1, kernel as u32],
+        kernel: [kernel_rows as u32, kernel as u32],
         stride: [1, 1],
-        pad: [0, 0],
+        pad: [pad as u32; 2],
         groups: 1,
         lut: None,
     })?;
@@ -90,11 +100,24 @@ fn main() -> Result<()> {
     pack.resize(pack.len().next_multiple_of(16), 0);
     pack.extend(data);
     let mut reference = Vec::with_capacity(outputs);
-    for y in 0..height {
+    for y in 0..rows {
         for x in 0..cols {
-            let start = (y * width + x) * channels;
             for f in 0..filters {
-                let sum = (0..taps).fold(bias(f), |v, t| v + input(start + t) * weight(f, t));
+                let mut sum = bias(f);
+                for ky in 0..kernel_rows {
+                    for kx in 0..kernel {
+                        if !(pad..pad + height).contains(&(y + ky))
+                            || !(pad..pad + width).contains(&(x + kx))
+                        {
+                            continue;
+                        }
+                        let first = ((y + ky - pad) * width + x + kx - pad) * channels;
+                        let tap = (ky * kernel + kx) * channels;
+                        for c in 0..channels {
+                            sum += input(first + c) * weight(f, tap + c);
+                        }
+                    }
+                }
                 let floor = sum >> shift;
                 let rem = sum - (floor << shift);
                 let half = 1 << (shift - 1);
