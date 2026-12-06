@@ -1171,6 +1171,8 @@ impl Op {
     }
 }
 
+type InputReader<'a> = dyn FnMut(usize, &mut [i8]) -> Result<(), Error> + 'a;
+
 // Little-endian header words after magic: arena bytes, input start/len/exponent,
 // output count, operation bytes, weight bytes, target rounding (0 S3, 1 P4).
 pub struct Model<'a> {
@@ -1311,49 +1313,41 @@ impl<'a> Model<'a> {
         &self,
         arena: &mut [i8],
         mut read: impl FnMut(usize, &mut [i8]) -> Result<(), Error>,
-        mut completed: impl FnMut(),
+        completed: impl FnMut(),
         backend: &K,
         executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         if !self.streams_input() {
             read(0, self.input_mut(arena)?)?;
-            return self.run_scheduled(arena, completed, backend, executor);
         }
-        let arena = arena
-            .get_mut(..self.arena_bytes())
-            .ok_or(Error::ScratchTooSmall {
-                required: self.arena_bytes(),
-            })?;
-        for op in self.operations() {
-            match op? {
-                Op::ReadInput { dst, offset } => {
-                    if offset
-                        .checked_add(dst.len)
-                        .is_none_or(|end| end > self.input_bytes())
-                    {
-                        return Err(Error::Length);
-                    }
-                    read(
-                        offset as usize,
-                        arena.get_mut(dst.range()?).ok_or(Error::Length)?,
-                    )?;
-                }
-                op => op.execute_with(self.weights, self.rounding, arena, backend, executor)?,
-            }
-            completed();
-        }
-        Ok(())
+        self.run_plan(arena, Some(&mut read), completed, backend, executor)
     }
 
     /// Complete all spatial bands of an operator before its output can be reused.
     pub fn run_scheduled<K: BlockKernel>(
         &self,
         arena: &mut [i8],
+        completed: impl FnMut(),
+        backend: &K,
+        executor: &impl RowExecutor<K>,
+    ) -> Result<(), Error> {
+        self.run_plan(arena, None, completed, backend, executor)
+    }
+
+    // Share one decoder stack frame between the resident and streamed routes.
+    // Inlining the reader's decoder into the FFI wrapper reserves its frame
+    // even when that wrapper calls the resident decoder instead.
+    #[inline(never)]
+    fn run_plan<K: BlockKernel>(
+        &self,
+        arena: &mut [i8],
+        mut read: Option<&mut InputReader<'_>>,
         mut completed: impl FnMut(),
         backend: &K,
         executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
-        if self.streams_input() {
+        let streamed = self.streams_input();
+        if streamed && read.is_none() {
             return Err(Error::ReadFailed);
         }
         let arena = arena
@@ -1362,7 +1356,23 @@ impl<'a> Model<'a> {
                 required: self.arena_bytes(),
             })?;
         for op in self.operations() {
-            op?.execute_with(self.weights, self.rounding, arena, backend, executor)?;
+            let op = op?;
+            if let Op::ReadInput { dst, offset } = &op {
+                if !streamed
+                    || offset
+                        .checked_add(dst.len)
+                        .is_none_or(|end| end > self.input_bytes())
+                {
+                    return Err(Error::Length);
+                }
+                let reader = read.as_mut().ok_or(Error::ReadFailed)?;
+                reader(
+                    *offset as usize,
+                    arena.get_mut(dst.range()?).ok_or(Error::Length)?,
+                )?;
+            } else {
+                op.execute_with(self.weights, self.rounding, arena, backend, executor)?;
+            }
             completed();
         }
         Ok(())
