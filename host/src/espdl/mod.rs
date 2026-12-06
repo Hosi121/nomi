@@ -607,6 +607,7 @@ pub fn compile(
     }
     let mut placement = arena::plan(&life)?;
     let mut tiled = HashMap::new();
+    let mut input_view = None;
     if small {
         let ids: HashMap<_, _> = names
             .iter()
@@ -645,12 +646,32 @@ pub fn compile(
             tiled.insert(i, tile);
             skip = Some(i + 1);
         }
-        let candidate = arena::plan(&striped)?;
+        let mut candidate = arena::plan(&striped)?;
+        if let Some(tile) = tiled.get(&0)
+            && steps[0].n.ins[0] == g.input
+            && life[0].last == 0
+            && tile.can_reuse_image(shapes[&g.input][1].try_into()?)?
+        {
+            let mut shared = striped.clone();
+            shared[0].last = shared[0].last.max(shared[tile.output].last);
+            shared[tile.output].len = 0;
+            let mut layout = arena::plan(&shared)?;
+            if layout.0 < candidate.0 {
+                layout.1[tile.output] = Span {
+                    start: layout.1[0].start,
+                    len: striped[tile.output].len,
+                };
+                input_view = Some(tile.output);
+                candidate = layout;
+                striped = shared;
+            }
+        }
         if candidate.0 < placement.0 {
             placement = candidate;
             life = striped;
         } else {
             tiled.clear();
+            input_view = None;
         }
     }
     let (peak, spans) = placement;
@@ -662,7 +683,7 @@ pub fn compile(
             .enumerate()
             .map(|(owner, ((name, &life), &span))| arena::Binding {
                 name,
-                owner,
+                owner: if input_view == Some(owner) { 0 } else { owner },
                 offset: 0,
                 span,
                 life,

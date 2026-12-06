@@ -46,4 +46,24 @@ module input_rows {
     val output = ((h+1)/2+1)/2
     0.to(output-1).forall(y => 1.to(output-y).forall(n => nested(h,y,n)))
   }))
+  // The first producer and consumer both have kernel 3, stride 2, pad 1.
+  // Check every remaining row and tap whenever an output prefix has been
+  // written over the input. Pitch is measured in bytes per row.
+  pure def safePrefix(h, srcPitch, dstPitch, y) = {
+    val midH = (h+1)/2
+    val outH = (midH+1)/2
+    val written = y*dstPitch
+    val earliest = first(first(y,2,1,midH),2,1,h)*srcPitch
+    written > earliest or y.to(outH-1).forall(pixel => 0.to(2).forall(b => {
+      val mid = 2*pixel+b-1
+      mid < 0 or mid >= midH or 0.to(2).forall(a => {
+        val raw = 2*mid+a-1
+        raw < 0 or raw >= h or raw*srcPitch >= written
+      })
+    }))
+  }
+  run overwriteTest = assert(5.to(32).forall(h => 1.to(3).forall(srcPitch =>
+    1.to(6).forall(dstPitch => 1.to(((h+1)/2+1)/2-1).forall(y =>
+        safePrefix(h,srcPitch,dstPitch,y))))))
+  run haloOverlapWitnessTest = assert(8*4 > (4*8-3)*1)
 }

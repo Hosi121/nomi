@@ -122,6 +122,23 @@ impl Pair {
         }))
     }
 
+    /// A completed stripe may replace the front of the original image only if
+    /// every following stripe starts reading beyond that written prefix.
+    /// Each source band is fully consumed before its consumer writes output.
+    pub(super) fn can_reuse_image(&self, height: u32) -> Result<bool> {
+        if size(self.out_rows, self.out_pitch)? > size(height, self.source_pitch)? {
+            return Ok(false);
+        }
+        for y in (TILE_ROWS..self.out_rows).step_by(TILE_ROWS as usize) {
+            let mid = window(y, TILE_ROWS.min(self.out_rows - y), self.mid_rows, 3, 2, 1)?;
+            let raw = window(mid.first, mid.rows, height, 3, 2, 1)?;
+            if size(y, self.out_pitch)? > size(raw.first, self.source_pitch)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn emit(
         self,
         first: &Op,
@@ -320,18 +337,28 @@ mod tests {
                     for op in [&first, &second] {
                         op.execute(data, rounding, &mut reference).unwrap();
                     }
-                    let mut actual = input.clone();
-                    let mut remaining = plan.as_slice();
-                    while !remaining.is_empty() {
-                        let (op, rest) = postcard::take_from_bytes::<Op>(remaining).unwrap();
-                        op.execute(data, rounding, &mut actual).unwrap();
-                        remaining = rest;
+                    let mut plans = vec![(plan.clone(), out)];
+                    if !joined && tile.can_reuse_image(h).unwrap() {
+                        let overlapping = span(0, out.len);
+                        let next = conv(mid, overlapping, mid_h);
+                        let mut ops = Vec::new();
+                        tile.emit(&first, &next, scratch, &mut ops).unwrap();
+                        plans.push((ops, overlapping));
                     }
-                    assert_eq!(
-                        out.read(&actual),
-                        out.read(&reference),
-                        "height {h}, joined {joined}"
-                    );
+                    for (ops, dest) in plans {
+                        let mut actual = input.clone();
+                        let mut remaining = ops.as_slice();
+                        while !remaining.is_empty() {
+                            let (op, rest) = postcard::take_from_bytes::<Op>(remaining).unwrap();
+                            op.execute(data, rounding, &mut actual).unwrap();
+                            remaining = rest;
+                        }
+                        assert_eq!(
+                            dest.read(&actual),
+                            out.read(&reference),
+                            "height {h}, joined {joined}"
+                        );
+                    }
                 }
             }
         }
