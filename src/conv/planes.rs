@@ -1,0 +1,38 @@
+//! Synchronous execution of complete CHW output planes. Each plane keeps the
+//! original input-channel and tap order, including all FP32 additions.
+pub type PlaneJob<'a> = dyn Fn(usize, &mut [f32]) + Sync + 'a;
+
+/// Call the job once per plane and join all jobs before returning. Checkpoints
+/// belong to the calling task. The estimate is the number of MACs per plane.
+pub trait PlaneExecutor {
+    fn for_each(
+        &self,
+        out: &mut [f32],
+        plane: usize,
+        cost: usize,
+        checkpoint: &mut dyn FnMut(),
+        job: &PlaneJob<'_>,
+    );
+}
+
+pub struct SerialPlanes;
+impl PlaneExecutor for SerialPlanes {
+    fn for_each(
+        &self,
+        out: &mut [f32],
+        plane: usize,
+        _: usize,
+        checkpoint: &mut dyn FnMut(),
+        job: &PlaneJob<'_>,
+    ) {
+        for (i, dest) in out.chunks_exact_mut(plane).enumerate() {
+            checkpoint();
+            job(i, dest);
+        }
+    }
+}
+
+pub(crate) struct Schedule<'a> {
+    pub executor: &'a dyn PlaneExecutor,
+    pub checkpoint: &'a mut dyn FnMut(),
+}

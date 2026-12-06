@@ -162,6 +162,68 @@ pub unsafe extern "C" fn nomi_run_from_reader(
     after_op: Option<extern "C" fn()>,
     checkpoint: Option<extern "C" fn()>,
 ) -> i32 {
+    let hooks = Fp32Hooks {
+        user,
+        reader,
+        after_op,
+        checkpoint,
+    };
+    unsafe {
+        run_fp32(
+            ptr,
+            len,
+            arena,
+            arena_floats,
+            &hooks,
+            &nomi::conv::SerialPlanes,
+        )
+    }
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub struct Fp32Hooks {
+    user: *mut core::ffi::c_void,
+    reader: Option<unsafe extern "C" fn(*mut core::ffi::c_void, usize, *mut f32, usize) -> i32>,
+    after_op: Option<extern "C" fn()>,
+    checkpoint: Option<extern "C" fn()>,
+}
+
+/// # Safety
+/// Same model and arena contract as nomi_run_from_reader. The component holds
+/// the live worker lock; any non-null hooks pointer covers this complete struct.
+#[cfg(feature = "esp-dual-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_fp32_run_dispatched(
+    worker: *mut core::ffi::c_void,
+    ptr: *const u8,
+    len: usize,
+    arena: *mut f32,
+    arena_floats: usize,
+    hooks: *const Fp32Hooks,
+) -> i32 {
+    let default = Fp32Hooks::default();
+    let hooks = unsafe { hooks.as_ref() }.unwrap_or(&default);
+    unsafe {
+        run_fp32(
+            ptr,
+            len,
+            arena,
+            arena_floats,
+            hooks,
+            &rows::DeviceRows(worker),
+        )
+    }
+}
+
+unsafe fn run_fp32(
+    ptr: *const u8,
+    len: usize,
+    arena: *mut f32,
+    arena_floats: usize,
+    hooks: &Fp32Hooks,
+    executor: &dyn nomi::conv::PlaneExecutor,
+) -> i32 {
     if arena.is_null() || !arena.is_aligned() || arena_floats > isize::MAX as usize / 4 {
         return -1;
     }
@@ -171,20 +233,20 @@ pub unsafe extern "C" fn nomi_run_from_reader(
     };
     let arena = unsafe { slice::from_raw_parts_mut(arena, arena_floats) };
     let done = || {
-        if let Some(f) = after_op {
+        if let Some(f) = hooks.after_op {
             f()
         }
     };
     let tick = || {
-        if let Some(f) = checkpoint {
+        if let Some(f) = hooks.checkpoint {
             f()
         }
     };
-    let result = match reader {
-        Some(read) => model.run_from_reader(
+    let result = match hooks.reader {
+        Some(read) => model.run_from_reader_scheduled(
             arena,
             |offset, dest| {
-                if unsafe { read(user, offset, dest.as_mut_ptr(), dest.len()) } == 0 {
+                if unsafe { read(hooks.user, offset, dest.as_mut_ptr(), dest.len()) } == 0 {
                     Ok(())
                 } else {
                     Err(Error::ReadFailed)
@@ -192,8 +254,9 @@ pub unsafe extern "C" fn nomi_run_from_reader(
             },
             done,
             tick,
+            executor,
         ),
-        None => model.run_with_callbacks(arena, done, tick),
+        None => model.run_scheduled(arena, done, tick, executor),
     };
     result.map_or_else(status, |_| 0)
 }

@@ -81,6 +81,19 @@ int32_t nomi_i8_run_dual(nomi_worker_t *w, const uint8_t *model, size_t bytes, i
     return result;
 }
 
+extern int32_t nomi_fp32_run_dispatched(nomi_worker_t *, const uint8_t *, size_t, float *,
+                                        size_t, const nomi_fp32_hooks_t *);
+
+int32_t nomi_fp32_run_dual(nomi_worker_t *w, const uint8_t *model, size_t bytes, float *arena,
+                           size_t arena_floats, const nomi_fp32_hooks_t *hooks) {
+    if (!w) return -1;
+    xSemaphoreTake(w->lock, portMAX_DELAY);
+    w->calls = 0;
+    int32_t result = nomi_fp32_run_dispatched(w, model, bytes, arena, arena_floats, hooks);
+    xSemaphoreGive(w->lock);
+    return result;
+}
+
 void nomi_worker_stats(nomi_worker_t *w, uint32_t *jobs, uint32_t *free_stack_bytes) {
     if (!w) return;
     xSemaphoreTake(w->lock, portMAX_DELAY);

@@ -53,6 +53,15 @@ typedef struct nomi_worker nomi_worker_t;
 nomi_worker_t *nomi_worker_create(void);
 int32_t nomi_i8_run_dual(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
                          int8_t *arena, size_t arena_bytes, void (*after_op)(void));
+// A null reader uses the resident CHW input. All hooks execute on the caller.
+typedef struct {
+    void *user;
+    int32_t (*read)(void *, size_t, float *, size_t);
+    void (*after_op)(void);
+    void (*checkpoint)(void);
+} nomi_fp32_hooks_t;
+int32_t nomi_fp32_run_dual(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
+                           float *arena, size_t arena_floats, const nomi_fp32_hooks_t *hooks);
 void nomi_worker_stats(nomi_worker_t *worker, uint32_t *jobs, uint32_t *free_stack_bytes);
 void nomi_worker_destroy(nomi_worker_t *worker);
 

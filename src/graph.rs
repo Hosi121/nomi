@@ -1,7 +1,10 @@
 //! A compact FP32 execution plan with offline buffer assignment and borrowed weights.
 use crate::{
     Error, Image,
-    conv::{Conv2d, Fp32, Layer, channel_pair_scratch, channel_pair_with},
+    conv::{
+        Conv2d, Fp32, Layer, PlaneExecutor, Schedule, SerialPlanes, channel_pair_scratch,
+        channel_pair_with,
+    },
     sigmoid,
 };
 use serde::{Deserialize, Serialize};
@@ -261,14 +264,21 @@ fn pair(x: [u32; 2]) -> [usize; 2] {
 
 impl Op {
     pub fn execute(&self, weights: &[f32], arena: &mut [f32]) -> Result<(), Error> {
-        self.execute_with(weights, arena, || {})
+        self.execute_with(
+            weights,
+            arena,
+            &mut Schedule {
+                executor: &SerialPlanes,
+                checkpoint: &mut || {},
+            },
+        )
     }
 
     fn execute_with(
         &self,
         weights: &[f32],
         arena: &mut [f32],
-        mut checkpoint: impl FnMut(),
+        schedule: &mut Schedule,
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
@@ -297,7 +307,7 @@ impl Op {
                 Layer::fp32(s, w.read(weights)?, bias.read(weights)?, silu)?.run_with(
                     inputs.get(src)?,
                     out,
-                    &mut checkpoint,
+                    schedule,
                 )?;
             }
             ConvPairRows {
@@ -343,7 +353,7 @@ impl Op {
                     }
                 }
                 let (out, scratch) = work.split_at_mut(dst.len as usize);
-                channel_pair_with(&a, &b, &slices, out, rows, scratch, &mut checkpoint)?;
+                channel_pair_with(&a, &b, &slices, out, rows, scratch, schedule)?;
             }
             PointwiseUpsamplePart {
                 src,
@@ -397,42 +407,42 @@ impl Op {
                 if end > channels {
                     return Err(Error::InvalidShape);
                 }
-                for ((o, row), &b) in out
-                    .chunks_exact_mut(plane)
-                    .zip(weights.chunks_exact(channels))
-                    .zip(bias)
-                {
-                    checkpoint();
-                    if first == 0 {
-                        o.fill(b);
-                    }
-                    if let Some(width) = width {
-                        for (&w, values) in row[first..end]
-                            .iter()
-                            .zip(source.chunks_exact(source_plane))
-                        {
-                            for (twice, src_row) in o
-                                .chunks_exact_mut(4 * width)
-                                .zip(values.chunks_exact(width))
+                let cost = plane.saturating_mul(end - first);
+                schedule
+                    .executor
+                    .for_each(out, plane, cost, schedule.checkpoint, &|ch, o| {
+                        let b = bias[ch];
+                        let row = &weights[ch * channels..][..channels];
+                        if first == 0 {
+                            o.fill(b);
+                        }
+                        if let Some(width) = width {
+                            for (&w, values) in row[first..end]
+                                .iter()
+                                .zip(source.chunks_exact(source_plane))
                             {
-                                for row in twice.chunks_exact_mut(2 * width) {
-                                    for (pair, &v) in row.chunks_exact_mut(2).zip(src_row) {
-                                        let product = w * v;
-                                        pair[0] += product;
-                                        pair[1] += product;
+                                for (twice, src_row) in o
+                                    .chunks_exact_mut(4 * width)
+                                    .zip(values.chunks_exact(width))
+                                {
+                                    for row in twice.chunks_exact_mut(2 * width) {
+                                        for (pair, &v) in row.chunks_exact_mut(2).zip(src_row) {
+                                            let product = w * v;
+                                            pair[0] += product;
+                                            pair[1] += product;
+                                        }
                                     }
                                 }
                             }
+                        } else {
+                            crate::conv::add_pointwise(o, &row[first..end], source);
                         }
-                    } else {
-                        crate::conv::add_pointwise(o, &row[first..end], source);
-                    }
-                    if end == channels && silu {
-                        for v in o {
-                            *v = crate::silu(*v);
+                        if end == channels && silu {
+                            for v in o {
+                                *v = crate::silu(*v);
+                            }
                         }
-                    }
-                }
+                    });
             }
             Add { left, right, dst } | Mul { left, right, dst } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -518,27 +528,31 @@ impl Op {
                 if a.len() != i.elements()? || out.len() != o.elements()? {
                     return Err(Error::Length);
                 }
-                for (in_plane, out_plane) in a
-                    .chunks_exact(i.height * i.width)
-                    .zip(out.chunks_exact_mut(o.height * o.width))
-                {
-                    checkpoint();
-                    for (y, row) in out_plane.chunks_exact_mut(o.width).enumerate() {
-                        let y0 = (y * sy).saturating_sub(py).min(i.height);
-                        let y1 = (y * sy + kh).saturating_sub(py).min(i.height);
-                        for (x, v) in row.iter_mut().enumerate() {
-                            let x0 = (x * sx).saturating_sub(px).min(i.width);
-                            let x1 = (x * sx + kw).saturating_sub(px).min(i.width);
-                            let mut max = f32::NEG_INFINITY;
-                            for iy in y0..y1 {
-                                for &val in &in_plane[iy * i.width + x0..iy * i.width + x1] {
-                                    max = max.max(val);
+                let plane = o.height * o.width;
+                schedule.executor.for_each(
+                    out,
+                    plane,
+                    plane.saturating_mul(kh * kw),
+                    schedule.checkpoint,
+                    &|ch, out_plane| {
+                        let in_plane = &a[ch * i.height * i.width..][..i.height * i.width];
+                        for (y, row) in out_plane.chunks_exact_mut(o.width).enumerate() {
+                            let y0 = (y * sy).saturating_sub(py).min(i.height);
+                            let y1 = (y * sy + kh).saturating_sub(py).min(i.height);
+                            for (x, v) in row.iter_mut().enumerate() {
+                                let x0 = (x * sx).saturating_sub(px).min(i.width);
+                                let x1 = (x * sx + kw).saturating_sub(px).min(i.width);
+                                let mut max = f32::NEG_INFINITY;
+                                for iy in y0..y1 {
+                                    for &val in &in_plane[iy * i.width + x0..iy * i.width + x1] {
+                                        max = max.max(val);
+                                    }
                                 }
+                                *v = max;
                             }
-                            *v = max;
                         }
-                    }
-                }
+                    },
+                );
             }
             Upsample2x { src, dst, chw } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -603,15 +617,21 @@ impl Op {
                     .zip(b.chunks_exact(nb))
                     .zip(out.chunks_exact_mut(no))
                 {
-                    for (a, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
-                        checkpoint();
-                        row.fill(0.0);
-                        for (&v, br) in a.iter().zip(b.chunks_exact(n)) {
-                            for (sum, &w) in row.iter_mut().zip(br) {
-                                *sum += v * w;
+                    schedule.executor.for_each(
+                        o,
+                        n,
+                        n.saturating_mul(k),
+                        schedule.checkpoint,
+                        &|idx, row| {
+                            let a = &a[idx * k..][..k];
+                            row.fill(0.0);
+                            for (&v, br) in a.iter().zip(b.chunks_exact(n)) {
+                                for (sum, &w) in row.iter_mut().zip(br) {
+                                    *sum += v * w;
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 }
             }
             Attention {
@@ -644,7 +664,7 @@ impl Op {
                     out,
                     work,
                     scale,
-                    &mut checkpoint,
+                    &mut *schedule.checkpoint,
                 )?;
             }
             Softmax { src, dst, width } => {
@@ -784,9 +804,21 @@ impl<'a> Model<'a> {
     pub fn run_from_reader(
         &self,
         arena: &mut [f32],
+        read: impl FnMut(usize, &mut [f32]) -> Result<(), Error>,
+        completed: impl FnMut(),
+        checkpoint: impl FnMut(),
+    ) -> Result<(), Error> {
+        self.run_from_reader_scheduled(arena, read, completed, checkpoint, &SerialPlanes)
+    }
+
+    /// Execute an input-row plan with a shared synchronous plane executor.
+    pub fn run_from_reader_scheduled(
+        &self,
+        arena: &mut [f32],
         mut read: impl FnMut(usize, &mut [f32]) -> Result<(), Error>,
         mut completed: impl FnMut(),
         mut checkpoint: impl FnMut(),
+        executor: &dyn PlaneExecutor,
     ) -> Result<(), Error> {
         let arena = arena
             .get_mut(..self.arena_elements())
@@ -795,7 +827,7 @@ impl<'a> Model<'a> {
             })?;
         if self.input().len != 0 {
             read(0, self.input_mut(arena)?)?;
-            return self.run_with_callbacks(arena, completed, checkpoint);
+            return self.run_scheduled(arena, completed, checkpoint, executor);
         }
         let mut ops = self.operations();
         let Some(Op::InputConvPairRows {
@@ -814,6 +846,10 @@ impl<'a> Model<'a> {
         let [output, scratch] = arena
             .get_disjoint_mut([dst.range()?, scratch.range()?])
             .map_err(|_| Error::InvalidModel)?;
+        let mut schedule = Schedule {
+            executor,
+            checkpoint: &mut checkpoint,
+        };
         crate::conv::channel_pair_from_reader(
             &first,
             &next,
@@ -821,11 +857,11 @@ impl<'a> Model<'a> {
             output,
             rows as usize,
             scratch,
-            &mut checkpoint,
+            &mut schedule,
         )?;
         completed();
         for op in ops {
-            op?.execute_with(self.weights, arena, &mut checkpoint)?;
+            op?.execute_with(self.weights, arena, &mut schedule)?;
             completed();
         }
         Ok(())
@@ -841,16 +877,31 @@ impl<'a> Model<'a> {
     pub fn run_with_callbacks(
         &self,
         arena: &mut [f32],
+        completed: impl FnMut(),
+        checkpoint: impl FnMut(),
+    ) -> Result<(), Error> {
+        self.run_scheduled(arena, completed, checkpoint, &SerialPlanes)
+    }
+
+    /// Execute a resident-input plan using independent output planes.
+    pub fn run_scheduled(
+        &self,
+        arena: &mut [f32],
         mut completed: impl FnMut(),
         mut checkpoint: impl FnMut(),
+        executor: &dyn PlaneExecutor,
     ) -> Result<(), Error> {
+        let mut schedule = Schedule {
+            executor,
+            checkpoint: &mut checkpoint,
+        };
         let arena = arena
             .get_mut(..self.arena_elements())
             .ok_or(Error::ScratchTooSmall {
                 required: self.arena_elements(),
             })?;
         for op in self.operations() {
-            op?.execute_with(self.weights, arena, &mut checkpoint)?;
+            op?.execute_with(self.weights, arena, &mut schedule)?;
             completed();
         }
         Ok(())

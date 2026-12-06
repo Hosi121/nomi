@@ -77,7 +77,7 @@ void app_main(void) {
     uint32_t capacity = err ? 0 : info.arena_floats;
 #endif
     value_t *arena = NULL;
-#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+#if defined(CONFIG_NOMI_DUAL_CORE)
     nomi_worker_t *worker = NULL;
 #endif
     if (err || !capacity || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
@@ -93,10 +93,10 @@ void app_main(void) {
         goto done;
     }
     unsigned frames = 1;
-#if defined(NOMI_INT8) && CONFIG_NOMI_BENCHMARK_FRAMES
+#if CONFIG_NOMI_BENCHMARK_FRAMES
     frames = CONFIG_NOMI_BENCHMARK_FRAMES;
 #endif
-#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+#if defined(CONFIG_NOMI_DUAL_CORE)
     const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     size_t before_worker = heap_caps_get_free_size(internal);
     worker = nomi_worker_create();
@@ -131,10 +131,12 @@ void app_main(void) {
 #endif
         int64_t start = esp_timer_get_time();
         op_start = esp_cpu_get_cycle_count();
+#if defined(CONFIG_NOMI_DUAL_CORE)
+        const bool dual = !CONFIG_NOMI_BENCHMARK_FRAMES || frame >= CONFIG_NOMI_BENCHMARK_FRAMES;
+#endif
 #ifdef NOMI_INT8
         void (*completed)(void) = CONFIG_NOMI_BENCHMARK_FRAMES ? NULL : after_op;
 #if defined(CONFIG_NOMI_DUAL_CORE)
-        const bool dual = !CONFIG_NOMI_BENCHMARK_FRAMES || frame >= CONFIG_NOMI_BENCHMARK_FRAMES;
         if (dual)
             err = nomi_i8_run_dual(worker, model, MODEL_BYTES, arena, capacity, completed);
         else
@@ -142,6 +144,13 @@ void app_main(void) {
             err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, completed);
 #else
         last_yield_us = start;
+#if defined(CONFIG_NOMI_DUAL_CORE)
+        const nomi_fp32_hooks_t hooks = {.read = input_count ? NULL : read_input,
+                                         .after_op = checkpoint, .checkpoint = checkpoint};
+        if (dual)
+            err = nomi_fp32_run_dual(worker, model, MODEL_BYTES, arena, capacity, &hooks);
+        else
+#endif
         err = input_count ? nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, checkpoint, checkpoint)
                           : nomi_run_from_reader(model, MODEL_BYTES, arena, capacity, NULL, read_input, checkpoint, checkpoint);
 #endif
@@ -154,6 +163,9 @@ void app_main(void) {
         const value_t *expected = ref;
         size_t pos = 0, failures = 0;
         float worst = 0.f;
+#if !defined(NOMI_INT8) && CONFIG_NOMI_BENCHMARK_FRAMES
+        size_t bit_differences = 0;
+#endif
         for (uint32_t i = 0; i < info.outputs; ++i) {
             uint32_t offset, n;
 #ifdef NOMI_INT8
@@ -173,6 +185,9 @@ void app_main(void) {
                 if (diff != 0.f) ++failures;
 #else
                 if (!(diff <= 1e-4f + 1e-5f*fabsf(expected[pos]))) ++failures;
+#if CONFIG_NOMI_BENCHMARK_FRAMES
+                if (memcmp(&arena[offset+j], &expected[pos], sizeof(value_t))) ++bit_differences;
+#endif
 #endif
             }
         }
@@ -182,7 +197,10 @@ void app_main(void) {
             ESP_LOGE("nomi", "YOLO FAIL values=%u failures=%u max_abs=%.7f", (unsigned)pos, (unsigned)failures, worst);
             goto done;
         }
-#if defined(NOMI_INT8) && CONFIG_NOMI_BENCHMARK_FRAMES
+#if CONFIG_NOMI_BENCHMARK_FRAMES
+#ifndef NOMI_INT8
+        ESP_LOGI("nomi", "fp32_reference_bit_differences=%u", (unsigned)bit_differences);
+#endif
         unsigned cores = 1;
         uint32_t jobs = 0, free_stack = 0;
 #if defined(CONFIG_NOMI_DUAL_CORE)
@@ -195,7 +213,7 @@ void app_main(void) {
                  frame, cores, (unsigned)jobs, (unsigned)free_stack, elapsed, active_cycles);
 #endif
         if (frame + 1 == frames) {
-#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+#if defined(CONFIG_NOMI_DUAL_CORE)
             nomi_worker_destroy(worker);
             worker = NULL;
 #endif
@@ -206,7 +224,7 @@ void app_main(void) {
         }
     }
 done:
-#if defined(NOMI_INT8) && defined(CONFIG_NOMI_DUAL_CORE)
+#if defined(CONFIG_NOMI_DUAL_CORE)
     nomi_worker_destroy(worker);
 #endif
     free(arena);

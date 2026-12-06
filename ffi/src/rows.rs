@@ -13,19 +13,19 @@ unsafe extern "C" {
     fn nomi_join(worker: *mut c_void);
 }
 
-struct Band<'a, T, F> {
+struct Band<'a, T, R, F> {
     job: &'a F,
     row: usize,
     output: &'a mut [T],
-    result: Result<(), Error>,
+    result: R,
 }
 
-unsafe extern "C" fn compute<T: Send, F>(arg: *mut c_void)
+unsafe extern "C" fn compute<T: Send, R: Send, F>(arg: *mut c_void)
 where
-    F: Fn(usize, &mut [T]) -> Result<(), Error> + Sync,
+    F: Fn(usize, &mut [T]) -> R + Sync,
 {
     // Invoked once; the caller rejoins before it reads this descriptor.
-    let band = unsafe { &mut *arg.cast::<Band<'_, T, F>>() };
+    let band = unsafe { &mut *arg.cast::<Band<'_, T, R, F>>() };
     band.result = (band.job)(band.row, band.output);
 }
 
@@ -37,30 +37,31 @@ impl Drop for Join {
 }
 
 impl DeviceRows {
-    fn split<T: Send, F>(
+    fn split<T: Send, R: Send, F>(
         &self,
         output: &mut [T],
         row: usize,
         split: usize,
+        initial: R,
         job: F,
-    ) -> Result<(), Error>
+    ) -> (R, R)
     where
-        F: Fn(usize, &mut [T]) -> Result<(), Error> + Sync,
+        F: Fn(usize, &mut [T]) -> R + Sync,
     {
         let (head, tail) = output.split_at_mut(split);
         let mut remote = Band {
             job: &job,
             row,
             output: tail,
-            result: Ok(()),
+            result: initial,
         };
         // The acquired worker accepts exactly one outstanding band. The guard
         // joins before the descriptor goes out of scope on every return path.
-        unsafe { nomi_fork(self.0, compute::<T, F>, (&raw mut remote).cast()) };
+        unsafe { nomi_fork(self.0, compute::<T, R, F>, (&raw mut remote).cast()) };
         let join = Join(self.0);
         let local = job(0, head);
         drop(join);
-        local.and(remote.result)
+        (local, remote.result)
     }
 }
 
@@ -72,9 +73,43 @@ impl<K: Sync> RowExecutor<K> for DeviceRows {
         if !self.0.is_null()
             && let Some((row, split)) = work.midpoint(output.len(), 65536)
         {
-            self.split(output, row, split, |at, dst| job(kernel, at, dst))
+            let (a, b) = self.split(output, row, split, Ok(()), |at, dst| job(kernel, at, dst));
+            a.and(b)
         } else {
             job(kernel, 0, output)
+        }
+    }
+}
+
+impl nomi::conv::PlaneExecutor for DeviceRows {
+    fn for_each(
+        &self,
+        out: &mut [f32],
+        plane: usize,
+        cost: usize,
+        checkpoint: &mut dyn FnMut(),
+        job: &nomi::conv::PlaneJob<'_>,
+    ) {
+        let planes = out.len() / plane;
+        if self.0.is_null() || planes < 2 || cost.saturating_mul(planes) < 32768 {
+            nomi::conv::SerialPlanes.for_each(out, plane, cost, checkpoint, job);
+            return;
+        }
+        // Keep checkpoints on the caller and bound its time between them.
+        let wave = (1048576 / cost.max(1)).max(2).min(planes);
+        for (i, band) in out.chunks_mut(wave * plane).enumerate() {
+            checkpoint();
+            let count = band.len() / plane;
+            if count == 1 {
+                job(i * wave, band);
+                continue;
+            }
+            let half = count / 2;
+            self.split(band, half, half * plane, (), |first, dst| {
+                for (j, one) in dst.chunks_exact_mut(plane).enumerate() {
+                    job(i * wave + first + j, one);
+                }
+            });
         }
     }
 }

@@ -1,4 +1,8 @@
 //! Direct grouped convolution and row-tiled composition. Weights use OIHW order.
+mod planes;
+pub(crate) use planes::Schedule;
+pub use planes::{PlaneExecutor, PlaneJob, SerialPlanes};
+
 use crate::{Error, Image, quant::Requant, silu};
 
 #[derive(Clone, Copy, Debug)]
@@ -347,14 +351,21 @@ impl<'a> Layer<'a, Fp32<'a>> {
     /// Traverse adjacent output columns together, preserving the accumulation order
     /// within each pixel. All temporary values live in the output tensor.
     pub fn run(&self, input: &[f32], output: &mut [f32]) -> Result<(), Error> {
-        self.run_with(input, output, || {})
+        self.run_with(
+            input,
+            output,
+            &mut Schedule {
+                executor: &SerialPlanes,
+                checkpoint: &mut || {},
+            },
+        )
     }
 
     pub(crate) fn run_with(
         &self,
         input: &[f32],
         output: &mut [f32],
-        mut checkpoint: impl FnMut(),
+        schedule: &mut Schedule,
     ) -> Result<(), Error> {
         let s = self.shape;
         if input.len() != s.input.elements()? || output.len() != s.output.elements()? {
@@ -365,24 +376,27 @@ impl<'a> Layer<'a, Fp32<'a>> {
         let ic = s.input.channels / s.groups;
         let oc = s.output.channels / s.groups;
         let [kh, kw] = s.kernel;
-        for (channel, out) in output.chunks_exact_mut(op).enumerate() {
-            checkpoint();
-            out.fill(self.math.bias[channel]);
-            let filters = &self.weights[channel * ic * kh * kw..][..ic * kh * kw];
-            let group = &input[(channel / oc) * ic * ip..][..ic * ip];
-            if s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0] {
-                add_pointwise(out, filters, group);
-            } else {
-                for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip)) {
-                    accumulate_spatial_plane(s, filter, plane, 0, out, 0);
+        let cost = op.saturating_mul(ic * kh * kw);
+        schedule
+            .executor
+            .for_each(output, op, cost, schedule.checkpoint, &|channel, out| {
+                out.fill(self.math.bias[channel]);
+                let filters = &self.weights[channel * ic * kh * kw..][..ic * kh * kw];
+                let group = &input[(channel / oc) * ic * ip..][..ic * ip];
+                if s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0] {
+                    add_pointwise(out, filters, group);
+                } else {
+                    for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip))
+                    {
+                        accumulate_spatial_plane(s, filter, plane, 0, out, 0);
+                    }
                 }
-            }
-            if self.math.use_silu {
-                for v in out {
-                    *v = silu(*v);
+                if self.math.use_silu {
+                    for v in out {
+                        *v = silu(*v);
+                    }
                 }
-            }
-        }
+            });
         Ok(())
     }
 
@@ -632,7 +646,18 @@ pub fn run_channel_pair_rows<'a, 'b>(
     rows: usize,
     scratch: &mut [f32],
 ) -> Result<(), Error> {
-    channel_pair_with(first, next, sources, output, rows, scratch, || {})
+    channel_pair_with(
+        first,
+        next,
+        sources,
+        output,
+        rows,
+        scratch,
+        &mut Schedule {
+            executor: &SerialPlanes,
+            checkpoint: &mut || {},
+        },
+    )
 }
 
 pub(crate) fn channel_pair_with<'a, 'b>(
@@ -642,7 +667,7 @@ pub(crate) fn channel_pair_with<'a, 'b>(
     output: &mut [f32],
     rows: usize,
     scratch: &mut [f32],
-    mut checkpoint: impl FnMut(),
+    schedule: &mut Schedule,
 ) -> Result<(), Error> {
     let plane = first.shape.input.height * first.shape.input.width;
     let mut channels = 0usize;
@@ -664,7 +689,7 @@ pub(crate) fn channel_pair_with<'a, 'b>(
         output,
         rows,
         scratch,
-        &mut checkpoint,
+        schedule,
     )
 }
 
@@ -687,7 +712,7 @@ pub(crate) fn channel_pair_from_reader<'a, 'b>(
     output: &mut [f32],
     rows: usize,
     scratch: &mut [f32],
-    mut checkpoint: impl FnMut(),
+    schedule: &mut Schedule,
 ) -> Result<(), Error> {
     let (a, b) = (first.shape, next.shape);
     let middle = channel_pair_scratch(
@@ -711,7 +736,7 @@ pub(crate) fn channel_pair_from_reader<'a, 'b>(
         output,
         rows,
         tile,
-        &mut checkpoint,
+        schedule,
     )
 }
 
@@ -722,7 +747,7 @@ fn pair_rows<'a, 'b>(
     output: &mut [f32],
     rows: usize,
     scratch: &mut [f32],
-    checkpoint: &mut impl FnMut(),
+    schedule: &mut Schedule,
 ) -> Result<(), Error> {
     let (a, b) = (first.shape, next.shape);
     if a.output != b.input || output.len() != b.output.elements()? {
@@ -778,7 +803,7 @@ fn pair_rows<'a, 'b>(
             }
         };
         for c in 0..a.output.channels {
-            checkpoint();
+            (schedule.checkpoint)();
             tile.fill(first.math.bias[c]);
             let base = c / og1 * ig1;
             // Walk source spans in channel order. Restrict every group to its own input interval.
@@ -798,16 +823,21 @@ fn pair_rows<'a, 'b>(
             }
             let group = c / ig2 * og2;
             let dest = &mut output[group * op..(group + og2) * op];
-            for (j, o) in dest.chunks_exact_mut(op).enumerate() {
-                next.add_plane(
-                    j + group,
-                    c % ig2,
-                    tile,
-                    top,
-                    &mut o[y * b.output.width..end * b.output.width],
-                    y,
-                );
-            }
+            let cost = (end - y)
+                .saturating_mul(b.output.width)
+                .saturating_mul(b.kernel[0] * b.kernel[1]);
+            schedule
+                .executor
+                .for_each(dest, op, cost, &mut || {}, &|j, o| {
+                    next.add_plane(
+                        j + group,
+                        c % ig2,
+                        tile,
+                        top,
+                        &mut o[y * b.output.width..end * b.output.width],
+                        y,
+                    );
+                });
         }
     }
     if next.math.use_silu {
