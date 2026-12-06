@@ -48,6 +48,34 @@
       "output_values": 302400,
       "max_absolute_error": 0.0,
       "guest_cycles": 449567090
+    },
+    "guest_cycles_by_operation_kind": {
+      "s3": {
+        "Conv[3, 3]": 164394995,
+        "JoinedPointwise": 150445344,
+        "Conv[1, 1]": 90402885,
+        "Conv[3, 3] depthwise": 65400033,
+        "AlignedConv[3, 3]": 51876543,
+        "MatMul": 24577017,
+        "Lut": 15190602,
+        "Pool": 7529109,
+        "Add": 5189766,
+        "Copy": 2791546,
+        "Softmax": 1549605
+      },
+      "p4": {
+        "Conv[3, 3]": 117414147,
+        "JoinedPointwise": 110946914,
+        "Conv[1, 1]": 72850184,
+        "Conv[3, 3] depthwise": 56321285,
+        "AlignedConv[3, 3]": 44731199,
+        "MatMul": 20320939,
+        "Lut": 11815562,
+        "Pool": 7362122,
+        "Add": 4151845,
+        "Copy": 2748542,
+        "Softmax": 904140
+      }
     }
   },
   "fp32_yolo640": {
