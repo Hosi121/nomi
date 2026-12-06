@@ -39,19 +39,21 @@ impl Requant {
 
     #[inline]
     pub fn apply(self, value: i32) -> i8 {
-        let shift = self.right_shift;
-        let rounded = if shift <= 0 {
-            // Clamping before a left shift preserves saturation to the final byte.
-            value.clamp(-128, 127) << (-shift).min(8)
-        } else {
-            let floor = value >> shift;
-            let half = 1 << (shift - 1);
-            let above_or_odd = (value & (half - 1)) != 0 || (floor & 1) != 0;
-            floor
-                + i32::from(
-                    value & half != 0 && (self.rounding == Rounding::HalfUp || above_or_odd),
-                )
-        };
-        rounded.clamp(-128, 127) as i8
+        requantize(value, self.right_shift, self.rounding)
     }
+}
+
+/// Apply a shift previously validated by `Requant::new`.
+#[inline]
+pub(crate) fn requantize(value: i32, shift: i8, rounding: Rounding) -> i8 {
+    let rounded = if shift <= 0 {
+        // Clamping before a left shift preserves saturation to the final byte.
+        value.clamp(-128, 127) << (-shift).min(8)
+    } else {
+        let floor = value >> shift;
+        let half = 1 << (shift - 1);
+        let above_or_odd = (value & (half - 1)) != 0 || (floor & 1) != 0;
+        floor + i32::from(value & half != 0 && (rounding == Rounding::HalfUp || above_or_odd))
+    };
+    rounded.clamp(-128, 127) as i8
 }

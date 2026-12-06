@@ -6,10 +6,30 @@ pub struct Pie;
 struct Aligned([u32; 16]);
 
 unsafe extern "C" {
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
 }
 
 impl BlockKernel for Pie {
+    #[cfg(target_arch = "riscv32")]
+    #[inline]
+    fn requantize(
+        &self,
+        sums: &[i32; 16],
+        shifts: &[i8; 16],
+        rounding: nomi::quant::Rounding,
+        out: &mut [i8; 16],
+    ) -> bool {
+        if rounding != nomi::quant::Rounding::HalfEven
+            || (sums.as_ptr() as usize | shifts.as_ptr() as usize | out.as_ptr() as usize) & 15 != 0
+        {
+            return false;
+        }
+        // All three slices are 16-byte aligned with the exact lengths used by PIE.
+        unsafe { nomi_requant16(sums.as_ptr(), shifts.as_ptr(), out.as_mut_ptr()) };
+        true
+    }
     #[inline]
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
         self.accumulate_bounded(sums, x, weights, 1)

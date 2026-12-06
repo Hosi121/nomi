@@ -168,20 +168,42 @@ fn strided_copy(
     Ok(())
 }
 
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+struct Aligned<T>(T);
+
+struct OutputScales {
+    shifts: Aligned<[i8; 16]>,
+    rounding: Rounding,
+    right_only: bool,
+    uniform_half_up: Option<u8>,
+}
+
 fn scales(
     biases: &[i32],
     shifts: &[i8],
     taps: usize,
     rounding: Rounding,
-) -> Result<[Requant; 16], Error> {
-    let mut v = [Requant::new(0, rounding)?; 16];
+) -> Result<OutputScales, Error> {
+    let mut values = [0; 16];
     for (j, &b) in biases.iter().enumerate() {
         if taps > ((i64::from(i32::MAX) - i64::from(b).abs()) / 16384).max(0) as usize {
             return Err(Error::InvalidQuantization);
         }
-        v[j] = Requant::new(shifts[j], rounding)?;
+        Requant::new(shifts[j], rounding)?;
+        values[j] = shifts[j];
     }
-    Ok(v)
+    let first = values[0];
+    let uniform_half_up = (rounding == Rounding::HalfUp
+        && first > 0
+        && values[..biases.len()].iter().all(|&s| s == first))
+    .then_some((first - 1) as u8);
+    Ok(OutputScales {
+        right_only: values.iter().all(|&s| s >= 0),
+        uniform_half_up,
+        shifts: Aligned(values),
+        rounding,
+    })
 }
 
 /// Optional 16-output NHWC multiply-accumulate implementation. The weights
@@ -189,6 +211,17 @@ fn scales(
 /// to select the portable implementation.
 pub trait BlockKernel {
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool;
+    /// Requantize 16 sums with validated shifts in 0..=31. Return false
+    /// without modifying it for unsupported alignments, shifts or tie modes.
+    fn requantize(
+        &self,
+        _sums: &[i32; 16],
+        _shifts: &[i8; 16],
+        _rounding: Rounding,
+        _out: &mut [i8; 16],
+    ) -> bool {
+        false
+    }
     /// Number of consecutive 16-tap tiles that fit in each lane. Implementations
     /// may use a weight-dependent bound for narrow hardware accumulators.
     fn tile_limit(&self, _weights: &[i8]) -> usize {
@@ -259,10 +292,35 @@ fn dot_block(
 }
 
 #[inline]
-fn finish_block(out: &mut [i8], sums: &[i32; 16], scales: &[Requant; 16], lut: Option<&[u8]>) {
+fn finish_block(
+    backend: &impl BlockKernel,
+    out: &mut [i8],
+    sums: &[i32; 16],
+    scales: &OutputScales,
+    lut: Option<&[u8; 256]>,
+) {
+    if scales.right_only
+        && let Ok(block) = <&mut [i8; 16]>::try_from(&mut *out)
+        && backend.requantize(sums, &scales.shifts.0, scales.rounding, block)
+    {
+        if let Some(table) = lut {
+            for o in block {
+                *o = table[usize::from(*o as u8 ^ 128)] as i8;
+            }
+        }
+        return;
+    }
+    if let Some(shift) = scales.uniform_half_up {
+        for (o, &sum) in out.iter_mut().zip(sums) {
+            let twice = sum >> shift;
+            let value = ((twice >> 1) + (twice & 1)).clamp(-128, 127) as i8;
+            *o = lut.map_or(value, |table| table[usize::from(value as u8 ^ 128)] as i8);
+        }
+        return;
+    }
     for (j, o) in out.iter_mut().enumerate() {
-        let v = scales[j].apply(sums[j]);
-        *o = lut.map_or(v, |t| t[(i16::from(v) + 128) as usize] as i8);
+        let v = crate::quant::requantize(sums[j], scales.shifts.0[j], scales.rounding);
+        *o = lut.map_or(v, |t| t[usize::from(v as u8 ^ 128)] as i8);
     }
 }
 
@@ -311,7 +369,11 @@ impl Op {
                 let bias: &[i32] =
                     bytemuck::try_cast_slice(bias.read(data)?).map_err(|_| Error::InvalidModel)?;
                 let shifts = as_i8(shifts.read(data)?);
-                let lut = lut.map(|s| s.read(data)).transpose()?;
+                let lut = lut
+                    .map(|s| -> Result<&[u8; 256], Error> {
+                        s.read(data)?.try_into().map_err(|_| Error::Length)
+                    })
+                    .transpose()?;
                 let [h, w, ic] = hwc.map(|v| v as usize);
                 let oc = bias.len();
                 let groups = groups as usize;
@@ -348,7 +410,6 @@ impl Op {
                     || out.len() != o.elements()?
                     || weights.len() != weight_count
                     || shifts.len() != oc
-                    || lut.is_some_and(|t| t.len() != 256)
                     || (groups != 1 && (groups != ic || ic != oc))
                 {
                     return Err(Error::InvalidShape);
@@ -376,11 +437,12 @@ impl Op {
                                     work.0[dst..dst + n].copy_from_slice(&x[start..start + n]);
                                 }
                             }
-                            let mut sums = [0; 16];
+                            let mut accum = Aligned([0; 16]);
+                            let sums = &mut accum.0;
                             sums[..oc].copy_from_slice(bias);
-                            dot_block(backend, &mut sums, &work.0[..padded], weights, 16, limit);
+                            dot_block(backend, sums, &work.0[..padded], weights, 16, limit);
                             let dst = (y * o.width + col) * oc;
-                            finish_block(&mut out[dst..dst + oc], &sums, &scales, lut);
+                            finish_block(backend, &mut out[dst..dst + oc], sums, &scales, lut);
                         }
                     }
                     return Ok(());
@@ -403,7 +465,8 @@ impl Op {
                         for col in 0..o.width {
                             let kx0 = px.saturating_sub(col * sx).min(kw);
                             let kx1 = (w + px).saturating_sub(col * sx).min(kw);
-                            let mut sums = [0i32; 16];
+                            let mut accum = Aligned([0; 16]);
+                            let sums = &mut accum.0;
                             sums[..lanes].copy_from_slice(biases);
                             for ky in ky0..ky1 {
                                 if kx0 >= kx1 {
@@ -416,7 +479,7 @@ impl Op {
                                 if groups == 1 {
                                     dot_block(
                                         backend,
-                                        &mut sums,
+                                        sums,
                                         &x[pixel..][..count],
                                         filters,
                                         lanes,
@@ -434,7 +497,7 @@ impl Op {
                                 }
                             }
                             let index = (y * o.width + col) * oc + base;
-                            finish_block(&mut out[index..][..lanes], &sums, &scales, lut);
+                            finish_block(backend, &mut out[index..][..lanes], sums, &scales, lut);
                         }
                     }
                 }
@@ -481,11 +544,14 @@ impl Op {
                     bytemuck::try_cast_slice(bias.read(data)?).map_err(|_| Error::InvalidModel)?;
                 let oc = biases.len();
                 let shifts = as_i8(shifts.read(data)?);
-                let lut = lut.map(|s| s.read(data)).transpose()?;
+                let lut = lut
+                    .map(|s| -> Result<&[u8; 256], Error> {
+                        s.read(data)?.try_into().map_err(|_| Error::Length)
+                    })
+                    .transpose()?;
                 if weights.len() != product(&[taps, oc])?
                     || out.len() != product(&[pixels, oc])?
                     || shifts.len() != oc
-                    || lut.is_some_and(|t| t.len() != 256)
                 {
                     return Err(Error::Length);
                 }
@@ -523,19 +589,21 @@ impl Op {
                             );
                             let top = i / cw * 2 * w + i % cw * 2;
                             for cell in [top, top + 1, top + w, top + w + 1] {
-                                let mut sums = shared;
+                                let mut accum = Aligned(shared);
+                                let sums = &mut accum.0;
                                 let c = channels[high];
                                 dot_block(
                                     backend,
-                                    &mut sums,
+                                    sums,
                                     &views[high][cell * c..][..c],
                                     filters[high],
                                     lanes,
                                     limits[high],
                                 );
                                 finish_block(
+                                    backend,
                                     &mut out[cell * oc + base..][..lanes],
-                                    &sums,
+                                    sums,
                                     &scales,
                                     lut,
                                 );
@@ -546,7 +614,8 @@ impl Op {
                     for y in 0..h {
                         for x in 0..w {
                             let cell = y * w + x;
-                            let mut sums = [0i32; 16];
+                            let mut accum = Aligned([0; 16]);
+                            let sums = &mut accum.0;
                             sums[..lanes].copy_from_slice(bs);
                             let mut start = 0;
                             for i in 0..count {
@@ -558,7 +627,7 @@ impl Op {
                                 let c = channels[i];
                                 dot_block(
                                     backend,
-                                    &mut sums,
+                                    sums,
                                     &views[i][p * c..][..c],
                                     &filter[start..][..c * lanes],
                                     lanes,
@@ -567,8 +636,9 @@ impl Op {
                                 start += c * lanes;
                             }
                             finish_block(
+                                backend,
                                 &mut out[cell * oc + base..][..lanes],
-                                &sums,
+                                sums,
                                 &scales,
                                 lut,
                             );
