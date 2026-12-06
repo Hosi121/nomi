@@ -32,4 +32,25 @@ module arena_certificate {
       }
     })
   }
+  type Donation = { src: int, dst: int, last_read: int, start: int, length: int }
+  pure def safeWrite(rows: List[Binding], write: Donation): bool = {
+    val ids = rows.indices()
+    ids.contains(write.src) and ids.contains(write.dst) and {
+      val source = rows[write.src]
+      val dest = rows[write.dst]
+      val owner = rows[dest.owner]
+      and {
+        write.src != write.dst, ids.contains(dest.owner), dest.owner != write.dst,
+        source.owner == dest.owner, source.start == dest.start, source.length == dest.length,
+        write.last_read == dest.first, source.first < dest.first,
+        write.start >= owner.start + owner.length, write.length > 0,
+        write.start + write.length <= owner.start + owner.reserved,
+        ids.forall(i => {
+          val other = rows[i]
+          other.owner != dest.owner or i == dest.owner or i == write.dst or
+            i == write.src or other.last < dest.first or other.first > dest.first
+        })
+      }
+    }
+  }
 }

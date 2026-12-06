@@ -1,5 +1,5 @@
 //! Reuse dying CHW tensors where a memory-budgeted schedule exceeds its limit.
-use super::{Layout, Plan, View, elements};
+use super::{Donation, Layout, Plan, View, elements};
 use crate::{
     arena,
     onnx::{Graph, Node},
@@ -83,7 +83,7 @@ pub(super) fn fit(
                 len,
             },
         );
-        scratch.insert(output.clone(), work);
+        scratch.insert(output.clone(), (input, work));
     }
     if scratch.is_empty() {
         return Ok(());
@@ -109,13 +109,17 @@ pub(super) fn fit(
         spans.get_mut(name).unwrap().start = start;
     }
     let mut donations = HashMap::new();
-    for (name, len) in scratch {
+    for (name, (input, len)) in scratch {
         let data = spans[&name];
         donations.insert(
             name,
-            Span {
-                start: data.start.checked_add(data.len).context("scratch offset")?,
-                len,
+            Donation {
+                from: input.clone(),
+                last_read: layout.lifetimes[input].last,
+                scratch: Span {
+                    start: data.start.checked_add(data.len).context("scratch offset")?,
+                    len,
+                },
             },
         );
     }

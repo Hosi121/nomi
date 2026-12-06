@@ -93,8 +93,14 @@ impl Tiling {
     }
 }
 
+struct Donation {
+    from: String,
+    last_read: usize,
+    scratch: Span,
+}
+
 struct Layout {
-    donations: HashMap<String, Span>,
+    donations: HashMap<String, Donation>,
     input_scratch: Option<(Span, crate::arena::Lifetime)>,
     lifetimes: HashMap<String, crate::arena::Lifetime>,
     views: HashMap<String, View>,
@@ -344,7 +350,23 @@ impl Layout {
                 life,
             });
         }
-        Ok(crate::arena::report("f32", self.peak, &bindings))
+        let mut report = crate::arena::report("f32", self.peak, &bindings);
+        if !self.donations.is_empty() {
+            let mut writes = Vec::new();
+            for (dest, &name) in names.iter().enumerate() {
+                if let Some(d) = self.donations.get(name) {
+                    let src = names
+                        .binary_search(&&d.from)
+                        .map_err(|_| anyhow!("missing donor"))?;
+                    writes.push(serde_json::json!({
+                        "src":src, "dst":dest, "last_read":d.last_read,
+                        "start":d.scratch.start, "length":d.scratch.len
+                    }));
+                }
+            }
+            report["donations"] = writes.into();
+        }
+        Ok(report)
     }
 }
 
@@ -704,10 +726,10 @@ impl Compiler<'_> {
                     }
                     let weights = self.weight(input(1)?)?;
                     let bias = self.weight(input(2)?)?;
-                    if let Some(&scratch) = self.layout.donations.get(y) {
+                    if let Some(donation) = self.layout.donations.get(y) {
                         self.ops.push(Op::InPlaceConv {
                             data: dst,
-                            scratch,
+                            scratch: donation.scratch,
                             chw,
                             params: ConvParams {
                                 weights,
