@@ -41,6 +41,26 @@ pub struct GatheredBlock<'a> {
     pub channels: ChannelBlock<'a>,
 }
 
+// The three source rows of an interior 3x3 patch have a fixed byte width.
+// Trailing padded taps retain the zeros set when the patch was allocated.
+fn gather_rows<const BYTES: usize>(
+    input: &[i8],
+    pitch: usize,
+    step: usize,
+    cells: &mut [i8],
+    channels: usize,
+    patch: &mut [i8],
+    visit: &mut impl FnMut(&[i8], &mut [i8]),
+) {
+    for (x, cell) in cells.chunks_exact_mut(channels).enumerate() {
+        let start = x * step;
+        for r in 0..3 {
+            patch[r * BYTES..][..BYTES].copy_from_slice(&input[r * pitch + start..][..BYTES]);
+        }
+        visit(patch, cell);
+    }
+}
+
 impl GatheredBlock<'_> {
     /// Visit aligned, zero-padded inputs and their exact output-channel slices.
     pub fn visit_patches(&self, out: &mut [i8], mut visit: impl FnMut(&[i8], &mut [i8])) {
@@ -51,10 +71,48 @@ impl GatheredBlock<'_> {
         let [py, px] = self.spec.padding;
         let taps = kh * kw * i.channels;
         let mut work = super::Aligned([0; 144]);
-        for y in 0..o.height {
+        let fast_rows = kh == 3
+            && kw == 3
+            && i.width >= kw
+            && i.height >= kh
+            && matches!(i.channels, 3 | 8 | 16);
+        let inner_start = px.div_ceil(sx).min(o.width);
+        let inner_end = if fast_rows {
+            ((i.width + px - kw) / sx + 1).min(o.width)
+        } else {
+            0
+        };
+        let pitch = i.width * i.channels;
+        for (y, dest) in out.chunks_exact_mut(o.width * o.channels).enumerate() {
             let ky0 = py.saturating_sub(y * sy).min(kh);
             let ky1 = (i.height + py).saturating_sub(y * sy).min(kh);
-            for col in 0..o.width {
+            let mut col = 0;
+            while col < o.width {
+                if ky0 == 0 && ky1 == 3 && col == inner_start && col < inner_end {
+                    let start = (y * sy - py) * pitch + (col * sx - px) * i.channels;
+                    let input = &self.input[start..];
+                    let cells = &mut dest[col * o.channels..inner_end * o.channels];
+                    let step = if inner_end - col > 1 {
+                        sx * i.channels
+                    } else {
+                        0
+                    };
+                    let patch = &mut work.0[..self.padded];
+                    match kw * i.channels {
+                        9 => gather_rows::<9>(
+                            input, pitch, step, cells, o.channels, patch, &mut visit,
+                        ),
+                        24 => gather_rows::<24>(
+                            input, pitch, step, cells, o.channels, patch, &mut visit,
+                        ),
+                        48 => gather_rows::<48>(
+                            input, pitch, step, cells, o.channels, patch, &mut visit,
+                        ),
+                        _ => unreachable!(),
+                    }
+                    col = inner_end;
+                    continue;
+                }
                 let kx0 = px.saturating_sub(col * sx).min(kw);
                 let kx1 = (i.width + px).saturating_sub(col * sx).min(kw);
                 if ky0 != 0 || ky1 != kh || kx0 != 0 || kx1 != kw {
@@ -65,12 +123,15 @@ impl GatheredBlock<'_> {
                         let n = (kx1 - kx0) * i.channels;
                         let start =
                             ((y * sy + ky - py) * i.width + col * sx + kx0 - px) * i.channels;
-                        let dest = (ky * kw + kx0) * i.channels;
-                        work.0[dest..dest + n].copy_from_slice(&self.input[start..start + n]);
+                        let dst = (ky * kw + kx0) * i.channels;
+                        work.0[dst..dst + n].copy_from_slice(&self.input[start..start + n]);
                     }
                 }
-                let start = (y * o.width + col) * o.channels;
-                visit(&work.0[..self.padded], &mut out[start..][..o.channels]);
+                visit(
+                    &work.0[..self.padded],
+                    &mut dest[col * o.channels..][..o.channels],
+                );
+                col += 1;
             }
         }
     }
@@ -245,4 +306,58 @@ pub fn rounded_bias(bias: &[i32; 16], shift: u8) -> Option<([i32; 16], [u32; 16]
         }
     }
     Some((values, packed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Image;
+
+    #[test]
+    fn gathered_patches_match_clipped_nhwc_rows_and_zero_tails() {
+        let input: [i8; 5 * 11 * 16] = core::array::from_fn(|i| (i * 37 + 19) as i8);
+        for ic in [1, 3, 8, 16] {
+            for (width, stride, pad) in [(2, 1, 1), (7, 1, 0), (11, 2, 1), (5, 2, 4)] {
+                let shape = Image {
+                    channels: ic,
+                    height: 5,
+                    width,
+                };
+                let spec = Conv2d::new(shape, 7, [3, 3], [stride; 2], [pad; 2], 1).unwrap();
+                let block = GatheredBlock {
+                    spec,
+                    input: &input[..shape.elements().unwrap()],
+                    padded: (9 * ic).next_multiple_of(16),
+                    channels: ChannelBlock {
+                        weights: &[],
+                        bias: &[0; 16],
+                        shifts: &[0; 16],
+                        rounding: Rounding::HalfUp,
+                        lut: None,
+                    },
+                };
+                let o = spec.output();
+                let mut output = [0; 5 * 11 * 7];
+                let mut pixel = 0;
+                block.visit_patches(&mut output[..o.elements().unwrap()], |patch, cell| {
+                    assert_eq!(cell.len(), o.channels);
+                    for (tap, &actual) in patch.iter().enumerate() {
+                        let y = (pixel / o.width) * stride + tap / ic / 3;
+                        let x = (pixel % o.width) * stride + tap / ic % 3;
+                        let expected = if tap < 9 * ic
+                            && (pad..pad + 5).contains(&y)
+                            && (pad..pad + width).contains(&x)
+                        {
+                            input[((y - pad) * width + x - pad) * ic + tap % ic]
+                        } else {
+                            0
+                        };
+                        assert_eq!(actual, expected);
+                    }
+                    pixel += 1;
+                });
+                assert_eq!(pixel, o.width * o.height);
+            }
+        }
+    }
 }
