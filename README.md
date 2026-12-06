@@ -64,6 +64,7 @@ On an ESP, add `esp-idf/` to the application's `EXTRA_COMPONENT_DIRS`, map the m
 | Workload | Verified configuration | Reference |
 | --- | --- | --- |
 | YOLO11n, INT8 | S3 and P4 rev3, 320×320. Resident, tiled and streamed input plans, one or two cores | ESP-DL, all six raw heads |
+| YOLO11n-seg, INT8 | 640×640 on S3 and P4 rev3, one or two cores, 4,710,400 B arena | [ESP-DL, all ten raw outputs](verification/README.md#yolo11n-seg) |
 | YOLO11n, FP32 | Row-fed 320×320 and 640×640 on both chips. Budgeted 704×704 on S3 | Ordered scalar Rust and ONNX Runtime |
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |
 | SmolLM2-135M | S3 and P4, BF16 weights streamed from SD | PyTorch, 245,760 logits |

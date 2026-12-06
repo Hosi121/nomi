@@ -351,3 +351,43 @@ python3 tools/check_qemu.py "$out/build" --esp-emu esp-emu --chip esp32s3 --psra
 32 MiB Flash はモデルと独立した全出力の参照データを別パーティションに置く検証構成。1コア 145.61 秒、2コア 81.96 秒で、全 1,463,616 値は ONNX Runtime との許容誤差内、最大絶対誤差は 0.0000896。時間にはウォッチドッグ用の定期的な yield を含む。Quint は実プランの150項目と、上書き前の最終読み取り・作業領域・生存する別ビューを検査する。作業領域を入力に重ねた証明書は同じ検査で失敗する。[数値記録](multicore_results.json)
 
 P4 rev3 の 1280×1280 では、行入力版に 27,852,800 B を確保できた。1コアで全 4,838,400 値が同じ演算順のホスト出力にビット一致した。ONNX Runtime 1.24.2 の既定設定に対しては2値が既定の許容誤差を超えた。ホスト上で `tools/yolo_reference.py --disable-optimizations` を使った参照では全値が許容誤差内だった。P4 の2コア照合は未完了。[1280 の誤差と該当添字](multicore_results.json)
+
+<a id="yolo11n-seg"></a>
+
+## YOLO11n-seg のマスク生成
+
+Espressif の COCO YOLO11n-seg S8（640×640）は、マスクの基底を作る枝で 80×80×64 の入力にゼロを挿入し、159×159×64 の中間テンソルに対して 2×2、パディング 1 の畳み込みを行う。コンパイラは各出力画素に寄与する1画素を求め、左右2画素分のフィルターを連結する。1行ごとに既存の1×1カーネルが最終位置へ直接書き込む。挿入結果を別の枝やグラフ出力が読む場合は、ゼロ埋めとストライド付きコピーで実体化する。[実装と回帰テスト](../host/src/espdl/insert_zeros.rs) · [境界と出力座標の Quint 検査](subpixel_conv.qnt)
+
+通常プランの arena は 5,201,984 B から 4,710,400 B に減った。削除した中間テンソルは 1,617,984 B。最適化後のピークでは、次の3×3畳み込みの入力・出力が各 1,638,400 B を同時に占める。Quint で実際の予約と寿命を検査し、現在のスケジュールで同時に必要なバイト数が arena サイズと一致することを確認した。行ごとの命令と量子化パラメータでモデルファイルは S3 で 6,192 B、P4 で 6,272 B 増えた。リンク後の検証アプリは比較の両側とも S3 が 232,848 B、P4 が 241,664 B。
+
+標準入力パターンの10出力（ボックス・スコア・マスク係数・マスク基底、計 2,297,600 B）は両チップとも ESP-DL 3.3.16 とバイト一致した。出力順は各エクスポートの宣言順。ホストでは通常・省メモリ・行入力の3プランで同じ入力と符号付き乱数入力を基準実装と照合した。
+
+ESP-EMU 1.4.0 / ESP-IDF 5.5.2 で、ゼロを実体化する基準版（`6909fce`）と行投影版（`8b78761`）を比較した。各条件3回のゲスト推論時間の中央値。入力準備・出力照合・マスクの後処理は時間に含めない。
+
+| 対象 | 1コアのモデル全体 | 2コアのモデル全体 |
+| --- | ---: | ---: |
+| S3 | 3,777.4 → 3,672.9 ms（2.8%短縮） | 1,932.6 → 1,902.1 ms（1.6%短縮） |
+| P4 rev3 | 1,144.4 → 1,090.3 ms（4.7%短縮） | 580.7 → 556.0 ms（4.3%短縮） |
+
+P4・2コアで演算ごとに時間を記録すると、ゼロ挿入と2×2畳み込みの合計 41.67 ms が行投影の合計 16.86 ms になった。最適化後は通常の3×3畳み込みが全時間の 57.2% を占める。中でもマスク枝の `proto/cv2`（160×160、64入力・64出力）が単独で 86.2 ms、全体の 15.5% を使う。S3 の行投影版では、2コア検証時のメインタスクの最少空きスタックは 276 B（タスクの設定は 3,584 B）。[全サンプル・モデルとアプリのサイズ・測定条件](yolo11n_seg_results.json)
+
+**再現手順**　リポジトリのルートで実行する。
+
+```sh
+chip=s3  # p4 も同じ手順
+out="$PWD/target/yolo11n-seg/$chip"
+mkdir -p "$out"
+cargo build --release --locked -p nomi-host
+rev=1fedcc4a67ce1dcedb7132526df2e089d2d6f798
+curl -fL "https://raw.githubusercontent.com/espressif/esp-dl/$rev/models/coco_seg/models/$chip/coco_seg_yolo11n_seg_s8_v1.espdl" -o "$out/model.espdl"
+target/release/nomi-host compile-espdl "$chip" "$out/model.espdl" "$out/model.q8" --arena-report "$out/arena.json"
+python3 -c 'import sys; sys.stdout.buffer.write(bytes(i*37 % 65 for i in range(640*640*3)))' > "$out/input.i8"
+target/release/nomi-host run-i8 "$out/model.q8" "$out/input.i8" "$out/heads.i8"
+sha256sum "$out/heads.i8"
+python3 tools/verify_arena.py "$out/arena.json"
+quint test verification/subpixel_conv.qnt --backend typescript
+```
+
+10出力の SHA-256 は S3 が `6f6c45f41292eb092407e0ccd39bca162357326c02fff1a9d5dbdcf261c6ef3b`、P4 が `d0e1dd6ff830b36586d84437559a03a5495a3b6bd626cfdaf532cb4444c17063`。公式実装で再照合するには、上記の ESP-DL 検証アプリに `-D MODEL_PACK="$out/model.espdl" -D REF_PACK="$out/heads.i8"` を渡す。S3 の 8 MiB PSRAM 構成では `-D NOMI_PARITY_FLASH_WEIGHTS=ON` で重みを flash に置く。P4 rev3 の 32 MiB PSRAM では既定の配置を使った。
+
+Nomi の計時には `examples/esp-idf/sdkconfig.yolo32` に `CONFIG_NOMI_DUAL_CORE=y` と `CONFIG_NOMI_BENCHMARK_FRAMES=3` を追加する。P4 は `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n`。ビルドには `-D NOMI_YOLO_PACK="$out/model.q8" -D NOMI_YOLO_REFERENCE="$out/heads.i8"` を指定する。演算別の比較はフレーム数を1にして `CONFIG_NOMI_PROFILE_OPS=y` を追加し、[INT8 プロファイルの手順](#yolo-operator-profile)でトレースを読み出す。
