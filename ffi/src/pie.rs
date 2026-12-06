@@ -6,7 +6,7 @@ mod s3;
 pub struct Pie;
 
 #[repr(C)]
-struct RgbStrip {
+struct SmallStrip {
     input: *const i8,
     pitch: usize,
     step: usize,
@@ -29,7 +29,9 @@ unsafe extern "C" {
     );
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
-    fn nomi_rgb_strip16(param: &Projection, strip: &RgbStrip, w: *const i8);
+    fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
+    fn nomi_8in_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
+    fn nomi_16in_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
@@ -222,10 +224,10 @@ impl BlockKernel for Pie {
         #[repr(align(16))]
         struct Lanes([i8; 16]);
         let mut result = Lanes([0; 16]);
-        block.visit_with_rgb(
+        block.visit_with_strips(
             out,
-            |region, cells| {
-                let strip = RgbStrip {
+            |region, inputs, cells| {
+                let strip = SmallStrip {
                     input: region.input.as_ptr().wrapping_add(region.offset),
                     pitch: region.pitch,
                     step: region.step,
@@ -234,7 +236,13 @@ impl BlockKernel for Pie {
                 };
                 // Geometry covers both aligned loads in the original allocation.
                 unsafe {
-                    nomi_rgb_strip16(&params, &strip, weights.as_ptr());
+                    let kernel = match inputs {
+                        3 => nomi_rgb_strip16,
+                        8 => nomi_8in_strip16,
+                        16 => nomi_16in_strip8,
+                        _ => return false,
+                    };
+                    kernel(&params, &strip, weights.as_ptr());
                 }
                 if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
                     for v in cells {

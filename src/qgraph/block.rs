@@ -44,8 +44,8 @@ pub struct GatheredBlock<'a> {
     pub channels: ChannelBlock<'a>,
 }
 
-/// A run of RGB pixels with checked two-vector loads on each of three rows.
-pub struct RgbStrip<'a> {
+/// A run of 3×3 windows whose aligned vector loads fit every source row.
+pub struct SmallStrip<'a> {
     pub input: &'a [i8],
     pub offset: usize,
     pub pitch: usize,
@@ -53,7 +53,8 @@ pub struct RgbStrip<'a> {
 }
 
 type PatchVisitor<'a> = dyn FnMut(&[i8], &mut [i8]) + 'a;
-type RgbVisitor<'a> = dyn FnMut(RgbStrip<'_>, &mut [i8]) -> bool + 'a;
+pub type RgbStrip<'a> = SmallStrip<'a>;
+type SmallVisitor<'a> = dyn FnMut(SmallStrip<'_>, usize, &mut [i8]) -> bool + 'a;
 
 // The three source rows of an interior 3x3 patch have a fixed byte width.
 // Trailing padded taps retain the zeros set when the patch was allocated.
@@ -90,13 +91,33 @@ impl GatheredBlock<'_> {
         mut rgb: impl FnMut(RgbStrip<'_>, &mut [i8]) -> bool,
         mut visit: impl FnMut(&[i8], &mut [i8]),
     ) {
-        self.visit_rows(out, &mut rgb, &mut visit);
+        self.visit_rows(
+            out,
+            &mut |strip, ic, cells| ic == 3 && rgb(strip, cells),
+            &mut visit,
+        );
+    }
+
+    /// Offer direct interior strips for 3→16, 8→16 and 16→8 filters.
+    /// The channel count selects the exact load and store width.
+    pub fn visit_with_strips(
+        &self,
+        out: &mut [i8],
+        mut direct: impl FnMut(SmallStrip<'_>, usize, &mut [i8]) -> bool,
+        mut visit: impl FnMut(&[i8], &mut [i8]),
+    ) {
+        self.visit_rows(out, &mut direct, &mut visit);
     }
 
     // Keep a single copy of the clipping and gather logic for both the
     // portable accumulator and the native projection fallback.
     #[inline(never)]
-    fn visit_rows(&self, out: &mut [i8], rgb: &mut RgbVisitor<'_>, visit: &mut PatchVisitor<'_>) {
+    fn visit_rows(
+        &self,
+        out: &mut [i8],
+        direct: &mut SmallVisitor<'_>,
+        visit: &mut PatchVisitor<'_>,
+    ) {
         let i = self.spec.input();
         let o = self.spec.output();
         let [kh, kw] = self.spec.kernel;
@@ -131,22 +152,23 @@ impl GatheredBlock<'_> {
                     } else {
                         0
                     };
-                    if i.channels == 3
-                        && o.channels == 16
+                    if matches!((i.channels, o.channels), (3 | 8, 16) | (16, 8))
                         && self.input.as_ptr() as usize & 15 == 0
-                        && cells.as_ptr() as usize & 15 == 0
+                        && (cells.as_ptr() as usize).is_multiple_of(o.channels)
                     {
                         // The final logical row is in bounds by construction.
                         // Check the rounded-down second vector separately.
                         let last = start + 2 * pitch + (inner_end - col - 1) * step;
-                        if self.input.len() - (last & !15) >= 32
-                            && rgb(
-                                RgbStrip {
+                        let bytes = if i.channels == 16 { 48 } else { 32 };
+                        if self.input.len() - (last & !15) >= bytes
+                            && direct(
+                                SmallStrip {
                                     input: self.input,
                                     offset: start,
                                     pitch,
                                     step,
                                 },
+                                i.channels,
                                 cells,
                             )
                         {
@@ -421,52 +443,59 @@ mod tests {
     use crate::Image;
 
     #[test]
-    fn rgb_strips_match_individual_patches_and_keep_aligned_loads_inside_the_image() {
+    fn direct_strips_match_individual_patches_and_keep_aligned_loads_inside_the_image() {
         let input =
-            super::super::Aligned(core::array::from_fn::<_, { 19 * 21 * 3 }, _>(|i| i as i8));
-        for width in 3..=21 {
-            for stride in [1, 2, 3] {
-                let image = Image {
-                    channels: 3,
-                    height: 19,
-                    width,
-                };
-                let spec = Conv2d::new(image, 16, [3, 3], [stride; 2], [1; 2], 1).unwrap();
-                let block = GatheredBlock {
-                    first_row: 0,
-                    spec,
-                    input: &input.0[..image.elements().unwrap()],
-                    padded: 32,
-                    channels: ChannelBlock {
-                        weights: &[],
-                        bias: &[0; 16],
-                        shifts: &[0; 16],
-                        rounding: Rounding::HalfUp,
-                        lut: None,
-                    },
-                };
-                let mut expected = super::super::Aligned([0i8; 19 * 21 * 16]);
-                let mut actual = expected;
-                let len = spec.output().elements().unwrap();
-                let sum = |x: &[i8]| x.iter().fold(0i8, |s, &v| s.wrapping_add(v));
-                block.visit_patches(&mut expected.0[..len], |patch, out| out.fill(sum(patch)));
-                block.visit_with_rgb(
-                    &mut actual.0[..len],
-                    |run, cells| {
-                        for (pixel, out) in cells.chunks_exact_mut(16).enumerate() {
-                            let mut value = 0i8;
-                            for row in 0..3 {
-                                let offset = run.offset + pixel * run.step + row * run.pitch;
-                                assert!((offset & !15) + 32 <= run.input.len());
-                                value = value.wrapping_add(sum(&run.input[offset..offset + 9]));
+            super::super::Aligned(core::array::from_fn::<_, { 19 * 21 * 16 }, _>(|i| i as i8));
+        for (ic, oc) in [(3, 16), (8, 16), (16, 8)] {
+            for width in 3..=21 {
+                for stride in [1, 2, 3] {
+                    let image = Image {
+                        channels: ic,
+                        height: 19,
+                        width,
+                    };
+                    let spec = Conv2d::new(image, oc, [3, 3], [stride; 2], [1; 2], 1).unwrap();
+                    let block = GatheredBlock {
+                        first_row: 0,
+                        spec,
+                        input: &input.0[..image.elements().unwrap()],
+                        padded: (9 * ic).next_multiple_of(16),
+                        channels: ChannelBlock {
+                            weights: &[],
+                            bias: &[0; 16],
+                            shifts: &[0; 16],
+                            rounding: Rounding::HalfUp,
+                            lut: None,
+                        },
+                    };
+                    let mut expected = super::super::Aligned([0i8; 19 * 21 * 16]);
+                    let mut actual = expected;
+                    let len = spec.output().elements().unwrap();
+                    let sum = |x: &[i8]| x.iter().fold(0i8, |s, &v| s.wrapping_add(v));
+                    block.visit_patches(&mut expected.0[..len], |patch, out| out.fill(sum(patch)));
+                    block.visit_with_strips(
+                        &mut actual.0[..len],
+                        |run, channels, cells| {
+                            assert_eq!(channels, ic);
+                            for (pixel, out) in cells.chunks_exact_mut(oc).enumerate() {
+                                let mut value = 0i8;
+                                for row in 0..3 {
+                                    let offset = run.offset + pixel * run.step + row * run.pitch;
+                                    assert!(
+                                        (offset & !15) + if ic == 16 { 48 } else { 32 }
+                                            <= run.input.len()
+                                    );
+                                    value = value
+                                        .wrapping_add(sum(&run.input[offset..offset + 3 * ic]));
+                                }
+                                out.fill(value);
                             }
-                            out.fill(value);
-                        }
-                        true
-                    },
-                    |patch, out| out.fill(sum(patch)),
-                );
-                assert_eq!(expected.0[..len], actual.0[..len]);
+                            true
+                        },
+                        |patch, out| out.fill(sum(patch)),
+                    );
+                    assert_eq!(expected.0[..len], actual.0[..len]);
+                }
             }
         }
     }

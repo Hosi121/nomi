@@ -22,4 +22,10 @@ module conv_strips {
       })
     })
   ))))
+
+  // A 24-byte row starts at offset zero or eight in its first aligned vector.
+  // Its last eight inputs all belong to the second vector after rotation.
+  run narrowRowsTest = assert(Set(0,8).forall(offset =>
+    offset+24 <= 32 and 0.to(7).forall(lane =>
+      offset+16+lane == 16 + (offset+lane)%16)))
 }

@@ -9,8 +9,8 @@
         esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
     .endr
 .endm
-.macro nomi_dense_row count
-    esp.vld.128.ip q0, a1, 16
+.macro nomi_dense_row count, input=a1
+    esp.vld.128.ip q0, \input, 16
     esp.vld.128.ip q1, a2, 16
     esp.vld.128.ip q2, a2, 16
     addi \count, \count, -1
@@ -18,7 +18,7 @@
     esp.lp.setup 0, \count, 1f
     nomi_mac14
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
-    esp.vsmulas.s8.qacc.ld.incp q0, a1, q2, q0, 15
+    esp.vsmulas.s8.qacc.ld.incp q0, \input, q2, q0, 15
 1:  esp.vld.128.ip q2, a2, 16
 2:  nomi_mac14
     esp.vsmulas.s8.qacc q1, q0, 14
@@ -264,14 +264,15 @@ nomi_join16:
 nomi_binary nomi_add_i8, esp.vadd.s8
 nomi_binary nomi_max_i8, esp.vmax.s8
 
-// Direct interior RGB 3x3 convolution. Form an unaligned vector from two
-// aligned loads and consume only its first nine lanes, advancing exactly
-// nine filter vectors per row. Border pixels use the padded patch path.
-    .section .text.nomi_rgb_strip16, "ax", @progbits
+// Interior 3x3 input rows contain 9, 24 or 48 bytes. The first two sizes
+// share two aligned loads; at an eight-byte boundary the final eight lanes
+// of a 24-byte row are a rotation of the second vector.
+.macro nomi_small_strip name, ic, oc
+    .section .text.\name, "ax", @progbits
     .p2align 2
-    .global nomi_rgb_strip16
-    .type nomi_rgb_strip16, @function
-nomi_rgb_strip16:
+    .global \name
+    .type \name, @function
+\name:
     esp.movx.r.cfg t5
     andi t4, t5, -241
     ori t4, t4, 96
@@ -285,31 +286,55 @@ nomi_rgb_strip16:
     lw t2, 4(a1)
     li a7, 3
 3:  mv a4, a6
-    esp.ld.128.usar.ip q1, a4, 16
-    esp.ld.128.usar.ip q2, a4, 0
-    esp.src.q q0, q1, q2
+    .if \ic == 16
+        li a5, 3
+        nomi_dense_row a5, a4
+    .else
+    esp.ld.128.usar.ip q4, a4, 16
+    esp.ld.128.usar.ip q5, a4, 0
+    esp.src.q q0, q4, q5
     esp.vld.128.ip q1, a2, 16
     esp.vld.128.ip q2, a2, 16
+    .if \ic == 8
+        nomi_mac14
+        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 15
+        esp.src.q q0, q5, q5
+    .endif
     .irp lane,0,2,4
         esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
         esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
     .endr
+    .if \ic == 3
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 6
     esp.vsmulas.s8.qacc q2, q0, 7
     esp.vsmulas.s8.qacc q1, q0, 8
+    .else
+    esp.vsmulas.s8.qacc q1, q0, 6
+    esp.vsmulas.s8.qacc q2, q0, 7
+    .endif
+    .endif
     add a6, a6, t2
     addi a7, a7, -1
     bnez a7, 3b
     esp.srcmb.s8.q.qacc q0, q3, 1
     nomi_fused_lut
-    esp.vst.128.ip q0, a3, 16
+    .if \oc == 8
+        esp.vst.l.64.ip q0, a3, 8
+    .else
+        esp.vst.128.ip q0, a3, 16
+    .endif
     lw a4, 8(a1)
     add t3, t3, a4
     lw a4, 16(a1)
     bne a3, a4, 5b
     esp.movx.w.cfg t5
     ret
-    .size nomi_rgb_strip16, .-nomi_rgb_strip16
+    .size \name, .-\name
+.endm
+nomi_small_strip nomi_rgb_strip16, 3, 16
+nomi_small_strip nomi_8in_strip16, 8, 16
+nomi_small_strip nomi_16in_strip8, 16, 8
 
     .section .text.nomi_copy_rows, "ax", @progbits
     .p2align 2

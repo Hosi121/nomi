@@ -4,7 +4,7 @@ mod block;
 mod rows;
 pub use block::{
     ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
-    RgbStrip, pack_s3_bias, rounded_bias,
+    RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
 };
 pub use rows::{RowExecutor, RowWork};
 
