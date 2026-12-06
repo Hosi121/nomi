@@ -13,7 +13,66 @@ fn elements(d: &[u32]) -> Result<u32> {
 
 const PAIR_ROWS: u32 = 16;
 
+#[derive(Clone)]
+struct View {
+    owner: String,
+    offset: u32,
+    len: u32,
+}
+
+// Reshapes and outermost contiguous splits can share immutable storage.
+// Flatten view chains so every consumer pins the actual allocation.
+fn contiguous_views(
+    nodes: &[(Node, bool)],
+    shapes: &HashMap<String, Vec<u32>>,
+    enabled: &HashSet<String>,
+) -> Result<HashMap<String, View>> {
+    let mut views: HashMap<String, View> = HashMap::new();
+    for (node, _) in nodes {
+        if !matches!(node.kind.as_str(), "Split" | "Reshape")
+            || !node.output.iter().any(|name| enabled.contains(name))
+        {
+            continue;
+        }
+        let input = node.input.first().context("view input")?;
+        let Some(shape) = shapes.get(input) else {
+            continue;
+        };
+        if node.kind == "Split" {
+            let axis = normalize_axis(
+                node.attrs
+                    .iter()
+                    .find(|a| a.name == "axis")
+                    .map_or(0, |a| a.int),
+                shape.len(),
+            )?;
+            if elements(&shape[..axis])? != 1 {
+                continue;
+            }
+        }
+        let input_len = elements(shape)?;
+        let mut view = views.get(input).cloned().unwrap_or_else(|| View {
+            owner: input.clone(),
+            offset: 0,
+            len: input_len,
+        });
+        let mut used = 0u32;
+        for name in &node.output {
+            view.len = elements(shapes.get(name).context("view shape")?)?;
+            used = used.checked_add(view.len).context("view length")?;
+            if enabled.contains(name) {
+                views.insert(name.clone(), view.clone());
+            }
+            view.offset = view.offset.checked_add(view.len).context("view offset")?;
+        }
+        ensure!(used == input_len, "view must cover its input");
+    }
+    Ok(views)
+}
+
 struct Layout {
+    lifetimes: HashMap<String, crate::arena::Lifetime>,
+    views: HashMap<String, View>,
     spans: HashMap<String, Span>,
     shapes: HashMap<String, Vec<u32>>,
     peak: u32,
@@ -26,6 +85,7 @@ impl Layout {
         joins: &HashMap<String, Vec<String>>,
         resizes: &HashMap<String, String>,
         pairs: &HashSet<usize>,
+        enabled_views: &HashSet<String>,
     ) -> Result<Self> {
         ensure!(
             g.inputs.len() == 1 && !g.outputs.is_empty(),
@@ -67,6 +127,7 @@ impl Layout {
         for out in &g.outputs {
             ends.insert(out.name.as_str(), nodes.len());
         }
+        let views = contiguous_views(nodes, &shapes, enabled_views)?;
         let input = &g.inputs[0].name;
         let names = std::iter::once((input, 0))
             .chain(
@@ -76,6 +137,15 @@ impl Layout {
                     .flat_map(|(step, (n, _))| n.output.iter().map(move |name| (name, step))),
             )
             .collect::<Vec<_>>();
+        // Even unused outputs exist at their defining operation. A chain of
+        // virtual tensors pins its physical allocation through its last reader.
+        for &(name, first) in &names {
+            if let Some(view) = views.get(name) {
+                let last = ends.get(name.as_str()).copied().unwrap_or(first);
+                let owner_end = ends.entry(view.owner.as_str()).or_default();
+                *owner_end = (*owner_end).max(last);
+            }
+        }
         let mut lifetimes = Vec::with_capacity(names.len());
         for &(name, first) in &names {
             let len = elements(shapes.get(name).with_context(|| {
@@ -85,11 +155,22 @@ impl Layout {
             ensure!(last >= first, "unordered tensor {name}");
             // A fused concat is a logical shape only. Its input spans are read
             // directly by the following pointwise convolution.
-            let len = if resizes.contains_key(name)
+            let len = if views.contains_key(name)
+                || resizes.contains_key(name)
                 || joins.contains_key(name)
                 || (name != input && pairs.contains(&first))
             {
                 0
+            } else if name != input && nodes[first].0.kind == "NomiAttention" {
+                let keys = *shapes
+                    .get(&nodes[first].0.input[1])
+                    .and_then(|s| s.last())
+                    .context("attention key shape")?;
+                len.checked_add(
+                    keys.checked_mul(nomi::attention::QUERY_TILE as u32)
+                        .context("attention tile")?,
+                )
+                .context("attention allocation")?
             } else if name != input
                 && first
                     .checked_sub(1)
@@ -128,7 +209,8 @@ impl Layout {
         }
         let (peak, assigned) = crate::arena::plan(&lifetimes)?;
         let mut spans: HashMap<String, Span> = names
-            .into_iter()
+            .iter()
+            .copied()
             .map(|(name, _)| name.clone())
             .zip(assigned)
             .collect();
@@ -136,12 +218,136 @@ impl Layout {
             let output = &nodes[i + 1].0.output[0];
             spans.get_mut(output).context("paired output")?.len = elements(&shapes[output])?;
         }
+        for (n, _) in nodes.iter().filter(|(n, _)| n.kind == "NomiAttention") {
+            let name = &n.output[0];
+            spans.get_mut(name).context("attention output")?.len = elements(&shapes[name])?;
+        }
+        for (name, view) in &views {
+            let src = spans.get(&view.owner).context("view storage")?;
+            ensure!(
+                view.offset <= src.len && view.len <= src.len - view.offset,
+                "view outside storage"
+            );
+            spans.insert(
+                name.clone(),
+                Span {
+                    start: src.start + view.offset,
+                    len: view.len,
+                },
+            );
+        }
+        let lifetimes = names
+            .into_iter()
+            .map(|(name, _)| name.clone())
+            .zip(lifetimes)
+            .collect();
         Ok(Self {
+            lifetimes,
+            views,
             shapes,
             spans,
             peak,
         })
     }
+    fn report(&self) -> Result<serde_json::Value> {
+        let mut names: Vec<_> = self.lifetimes.keys().collect();
+        names.sort_unstable();
+        let mut bindings = Vec::with_capacity(names.len());
+        let mut peak_live = 0;
+        for (id, &name) in names.iter().enumerate() {
+            let life = self.lifetimes[name];
+            let span = self.spans[name];
+            let view = self.views.get(name);
+            let owner = match view {
+                Some(v) => names
+                    .binary_search(&&v.owner)
+                    .map_err(|_| anyhow!("missing owner"))?,
+                None => id,
+            };
+            let live: u64 = self
+                .lifetimes
+                .values()
+                .filter(|r| r.first <= life.first && life.first <= r.last)
+                .map(|r| u64::from(r.len))
+                .sum();
+            peak_live = peak_live.max(live);
+            bindings.push(serde_json::json!({
+                "name": name, "owner": owner, "offset": view.map_or(0, |v| v.offset),
+                "start": span.start, "length": span.len, "reserved": life.len,
+                "first": life.first, "last": life.last,
+            }));
+        }
+        Ok(
+            serde_json::json!({"unit":"f32","capacity":self.peak, "peak_live":peak_live,"bindings":bindings}),
+        )
+    }
+}
+
+// Only absorb intermediates with one reader. Shared and exported values keep
+// the ordinary ONNX lowering. Validate the exact transpose and softmax axes.
+fn attention_node(g: &Graph, nodes: &[Node], uses: &HashMap<&String, usize>) -> Option<Node> {
+    let [qt, score, scale, soft, at, value, ..] = nodes else {
+        return None;
+    };
+    let chain = [qt, score, scale, soft, at, value];
+    if chain
+        .iter()
+        .any(|n| !n.domain.is_empty() || n.output.len() != 1)
+        || chain.map(|n| n.kind.as_str())
+            != [
+                "Transpose",
+                "MatMul",
+                "Mul",
+                "Softmax",
+                "Transpose",
+                "MatMul",
+            ]
+        || chain[..5]
+            .iter()
+            .any(|n| uses.get(&n.output[0]) != Some(&1))
+        || ![qt, at].iter().all(|n| {
+            n.attrs.len() == 1 && n.attrs[0].name == "perm" && n.attrs[0].ints == [0, 1, 3, 2]
+        })
+        || ![score, scale, value]
+            .iter()
+            .all(|n| n.attrs.is_empty() && n.input.len() == 2)
+        || qt.input.len() != 1
+        || score.input[0] != qt.output[0]
+        || soft.input != scale.output
+        || at.input != soft.output
+        || value.input[1] != at.output[0]
+        || !(soft.attrs.is_empty()
+            || soft.attrs.len() == 1
+                && soft.attrs[0].name == "axis"
+                && matches!(soft.attrs[0].int, -1 | 3))
+    {
+        return None;
+    }
+    let scalar = if scale.input[0] == score.output[0] {
+        &scale.input[1]
+    } else if scale.input[1] == score.output[0] {
+        &scale.input[0]
+    } else {
+        return None;
+    };
+    if !g.initializers.iter().any(|t| {
+        &t.name == scalar && t.dtype == 1 && t.dims.iter().all(|&x| x == 1) && t.dims.len() <= 4
+    }) {
+        return None;
+    }
+    Some(Node {
+        name: value.name.clone(),
+        kind: "NomiAttention".into(),
+        domain: String::new(),
+        input: vec![
+            qt.input[0].clone(),
+            score.input[1].clone(),
+            value.input[0].clone(),
+            scalar.clone(),
+        ],
+        output: value.output.clone(),
+        attrs: vec![],
+    })
 }
 
 fn fused_nodes(g: &Graph) -> Vec<(Node, bool)> {
@@ -157,6 +363,11 @@ fn fused_nodes(g: &Graph) -> Vec<(Node, bool)> {
     let mut nodes = vec![];
     let mut i = 0;
     while i < g.nodes.len() {
+        if let Some(n) = attention_node(g, &g.nodes[i..], &uses) {
+            nodes.push((n, false));
+            i += 6;
+            continue;
+        }
         let mut n = g.nodes[i].clone();
         let mut fused = false;
         if let [sig, mul, ..] = &g.nodes[i + 1..]
@@ -484,6 +695,36 @@ impl Compiler<'_> {
                     });
                 }
             }
+            "NomiAttention" => {
+                let (query, key, value, out) =
+                    (shape(x)?, shape(input(1)?)?, shape(input(2)?)?, shape(y)?);
+                ensure!(
+                    query.len() == 4
+                        && key.len() == 4
+                        && value.len() == 4
+                        && out.len() == 4
+                        && query[..3] == key[..3]
+                        && query[..2] == value[..2]
+                        && value[3] == key[3]
+                        && out[..3] == value[..3]
+                        && out[3] == query[3],
+                    "attention shape"
+                );
+                let scalar = self
+                    .constants
+                    .get(input(3)?)
+                    .context("attention scalar")?
+                    .f32s()?;
+                ensure!(scalar.len() == 1);
+                self.ops.push(Op::Attention {
+                    q: span(x)?,
+                    k: span(input(1)?)?,
+                    v: span(input(2)?)?,
+                    dst,
+                    shape: [elements(&query[..2])?, query[2], value[2], query[3], key[3]],
+                    scale: scalar[0],
+                });
+            }
             "Sigmoid" => {
                 ensure!(n.input.len() == 1 && shape(x)? == shape(y)?);
                 self.ops.push(Op::Sigmoid { src: span(x)?, dst });
@@ -537,7 +778,9 @@ impl Compiler<'_> {
                     );
                     sizes.push(i64::from(p[axis]));
                     let count = elements(&p[axis..])?;
-                    if !self.joins.contains_key(y) {
+                    if !self.joins.contains_key(y)
+                        && (concat || !self.layout.views.contains_key(name))
+                    {
                         self.ops.push(if concat {
                             Op::CopyBlocks {
                                 src: span(name)?,
@@ -597,15 +840,17 @@ impl Compiler<'_> {
                         _ => ensure!(v == i64::from(actual)),
                     }
                 }
-                self.ops.push(Op::CopyBlocks {
-                    src: a,
-                    dst,
-                    from_block: a.len,
-                    to_block: a.len,
-                    from: 0,
-                    to: 0,
-                    count: a.len,
-                });
+                if a != dst {
+                    self.ops.push(Op::CopyBlocks {
+                        src: a,
+                        dst,
+                        from_block: a.len,
+                        to_block: a.len,
+                        from: 0,
+                        to: 0,
+                        count: a.len,
+                    });
+                }
             }
             "Transpose" => {
                 let a = shape(x)?;
@@ -755,12 +1000,12 @@ fn compact_layout(
             pairs.insert(i);
         }
     }
-    let mut best = Layout::build(g, nodes, joins, resizes, &pairs)?;
+    let mut best = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new())?;
     // Drop fused pairs which do not help the high-water mark. This keeps the
     // ordinary contiguous kernel on the rest of the graph.
     for &(_, i) in candidates.iter().rev() {
         if pairs.remove(&i) {
-            let trial = Layout::build(g, nodes, joins, resizes, &pairs)?;
+            let trial = Layout::build(g, nodes, joins, resizes, &pairs, &HashSet::new())?;
             if trial.peak <= best.peak {
                 best = trial;
             } else {
@@ -845,7 +1090,11 @@ fn pair_op(operations: &[Op], chw: [u32; 3]) -> Result<Op> {
     })
 }
 
-pub fn compile(model: onnx::Model, compact: bool) -> Result<Vec<u8>> {
+pub fn compile(
+    model: onnx::Model,
+    compact: bool,
+    report: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
     ensure!(
         model
             .opset
@@ -854,14 +1103,62 @@ pub fn compile(model: onnx::Model, compact: bool) -> Result<Vec<u8>> {
         "requires ONNX opset 13"
     );
     let g = model.graph.context("missing graph")?;
+    ensure!(
+        g.nodes.iter().all(|n| n.kind != "NomiAttention"),
+        "reserved compiler operation"
+    );
     let nodes = fused_nodes(&g);
     let joins = pointwise_joins(&g, &nodes);
     let resizes = joined_resizes(&g, &nodes, &joins);
-    let layout = Layout::build(&g, &nodes, &joins, &resizes, &HashSet::new())?;
+    let layout = Layout::build(
+        &g,
+        &nodes,
+        &joins,
+        &resizes,
+        &HashSet::new(),
+        &HashSet::new(),
+    )?;
     let (layout, pairs) = if compact {
         compact_layout(&g, &nodes, &joins, &resizes, layout)?
     } else {
         (layout, HashSet::new())
+    };
+    // A long-lived subview can pin its entire owner. Prefer views when they fit
+    // the original schedule's RAM budget. Fall back to the most valuable groups.
+    let mut candidates: Vec<_> = nodes
+        .iter()
+        .filter(|(n, _)| matches!(n.kind.as_str(), "Reshape" | "Split"))
+        .map(|(n, _)| &n.output)
+        .collect();
+    candidates.sort_by_key(|group| {
+        std::cmp::Reverse(
+            group
+                .iter()
+                .map(|n| u64::from(layout.spans[n].len))
+                .sum::<u64>(),
+        )
+    });
+    let all = candidates.iter().flat_map(|g| g.iter().cloned()).collect();
+    let trial = |set: &HashSet<String>| Layout::build(&g, &nodes, &joins, &resizes, &pairs, set);
+    let full = trial(&all)?;
+    let layout = if full.peak <= layout.peak {
+        full
+    } else {
+        let limit = layout.peak;
+        let mut best = layout;
+        let mut selected = HashSet::new();
+        for group in candidates {
+            selected.extend(group.iter().cloned());
+            let choice = trial(&selected)?;
+            if choice.peak <= limit {
+                best = choice;
+            } else {
+                for n in group {
+                    selected.remove(n);
+                }
+            }
+        }
+        best
     };
     let constants = g
         .initializers
@@ -944,5 +1241,8 @@ pub fn compile(model: onnx::Model, compact: bool) -> Result<Vec<u8>> {
         c.weights.len() * 4,
         u64::from(c.layout.peak) * 4
     );
+    if let Some(path) = report {
+        std::fs::write(path, serde_json::to_vec_pretty(&c.layout.report()?)?)?;
+    }
     Ok(bytes)
 }

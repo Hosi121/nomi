@@ -238,3 +238,65 @@ fn native_requantization_matches_wide_reference_at_ties_and_saturation() {
         }
     }
 }
+
+#[test]
+fn tiled_attention_matches_two_dense_products_for_partial_tiles_and_heads() {
+    use nomi::attention::{QUERY_TILE, Shape};
+    for queries in 1..=9 {
+        let (heads, depth, channels, keys) = (2, 3, 5, 7);
+        let values = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed % 37) as f32 - 18.) / 13.)
+                .collect()
+        };
+        let q = values(heads * depth * queries, 7);
+        let k = values(heads * depth * keys, 9);
+        let v = values(heads * channels * keys, 5);
+        let mut expected = vec![0.; heads * channels * queries];
+        for h in 0..heads {
+            for query in 0..queries {
+                let mut scores = vec![0.; keys];
+                for (pos, score) in scores.iter_mut().enumerate() {
+                    for d in 0..depth {
+                        *score +=
+                            q[(h * depth + d) * queries + query] * k[(h * depth + d) * keys + pos];
+                    }
+                    *score *= 0.3;
+                }
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.;
+                for p in &mut scores {
+                    *p = libm::expf(*p - max);
+                    sum += *p;
+                }
+                for p in &mut scores {
+                    *p /= sum;
+                }
+                for c in 0..channels {
+                    for pos in 0..keys {
+                        expected[(h * channels + c) * queries + query] +=
+                            v[(h * channels + c) * keys + pos] * scores[pos];
+                    }
+                }
+            }
+        }
+        let shape = Shape {
+            heads,
+            depth,
+            channels,
+            queries,
+            keys,
+        };
+        let mut got = vec![0.; expected.len()];
+        let mut work = vec![0.; QUERY_TILE * keys];
+        shape
+            .run([&q, &k, &v], &mut got, &mut work, 0.3, || {})
+            .unwrap();
+        assert_eq!(got, expected);
+        assert!(
+            shape
+                .run([&q, &k, &v], &mut got, &mut work[1..], 0.3, || {})
+                .is_err()
+        );
+    }
+}

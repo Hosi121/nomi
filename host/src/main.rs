@@ -36,9 +36,22 @@ fn main() -> Result<()> {
     match args {
         [cmd, path] if cmd == "inspect" => inspect::run(path, None)?,
         [cmd, path, option] if cmd == "inspect" => inspect::run(path, Some(option))?,
-        [cmd, src, dst] if cmd == "compile" || cmd == "compile-small" => {
+        [cmd, src, dst, options @ ..] if cmd == "compile" || cmd == "compile-small" => {
+            let report = match options {
+                [] => None,
+                [flag, path] if flag == "--arena-report" => Some(std::path::Path::new(path)),
+                _ => bail!("expected --arena-report FILE"),
+            };
+            ensure!(
+                report != Some(std::path::Path::new(dst))
+                    && report != Some(std::path::Path::new(src)),
+                "arena report requires its own path"
+            );
             let model = onnx::Model::decode(fs::read(src)?.as_slice()).context("decode ONNX")?;
-            fs::write(dst, compile::compile(model, cmd == "compile-small")?)?;
+            fs::write(
+                dst,
+                compile::compile(model, cmd == "compile-small", report)?,
+            )?;
         }
         [cmd, path, input, dst] if cmd == "run" => {
             let bytes = fs::read(path)?;

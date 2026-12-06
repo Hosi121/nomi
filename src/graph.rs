@@ -190,6 +190,15 @@ pub enum Op {
         next: ConvParams,
         rows: u32,
     },
+    Attention {
+        q: Span,
+        k: Span,
+        v: Span,
+        dst: Span,
+        // heads, head depth, value channels, query positions, key positions
+        shape: [u32; 5],
+        scale: f32,
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -596,6 +605,39 @@ impl Op {
                         }
                     }
                 }
+            }
+            Attention {
+                q,
+                k,
+                v,
+                dst,
+                shape,
+                scale,
+            } => {
+                let [heads, depth, channels, queries, keys] = shape.map(|x| x as usize);
+                let scratch = shape[4]
+                    .checked_mul(crate::attention::QUERY_TILE as u32)
+                    .ok_or(Error::SizeOverflow)?;
+                let owned = Span {
+                    start: dst.start,
+                    len: dst.len.checked_add(scratch).ok_or(Error::SizeOverflow)?,
+                };
+                let (sources, buffer) = separate(arena, owned)?;
+                let (out, work) = buffer.split_at_mut(dst.len as usize);
+                crate::attention::Shape {
+                    heads,
+                    depth,
+                    channels,
+                    queries,
+                    keys,
+                }
+                .run(
+                    [sources.get(q)?, sources.get(k)?, sources.get(v)?],
+                    out,
+                    work,
+                    scale,
+                    &mut checkpoint,
+                )?;
             }
             Softmax { src, dst, width } => {
                 let (inputs, out) = separate(arena, dst)?;
