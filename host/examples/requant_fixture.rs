@@ -31,6 +31,11 @@ fn main() -> Result<()> {
     for shift in 0..32 {
         cases.push(((1i64 << shift) / 2, shift));
     }
+    let sweep = cases.len();
+    // Include every possible signed activation plus a one-byte scalar tail.
+    for i in 0..272 {
+        cases.push((2 * ((i % 256) - 128), 1));
+    }
     let n = cases.len();
     let mut data = vec![0u8; 16 * n];
     let bias = data.len();
@@ -56,31 +61,61 @@ fn main() -> Result<()> {
         groups: 1,
         lut: None,
     };
-    let plan = postcard::to_allocvec(&op)?;
+    let mut plan = postcard::to_allocvec(&op)?;
+    let activation = |x: u8, column: usize| {
+        x.wrapping_mul((2 * column + 1) as u8)
+            .wrapping_add((17 * column) as u8)
+    };
+    let bank = data.len().next_multiple_of(16);
+    data.resize(bank + 1024, 0);
+    let mut outputs = vec![span(16, n)];
+    for column in 0..4 {
+        for raw in 0..256 {
+            let x = raw as u8;
+            let index = if even {
+                4 * raw + column
+            } else {
+                256 * column + (raw ^ 128)
+            };
+            data[bank + index] = activation(x, column);
+        }
+        let table = if even {
+            span(bank + column, 1021)
+        } else {
+            span(bank + 256 * column, 256)
+        };
+        let dst = span(16 + n + 272 * column, 257);
+        plan.extend(postcard::to_allocvec(&qgraph::Op::Lut {
+            src: span(16 + sweep, 257),
+            dst,
+            table,
+        })?);
+        outputs.push(dst);
+    }
+    outputs.push(span(16 + sweep, 1));
+    let arena_len = 16 + n + 4 * 272;
     let mut model = qgraph::MAGIC.to_vec();
     for word in [
-        16 + n,
+        arena_len,
         0,
         16,
         0,
-        6,
+        outputs.len(),
         plan.len(),
         data.len(),
         2 + usize::from(even),
     ] {
         model.extend_from_slice(&(word as u32).to_le_bytes());
     }
-    for group in 0..6 {
-        let start = group * n / 6;
-        let end = (group + 1) * n / 6;
-        for word in [16 + start, end - start, 0] {
-            model.extend_from_slice(&(word as u32).to_le_bytes());
+    for dst in &outputs {
+        for word in [dst.start, dst.len, 0] {
+            model.extend_from_slice(&word.to_le_bytes());
         }
     }
     model.extend(plan);
     model.resize(model.len().next_multiple_of(16), 0);
     model.extend(data);
-    let reference: Vec<u8> = cases
+    let mut reference: Vec<u8> = cases
         .iter()
         .map(|&(value, shift)| {
             let rounded = if shift <= 0 {
@@ -94,13 +129,27 @@ fn main() -> Result<()> {
             rounded.clamp(-128, 127) as i8 as u8
         })
         .collect();
-    let mut arena = vec![0i8; 16 + n];
+    for column in 0..4 {
+        for i in 0..257 {
+            reference.push(activation((i as u8).wrapping_sub(128), column));
+        }
+    }
+    reference.push(-128i8 as u8);
+    let mut arena = vec![0i8; arena_len];
     let test = qgraph::Model::load(&model).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     test.run(&mut arena).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    ensure!(bytemuck::cast_slice::<i8, u8>(&arena[16..]) == reference);
+    let mut offset = 0;
+    for dst in outputs {
+        let actual = &arena[dst.start as usize..][..dst.len as usize];
+        ensure!(
+            bytemuck::cast_slice::<i8, u8>(actual) == &reference[offset..offset + actual.len()]
+        );
+        offset += actual.len();
+    }
+    let count = reference.len();
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("model.q8"), model)?;
     fs::write(dir.join("reference.i8"), reference)?;
-    println!("{n} output lanes");
+    println!("{count} output lanes");
     Ok(())
 }

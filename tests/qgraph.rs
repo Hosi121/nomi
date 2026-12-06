@@ -5,6 +5,41 @@ fn span(start: u32, len: u32) -> Span {
 }
 
 #[test]
+fn activation_banks_check_all_columns_and_reject_a_partial_last_word() {
+    let mut bank = [0u8; 1024];
+    for (i, word) in bank.chunks_exact_mut(4).enumerate() {
+        for (column, byte) in word.iter_mut().enumerate() {
+            *byte = (i as u8)
+                .rotate_left(column as u32)
+                .wrapping_add(column as u8);
+        }
+    }
+    for column in 0..4 {
+        let op = Op::Lut {
+            src: span(0, 256),
+            dst: span(256, 256),
+            table: span(column, 1021),
+        };
+        let mut a = [0; 512];
+        for (i, v) in a[..256].iter_mut().enumerate() {
+            *v = i as i8;
+        }
+        assert_eq!(
+            op.execute(&bank[..1023], Rounding::HalfEven, &mut a),
+            Err(Error::Length)
+        );
+        assert_eq!(a[256..], [0; 256]);
+        op.execute(&bank, Rounding::HalfEven, &mut a).unwrap();
+        for (i, &v) in a[256..].iter().enumerate() {
+            assert_eq!(
+                v as u8,
+                (i as u8).rotate_left(column).wrapping_add(column as u8)
+            );
+        }
+    }
+}
+
+#[test]
 fn packed_conv_requantizes_each_channel_and_applies_lut_after_rounding() {
     let mut data = [0u32; 68];
     let data = bytemuck::cast_slice_mut::<_, u8>(&mut data);

@@ -42,10 +42,69 @@ nomi_mac16:
     ee.ld.qacc_h.h.32.ip a8, 0
 .endm
 
+// q7 converts signed activations to compact table offsets before extraction.
+    .section .rodata.nomi_lut_flip, "a", @progbits
+    .p2align 4
+.Lnomi_lut_flip:
+    .fill 16, 1, 128
+
+.macro nomi_prepare_lut
+    movi a8, .Lnomi_lut_flip
+    ee.vld.128.ip q7, a8, 0
+.endm
+
+// q0 holds the sixteen rounded outputs; a6 is the table, a5 the destination.
+// The last vector store of the linear case can be omitted on this path.
+.macro nomi_lookup
+    ee.xorq q0, q0, q7
+    .irp lane,0,1,2,3
+        ee.movi.32.a q0, a7, \lane
+        extui a8, a7, 0, 8
+        extui a9, a7, 8, 8
+        extui a10, a7, 16, 8
+        extui a11, a7, 24, 8
+        add a8, a8, a6
+        add a9, a9, a6
+        add a10, a10, a6
+        add a11, a11, a6
+        l8ui a8, a8, 0
+        l8ui a9, a9, 0
+        l8ui a10, a10, 0
+        l8ui a11, a11, 0
+        s8i a8, a5, 4*\lane
+        s8i a9, a5, 4*\lane+1
+        s8i a10, a5, 4*\lane+2
+        s8i a11, a5, 4*\lane+3
+    .endr
+    addi a5, a5, 16
+.endm
+
+    .section .text.nomi_lut16, "ax", @progbits
+    .p2align 2
+    .global nomi_lut16
+    .type nomi_lut16, @function
+nomi_lut16:
+    entry sp, 16
+    mov a12, a5
+    mov a5, a4
+    mov a6, a2
+    nomi_prepare_lut
+    loopnez a12, 1f
+    ee.vld.128.ip q0, a3, 16
+    nomi_lookup
+1:  retw
+    .size nomi_lut16, .-nomi_lut16
+
 .macro nomi_finish
     l8ui a8, a2, 64
     ee.srcmb.s8.qacc q0, a8, 0
+    l32i a6, a2, 112
+    beqz a6, .Llinear\@
+    nomi_lookup
+    j .Lfinished\@
+.Llinear\@:
     ee.vst.128.ip q0, a5, 16
+.Lfinished\@:
 .endm
 
 .macro nomi_project name, depthwise, strip=0
@@ -55,6 +114,7 @@ nomi_mac16:
     .type \name, @function
 \name:
     entry sp, 16
+    nomi_prepare_lut
     .if \strip
         mov a14, a3
         mov a15, a4
@@ -127,6 +187,7 @@ nomi_prefix16:
     .type nomi_join16, @function
 nomi_join16:
     entry sp, 16
+    nomi_prepare_lut
     mov a14, a3
     mov a15, a4
 5:  nomi_load_bias

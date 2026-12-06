@@ -59,6 +59,57 @@ nomi_requant16:
     ret
     .size nomi_requant16, .-nomi_requant16
 
+// Each byte of q0 indexes one aligned four-byte record. The record holds
+// one byte from each of four independent tables. Unzip the selected column
+// while retaining q3 (per-channel output shifts) across projected pixels.
+.macro nomi_lookup bank, column, tmp
+    esp.vext.u8 q4, q5, q0
+    .irp lane,0,1,2,3
+        esp.ldxq.32 q0, q4, \bank, \lane, \lane
+        esp.ldxq.32 q1, q4, \bank, \lane, (\lane+4)
+        esp.ldxq.32 q2, q5, \bank, \lane, \lane
+        esp.ldxq.32 q6, q5, \bank, \lane, (\lane+4)
+    .endr
+    esp.vunzip.16 q0, q1
+    esp.vunzip.16 q2, q6
+    andi \tmp, \column, 2
+    bnez \tmp, .Lupper\@
+    esp.vunzip.8 q0, q2
+    beqz \column, .Lselected\@
+    esp.orq q0, q2, q2
+    j .Lselected\@
+.Lupper\@:
+    esp.vunzip.8 q1, q6
+    andi \tmp, \column, 1
+    bnez \tmp, .Llast\@
+    esp.orq q0, q1, q1
+    j .Lselected\@
+.Llast\@:
+    esp.orq q0, q6, q6
+.Lselected\@:
+.endm
+
+.macro nomi_fused_lut
+    lw t4, 112(a0)
+    beqz t4, .Llinear\@
+    lw a5, 116(a0)
+    nomi_lookup t4, a5, a4
+.Llinear\@:
+.endm
+
+    .section .text.nomi_lut16, "ax", @progbits
+    .p2align 2
+    .global nomi_lut16
+    .type nomi_lut16, @function
+nomi_lut16:
+1:  esp.vld.128.ip q0, a1, 16
+    nomi_lookup a0, a4, t0
+    esp.vst.128.ip q0, a2, 16
+    addi a3, a3, -1
+    bnez a3, 1b
+    ret
+    .size nomi_lut16, .-nomi_lut16
+
 .macro nomi_load_bias
     mv t4, a0
     esp.ld.qacc.l.l.128.ip t4, 16
@@ -74,6 +125,7 @@ nomi_requant16:
     ori t6, t6, 96
     esp.movx.w.cfg t6
     esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
     esp.vst.128.ip q0, a3, 16
     esp.movx.w.cfg t5
 .endm
@@ -118,6 +170,7 @@ nomi_requant16:
     bnez a4, 3b
     .if \strip
         esp.srcmb.s8.q.qacc q0, q3, 1
+        nomi_fused_lut
         esp.vst.128.ip q0, a3, 16
         lw t4, 108(a0)
         beq a3, t4, 6f
@@ -178,6 +231,7 @@ nomi_join16:
     addi a4, a4, -1
     bnez a4, 3b
     esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
     esp.vst.128.ip q0, a3, 16
     lw t4, 108(a0)
     beq a3, t4, 6f

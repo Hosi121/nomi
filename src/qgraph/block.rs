@@ -19,7 +19,7 @@ pub struct ChannelBlock<'a> {
     pub bias: &'a [i32; 16],
     pub shifts: &'a [i8; 16],
     pub rounding: Rounding,
-    pub lut: Option<&'a [u8; 256]>,
+    pub lut: Option<super::Lookup<'a>>,
 }
 
 /// Fused pointwise projection over full-resolution NHWC inputs. Each view

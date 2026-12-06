@@ -145,6 +145,7 @@ struct Compiler<'a> {
     spans: HashMap<String, Span>,
     weights: Vec<u8>,
     tables: HashMap<[u8; 256], Span>,
+    table_group: u32,
     rounding: Rounding,
     joined: HashMap<String, Joined>,
 }
@@ -169,7 +170,24 @@ impl Compiler<'_> {
         if let Some(&span) = self.tables.get(table) {
             return Ok(span);
         }
-        let span = self.store(bytes, 1)?;
+        let span = if self.rounding == Rounding::HalfEven {
+            // P4 gathers one aligned word by unsigned byte index. Four unique
+            // tables share a word bank; only the final bank may have empty columns.
+            let column = self.tables.len() % 4;
+            if column == 0 {
+                self.table_group = self.store(&[0; 1024], 16)?.start;
+            }
+            let start = self.table_group as usize + column;
+            for i in 0..256 {
+                self.weights[start + 4 * i] = table[i ^ 128];
+            }
+            Span {
+                start: start.try_into()?,
+                len: 1021,
+            }
+        } else {
+            self.store(bytes, 1)?
+        };
         self.tables.insert(*table, span);
         Ok(span)
     }
@@ -604,6 +622,7 @@ pub fn compile(data: &[u8], chip: &str, report_path: Option<&std::path::Path>) -
         spans: names.into_iter().zip(spans).collect(),
         weights: vec![],
         tables: HashMap::new(),
+        table_group: 0,
         rounding,
         joined,
     };

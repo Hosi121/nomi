@@ -1,5 +1,5 @@
 //! ESP-IDF supplies the chip's short PIE multiply-accumulate entry point.
-use nomi::qgraph::BlockKernel;
+use nomi::qgraph::{BlockKernel, Lookup};
 #[cfg(target_arch = "xtensa")]
 mod s3;
 
@@ -8,6 +8,7 @@ pub struct Pie;
 struct Aligned([u32; 16]);
 
 unsafe extern "C" {
+    fn nomi_lut16(bank: *const u8, input: *const i8, out: *mut i8, blocks: usize, column: u32);
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -20,7 +21,41 @@ unsafe extern "C" {
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
 }
 
+// P4 indexes aligned words. S3 indexes compact byte tables after flipping
+// the vector sign bits in one instruction.
+fn native_lookup(table: Lookup<'_>) -> Option<(*const u8, u32)> {
+    #[cfg(target_arch = "riscv32")]
+    {
+        table
+            .word_bank()
+            .filter(|(bank, _)| bank.as_ptr() as usize & 15 == 0)
+            .map(|(bank, column)| (bank.as_ptr(), u32::from(column)))
+    }
+    #[cfg(target_arch = "xtensa")]
+    {
+        table.compact().map(|bytes| (bytes.as_ptr(), 0))
+    }
+}
+
 impl BlockKernel for Pie {
+    fn lookup(&self, table: Lookup<'_>, x: &[i8], out: &mut [i8]) -> bool {
+        let Some((bank, column)) = native_lookup(table) else {
+            return false;
+        };
+        if x.len() != out.len()
+            || x.len() < 16
+            || (out.as_ptr() as usize | x.as_ptr() as usize) & 15 != 0
+        {
+            return false;
+        }
+        let bulk = x.len() / 16 * 16;
+        // The backend accepts only a complete table in its native layout.
+        unsafe { nomi_lut16(bank, x.as_ptr(), out.as_mut_ptr(), bulk / 16, column) };
+        for (o, &v) in out[bulk..].iter_mut().zip(&x[bulk..]) {
+            *o = table.apply(v);
+        }
+        true
+    }
     fn add(&self, a: &[i8], b: &[i8], out: &mut [i8]) -> bool {
         if a.len() != out.len()
             || b.len() != out.len()
@@ -101,10 +136,10 @@ impl BlockKernel for Pie {
                     );
                 }
             }
-            if let Some(table) = block.channels.lut {
+            if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
                 for cell in dest.chunks_mut(strip.output_pixel_stride) {
                     for v in &mut cell[..16] {
-                        *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                        *v = table.apply(*v);
                     }
                 }
             }
@@ -135,9 +170,9 @@ impl BlockKernel for Pie {
                     result.0.as_mut_ptr(),
                 );
             }
-            if let Some(table) = block.channels.lut {
+            if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
                 for (v, &lane) in cell.iter_mut().zip(&result.0) {
-                    *v = table[usize::from(lane as u8 ^ 128)] as i8;
+                    *v = table.apply(lane);
                 }
             } else {
                 cell.copy_from_slice(&result.0[..cell.len()]);
@@ -174,10 +209,10 @@ impl BlockKernel for Pie {
                     cells.as_mut_ptr(),
                 );
             }
-            if let Some(table) = block.channels.lut {
+            if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
                 for cell in cells.chunks_mut(oc) {
                     for v in &mut cell[..16] {
-                        *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                        *v = table.apply(*v);
                     }
                 }
             }
@@ -240,9 +275,9 @@ impl BlockKernel for Pie {
                         cell.as_mut_ptr(),
                     )
                 };
-                if let Some(table) = block.channels.lut {
+                if let Some(table) = block.channels.lut.filter(|_| fine.lookup.is_null()) {
                     for v in cell {
-                        *v = table[usize::from(*v as u8 ^ 128)] as i8;
+                        *v = table.apply(*v);
                     }
                 }
             }
@@ -410,6 +445,8 @@ struct Projection {
     input_step: u32,
     output_gap: u32,
     output_end: *const i8,
+    lookup: *const u8,
+    column: u32,
 }
 
 const _: () = {
@@ -422,6 +459,8 @@ const _: () = {
     assert!(core::mem::offset_of!(Projection, input_step) == 100);
     assert!(core::mem::offset_of!(Projection, output_gap) == 104);
     assert!(core::mem::offset_of!(Projection, output_end) == 108);
+    assert!(core::mem::offset_of!(Projection, lookup) == 112);
+    assert!(core::mem::offset_of!(Projection, column) == 116);
 };
 
 impl Projection {
@@ -440,6 +479,10 @@ impl Projection {
         };
         #[cfg(target_arch = "xtensa")]
         let bias = s3::projection_bias(block, _measured)?;
+        let (lookup, column) = block
+            .lut
+            .and_then(native_lookup)
+            .unwrap_or((core::ptr::null(), 0));
         Some(Self {
             bias,
             shifts: *block.shifts,
@@ -451,6 +494,8 @@ impl Projection {
             input_step: 0,
             output_gap: 0,
             output_end: core::ptr::null(),
+            lookup,
+            column,
         })
     }
 }

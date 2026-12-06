@@ -224,11 +224,72 @@ fn scales(
     })
 }
 
+/// Compact signed-index lookup, or one byte column of a shared word bank.
+/// In the latter each of the 256 words can hold four different activations.
+#[derive(Clone, Copy)]
+pub struct Lookup<'a>(LookupLayout<'a>);
+
+#[derive(Clone, Copy)]
+enum LookupLayout<'a> {
+    Compact(&'a [u8; 256]),
+    Interleaved { bank: &'a [u8; 1024], column: u8 },
+}
+
+impl<'a> Lookup<'a> {
+    fn load(data: &'a [u8], span: Span) -> Result<Self, Error> {
+        match span.len {
+            256 => Ok(Self(LookupLayout::Compact(
+                span.read(data)?.try_into().map_err(|_| Error::Length)?,
+            ))),
+            1021 => {
+                let column = (span.start % 4) as u8;
+                let group = Span {
+                    start: span.start - u32::from(column),
+                    len: 1024,
+                };
+                Ok(Self(LookupLayout::Interleaved {
+                    bank: group.read(data)?.try_into().map_err(|_| Error::Length)?,
+                    column,
+                }))
+            }
+            _ => Err(Error::Length),
+        }
+    }
+    /// Contiguous entries in signed input order, from -128 through 127.
+    pub fn compact(self) -> Option<&'a [u8; 256]> {
+        match self.0 {
+            LookupLayout::Compact(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// A word for each unsigned index, with the selected column in 0..4.
+    pub fn word_bank(self) -> Option<(&'a [u8; 1024], u8)> {
+        match self.0 {
+            LookupLayout::Interleaved { bank, column } => Some((bank, column)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn apply(self, x: i8) -> i8 {
+        match self.0 {
+            LookupLayout::Compact(table) => table[usize::from(x as u8 ^ 128)] as i8,
+            LookupLayout::Interleaved { bank, column } => {
+                bank[4 * usize::from(x as u8) + usize::from(column)] as i8
+            }
+        }
+    }
+}
 /// Optional 16-output NHWC multiply-accumulate implementation. The weights
 /// contain one 16-element row per input. Return false without changing sums
 /// to select the portable implementation.
 pub trait BlockKernel {
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool;
+    /// Apply a prepared lookup table to a contiguous signed activation.
+    fn lookup(&self, _table: Lookup<'_>, _x: &[i8], _out: &mut [i8]) -> bool {
+        false
+    }
     /// Saturating signed byte addition. Return false before writing to fall back.
     fn add(&self, _left: &[i8], _right: &[i8], _out: &mut [i8]) -> bool {
         false
@@ -349,7 +410,7 @@ fn finish_block(
     out: &mut [i8],
     sums: &[i32; 16],
     scales: &OutputScales,
-    lut: Option<&[u8; 256]>,
+    lut: Option<Lookup<'_>>,
 ) {
     if scales.right_only
         && let Ok(block) = <&mut [i8; 16]>::try_from(&mut *out)
@@ -357,7 +418,7 @@ fn finish_block(
     {
         if let Some(table) = lut {
             for o in block {
-                *o = table[usize::from(*o as u8 ^ 128)] as i8;
+                *o = table.apply(*o);
             }
         }
         return;
@@ -366,13 +427,13 @@ fn finish_block(
         for (o, &sum) in out.iter_mut().zip(sums) {
             let twice = sum >> shift;
             let value = ((twice >> 1) + (twice & 1)).clamp(-128, 127) as i8;
-            *o = lut.map_or(value, |table| table[usize::from(value as u8 ^ 128)] as i8);
+            *o = lut.map_or(value, |table| table.apply(value));
         }
         return;
     }
     for (j, o) in out.iter_mut().enumerate() {
         let v = crate::quant::requantize(sums[j], scales.shifts.0[j], scales.rounding);
-        *o = lut.map_or(v, |t| t[usize::from(v as u8 ^ 128)] as i8);
+        *o = lut.map_or(v, |t| t.apply(v));
     }
 }
 
@@ -421,11 +482,7 @@ impl Op {
                 let bias: &[i32] =
                     bytemuck::try_cast_slice(bias.read(data)?).map_err(|_| Error::InvalidModel)?;
                 let shifts = as_i8(shifts.read(data)?);
-                let lut = lut
-                    .map(|s| -> Result<&[u8; 256], Error> {
-                        s.read(data)?.try_into().map_err(|_| Error::Length)
-                    })
-                    .transpose()?;
+                let lut = lut.map(|s| Lookup::load(data, s)).transpose()?;
                 let [h, w, ic] = hwc.map(|v| v as usize);
                 let oc = bias.len();
                 let groups = groups as usize;
@@ -610,11 +667,7 @@ impl Op {
                     bytemuck::try_cast_slice(bias.read(data)?).map_err(|_| Error::InvalidModel)?;
                 let oc = biases.len();
                 let shifts = as_i8(shifts.read(data)?);
-                let lut = lut
-                    .map(|s| -> Result<&[u8; 256], Error> {
-                        s.read(data)?.try_into().map_err(|_| Error::Length)
-                    })
-                    .transpose()?;
+                let lut = lut.map(|s| Lookup::load(data, s)).transpose()?;
                 if weights.len() != product(&[taps, oc])?
                     || out.len() != product(&[pixels, oc])?
                     || shifts.len() != oc
@@ -745,12 +798,14 @@ impl Op {
             Lut { src, dst, table } => {
                 let (inputs, out) = separate(arena, dst)?;
                 let x = inputs.get(src)?;
-                let t = as_i8(table.read(data)?);
-                if x.len() != out.len() || t.len() != 256 {
+                let t = Lookup::load(data, table)?;
+                if x.len() != out.len() {
                     return Err(Error::Length);
                 }
-                for (o, &v) in out.iter_mut().zip(x) {
-                    *o = t[(i16::from(v) + 128) as usize];
+                if !backend.lookup(t, x, out) {
+                    for (o, &v) in out.iter_mut().zip(x) {
+                        *o = t.apply(v);
+                    }
                 }
             }
             Add { left, right, dst } => {
