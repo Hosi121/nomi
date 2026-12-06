@@ -606,7 +606,7 @@ pub fn compile(
         }
     }
     let mut placement = arena::plan(&life)?;
-    let mut tiled = HashMap::new();
+    let mut tiled = std::collections::BTreeMap::new();
     let mut input_view = None;
     if small {
         let ids: HashMap<_, _> = names
@@ -664,6 +664,31 @@ pub fn compile(
                 input_view = Some(tile.output);
                 candidate = layout;
                 striped = shared;
+            }
+        }
+        // Spend unused space under the same certified peak on wider strips.
+        // Fewer bands lower plan size, halo recomputation and RTOS callbacks.
+        for tile in tiled.values_mut() {
+            while let Some(wider) = tile.widen() {
+                if input_view == Some(tile.output)
+                    && !wider.can_reuse_image(shapes[&g.input][1].try_into()?)?
+                {
+                    break;
+                }
+                striped[tile.middle].len = wider.scratch;
+                let mut layout = arena::plan(&striped)?;
+                if layout.0 > candidate.0 {
+                    striped[tile.middle].len = tile.scratch;
+                    break;
+                }
+                if let Some(view) = input_view {
+                    layout.1[view] = Span {
+                        start: layout.1[0].start,
+                        len: life[view].len,
+                    };
+                }
+                *tile = wider;
+                candidate = layout;
             }
         }
         if candidate.0 < placement.0 {

@@ -12,6 +12,7 @@ pub(super) struct Pair {
     pub middle: usize,
     pub output: usize,
     pub scratch: u32,
+    rows: u32,
     mid_rows: u32,
     mid_pitch: u32,
     out_rows: u32,
@@ -109,6 +110,7 @@ impl Pair {
             size(4 * TILE_ROWS + 3, source_pitch)?
         };
         Ok(Some(Self {
+            rows: TILE_ROWS,
             middle: ids[a.outputs()[0].as_str()],
             output: ids[b.outputs()[0].as_str()],
             scratch: mid_capacity
@@ -122,6 +124,36 @@ impl Pair {
         }))
     }
 
+    /// Double a band only if doing so removes a producer/consumer round.
+    /// The planner checks the resulting whole-graph peak separately.
+    pub(super) fn widen(self) -> Option<Self> {
+        let rows = self.rows.checked_mul(2)?.min(self.out_rows);
+        if self.out_rows.div_ceil(rows) >= self.out_rows.div_ceil(self.rows) {
+            return None;
+        }
+        let old_mid = self
+            .rows
+            .checked_mul(2)?
+            .checked_add(1)?
+            .checked_mul(self.mid_pitch)?;
+        let mid = rows
+            .checked_mul(2)?
+            .checked_add(1)?
+            .checked_mul(self.mid_pitch)?;
+        let raw = if self.scratch > old_mid {
+            rows.checked_mul(4)?
+                .checked_add(3)?
+                .checked_mul(self.source_pitch)?
+        } else {
+            0
+        };
+        Some(Self {
+            rows,
+            scratch: mid.checked_add(raw)?,
+            ..self
+        })
+    }
+
     /// A completed stripe may replace the front of the original image only if
     /// every following stripe starts reading beyond that written prefix.
     /// Each source band is fully consumed before its consumer writes output.
@@ -129,8 +161,8 @@ impl Pair {
         if size(self.out_rows, self.out_pitch)? > size(height, self.source_pitch)? {
             return Ok(false);
         }
-        for y in (TILE_ROWS..self.out_rows).step_by(TILE_ROWS as usize) {
-            let mid = window(y, TILE_ROWS.min(self.out_rows - y), self.mid_rows, 3, 2, 1)?;
+        for y in (self.rows..self.out_rows).step_by(self.rows as usize) {
+            let mid = window(y, self.rows.min(self.out_rows - y), self.mid_rows, 3, 2, 1)?;
             let raw = window(mid.first, mid.rows, height, 3, 2, 1)?;
             if size(y, self.out_pitch)? > size(raw.first, self.source_pitch)? {
                 return Ok(false);
@@ -150,14 +182,14 @@ impl Pair {
         else {
             bail!("unsupported strip consumer")
         };
-        let mid_bytes = size(2 * TILE_ROWS + 1, self.mid_pitch)?;
+        let mid_bytes = size(2 * self.rows + 1, self.mid_pitch)?;
         let stage = sub(scratch, mid_bytes, scratch.len - mid_bytes)?;
         let emit = |op: &Op, plan: &mut Vec<u8>| -> Result<()> {
             plan.extend(postcard::to_allocvec(op)?);
             Ok(())
         };
-        for y in (0..self.out_rows).step_by(TILE_ROWS as usize) {
-            let n = TILE_ROWS.min(self.out_rows - y);
+        for y in (0..self.out_rows).step_by(self.rows as usize) {
+            let n = self.rows.min(self.out_rows - y);
             let w = window(y, n, self.mid_rows, 3, 2, 1)?;
             let mid = sub(scratch, 0, size(w.total, self.mid_pitch)?)?;
             let dest = sub(
@@ -316,8 +348,8 @@ mod tests {
                     } else {
                         4 * TILE_ROWS + 3
                     };
-                let scratch = span(out.start + out.len, reserve);
                 let tile = Pair {
+                    rows: TILE_ROWS,
                     middle: 0,
                     output: 0,
                     scratch: reserve,
@@ -327,8 +359,25 @@ mod tests {
                     out_pitch: 1,
                     source_pitch: 1,
                 };
-                let mut plan = Vec::new();
-                tile.emit(&first, &second, scratch, &mut plan).unwrap();
+                let widths: Vec<_> = std::iter::successors(Some(tile), |t| t.widen()).collect();
+                let scratch = span(
+                    out.start + out.len,
+                    widths.last().expect("initial tile").scratch,
+                );
+                let mut plans = Vec::new();
+                for width in widths {
+                    let band = span(scratch.start, width.scratch);
+                    let mut ops = Vec::new();
+                    width.emit(&first, &second, band, &mut ops).unwrap();
+                    plans.push((ops, out));
+                    if !joined && width.can_reuse_image(h).unwrap() {
+                        let overlapping = span(0, out.len);
+                        let next = conv(mid, overlapping, mid_h);
+                        let mut ops = Vec::new();
+                        width.emit(&first, &next, band, &mut ops).unwrap();
+                        plans.push((ops, overlapping));
+                    }
+                }
                 let input = (0..scratch.start + scratch.len)
                     .map(|v| (v * 37 + 3) as i8)
                     .collect::<Vec<_>>();
@@ -337,15 +386,7 @@ mod tests {
                     for op in [&first, &second] {
                         op.execute(data, rounding, &mut reference).unwrap();
                     }
-                    let mut plans = vec![(plan.clone(), out)];
-                    if !joined && tile.can_reuse_image(h).unwrap() {
-                        let overlapping = span(0, out.len);
-                        let next = conv(mid, overlapping, mid_h);
-                        let mut ops = Vec::new();
-                        tile.emit(&first, &next, scratch, &mut ops).unwrap();
-                        plans.push((ops, overlapping));
-                    }
-                    for (ops, dest) in plans {
+                    for (ops, dest) in &plans {
                         let mut actual = input.clone();
                         let mut remaining = ops.as_slice();
                         while !remaining.is_empty() {
