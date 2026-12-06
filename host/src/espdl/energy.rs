@@ -24,9 +24,9 @@ pub(super) fn bias_records(bias: &[u8], weights: &[u8], shifts: &[u8]) -> Vec<u8
             }
             limit = u32::MAX;
             for (square, bias) in squares.into_iter().zip(initial) {
-                if square != 0 {
-                    let headroom = u64::from(524287 - bias.unsigned_abs());
-                    limit = limit.min((headroom.pow(2) / square).min(u64::from(u32::MAX)) as u32);
+                let headroom = u64::from(524287 - bias.unsigned_abs());
+                if let Some(max_energy) = headroom.pow(2).checked_div(square) {
+                    limit = limit.min(max_energy.min(u64::from(u32::MAX)) as u32);
                 }
             }
         }
