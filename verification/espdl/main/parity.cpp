@@ -1,0 +1,67 @@
+// Compare the same byte bank and inputs using the upstream single-core engine.
+#include "dl_model_base.hpp"
+#include "check_input.h"
+#include "esp_cpu.h"
+#include "esp_log.h"
+#include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <cinttypes>
+#include <cstring>
+
+static constexpr size_t output_bytes = 302400;
+static constexpr size_t input_bytes = 320 * 320 * 3;
+static constexpr bool photo = REFERENCE_BYTES == 5 * output_bytes + input_bytes;
+static_assert(photo || REFERENCE_BYTES == 4 * output_bytes);
+
+extern "C" void app_main(void) {
+    const auto *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "reference");
+    const void *ptr = nullptr;
+    esp_partition_mmap_handle_t map;
+    if (!part || esp_partition_mmap(part, 0, REFERENCE_BYTES, ESP_PARTITION_MMAP_DATA, &ptr, &map) != ESP_OK) {
+        ESP_LOGE("nomi", "cannot map reference");
+        return;
+    }
+
+    const auto *bank = static_cast<const int8_t *>(ptr);
+    dl::Model model("model", fbs::MODEL_LOCATION_IN_FLASH_PARTITION);
+    auto *input = model.get_inputs().begin()->second;
+    if (input->get_size() != input_bytes) {
+        ESP_LOGE("nomi", "unexpected input shape");
+        esp_partition_munmap(map);
+        return;
+    }
+    size_t failures = 0;
+    for (int run = 0; run < (photo ? 7 : 6); ++run) {
+        const int pattern = run < 3 ? 0 : run - 2;
+        auto *dest = input->get_element_ptr<int8_t>();
+        if (pattern == 4) {
+            std::memcpy(dest, bank + 5 * output_bytes, input_bytes);
+        } else {
+            uint32_t state = 0x6d2b79f5;
+            for (size_t i = 0; i < input_bytes; ++i) dest[i] = nomi_check_input(i, pattern, &state);
+        }
+        const uint32_t start = esp_cpu_get_cycle_count();
+        model.run(dl::RUNTIME_MODE_SINGLE_CORE);
+        const uint32_t cycles = esp_cpu_get_cycle_count() - start;
+        size_t offset = 0, mismatches = 0;
+        for (const char *name : {"box0", "score0", "box1", "score1", "box2", "score2"}) {
+            auto *head = model.get_output(name);
+            if (!head || static_cast<size_t>(head->get_size()) > output_bytes - offset) {
+                ++mismatches;
+                break;
+            }
+            const auto *actual = head->get_element_ptr<int8_t>();
+            for (int j = 0; j < head->get_size(); ++j, ++offset) {
+                if (actual[j] != bank[pattern * output_bytes + offset]) ++mismatches;
+            }
+        }
+        failures += mismatches + (offset != output_bytes);
+        ESP_LOGI("nomi", "official pattern=%d bytes=%u differing=%u cycles=%" PRIu32,
+                 pattern, (unsigned)offset, (unsigned)mismatches, cycles);
+        vTaskDelay(1);
+    }
+    esp_partition_munmap(map);
+    if (failures) ESP_LOGE("nomi", "official FAIL");
+    else ESP_LOGI("nomi", "official PASS");
+}

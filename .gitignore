@@ -1,2 +1,11 @@
 /target/
 __pycache__/
+/examples/esp-idf/build/
+/examples/esp-idf/sdkconfig
+/examples/esp-idf/sdkconfig.old
+/examples/llm-sd/build/
+/examples/llm-sd/sdkconfig
+/examples/llm-sd/sdkconfig.old
+/verification/espdl/build/
+/verification/espdl/sdkconfig
+/verification/espdl/sdkconfig.old
