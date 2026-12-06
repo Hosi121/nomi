@@ -51,21 +51,48 @@ parser.add_argument("output", type=Path, help="Directory for plan, input, and ve
 parser.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
 parser.add_argument("--small", action="store_true", help="Use the row-tiled INT8 plan")
 parser.add_argument("--pattern", type=int, choices=range(4), default=0, help="0 original, 1 signed random, 2 extrema, 3 zeros")
+parser.add_argument("--bench-photo", type=Path, metavar="BUS.JPG", help="Prepare the five-input ESP-DL bank and the timed Nomi photo reference")
 args = parser.parse_args()
 src, expected = GOLD[args.chip]
 if sha256(args.model.read_bytes()).hexdigest() != src:
     parser.error("Model hash differs from the pinned export")
 args.output.mkdir(parents=True, exist_ok=True)
 pack = args.output / (args.chip + ("-small.q8" if args.small else ".q8"))
-suffix = f"-p{args.pattern}" if args.pattern else ""
-raw = args.output / f"input{suffix}.i8"
-actual = args.output / (args.chip + suffix + "-verified.i8")
-raw.write_bytes(input_bytes(args.pattern, 320 * 320 * 3))
-if args.pattern:
-    expected = EXTRA[args.chip][args.pattern-1]
 subprocess.run([args.binary, "compile-espdl-small" if args.small else "compile-espdl", args.chip, args.model, pack], check=True)
-subprocess.run([args.binary, "run-i8", pack, raw, actual], check=True)
-data = actual.read_bytes()
-if len(data) != 302400 or sha256(data).hexdigest() != expected:
-    raise SystemExit("Output differs from ESP-DL")
-print(f"{args.chip}: matched {len(data)} output bytes, sha256={expected}")
+
+
+def check(pattern, values, digest):
+    suffix = f"-p{pattern}" if pattern else ""
+    raw = args.output / f"{args.chip}-input{suffix}.i8" if args.bench_photo else args.output / f"input{suffix}.i8"
+    actual = args.output / f"{args.chip}{suffix}-verified.i8"
+    raw.write_bytes(values)
+    subprocess.run([args.binary, "run-i8", pack, raw, actual], check=True)
+    data = actual.read_bytes()
+    if len(data) != 302400 or sha256(data).hexdigest() != digest:
+        raise SystemExit("Output differs from ESP-DL")
+    print(f"{args.chip}: matched {len(data)} output bytes, sha256={digest}")
+    return data
+
+
+digests = [expected, *EXTRA[args.chip]]
+if args.bench_photo:
+    import json
+    import numpy as np
+    from PIL import Image
+    from letterbox import letterbox
+
+    record = Path(__file__).resolve().parents[1] / "verification/kernel_results.json"
+    reference = json.loads(record.read_text())["int8"]
+    with Image.open(args.bench_photo) as image:
+        rgb = np.asarray(image.convert("RGB"))
+    if sha256(rgb.tobytes()).hexdigest() != reference["photo_rgb_sha256"]:
+        parser.error("decoded image differs from the pinned bus photograph")
+    chw, _ = letterbox(rgb, 320)
+    scaled = chw[0].transpose(1, 2, 0) * 64
+    photo = (np.rint(scaled) if args.chip == "p4" else np.floor(scaled + .5)).clip(-128, 127).astype(np.int8).tobytes()
+    outputs = [check(i, input_bytes(i, 320 * 320 * 3), digest) for i, digest in enumerate(digests)]
+    outputs.append(check(4, photo, reference["chips"][args.chip]["official_output_sha256"][4]))
+    (args.output / f"{args.chip}-photo.bin").write_bytes(outputs[4] + photo)
+    (args.output / f"{args.chip}-official.bin").write_bytes(b"".join(outputs) + photo)
+else:
+    check(args.pattern, input_bytes(args.pattern, 320 * 320 * 3), digests[args.pattern])
