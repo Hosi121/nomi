@@ -56,6 +56,16 @@ nomi_mac16:
 // q0 holds the sixteen rounded outputs; a6 is the table, a5 the destination.
 // The last vector store of the linear case can be omitted on this path.
 .macro nomi_lookup
+    // call0 needs the return register in the current window. a13 is free
+    // after the last product and the caller reloads it on the next pixel.
+    mov a13, a0
+    call0 .Lnomi_lookup_bytes
+    mov a0, a13
+.endm
+
+    .section .text.nomi_lookup_bytes, "ax", @progbits
+    .p2align 2
+.Lnomi_lookup_bytes:
     ee.xorq q0, q0, q7
     .irp lane,0,1,2,3
         ee.movi.32.a q0, a7, \lane
@@ -77,7 +87,8 @@ nomi_mac16:
         s8i a11, a5, 4*\lane+3
     .endr
     addi a5, a5, 16
-.endm
+    ret.n
+
 
     .section .text.nomi_lut16, "ax", @progbits
     .p2align 2
@@ -316,3 +327,21 @@ nomi_rgb_strip16:
     bne a5, a8, 5b
     retw
     .size nomi_rgb_strip16, .-nomi_rgb_strip16
+
+    .section .text.nomi_copy_rows, "ax", @progbits
+    .p2align 2
+    .global nomi_copy_rows
+    .type nomi_copy_rows, @function
+nomi_copy_rows:
+    entry sp, 16
+1:  mov a8, a2
+    mov a9, a3
+    loopnez a4, 2f
+    ee.vld.128.xp q0, a8, a6
+    ee.vst.128.xp q0, a9, a7
+2:  addi a2, a2, 16
+    addi a3, a3, 16
+    addi a5, a5, -1
+    bnez a5, 1b
+    retw
+    .size nomi_copy_rows, .-nomi_copy_rows

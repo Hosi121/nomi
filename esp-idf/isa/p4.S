@@ -62,38 +62,41 @@ nomi_requant16:
 // Each byte of q0 indexes one aligned four-byte record. The record holds
 // one byte from each of four independent tables. Unzip the selected column
 // while retaining q3 (per-channel output shifts) across projected pixels.
-.macro nomi_lookup bank, column, tmp
+    .section .text.nomi_lookup_bytes, "ax", @progbits
+    .p2align 2
+.Lnomi_lookup_bytes:
     esp.vext.u8 q4, q5, q0
     .irp lane,0,1,2,3
-        esp.ldxq.32 q0, q4, \bank, \lane, \lane
-        esp.ldxq.32 q1, q4, \bank, \lane, (\lane+4)
-        esp.ldxq.32 q2, q5, \bank, \lane, \lane
-        esp.ldxq.32 q6, q5, \bank, \lane, (\lane+4)
+        esp.ldxq.32 q0, q4, t4, \lane, \lane
+        esp.ldxq.32 q1, q4, t4, \lane, (\lane+4)
+        esp.ldxq.32 q2, q5, t4, \lane, \lane
+        esp.ldxq.32 q6, q5, t4, \lane, (\lane+4)
     .endr
     esp.vunzip.16 q0, q1
     esp.vunzip.16 q2, q6
-    andi \tmp, \column, 2
-    bnez \tmp, .Lupper\@
+    andi a4, a5, 2
+    bnez a4, .Lupper
     esp.vunzip.8 q0, q2
-    beqz \column, .Lselected\@
+    beqz a5, .Lselected
     esp.orq q0, q2, q2
-    j .Lselected\@
-.Lupper\@:
+    j .Lselected
+.Lupper:
     esp.vunzip.8 q1, q6
-    andi \tmp, \column, 1
-    bnez \tmp, .Llast\@
+    andi a4, a5, 1
+    bnez a4, .Llast
     esp.orq q0, q1, q1
-    j .Lselected\@
-.Llast\@:
+    j .Lselected
+.Llast:
     esp.orq q0, q6, q6
-.Lselected\@:
-.endm
+.Lselected:
+    jr t0
+
 
 .macro nomi_fused_lut
     lw t4, 112(a0)
     beqz t4, .Llinear\@
     lw a5, 116(a0)
-    nomi_lookup t4, a5, a4
+    jal t0, .Lnomi_lookup_bytes
 .Llinear\@:
 .endm
 
@@ -102,8 +105,10 @@ nomi_requant16:
     .global nomi_lut16
     .type nomi_lut16, @function
 nomi_lut16:
+    mv t4, a0
+    mv a5, a4
 1:  esp.vld.128.ip q0, a1, 16
-    nomi_lookup a0, a4, t0
+    jal t0, .Lnomi_lookup_bytes
     esp.vst.128.ip q0, a2, 16
     addi a3, a3, -1
     bnez a3, 1b
@@ -305,3 +310,22 @@ nomi_rgb_strip16:
     esp.movx.w.cfg t5
     ret
     .size nomi_rgb_strip16, .-nomi_rgb_strip16
+
+    .section .text.nomi_copy_rows, "ax", @progbits
+    .p2align 2
+    .global nomi_copy_rows
+    .type nomi_copy_rows, @function
+nomi_copy_rows:
+    mv t0, a0
+    mv t1, a1
+1:  mv a0, t0
+    mv a1, t1
+    esp.lp.setup 0, a2, 2f
+    esp.vld.128.xp q0, a0, a4
+2:  esp.vst.128.xp q0, a1, a5
+    addi t0, t0, 16
+    addi t1, t1, 16
+    addi a3, a3, -1
+    bnez a3, 1b
+    ret
+    .size nomi_copy_rows, .-nomi_copy_rows

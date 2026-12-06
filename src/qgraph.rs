@@ -296,6 +296,17 @@ pub trait BlockKernel {
     fn lookup(&self, _table: Lookup<'_>, _x: &[i8], _out: &mut [i8]) -> bool {
         false
     }
+    /// Copy equal-width channel rows between disjoint tensors with byte strides.
+    fn copy_rows(
+        &self,
+        _input: &[i8],
+        _out: &mut [i8],
+        _rows: usize,
+        _width: usize,
+        _strides: [usize; 2],
+    ) -> bool {
+        false
+    }
     /// Saturating signed byte addition. Return false before writing to fall back.
     fn add(&self, _left: &[i8], _right: &[i8], _out: &mut [i8]) -> bool {
         false
@@ -853,8 +864,24 @@ impl Op {
                 to,
             } => {
                 let (inputs, out) = separate(arena, dst)?;
+                let input = inputs.get(src)?;
+                if dims[..3] == [1, 1, 1]
+                    && read[4] == 1
+                    && write[4] == 1
+                    && let Some(x) = input.get(from as usize..)
+                    && let Some(o) = out.get_mut(to as usize..)
+                    && backend.copy_rows(
+                        x,
+                        o,
+                        dims[3] as usize,
+                        dims[4] as usize,
+                        [read[3] as usize, write[3] as usize],
+                    )
+                {
+                    return Ok(());
+                }
                 strided_copy(
-                    inputs.get(src)?,
+                    input,
                     out,
                     dims.map(|v| v as usize),
                     read.map(|v| v as usize),

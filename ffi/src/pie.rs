@@ -19,6 +19,14 @@ struct Aligned([u32; 16]);
 
 unsafe extern "C" {
     fn nomi_lut16(bank: *const u8, input: *const i8, out: *mut i8, blocks: usize, column: u32);
+    fn nomi_copy_rows(
+        input: *const i8,
+        out: *mut i8,
+        rows: usize,
+        vectors: usize,
+        input_stride: usize,
+        output_stride: usize,
+    );
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_rgb_strip16(param: &Projection, strip: &RgbStrip, w: *const i8);
@@ -64,6 +72,34 @@ impl BlockKernel for Pie {
         unsafe { nomi_lut16(bank, x.as_ptr(), out.as_mut_ptr(), bulk / 16, column) };
         for (o, &v) in out[bulk..].iter_mut().zip(&x[bulk..]) {
             *o = table.apply(v);
+        }
+        true
+    }
+    fn copy_rows(
+        &self,
+        x: &[i8],
+        out: &mut [i8],
+        rows: usize,
+        width: usize,
+        strides: [usize; 2],
+    ) -> bool {
+        let [read, write] = strides;
+        let fits = |len: usize, stride: usize| {
+            width <= len && width <= stride && rows - 1 <= (len - width) / stride
+        };
+        if rows == 0
+            || width == 0
+            || width > 128
+            || (x.as_ptr() as usize | out.as_ptr() as usize | width | read | write) & 15 != 0
+            || !fits(x.len(), read)
+            || !fits(out.len(), write)
+        {
+            return false;
+        }
+        // The input and output are disjoint, all vectors are aligned, and each
+        // stride advances to a distinct row. The final access fits both slices.
+        unsafe {
+            nomi_copy_rows(x.as_ptr(), out.as_mut_ptr(), rows, width / 16, read, write);
         }
         true
     }
