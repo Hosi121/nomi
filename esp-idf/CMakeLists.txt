@@ -24,9 +24,13 @@ get_filename_component(nomi_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(cargo_dir "${CMAKE_BINARY_DIR}/nomi-cargo")
 set(archive "${cargo_dir}/${target_triple}/release/libnomi_ffi.a")
 file(GLOB_RECURSE rust_sources CONFIGURE_DEPENDS "${nomi_root}/src/*.rs" "${nomi_root}/ffi/src/*.rs")
+set(cargo_env)
+if(CONFIG_NOMI_SIZE_OPT)
+    set(cargo_env "${CMAKE_COMMAND}" -E env CARGO_PROFILE_RELEASE_OPT_LEVEL=s)
+endif()
 add_custom_command(
     OUTPUT "${archive}"
-    COMMAND cargo ${cargo_toolchain} build --locked --release ${build_std} ${pie_feature}
+    COMMAND ${cargo_env} cargo ${cargo_toolchain} build --locked --release ${build_std} ${pie_feature}
             --manifest-path "${nomi_root}/ffi/Cargo.toml" --target ${target_triple}
             --target-dir "${cargo_dir}"
     DEPENDS ${rust_sources} "${nomi_root}/Cargo.toml" "${nomi_root}/ffi/Cargo.toml"

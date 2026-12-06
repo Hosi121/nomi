@@ -5,4 +5,10 @@ config NOMI_PIE
     default y
     help
         Accelerates 16-channel blocks. Other lengths and alignments use Rust scalar kernels.
+config NOMI_SIZE_OPT
+    bool "Optimize Rust firmware code for flash size"
+    default n
+    help
+        Use Rust's size-oriented release optimizer for the device library.
+        Model weights and numeric formats are unchanged.
 endmenu
