@@ -15,6 +15,17 @@ target/release/esp-profile pcs crc.json crc32_update
 riscv32-esp-elf-objdump -dS --disassemble=crc32_update build/crc_demo.elf
 ```
 
+To try the [CRC workload](examples/crc.c) with ESP-IDF 5.5.2 and the P4 rev3 ROM bundled in ESP-EMU 1.4.0, run the following from the workspace root in an ESP-IDF shell. The example project names its ELF `hello_world.elf`; pass that ELF and the merged binary under `$demo/build` to the recorder.
+
+```sh
+demo=$(mktemp -d)
+cp -R "$IDF_PATH/examples/get-started/hello_world/." "$demo"
+cp tools/esp-profile/examples/crc.c "$demo/main/hello_world_main.c"
+echo CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n > "$demo/rev3.defaults"
+idf.py -C "$demo" -B "$demo/build" -D IDF_TARGET=esp32p4 \
+  -D SDKCONFIG_DEFAULTS="$demo/rev3.defaults" -D SDKCONFIG="$demo/rev3.sdkconfig" build merge-bin
+```
+
 For S3, pass `--chip esp32s3` and disassemble with `xtensa-esp32s3-elf-objdump`. Set `ESP_EMU` to choose the emulator executable and pass through its flash/PSRAM settings as needed. Supply a new trace filename. The recorder checks for the UART marker, a successful exit and complete JSON before saving. The raw trace also opens in Perfetto. [ESP-EMU trace guide](https://github.com/espressif/esp-emulator/blob/v1.4.0/docs/guides/HOST-INTERFACES.md) · [Perfetto trace formats](https://perfetto.dev/docs/getting-started/other-formats)
 
 Sampling covers the run from boot through the marker, including idle, scheduling and logging. ESP-EMU 1.4.0 emitted up to 200 program counters in the histogram in these runs. The function table adds the retained counts by symbol. The PC table shows their distribution **within the selected symbol**. A repeatable workload that runs long enough to dominate startup gives a clearer picture. Names such as `<unknown>` keep their share of the denominator. Percentages in these tables describe sampled PCs. Use a wall-time interval to estimate latency gains on two cores.
