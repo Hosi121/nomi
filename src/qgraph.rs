@@ -595,6 +595,7 @@ impl Op {
                     let ig = ic / groups;
                     let taps = kh * kw * ig;
                     let range_cache = RangeCache::new();
+                    let energy_cache = core::cell::OnceCell::new();
                     for (block, biases) in bias.chunks(16).enumerate() {
                         let base = block * 16;
                         let lanes = biases.len();
@@ -604,6 +605,7 @@ impl Op {
                             && backend.convolve(
                                 &ConvBlock {
                                     range_cache: &range_cache,
+                                    energy_cache: &energy_cache,
                                     spec,
                                     first_row,
                                     base,

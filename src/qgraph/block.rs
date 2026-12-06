@@ -8,6 +8,7 @@ pub struct ConvBlock<'a> {
     pub(super) first_row: usize,
     pub(super) base: usize,
     pub input: &'a [i8],
+    pub energy_cache: &'a core::cell::OnceCell<u32>,
     pub range_cache: &'a RangeCache,
     pub channels: ChannelBlock<'a>,
 }
@@ -210,6 +211,33 @@ pub struct ConvStrip<'a> {
 impl ConvBlock<'_> {
     pub fn is_depthwise(&self) -> bool {
         self.spec.groups != 1
+    }
+
+    /// The complete input rows intersecting this output band, including its halo.
+    pub fn input_band(&self, output_bytes: usize) -> &[i8] {
+        let i = self.spec.input();
+        let o = self.spec.output();
+        let rows = output_bytes / (o.width * o.channels);
+        if rows == 0 {
+            return &self.input[..0];
+        }
+        let stride = self.spec.stride[0];
+        let pad = self.spec.padding[0];
+        let first = (self.first_row * stride).saturating_sub(pad).min(i.height);
+        let end = ((self.first_row + rows - 1) * stride)
+            .saturating_add(self.spec.kernel[0])
+            .saturating_sub(pad)
+            .min(i.height);
+        &self.input[first * i.width * i.channels..end * i.width * i.channels]
+    }
+
+    /// Filter height, width, and NHWC input channels.
+    pub fn filter_geometry(&self) -> [usize; 3] {
+        [
+            self.spec.kernel[0],
+            self.spec.kernel[1],
+            self.spec.input().channels,
+        ]
     }
 
     /// PIE loads require an aligned channel block at every visited pixel.

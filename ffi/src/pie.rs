@@ -145,9 +145,17 @@ impl BlockKernel for Pie {
         if !block.supports_aligned_strips(out) {
             return false;
         }
-        let sources = [block.input];
-        let measured = (!block.is_depthwise()).then_some((block.range_cache, &sources[..]));
-        let Some(mut params) = Projection::new(&block.channels, measured) else {
+        #[cfg(target_arch = "xtensa")]
+        let projection = {
+            let sources = [block.input_band(out.len())];
+            let measured = (!block.is_depthwise()).then_some((block.range_cache, &sources[..]));
+            let bias = s3::projection_bias(&block.channels, measured)
+                .or_else(|| s3::energy_bias(block, sources[0]));
+            bias.map(|bias| Projection::with_bias(&block.channels, bias))
+        };
+        #[cfg(target_arch = "riscv32")]
+        let projection = Projection::new(&block.channels, None);
+        let Some(mut params) = projection else {
             return false;
         };
         let depthwise = block.is_depthwise();
@@ -548,11 +556,15 @@ impl Projection {
         };
         #[cfg(target_arch = "xtensa")]
         let bias = s3::projection_bias(block, _measured)?;
+        Some(Self::with_bias(block, bias))
+    }
+
+    fn with_bias(block: &nomi::qgraph::ChannelBlock<'_>, bias: [u32; 16]) -> Self {
         let (lookup, column) = block
             .lut
             .and_then(native_lookup)
             .unwrap_or((core::ptr::null(), 0));
-        Some(Self {
+        Self {
             bias,
             shifts: *block.shifts,
             rows: 0,
@@ -565,7 +577,7 @@ impl Projection {
             output_end: core::ptr::null(),
             lookup,
             column,
-        })
+        }
     }
 }
 

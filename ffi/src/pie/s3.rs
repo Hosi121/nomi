@@ -75,10 +75,7 @@ impl WeightSums {
     }
 }
 
-pub(super) fn projection_bias(
-    block: &ChannelBlock<'_>,
-    measured: Option<(&RangeCache, &[&[i8]])>,
-) -> Option<[u32; 16]> {
+fn initial_bias(block: &ChannelBlock<'_>) -> Option<([i32; 16], [u32; 16])> {
     let s = block.shifts[0];
     if block.rounding != Rounding::HalfUp
         || !(0..=19).contains(&s)
@@ -86,7 +83,14 @@ pub(super) fn projection_bias(
     {
         return None;
     }
-    let (initial, packed) = rounded_bias(block.bias, s as u8)?;
+    rounded_bias(block.bias, s as u8)
+}
+
+pub(super) fn projection_bias(
+    block: &ChannelBlock<'_>,
+    measured: Option<(&RangeCache, &[&[i8]])>,
+) -> Option<[u32; 16]> {
+    let (initial, packed) = initial_bias(block)?;
     let sums = WeightSums::collect(block.weights, 16);
     if sums.fits(&initial, -128, 127) {
         return Some(packed);
@@ -121,6 +125,48 @@ pub(super) fn projection_bias(
             if lower[j] < -524288 || upper[j] > 524287 {
                 return None;
             }
+        }
+    }
+    Some(packed)
+}
+
+unsafe extern "C" {
+    fn nomi_three_pixel_energy(x: *const i8, pixels: usize, vectors: usize) -> u32;
+    fn nomi_weight_squares(w: *const i8, taps: usize, output: *mut Packed);
+}
+
+/// Cauchy-Schwarz bounds the absolute value of every prefix, including border
+/// windows with taps omitted. This certificate is useful for sparse activations
+/// whose largest values occur in different pixels and channels.
+pub(super) fn energy_bias(block: &nomi::qgraph::ConvBlock<'_>, input: &[i8]) -> Option<[u32; 16]> {
+    let [kh, kw, channels] = block.filter_geometry();
+    let weights = block.channels.weights;
+    if block.is_depthwise() || kw != 3 || input.is_empty() {
+        return None;
+    }
+    let (bias, packed) = initial_bias(&block.channels)?;
+    let input_sq = *block.energy_cache.get_or_init(|| {
+        // Aligned full pixels. Each clipped filter row is contained in a run
+        // of three pixels. Including runs across rows can only raise the bound.
+        let row = unsafe {
+            nomi_three_pixel_energy(input.as_ptr(), input.len() / channels, channels / 16)
+        };
+        row.saturating_mul(kh as u32)
+    });
+    let mut sums = [0u32; 16];
+    for chunk in weights.chunks(31 * 16) {
+        let mut raw = MaybeUninit::<Packed>::uninit();
+        // The largest partial is 31 * 128^2, within a signed 20-bit lane.
+        unsafe { nomi_weight_squares(chunk.as_ptr(), chunk.len() / 16, raw.as_mut_ptr()) };
+        let raw = unsafe { raw.assume_init_ref() };
+        for (lane, sum) in sums.iter_mut().enumerate() {
+            *sum += raw.lane(lane) as u32;
+        }
+    }
+    for (squared, b) in sums.into_iter().zip(bias) {
+        let budget = 524287 - b.unsigned_abs();
+        if u64::from(input_sq) * u64::from(squared) > u64::from(budget) * u64::from(budget) {
+            return None;
         }
     }
     Some(packed)
