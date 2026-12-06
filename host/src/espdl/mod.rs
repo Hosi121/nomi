@@ -61,7 +61,7 @@ fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
                         && (j == i + 1 || f.ins[1..].iter().all(|s| g.constants.contains_key(s)))
                         && matches!(
                             (n.op.as_str(), f.op.as_str()),
-                            ("Conv", "Swish") | ("Softmax", "QuantizeLinear")
+                            ("Conv" | "SubpixelConv2x", "Swish") | ("Softmax", "QuantizeLinear")
                         )
                 }),
             _ => None,
@@ -267,7 +267,8 @@ impl Compiler<'_> {
             );
         }
         match n.op.as_str() {
-            "Conv" => {
+            "Conv" | "SubpixelConv2x" => {
+                let subpixel = n.op == "SubpixelConv2x";
                 ensure!(n.ins.len() == 3);
                 let relu = match n.text("activation")? {
                     "Relu" => true,
@@ -312,7 +313,11 @@ impl Compiler<'_> {
                     shifts.push((shift as i8) as u8);
                 }
                 let taps = elems(&[kh, kw, ig])?;
-                let mut packed = w.raw.to_vec();
+                let mut packed = if subpixel {
+                    insert_zeros::phase_weights(w.raw, ic)
+                } else {
+                    w.raw.to_vec()
+                };
                 let tail = out % 16;
                 if tail != 0 && groups == 1 {
                     let base = (out - tail) * taps;
@@ -327,7 +332,8 @@ impl Compiler<'_> {
                         }
                     }
                 }
-                let aligned = groups == 1
+                let aligned = !subpixel
+                    && groups == 1
                     && out <= 16
                     && taps <= 144
                     && (!ic.is_multiple_of(16) || !out.is_multiple_of(16))
@@ -339,7 +345,14 @@ impl Compiler<'_> {
                     }
                     packed = padded;
                 }
-                let b = b.raw;
+                let repeated;
+                let b = if subpixel {
+                    repeated = b.raw.repeat(2);
+                    shifts.extend_from_within(..);
+                    repeated.as_slice()
+                } else {
+                    b.raw
+                };
                 let biases = if self.rounding == Rounding::HalfUp
                     && [kh, kw] == [3, 3]
                     && groups == 1
@@ -374,6 +387,9 @@ impl Compiler<'_> {
                 } else {
                     None
                 };
+                if subpixel {
+                    return insert_zeros::project_rows(hwc, src, dst, weights, biases, shifts, lut);
+                }
                 if let Some(joined) = self.joined.get(x) {
                     let mut sources = [Span { start: 0, len: 0 }; 4];
                     let mut channels = [0; 4];
@@ -618,7 +634,7 @@ pub fn compile(
 }
 
 fn compile_graph(
-    g: Graph<'_>,
+    mut g: Graph<'_>,
     chip: &str,
     mode: PlanMode,
     report_path: Option<&std::path::Path>,
@@ -631,6 +647,8 @@ fn compile_graph(
         _ => bail!("target must be s3 or p4"),
     };
     let shapes = shape::infer(&g)?;
+    let imported_nodes = g.nodes.len();
+    insert_zeros::fuse(&mut g, &shapes)?;
     let (joined, skip) = joined_inputs(&g, &shapes)?;
     let steps: Vec<_> = steps(&g)
         .into_iter()
@@ -986,7 +1004,7 @@ fn compile_graph(
     blob.extend(&c.weights);
     eprintln!(
         "{chip}: {} operations before fusion; {} bytes plan, {} bytes parameters, {peak} bytes INT8 arena",
-        c.g.nodes.len(),
+        imported_nodes,
         ops.len(),
         c.weights.len()
     );

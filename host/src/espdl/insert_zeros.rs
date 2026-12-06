@@ -1,6 +1,8 @@
 //! ESP-DL zero insertion on the spatial axes of NWC and NHWC tensors.
-use super::reader::Node;
-use anyhow::{Result, ensure};
+use super::reader::{Graph, Node};
+use anyhow::{Context, Result, ensure};
+use nomi::{graph::Span, qgraph::Op};
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn geometry(n: &Node, rank: usize) -> Result<(Vec<usize>, Vec<usize>)> {
     ensure!(matches!(rank, 3 | 4), "InsertZeros requires NWC or NHWC");
@@ -18,6 +20,98 @@ pub(super) fn geometry(n: &Node, rank: usize) -> Result<(Vec<usize>, Vec<usize>)
     let stride = expand("stride")?;
     ensure!(!stride.contains(&0), "zero InsertZeros stride");
     Ok((stride, expand("output_padding")?))
+}
+
+/// Fold a private zero grid into its convolution before assigning tensor lifetimes.
+pub(super) fn fuse(g: &mut Graph<'_>, shapes: &HashMap<String, Vec<usize>>) -> Result<()> {
+    let mut grids = HashMap::new();
+    for n in &g.nodes {
+        if n.op == "InsertZeros" && shapes[&n.ins[0]].len() == 4 {
+            let (stride, padding) = geometry(n, 4)?;
+            if stride == [2, 2] && padding == [0, 0] {
+                grids.insert(n.outs[0].clone(), n.ins[0].clone());
+            }
+        }
+    }
+    if grids.is_empty() {
+        return Ok(());
+    }
+    let mut uses = HashMap::new();
+    for name in g.nodes.iter().flat_map(|n| &n.ins).chain(&g.outputs) {
+        if grids.contains_key(name) {
+            *uses.entry(name.clone()).or_insert(0usize) += 1;
+        }
+    }
+    let mut folded = HashSet::new();
+    for conv in &mut g.nodes {
+        if conv.op == "Conv"
+            && let Some(source) = grids.get(&conv.ins[0])
+            && uses[&conv.ins[0]] == 1
+            && super::geometry(conv)? == ([2, 2], [1, 1], [1, 1])
+            && conv.int("group")? == 1
+            && shapes[&conv.outs[0]][3].is_multiple_of(16)
+        {
+            folded.insert(std::mem::replace(&mut conv.ins[0], source.clone()));
+            conv.op = "SubpixelConv2x".into();
+        }
+    }
+    g.nodes
+        .retain(|n| n.op != "InsertZeros" || !folded.contains(&n.outs[0]));
+    Ok(())
+}
+
+/// For output (2y+dy, 2x+dx), only tap (1-dy, 1-dx) reads a non-inserted pixel.
+/// Place the two horizontal phases side by side in the pointwise filter bank.
+/// Its output channels then land directly at consecutive NHWC output pixels.
+pub(super) fn phase_weights(packed: &[u8], channels: usize) -> Vec<u8> {
+    let tap_bytes = channels * 16;
+    let mut banks = Vec::with_capacity(packed.len());
+    for dy in 0..2 {
+        for dx in 0..2 {
+            let start = ((1 - dy) * 2 + (1 - dx)) * tap_bytes;
+            for panel in packed.chunks_exact(4 * tap_bytes) {
+                banks.extend_from_slice(&panel[start..start + tap_bytes]);
+            }
+        }
+    }
+    banks
+}
+
+pub(super) fn project_rows(
+    [height, width, channels]: [u32; 3],
+    src: Span,
+    dst: Span,
+    weights: Span,
+    bias: Span,
+    shifts: Span,
+    lut: Option<Span>,
+) -> Result<Vec<Op>> {
+    let row = |s: Span, index: u32, count: u32| -> Result<Span> {
+        ensure!(count != 0 && s.len.is_multiple_of(count) && index < count);
+        let len = s.len / count;
+        Ok(Span {
+            start: s.start.checked_add(index * len).context("row offset")?,
+            len,
+        })
+    };
+    let rows = height.checked_mul(2).context("expanded height")?;
+    (0..rows)
+        .map(|y| {
+            Ok(Op::Conv {
+                src: row(src, y / 2, height)?,
+                dst: row(dst, y, rows)?,
+                weights: row(weights, y % 2, 2)?,
+                bias,
+                shifts,
+                hwc: [1, width, channels],
+                kernel: [1, 1],
+                stride: [1, 1],
+                pad: [0, 0],
+                groups: 1,
+                lut,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -81,6 +175,84 @@ mod tests {
             run(&pack, &[1, 2, 3, 4])[0],
             [1, 0, 2, 0, 0, 0, 0, 0, 3, 0, 4, 0]
         );
+    }
+
+    #[test]
+    fn private_grid_projections_match_observable_dense_grid() {
+        use crate::espdl::reader::Tensor;
+        let (h, w, ic, oc) = (3, 5, 3, 32);
+        let weights: Vec<u8> = (0..4 * ic * oc)
+            .map(|i| (((i * 17 + i / 7) % 19) as i8 - 9) as u8)
+            .collect();
+        let bias: Vec<u8> = (0..oc as i32)
+            .flat_map(|i| (i * 3 - 30).to_le_bytes())
+            .collect();
+        let exps: Vec<i32> = (0..oc).map(|i| -3 - (i % 3) as i32).collect();
+        let make_graph = |export_grid| {
+            let mut g = graph(&[1, h, w, ic], &[2], &[0]);
+            let conv = Node {
+                name: "upsample".into(),
+                op: "Conv".into(),
+                ins: ["z", "w", "b"].map(String::from).to_vec(),
+                outs: vec!["y".into()],
+                attrs: HashMap::from([
+                    ("quant_type".into(), Attr::Text("S8".into())),
+                    ("activation".into(), Attr::Text("Linear".into())),
+                    ("group".into(), Attr::Int(1)),
+                    ("kernel_shape".into(), Attr::Ints(vec![2, 2])),
+                    ("dilations".into(), Attr::Ints(vec![1, 1])),
+                    ("strides".into(), Attr::Ints(vec![1, 1])),
+                    ("pads".into(), Attr::Ints(vec![1; 4])),
+                ]),
+            };
+            g.nodes.push(conv);
+            g.outputs = vec!["y".into()];
+            if export_grid {
+                g.outputs.push("z".into());
+            }
+            g.vals.insert(
+                "y".into(),
+                Value {
+                    dims: vec![1, 2 * h, 2 * w, oc],
+                    exp: -3,
+                    dtype: 3,
+                },
+            );
+            g.constants.insert(
+                "w".into(),
+                Tensor {
+                    dims: vec![2, 2, ic, oc],
+                    exp: exps.clone(),
+                    raw: &weights,
+                    dtype: 3,
+                },
+            );
+            g.constants.insert(
+                "b".into(),
+                Tensor {
+                    dims: vec![oc],
+                    exp: exps.iter().map(|e| e - 3).collect(),
+                    raw: &bias,
+                    dtype: 6,
+                },
+            );
+            g
+        };
+        let input: Vec<i8> = (0..h * w * ic)
+            .map(|i| ((i * 67 + 13) % 256) as i8)
+            .collect();
+        for chip in ["s3", "p4"] {
+            let dense = compile_graph(make_graph(true), chip, PlanMode::Full, None).unwrap();
+            let fused = compile_graph(make_graph(false), chip, PlanMode::Full, None).unwrap();
+            assert_eq!(run(&fused, &input)[0], run(&dense, &input)[0]);
+            let model = nomi::qgraph::Model::load(&fused).unwrap();
+            assert_eq!(model.operations().count(), 2 * h);
+            assert!(
+                model
+                    .operations()
+                    .all(|op| matches!(op, Ok(Op::Conv { kernel: [1, 1], .. })))
+            );
+        }
     }
 
     #[test]
