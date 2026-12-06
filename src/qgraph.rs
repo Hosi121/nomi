@@ -182,6 +182,18 @@ struct OutputScales {
     uniform_half_up: Option<u8>,
 }
 
+impl OutputScales {
+    fn uniform(shift: i8, rounding: Rounding) -> Self {
+        Self {
+            shifts: Aligned([shift; 16]),
+            rounding,
+            right_only: shift >= 0,
+            uniform_half_up: (rounding == Rounding::HalfUp && shift > 0)
+                .then_some((shift - 1) as u8),
+        }
+    }
+}
+
 fn scales(
     biases: &[i32],
     shifts: &[i8],
@@ -826,17 +838,66 @@ impl Op {
                     .zip(b.chunks_exact(nb))
                     .zip(out.chunks_exact_mut(no))
                 {
-                    for (a, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
-                        for (j, value) in row.iter_mut().enumerate() {
-                            let mut sum = 0;
-                            for (i, &v) in a.iter().enumerate() {
-                                let idx = if !packed {
-                                    i * n + j
-                                } else if j < aligned {
-                                    (j / 16 * k + i) * 16 + j % 16
+                    if packed {
+                        let scales = OutputScales::uniform(shift, rounding);
+                        for base in (0..aligned).step_by(16) {
+                            let filter = &b[base * k..][..k * 16];
+                            let limit = backend.tile_limit(filter);
+                            for (input, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
+                                let mut sums = Aligned([0; 16]);
+                                // Packed panels are tap-major, exactly like 1x1 filters.
+                                // A partial final group has only its actual weight rows.
+                                let bulk = k / 16 * 16;
+                                if input.as_ptr() as usize & 15 == 0 {
+                                    dot_block(
+                                        backend,
+                                        &mut sums.0,
+                                        &input[..bulk],
+                                        &filter[..bulk * 16],
+                                        16,
+                                        limit,
+                                    );
                                 } else {
-                                    j * k + i
-                                };
+                                    let mut tile = Aligned([0i8; 128]);
+                                    for (x, w) in input[..bulk]
+                                        .chunks(128)
+                                        .zip(filter[..bulk * 16].chunks(128 * 16))
+                                    {
+                                        tile.0[..x.len()].copy_from_slice(x);
+                                        dot_block(
+                                            backend,
+                                            &mut sums.0,
+                                            &tile.0[..x.len()],
+                                            w,
+                                            16,
+                                            limit,
+                                        );
+                                    }
+                                }
+                                for (&a, w) in input[bulk..]
+                                    .iter()
+                                    .zip(filter[bulk * 16..].chunks_exact(16))
+                                {
+                                    for (s, &v) in sums.0.iter_mut().zip(w) {
+                                        *s += i32::from(a) * i32::from(v);
+                                    }
+                                }
+                                finish_block(
+                                    backend,
+                                    &mut row[base..base + 16],
+                                    &sums.0,
+                                    &scales,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    let start = if packed { aligned } else { 0 };
+                    for (input, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
+                        for (j, value) in row.iter_mut().enumerate().skip(start) {
+                            let mut sum = 0;
+                            for (i, &v) in input.iter().enumerate() {
+                                let idx = if packed { j * k + i } else { i * n + j };
                                 sum += i32::from(v) * i32::from(b[idx]);
                             }
                             *value = scale.apply(sum);

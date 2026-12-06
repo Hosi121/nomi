@@ -149,3 +149,54 @@ fn packed_s3_bias_accounts_for_rounding_and_every_signed_lane() {
     assert!(pack_s3_bias(&[1; 16], &[i32::MIN; 16], 0).is_none());
     assert!(pack_s3_bias(&[0; 16], &[i32::MAX; 16], 1).is_none());
 }
+
+#[test]
+fn packed_matrix_covers_unaligned_rows_dynamic_panels_and_scalar_column_tails() {
+    for (m, k, n) in [
+        (3usize, 19usize, 35usize),
+        (3, 7, 17),
+        (2, 32, 16),
+        (1, 5, 7),
+    ] {
+        let mut source = vec![0i8; 2 * (m * k + k * n)];
+        for (i, v) in source.iter_mut().enumerate() {
+            *v = (i.wrapping_mul(113).wrapping_add(29) as u8) as i8;
+        }
+        let right = 2 * m * k;
+        let dst = source.len();
+        let mut packed = source.clone();
+        for batch in 0..2 {
+            for j in 0..n {
+                for i in 0..k {
+                    let p = if j < n / 16 * 16 {
+                        (j / 16 * k + i) * 16 + j % 16
+                    } else {
+                        j * k + i
+                    };
+                    packed[right + batch * k * n + p] = source[right + batch * k * n + i * n + j];
+                }
+            }
+        }
+        let run = |mut arena: Vec<i8>, packed, rounding| {
+            arena.resize(dst + 2 * m * n, 0);
+            let op = Op::MatMul {
+                left: span(0, right as u32),
+                right: span(right as u32, (2 * k * n) as u32),
+                dst: span(dst as u32, (2 * m * n) as u32),
+                m: m as u32,
+                k: k as u32,
+                n: n as u32,
+                shift: 8,
+                packed,
+            };
+            op.execute(&[], rounding, &mut arena).unwrap();
+            arena[dst..].to_vec()
+        };
+        for mode in [Rounding::HalfEven, Rounding::HalfUp] {
+            assert_eq!(
+                run(source.clone(), false, mode),
+                run(packed.clone(), true, mode)
+            );
+        }
+    }
+}
