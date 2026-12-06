@@ -3,24 +3,31 @@
     .global nomi_mac16
     .type nomi_mac16, @function
 // a0 = aligned 16x32-bit running sums, a1 = input, a2 = weights, a3 = tile count.
+.macro nomi_mac14
+    .irp lane,0,2,4,6,8,10,12
+        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
+        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
+    .endr
+.endm
 nomi_mac16:
     mv a4, a0
     esp.ld.qacc.l.l.128.ip a4, 16
     esp.ld.qacc.l.h.128.ip a4, 16
     esp.ld.qacc.h.l.128.ip a4, 16
     esp.ld.qacc.h.h.128.ip a4, 16
-1:
     esp.vld.128.ip q0, a1, 16
     esp.vld.128.ip q1, a2, 16
     esp.vld.128.ip q2, a2, 16
-    .irp lane,0,2,4,6,8,10,12
-        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
-        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
-    .endr
+    addi a3, a3, -1
+    beqz a3, 2f
+    esp.lp.setup 0, a3, 1f
+    nomi_mac14
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+    esp.vsmulas.s8.qacc.ld.incp q0, a1, q2, q0, 15
+1:  esp.vld.128.ip q2, a2, 16
+2:  nomi_mac14
     esp.vsmulas.s8.qacc q1, q0, 14
     esp.vsmulas.s8.qacc q2, q0, 15
-    addi a3, a3, -1
-    bnez a3, 1b
     esp.st.qacc.l.l.128.ip a0, 16
     esp.st.qacc.l.h.128.ip a0, 16
     esp.st.qacc.h.l.128.ip a0, 16
