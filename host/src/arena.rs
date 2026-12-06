@@ -59,10 +59,19 @@ pub fn plan(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
     let sequential = pack(values, &order)?;
     order.sort_by_key(|&i| (Reverse(values[i].len), values[i].first, i));
     let largest_first = pack(values, &order)?;
-    Ok(if largest_first.0 < sequential.0 {
+    let best = if largest_first.0 < sequential.0 {
         largest_first
     } else {
         sequential
+    };
+    // Equal-sized branches may die far apart. Placing the later release first
+    // can leave a contiguous gap for the next output without moving any live data.
+    order.sort_by_key(|&i| (Reverse(values[i].len), Reverse(values[i].last), i));
+    let latest_release = pack(values, &order)?;
+    Ok(if latest_release.0 < best.0 {
+        latest_release
+    } else {
+        best
     })
 }
 
