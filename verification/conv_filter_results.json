@@ -1,0 +1,524 @@
+{
+  "date_jst": "2026-12-07",
+  "baseline": "af7cb29",
+  "runtime": "8d5bae7",
+  "physical_board": false,
+  "conditions": {
+    "environment": "ESP-EMU 1.4.0, ESP-IDF 5.5.2. S3 160 MHz / 8 MiB PSRAM / Xtensa Rust 1.100.0.0. P4 rev3 400 MHz / 32 MiB PSRAM / Rust 1.97.1. ESP-IDF dual-core verifier, PIE enabled, default release settings, mapped parameters.",
+    "interval": "Guest esp_timer around the inference call, including worker join. Image preprocessing, output verification and NMS excluded. The stream plan includes its reader. The same model and reference files were supplied to both revisions.",
+    "release": "Operator profiling disabled. Three frames per core count for each photo plan, one for each other plan/input case. The same boot runs one core then two. The photo series below also gives cycles and the linked verifier app .bin bytes. Model and reference live in separate partitions.",
+    "release_matrix_columns": [
+      "pattern",
+      "before_1core_us",
+      "after_1core_us",
+      "before_2core_us",
+      "after_2core_us"
+    ],
+    "patterns": [
+      "nonnegative",
+      "signed xorshift",
+      "alternating extrema",
+      "zeros",
+      "bus photograph"
+    ],
+    "profile": "Full plan with count-only warmup and paired control/profile frames. Baseline and final photo use two pairs per core count, signed control uses one. Select the measured two-core frame closest to its median, earlier on ties. Durations sum the classified operator intervals, worker join included.",
+    "ablation": "gaps carries post-incremented row cursors and hoists geometry. spatial_prefix also keeps the first two filter vectors in registers and pipelines the row transitions. final extends the same loop to single-row strips and hoists S3 strip geometry through activation lookup.",
+    "references": "tools/verify_int8.py checks the six raw heads against the ESP-DL reference digests. See verification/kernel_results.json for the official sources."
+  },
+  "chips": {
+    "s3": {
+      "profiles": {
+        "photo": {
+          "baseline": {
+            "controls_us": [313580, 313584],
+            "profiled_us": [313666, 313666],
+            "selected_frame": 6,
+            "elapsed_us": 313666,
+            "dense_3x3_us": 133637,
+            "dense_1x1_us": 45913,
+            "joined_pointwise_us": 70730,
+            "op_9_106_108_us": [15213, 14956, 14955],
+            "ops_us": [
+              12311, 11650, 5245, 87, 85, 5279, 4316, 100, 11609, 15213, 1727, 1721,
+              766, 2271, 774, 782, 3013, 83, 9275, 13826, 1331, 1330, 505, 511,
+              1232, 379, 1231, 22, 1219, 1224, 23, 1062, 3610, 7063, 1313, 1314,
+              469, 466, 1156, 192, 1162, 14, 1168, 1141, 12, 937, 3526, 1292,
+              447, 445, 447, 4339, 1309, 1319, 1393, 685, 34, 35, 59, 186,
+              186, 82, 13, 344, 572, 192, 348, 33, 5, 3908, 319, 4459,
+              134, 15, 577, 83, 13, 6432, 379, 22, 346, 710, 22, 1760,
+              1123, 23, 2681, 2057, 1940, 399, 2134, 399, 402, 2395, 43, 3661,
+              3079, 3069, 766, 2270, 782, 775, 3013, 83, 4642, 4090, 14956, 3491,
+              14955, 4276, 3502, 1934, 4356, 26, 26, 1982, 4691, 2404, 2853, 44,
+              3599, 3567, 6629, 2035, 3896, 1657, 3734, 608, 1284, 16, 16, 465,
+              469, 1325, 1156, 191, 862, 1157, 13, 1152, 190, 1163, 12, 937,
+              3471, 2999, 1478, 1150, 816, 274, 486, 481, 364
+            ]
+          },
+          "gaps": {
+            "controls_us": [312366],
+            "profiled_us": [312469],
+            "selected_frame": 4,
+            "elapsed_us": 312469,
+            "dense_3x3_us": 132432,
+            "dense_1x1_us": 45937,
+            "joined_pointwise_us": 70738,
+            "op_9_106_108_us": [15080, 14826, 14827]
+          },
+          "spatial_prefix": {
+            "controls_us": [309845, 309831],
+            "profiled_us": [309888, 309888],
+            "selected_frame": 6,
+            "elapsed_us": 309888,
+            "dense_3x3_us": 129918,
+            "dense_1x1_us": 45900,
+            "joined_pointwise_us": 70729,
+            "op_9_106_108_us": [14823, 14583, 14586]
+          },
+          "final": {
+            "controls_us": [308630, 308623],
+            "profiled_us": [308718, 308718],
+            "selected_frame": 6,
+            "elapsed_us": 308718,
+            "dense_3x3_us": 129751,
+            "dense_1x1_us": 44956,
+            "joined_pointwise_us": 70651,
+            "op_9_106_108_us": [14804, 14570, 14570],
+            "ops_us": [
+              12310, 10816, 5101, 84, 87, 5266, 4329, 104, 11600, 14804, 1688, 1688,
+              775, 2162, 767, 770, 2819, 83, 9277, 13624, 1302, 1311, 496, 496,
+              1185, 379, 1189, 22, 1172, 1185, 23, 1062, 3598, 6976, 1294, 1304,
+              461, 459, 1137, 190, 1149, 13, 1147, 1129, 12, 937, 3517, 1276,
+              447, 446, 453, 4348, 1289, 1310, 1369, 684, 34, 35, 59, 186,
+              186, 82, 13, 345, 573, 192, 347, 32, 6, 3907, 321, 4454,
+              135, 14, 576, 85, 13, 6438, 379, 24, 344, 700, 23, 1745,
+              1113, 23, 2689, 2054, 1920, 401, 2093, 399, 401, 2309, 43, 3648,
+              3057, 3052, 776, 2161, 768, 769, 2819, 84, 4641, 3985, 14570, 3476,
+              14570, 4162, 3502, 1869, 4340, 27, 25, 1934, 4607, 2310, 2739, 43,
+              3613, 3520, 6534, 2035, 3788, 1631, 3743, 587, 1284, 16, 16, 460,
+              451, 1300, 1134, 191, 837, 1142, 12, 1139, 192, 1140, 13, 936,
+              3457, 2979, 1490, 1130, 810, 269, 486, 474, 358
+            ],
+            "dense_3x3_by_stride": {
+              "1": {
+                "ops": 26,
+                "us": 76026
+              },
+              "2": {
+                "ops": 6,
+                "us": 53725
+              }
+            }
+          }
+        },
+        "signed": {
+          "baseline": {
+            "controls_us": [322895],
+            "profiled_us": [322970],
+            "selected_frame": 4,
+            "elapsed_us": 322970,
+            "dense_3x3_us": 143182,
+            "dense_1x1_us": 45901,
+            "joined_pointwise_us": 70363,
+            "op_9_106_108_us": [15207, 14969, 14956]
+          },
+          "final": {
+            "controls_us": [317969],
+            "profiled_us": [318004],
+            "selected_frame": 4,
+            "elapsed_us": 318004,
+            "dense_3x3_us": 139316,
+            "dense_1x1_us": 44967,
+            "joined_pointwise_us": 70239,
+            "op_9_106_108_us": [14803, 14555, 14555]
+          }
+        }
+      },
+      "identical_windows_estimate": {
+        "method": "Full-plan host census of the same 32 dense 3x3 layers. Group adjacent interior output pixels in disjoint horizontal groups of 2, 4, 8 or 16. If all clipped input windows match byte-for-byte, count all but the first output as skippable. Estimate each layer saving as its baseline photo wall time times skippable/total output pixels. Weight every input by photo timings. Includes neither detection nor copying costs.",
+        "horizontal_group_sizes": [2, 4, 8, 16],
+        "estimated_frame_percent_by_pattern": {
+          "4": [
+            0.493,
+            0.511,
+            0.604,
+            0.0
+          ],
+          "1": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "2": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "3": [
+            6.805,
+            9.055,
+            8.314,
+            5.886
+          ]
+        }
+      },
+      "release_full_photo": {
+        "base": {
+          "app_bytes": 232896,
+          "worker_internal_heap_bytes": 4748,
+          "min_main_stack_free_bytes": 404,
+          "min_worker_stack_free_bytes": 1400,
+          "1core_us": [591765, 591759, 591759],
+          "1core_cycles": [94682068, 94681219, 94681219],
+          "2core_us": [313585, 313577, 313577],
+          "2core_cycles": [50172638, 50171222, 50171222]
+        },
+        "final": {
+          "app_bytes": 232928,
+          "worker_internal_heap_bytes": 4748,
+          "min_main_stack_free_bytes": 536,
+          "min_worker_stack_free_bytes": 1528,
+          "1core_us": [581884, 581877, 581879],
+          "1core_cycles": [93101208, 93100233, 93100233],
+          "2core_us": [308622, 308633, 308633],
+          "2core_cycles": [49378365, 49380170, 49380170]
+        }
+      },
+      "elf_symbol_bytes": {
+        "base": {
+          "nomi_point_strip16": 234,
+          "nomi_strip16": 252
+        },
+        "final": {
+          "nomi_point_strip16": 230,
+          "nomi_strip16": 267
+        }
+      },
+      "plans": {
+        "full": {
+          "arena_bytes": 716800,
+          "model_bytes": 2656832,
+          "sha256": "5aaaf02f6394826a862fa3daff0fc39a38db7cc61567eb89891b7663eb5db4d4",
+          "matrix_us": [
+            [0, 591341, 581462, 313114, 308124],
+            [1, 607822, 598044, 322917, 317964],
+            [2, 600885, 591055, 318668, 313718],
+            [3, 591462, 581580, 313126, 308162],
+            [4, 591759, 581879, 313577, 308633]
+          ]
+        },
+        "small": {
+          "arena_bytes": 512000,
+          "model_bytes": 2657424,
+          "sha256": "b31edfa168e866e23a43018511a0c4e46cba4b638c1f371f73203f8a18cf77bd",
+          "matrix_us": [
+            [0, 595260, 585369, 316906, 312039],
+            [1, 611746, 601952, 326716, 321849],
+            [2, 604805, 594963, 322498, 317644],
+            [3, 595381, 585489, 317009, 312068],
+            [4, 595677, 585787, 317523, 312532]
+          ],
+          "photo_frames_us": {
+            "base": {
+              "1core": [595684, 595676, 595677],
+              "2core": [317518, 317523, 317523]
+            },
+            "final": {
+              "1core": [585792, 585787, 585785],
+              "2core": [312543, 312526, 312532]
+            }
+          }
+        },
+        "stream": {
+          "arena_bytes": 486400,
+          "model_bytes": 2658096,
+          "sha256": "67c08eb7f254ec12d82982127f08ec74a2f63e7b7ce75f1424aaab962795848d",
+          "matrix_us": [
+            [0, 624582, 614689, 346538, 341517],
+            [1, 646826, 637033, 362048, 357168],
+            [2, 627401, 617558, 345431, 340468],
+            [3, 609326, 599433, 331219, 326313],
+            [4, 601225, 591333, 323312, 318344]
+          ],
+          "photo_frames_us": {
+            "base": {
+              "1core": [601228, 601225, 601225],
+              "2core": [323323, 323312, 323312]
+            },
+            "final": {
+              "1core": [591336, 591333, 591333],
+              "2core": [318340, 318344, 318344]
+            }
+          }
+        }
+      },
+      "expected_output_sha256": [
+        "94699dc1f7a3b5cf195ffc21b7431852269a6708e22cfe203b197cc3172de226",
+        "a1286427ecff14d2833fe328123a16c4e53f790e4f1c799c4e592849f588973c",
+        "67972b31e009457709533bf4ca2ec8a1953c3ae2265d83c0efc273a1bf52da49",
+        "b1e2032b5de10472277e6315065f636ca6dd2ecc3939da854a3cda3664247c43",
+        "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2"
+      ],
+      "boundary_fixtures": {
+        "clipped3": {
+          "verified_values_per_core_count": 2016,
+          "pack_sha256": "b66387ac1b7f4fd16a9c49533fab4846e598e4c1c8eb4f266edce2eb1a9c3e24",
+          "reference_sha256": "ea1f9a22a9d7e01c48a492c55ad669ae0a62cf761f99994a6dd00df70ed8a171"
+        },
+        "rounding": {
+          "verified_values_per_core_count": 4357,
+          "pack_sha256": "d3c4068414832f3a7c609dc20ee2144b8246f58cbb1e61a19e7c77c9e0054f7d",
+          "reference_sha256": "f13c002693546f36def53aaae9aea71175427c16d5dc705b229f3632a449abcc"
+        }
+      }
+    },
+    "p4": {
+      "profiles": {
+        "photo": {
+          "baseline": {
+            "controls_us": [100342, 100348],
+            "profiled_us": [100378, 100378],
+            "selected_frame": 6,
+            "elapsed_us": 100378,
+            "dense_3x3_us": 47913,
+            "dense_1x1_us": 13129,
+            "joined_pointwise_us": 21447,
+            "op_9_106_108_us": [5639, 5550, 5548],
+            "ops_us": [
+              3391, 3875, 1332, 34, 34, 2024, 1359, 41, 3197, 5639, 485, 487,
+              136, 804, 137, 139, 996, 33, 2937, 5267, 396, 397, 133, 133,
+              412, 64, 413, 10, 418, 414, 9, 293, 1163, 2667, 354, 354,
+              119, 117, 356, 33, 359, 6, 359, 357, 5, 240, 1041, 357,
+              157, 159, 159, 1331, 361, 357, 376, 214, 13, 13, 24, 59,
+              59, 39, 4, 108, 164, 63, 108, 13, 2, 1198, 59, 1208,
+              58, 5, 187, 34, 4, 1691, 60, 9, 107, 195, 9, 434,
+              331, 9, 745, 604, 604, 73, 699, 75, 75, 814, 17, 1172,
+              1037, 1033, 135, 804, 138, 140, 993, 33, 1473, 1439, 5550, 985,
+              5548, 1167, 1118, 726, 1227, 11, 9, 700, 1359, 821, 1080, 17,
+              1164, 1339, 2532, 562, 1390, 490, 1010, 200, 356, 6, 7, 118,
+              119, 358, 359, 33, 290, 360, 5, 357, 34, 359, 5, 244,
+              1041, 1157, 368, 356, 229, 70, 126, 110, 95
+            ]
+          },
+          "gaps": {
+            "controls_us": [99720],
+            "profiled_us": [99742],
+            "selected_frame": 4,
+            "elapsed_us": 99742,
+            "dense_3x3_us": 47289,
+            "dense_1x1_us": 13129,
+            "joined_pointwise_us": 21445,
+            "op_9_106_108_us": [5572, 5488, 5482]
+          },
+          "spatial_prefix": {
+            "controls_us": [98797, 98791],
+            "profiled_us": [98819, 98820],
+            "selected_frame": 6,
+            "elapsed_us": 98819,
+            "dense_3x3_us": 46369,
+            "dense_1x1_us": 13129,
+            "joined_pointwise_us": 21445,
+            "op_9_106_108_us": [5476, 5399, 5391]
+          },
+          "final": {
+            "controls_us": [98389, 98388],
+            "profiled_us": [98429, 98429],
+            "selected_frame": 6,
+            "elapsed_us": 98429,
+            "dense_3x3_us": 46361,
+            "dense_1x1_us": 12764,
+            "joined_pointwise_us": 21417,
+            "op_9_106_108_us": [5476, 5398, 5390],
+            "ops_us": [
+              3391, 3544, 1265, 34, 33, 2025, 1360, 42, 3197, 5476, 472, 469,
+              139, 763, 139, 138, 915, 33, 2938, 5188, 386, 387, 131, 128,
+              394, 66, 394, 10, 397, 395, 9, 295, 1164, 2630, 354, 352,
+              118, 114, 346, 33, 351, 5, 352, 351, 5, 241, 1038, 352,
+              160, 158, 160, 1329, 359, 357, 368, 214, 13, 13, 24, 59,
+              59, 38, 5, 107, 165, 62, 109, 12, 3, 1195, 59, 1205,
+              58, 6, 186, 34, 5, 1688, 59, 9, 107, 191, 9, 425,
+              325, 8, 745, 598, 598, 73, 681, 74, 77, 778, 17, 1170,
+              1025, 1026, 137, 764, 136, 135, 917, 33, 1473, 1397, 5398, 982,
+              5390, 1130, 1119, 698, 1229, 12, 10, 681, 1319, 783, 1040, 17,
+              1166, 1321, 2500, 562, 1350, 481, 1011, 191, 357, 6, 6, 115,
+              117, 347, 350, 33, 281, 351, 5, 350, 33, 353, 6, 243,
+              1041, 1152, 369, 349, 227, 67, 126, 108, 90
+            ],
+            "dense_3x3_by_stride": {
+              "1": {
+                "ops": 26,
+                "us": 26805
+              },
+              "2": {
+                "ops": 6,
+                "us": 19556
+              }
+            }
+          }
+        },
+        "signed": {
+          "baseline": {
+            "controls_us": [100314],
+            "profiled_us": [100363],
+            "selected_frame": 4,
+            "elapsed_us": 100363,
+            "dense_3x3_us": 47927,
+            "dense_1x1_us": 13132,
+            "joined_pointwise_us": 21441,
+            "op_9_106_108_us": [5638, 5557, 5548]
+          },
+          "final": {
+            "controls_us": [98391],
+            "profiled_us": [98392],
+            "selected_frame": 4,
+            "elapsed_us": 98392,
+            "dense_3x3_us": 46355,
+            "dense_1x1_us": 12769,
+            "joined_pointwise_us": 21413,
+            "op_9_106_108_us": [5480, 5398, 5388]
+          }
+        }
+      },
+      "identical_windows_estimate": {
+        "method": "Full-plan host census of the same 32 dense 3x3 layers. Group adjacent interior output pixels in disjoint horizontal groups of 2, 4, 8 or 16. If all clipped input windows match byte-for-byte, count all but the first output as skippable. Estimate each layer saving as its baseline photo wall time times skippable/total output pixels. Weight every input by photo timings. Includes neither detection nor copying costs.",
+        "horizontal_group_sizes": [2, 4, 8, 16],
+        "estimated_frame_percent_by_pattern": {
+          "4": [
+            0.526,
+            0.531,
+            0.627,
+            0.0
+          ],
+          "1": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "2": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "3": [
+            7.621,
+            10.087,
+            9.201,
+            6.35
+          ]
+        }
+      },
+      "release_full_photo": {
+        "base": {
+          "app_bytes": 241696,
+          "worker_internal_heap_bytes": 4748,
+          "min_main_stack_free_bytes": 1336,
+          "min_worker_stack_free_bytes": 2288,
+          "1core_us": [194533, 194531, 194531],
+          "1core_cycles": [77813229, 77812394, 77812394],
+          "2core_us": [100342, 100341, 100341],
+          "2core_cycles": [39898870, 39898098, 39898098]
+        },
+        "final": {
+          "app_bytes": 241744,
+          "worker_internal_heap_bytes": 4748,
+          "min_main_stack_free_bytes": 1336,
+          "min_worker_stack_free_bytes": 2288,
+          "1core_us": [190633, 190633, 190633],
+          "1core_cycles": [76253303, 76253171, 76253171],
+          "2core_us": [98406, 98391, 98389],
+          "2core_cycles": [39128313, 39122346, 39122551]
+        }
+      },
+      "elf_symbol_bytes": {
+        "base": {
+          "nomi_point_strip16": 262,
+          "nomi_strip16": 276
+        },
+        "final": {
+          "nomi_point_strip16": 262,
+          "nomi_strip16": 298
+        }
+      },
+      "plans": {
+        "full": {
+          "arena_bytes": 716800,
+          "model_bytes": 2661408,
+          "sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6",
+          "matrix_us": [
+            [0, 194501, 190601, 100314, 98374],
+            [1, 194496, 190596, 100322, 98388],
+            [2, 194502, 190601, 100321, 98383],
+            [3, 194492, 190595, 100339, 98373],
+            [4, 194531, 190633, 100341, 98391]
+          ]
+        },
+        "small": {
+          "arena_bytes": 512000,
+          "model_bytes": 2662000,
+          "sha256": "ff3910795f08b97ce25d158c872b09b662d396f6102ac145fcedc689f32212cb",
+          "matrix_us": [
+            [0, 195367, 191463, 101201, 99228],
+            [1, 195362, 191458, 101208, 99261],
+            [2, 195368, 191463, 101192, 99229],
+            [3, 195359, 191457, 101192, 99246],
+            [4, 195397, 191495, 101218, 99272]
+          ],
+          "photo_frames_us": {
+            "base": {
+              "1core": [195399, 195397, 195397],
+              "2core": [101212, 101218, 101218]
+            },
+            "final": {
+              "1core": [191496, 191495, 191495],
+              "2core": [99274, 99272, 99272]
+            }
+          }
+        },
+        "stream": {
+          "arena_bytes": 486400,
+          "model_bytes": 2662656,
+          "sha256": "91555697273c299ec65208b3fb9b016d6393fbd7392610b7fff51a454a1d43a1",
+          "matrix_us": [
+            [0, 209304, 205403, 115264, 113293],
+            [1, 209299, 205397, 115272, 113302],
+            [2, 205849, 201946, 111808, 109851],
+            [3, 200079, 196176, 106037, 104061],
+            [4, 196768, 192867, 102709, 100760]
+          ],
+          "photo_frames_us": {
+            "base": {
+              "1core": [196770, 196768, 196768],
+              "2core": [102710, 102709, 102709]
+            },
+            "final": {
+              "1core": [192867, 192867, 192867],
+              "2core": [100757, 100760, 100760]
+            }
+          }
+        }
+      },
+      "expected_output_sha256": [
+        "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3",
+        "2264ede5f362a2751006121191fa0c287fdf2af021e51f90fc21f95460c19f17",
+        "1f221db010a8a4ed9fea3097836a92ac9e16bd4424dd2f35b05c83288729fc74",
+        "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
+        "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625"
+      ],
+      "boundary_fixtures": {
+        "clipped3": {
+          "verified_values_per_core_count": 2016,
+          "pack_sha256": "7dac85ddb3844d66e06036caf65ab6e5962c3e091d8e2e4a511518d23ddf00d4",
+          "reference_sha256": "a8fcbb45668a1df2e7738857cf8aebd9321926938b953a379b0d6e7fc392e358"
+        },
+        "rounding": {
+          "verified_values_per_core_count": 4357,
+          "pack_sha256": "4ba39c0ea03e399d5e360192cc58a064c4d0f1a709dddf31247f1b0b84760691",
+          "reference_sha256": "2fa78c50c2decda10402de12d7d8f98a640128d36a09d6bc5eab3408b1a0ed4e"
+        }
+      }
+    }
+  }
+}

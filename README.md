@@ -2,7 +2,7 @@
 
 Nomi is a Rust inference framework for the ESP32-S3 and ESP32-P4. Its compiler runs on your PC and puts the weights, execution order and tensor addresses in one model file. The `no_std` runtime maps the file from flash and executes it in a caller-owned arena. C and C++ applications can use the ESP-IDF component.
 
-On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector in **101 ms** on two cores. ESP-DL takes **121 ms** on the same image and returns the same 302,400 output bytes. On the S3 emulator the times are **315 ms** and **375 ms**. These are inference times for a prepared input. Physical-board timing and power measurements are still open. [Benchmark details](verification/int8_stream_results.json) · [日本語の使い方](docs/guide.ja.md)
+On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector in **98.4 ms** on two cores. ESP-DL takes **121.4 ms** on the same image and returns the same 302,400 output bytes. On the S3 emulator the times are **308.6 ms** and **375.3 ms**. These are inference times for a prepared input. Physical-board timing and power measurements are still open. [Benchmark details](verification/README.md#conv-filter-reuse) · [日本語の使い方](docs/guide.ja.md)
 
 ## Why Nomi?
 
@@ -16,28 +16,28 @@ On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector
 
 ## Benchmark
 
-To profile an ESP-IDF application, `esp-profile` samples program counters against its ELF and ranks hot functions. Its wall-time report also accepts named spans from other programs. On YOLO11n 320, dense 3×3 convolutions account for 42.6% of two-core inference time on S3 and 47.7% on P4 in ESP-EMU. Doubling the speed of those layers would speed up the complete detector by 1.27× and 1.31× respectively. [Standalone profiler](tools/esp-profile) · [Operator timings and assumptions](verification/README.md#yolo-operator-profile)
+To profile an ESP-IDF application, `esp-profile` samples program counters against its ELF and ranks hot functions. Its wall-time report also accepts named spans from other programs. On YOLO11n 320, the profiler identified dense 3×3 convolution as the largest cost. The kernels now retain two 16-byte filter vectors across neighboring pixels and fetch the next row’s weights during the current row’s final multiply-adds. Two-core inference fell from 313.6 to 308.6 ms on S3 and from 100.3 to 98.4 ms on P4 in ESP-EMU. Dense 3×3 convolutions still account for 42.0% and 47.1% of total time. [Standalone profiler](tools/esp-profile) · [Operator timings](verification/README.md#yolo-operator-profile) · [Kernel comparison](verification/README.md#conv-filter-reuse)
 
-YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with its own quantization scales and rounding. The input is the same letterboxed bus photograph. Both programs run under ESP-EMU 1.4.0 and ESP-IDF 5.5.2. The tables use Nomi at `fba902a` and report median guest milliseconds for three inferences per core mode, with input preparation, output comparison and NMS outside the timer.
+YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with its own quantization scales and rounding. The input is the same letterboxed bus photograph. Both programs run under ESP-EMU 1.4.0 and ESP-IDF 5.5.2. The tables use Nomi at `8d5bae7` and report median guest milliseconds for three inferences per core mode, with input preparation, output comparison and NMS outside the timer.
 
 | Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | Nomi 1→2 cores |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ESP32-S3 | 690.8 ms | 593.2 ms | 375.3 ms | **315.0 ms** | 1.88× |
-| ESP32-P4 rev3 | 225.9 ms | 194.8 ms | 121.4 ms | **100.6 ms** | 1.94× |
+| ESP32-S3 | 690.8 ms | 581.9 ms | 375.3 ms | **308.6 ms** | 1.89× |
+| ESP32-P4 rev3 | 225.9 ms | 190.6 ms | 121.4 ms | **98.4 ms** | 1.94× |
 
-Nomi uses the 700 KiB plan and flash-mapped weights here. ESP-DL uses its default parameter placement and its explicit single- or multi-core execution mode. ESP-DL also supports static memory planning and dual-core convolutions. S3 kernel selection depends on activation ranges. The tests also cover signed random values, extremes, zeros and a deterministic pattern. [Nomi measurements](verification/int8_stream_results.json) · [ESP-DL measurements and conditions](verification/multicore_results.json) · [Reproduce the timing](verification/README.md#dual-core-benchmark) · [ESP-DL verifier](verification/espdl) · [ESP-DL design](https://github.com/espressif/esp-dl/blob/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/README.md)
+Nomi uses the 700 KiB plan and flash-mapped weights here. ESP-DL uses its default parameter placement and its explicit single- or multi-core execution mode. ESP-DL also supports static memory planning and dual-core convolutions. S3 kernel selection depends on activation ranges. The tests also cover signed random values, extremes, zeros and a deterministic pattern. [Nomi measurements](verification/conv_filter_results.json) · [ESP-DL measurements and conditions](verification/multicore_results.json) · [Reproduce the timing](verification/README.md#dual-core-benchmark) · [ESP-DL verifier](verification/espdl) · [ESP-DL design](https://github.com/espressif/esp-dl/blob/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/README.md)
 
-For applications with a tighter RAM budget, the compiler can tile the first two convolutions and accept the image a band at a time. On the same two-core photo test, this saves 225 KiB and adds 9.9 ms on S3 or 2.4 ms on P4.
+For applications with a tighter RAM budget, the compiler can tile the first two convolutions and accept the image a band at a time. On the same two-core photo test, this saves 225 KiB and adds 9.7 ms on S3 or 2.4 ms on P4.
 
 | Input plan | Arena | S3 | P4 rev3 |
 | --- | ---: | ---: | ---: |
-| Full, resident image | 700 KiB | 315.0 ms | 100.6 ms |
-| Tiled, resident image | 500 KiB | 319.0 ms | 101.5 ms |
-| Tiled, forward-only input | **475 KiB** | 324.9 ms | 103.0 ms |
+| Full, resident image | 700 KiB | 308.6 ms | 98.4 ms |
+| Tiled, resident image | 500 KiB | 312.5 ms | 99.3 ms |
+| Tiled, forward-only input | **475 KiB** | 318.3 ms | 100.8 ms |
 
 The streamed times include copying input bands from flash. The resident plans receive the image before the timer starts. ESP-DL reports 1,024,000 B of variable tensor storage for this model. [Reproduce the streamed comparison](verification/README.md#int8-stream)
 
-The full-plan model files are 2.66 MB on both targets. With pixel splitting enabled at `db7a687`, the dual-core verifier apps are 233,760 B on S3 and 241,696 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and timings](verification/conv_width_results.json)
+The full-plan model files are 2.66 MB on both targets. With the default release profile, the dual-core verifier apps for this benchmark are 232,928 B on S3 and 241,744 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and timings](verification/conv_filter_results.json)
 
 ## Try it on your computer
 
