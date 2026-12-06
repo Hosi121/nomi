@@ -98,14 +98,33 @@ impl Letterbox {
         {
             return Err(Error::Length);
         }
+        self.prepare_i8_rows(rgb, 0, output, exponent, rounding)
+    }
+
+    /// Quantize complete rows of the letterboxed NHWC image.
+    pub fn prepare_i8_rows(
+        self,
+        rgb: &[u8],
+        row: usize,
+        out: &mut [i8],
+        exponent: i32,
+        rounding: Rounding,
+    ) -> Result<(), Error> {
+        let pitch = self.side.checked_mul(3).ok_or(Error::SizeOverflow)?;
+        let end = row
+            .checked_add(out.len() / pitch)
+            .ok_or(Error::SizeOverflow)?;
+        if !out.len().is_multiple_of(pitch) || end > self.side {
+            return Err(Error::Length);
+        }
         if !(-126..=126).contains(&exponent) {
             return Err(Error::InvalidQuantization);
         }
         let scale = libm::scalbnf(1., -exponent);
         let encode = |v: f32| rounding.to_i8(v * scale);
-        output.fill(encode(114. / 255.));
-        self.resize(rgb, 0..self.side, 0..3, |pixel, c, v| {
-            output[pixel * 3 + c] = encode(v)
+        out.fill(encode(114. / 255.));
+        self.resize(rgb, row..end, 0..3, |pixel, c, v| {
+            out[(pixel - row * self.side) * 3 + c] = encode(v)
         })
     }
 

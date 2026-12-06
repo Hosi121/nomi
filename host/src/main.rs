@@ -131,14 +131,21 @@ fn main() -> Result<()> {
         }
         [cmd, model, tokens, dest] if cmd == "logits" => llm::logits(model, tokens, dest)?,
         [cmd, chip, src, dst, options @ ..]
-            if matches!(cmd.as_str(), "compile-espdl" | "compile-espdl-small") =>
+            if matches!(
+                cmd.as_str(),
+                "compile-espdl" | "compile-espdl-small" | "compile-espdl-stream"
+            ) =>
         {
             fs::write(
                 dst,
                 espdl::compile(
                     &fs::read(src)?,
                     chip,
-                    cmd == "compile-espdl-small",
+                    match cmd.as_str() {
+                        "compile-espdl-small" => espdl::PlanMode::Small,
+                        "compile-espdl-stream" => espdl::PlanMode::Stream,
+                        _ => espdl::PlanMode::Full,
+                    },
                     report_path(options, src, dst)?,
                 )?,
             )?;
@@ -187,13 +194,23 @@ fn main() -> Result<()> {
             let model = nomi::qgraph::Model::load(&bytes).map_err(|e| anyhow!("load: {e:?}"))?;
             let mut arena = vec![0; model.arena_bytes()];
             let data = fs::read(input)?;
-            let x = model.input_mut(&mut arena).map_err(|e| anyhow!("{e:?}"))?;
-            ensure!(x.len() == data.len(), "input extent");
-            for (v, b) in x.iter_mut().zip(data) {
-                *v = b as i8;
+            ensure!(model.input_bytes() as usize == data.len(), "input extent");
+            if !model.streams_input() {
+                model
+                    .input_mut(&mut arena)
+                    .map_err(|e| anyhow!("input: {e:?}"))?
+                    .copy_from_slice(bytemuck::cast_slice(&data));
             }
             let start = Instant::now();
-            model.run(&mut arena).map_err(|e| anyhow!("run: {e:?}"))?;
+            let result = if model.streams_input() {
+                model.run_from_reader(&mut arena, |offset, dst| {
+                    dst.copy_from_slice(bytemuck::cast_slice(&data[offset..][..dst.len()]));
+                    Ok(())
+                })
+            } else {
+                model.run(&mut arena)
+            };
+            result.map_err(|e| anyhow!("run: {e:?}"))?;
             eprintln!(
                 "host INT8 inference {:.2?}, {} bytes arena",
                 start.elapsed(),
@@ -209,7 +226,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small] s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small|-stream] s3|p4 MODEL.espdl MODEL.q8 | run-i8 MODEL.q8 INPUT.i8 OUTPUT.i8 | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())

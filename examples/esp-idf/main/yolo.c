@@ -34,6 +34,27 @@ static void after_op(void) {
     op_start = esp_cpu_get_cycle_count();
 }
 
+#ifdef NOMI_INT8_STREAM
+typedef struct {
+    const int8_t *photo;
+    uint32_t state;
+    size_t next;
+} i8_source_t;
+
+static int32_t read_i8_band(void *user, size_t offset, int8_t *dest, size_t count) {
+    i8_source_t *source = user;
+    if (source->next != offset) return -1;
+#if CONFIG_NOMI_INT8_TEST_PATTERN == 4
+    memcpy(dest, source->photo + offset, count);
+#else
+    for (size_t i = 0; i < count; ++i)
+        dest[i] = nomi_check_input(offset + i, CONFIG_NOMI_INT8_TEST_PATTERN, &source->state);
+#endif
+    source->next += count;
+    return 0;
+}
+#endif
+
 #ifndef NOMI_INT8
 static int32_t read_input(void *user, size_t offset, float *dest, size_t count) {
     (void)user;
@@ -68,6 +89,9 @@ void app_main(void) {
     nomi_i8_info_t info;
     int err = nomi_i8_info(model, MODEL_BYTES, &info);
     uint32_t input_count = err ? 0 : info.input_bytes;
+#ifdef NOMI_INT8_STREAM
+    if (!err) err = nomi_i8_input_bytes(model, MODEL_BYTES, &input_count);
+#endif
     uint32_t capacity = err ? 0 : info.arena_bytes;
 #else
     typedef float value_t;
@@ -112,7 +136,12 @@ void app_main(void) {
     for (unsigned frame = 0; frame < frames; ++frame) {
         active_cycles = 0;
         size_t expected_count = REFERENCE_BYTES / sizeof(value_t);
+#ifdef NOMI_INT8_STREAM
+        i8_source_t source = {.state=0x6d2b79f5};
+        nomi_i8_reader_t reader = {.user=&source, .read=read_i8_band};
+#else
         value_t *input = arena + info.input_offset;
+#endif
 #ifdef NOMI_INT8
 #if CONFIG_NOMI_INT8_TEST_PATTERN == 4
         if (expected_count < input_count) {
@@ -120,8 +149,12 @@ void app_main(void) {
             goto done;
         }
         expected_count -= input_count;
-        memcpy(input, (const int8_t *)ref + expected_count, input_count);
+#ifdef NOMI_INT8_STREAM
+        source.photo = (const int8_t *)ref + expected_count;
 #else
+        memcpy(input, (const int8_t *)ref + expected_count, input_count);
+#endif
+#elif !defined(NOMI_INT8_STREAM)
         uint32_t input_state = 0x6d2b79f5;
         for (size_t i = 0; i < input_count; ++i)
             input[i] = nomi_check_input(i, CONFIG_NOMI_INT8_TEST_PATTERN, &input_state);
@@ -138,10 +171,18 @@ void app_main(void) {
         void (*completed)(void) = CONFIG_NOMI_BENCHMARK_FRAMES ? NULL : after_op;
 #if defined(CONFIG_NOMI_DUAL_CORE)
         if (dual)
+#ifdef NOMI_INT8_STREAM
+            err = nomi_i8_run_dual_from_reader(worker, model, MODEL_BYTES, arena, capacity, &reader, completed);
+#else
             err = nomi_i8_run_dual(worker, model, MODEL_BYTES, arena, capacity, completed);
+#endif
         else
 #endif
+#ifdef NOMI_INT8_STREAM
+            err = nomi_i8_run_from_reader(model, MODEL_BYTES, arena, capacity, &reader, completed);
+#else
             err = nomi_i8_run(model, MODEL_BYTES, arena, capacity, completed);
+#endif
 #else
         last_yield_us = start;
 #if defined(CONFIG_NOMI_DUAL_CORE)
@@ -160,6 +201,12 @@ void app_main(void) {
             ESP_LOGE("nomi", "execution failed (%d)", err);
             goto done;
         }
+#ifdef NOMI_INT8_STREAM
+        if (source.next != input_count) {
+            ESP_LOGE("nomi", "incomplete streamed input");
+            goto done;
+        }
+#endif
         const value_t *expected = ref;
         size_t pos = 0, failures = 0;
         float worst = 0.f;

@@ -235,3 +235,74 @@ fn packed_matrix_covers_unaligned_rows_dynamic_panels_and_scalar_column_tails() 
         }
     }
 }
+
+#[test]
+fn row_reader_retries_and_checks_each_source_extent_before_calling_back() {
+    use nomi::qgraph::{MAGIC, Model};
+
+    fn pack(offset: u32) -> Vec<u32> {
+        let mut ops = Vec::new();
+        for (dst, offset) in [(span(0, 3), 0), (span(3, 3), offset)] {
+            let mut buffer = [0; 32];
+            ops.extend_from_slice(
+                postcard::to_slice(&Op::ReadInput { dst, offset }, &mut buffer).unwrap(),
+            );
+        }
+        let mut bytes = MAGIC.to_vec();
+        for word in [
+            6,
+            5,
+            0,
+            0,
+            1,
+            ops.len() as u32,
+            0,
+            nomi::qgraph::STREAM_INPUT,
+            0,
+            6,
+            0,
+        ] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(ops);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        bytes
+            .chunks_exact(4)
+            .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+            .collect()
+    }
+
+    let words = pack(2);
+    let model = Model::load(bytemuck::cast_slice(&words)).unwrap();
+    assert_eq!(model.input_bytes(), 5);
+    assert!(model.streams_input());
+    let mut arena = [0; 6];
+    assert_eq!(model.run(&mut arena), Err(Error::ReadFailed));
+    assert_eq!(
+        model.run_from_reader(&mut arena, |offset, dst| {
+            if offset != 0 {
+                return Err(Error::ReadFailed);
+            }
+            dst.fill(9);
+            Ok(())
+        }),
+        Err(Error::ReadFailed)
+    );
+    model
+        .run_from_reader(&mut arena, |offset, dst| {
+            dst.copy_from_slice(&[1, 2, 3, 4, 5][offset..][..dst.len()]);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(arena, [1, 2, 3, 3, 4, 5]);
+
+    let bad = pack(u32::MAX);
+    let mut calls = 0;
+    let result = Model::load(bytemuck::cast_slice(&bad))
+        .unwrap()
+        .run_from_reader(&mut arena, |_, _| {
+            calls += 1;
+            Ok(())
+        });
+    assert_eq!((result, calls), (Err(Error::Length), 1));
+}

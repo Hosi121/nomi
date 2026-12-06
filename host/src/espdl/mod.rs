@@ -570,12 +570,21 @@ impl Compiler<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlanMode {
+    Full,
+    Small,
+    Stream,
+}
+
 pub fn compile(
     data: &[u8],
     chip: &str,
-    small: bool,
+    mode: PlanMode,
     report_path: Option<&std::path::Path>,
 ) -> Result<Vec<u8>> {
+    let small = mode != PlanMode::Full;
+    let stream = mode == PlanMode::Stream;
     let rounding = match chip {
         "s3" => Rounding::HalfUp,
         "p4" => Rounding::HalfEven,
@@ -656,8 +665,14 @@ pub fn compile(
     let mut candidates = Vec::new();
     if small {
         for (i, pair) in steps.windows(2).enumerate() {
-            if let Some(tile) = tiles::Pair::candidate(pair, &shapes, &joined, &ids, &g.input)?
-                && life[tile.middle].last == i + 1
+            if let Some(tile) = tiles::Pair::candidate(
+                pair,
+                &shapes,
+                &joined,
+                &ids,
+                &g.input,
+                if stream { 4 } else { 8 },
+            )? && life[tile.middle].last == i + 1
                 && tile.scratch < life[tile.middle].len
             {
                 splits.remove(&(i + 1));
@@ -716,8 +731,32 @@ pub fn compile(
             tiled.insert(i, tile);
             skip = Some(i + 1);
         }
-        let mut candidate = arena::plan(&striped)?;
-        if let Some(tile) = tiled.get(&0)
+        let input_height = if stream {
+            (*shapes[&g.input]
+                .get(1)
+                .context("stream input requires NHWC shape")?)
+            .try_into()?
+        } else {
+            0
+        };
+        if stream {
+            let tile = tiled
+                .get(&0)
+                .context("stream input requires a tiled convolution pair at graph entry")?;
+            ensure!(
+                steps[0].n.ins[0] == g.input && life[0].last == 0 && !owners[1..].contains(&0),
+                "stream input must be consumed only by the entry convolution"
+            );
+            striped[0].len = tile.input_band_bytes(input_height)?;
+        }
+        let plan = if stream {
+            arena::plan_stream
+        } else {
+            arena::plan
+        };
+        let mut candidate = plan(&striped)?;
+        if !stream
+            && let Some(tile) = tiled.get(&0)
             && steps[0].n.ins[0] == g.input
             && life[0].last == 0
             && tile.can_reuse_image(shapes[&g.input][1].try_into()?)?
@@ -738,16 +777,22 @@ pub fn compile(
         }
         // Spend unused space under the same certified peak on wider strips.
         // Fewer bands lower plan size, halo recomputation and RTOS callbacks.
-        for tile in tiled.values_mut() {
+        for (&index, tile) in &mut tiled {
             while let Some(wider) = tile.widen() {
                 if input_view == Some(tile.output)
                     && !wider.can_reuse_image(shapes[&g.input][1].try_into()?)?
                 {
                     break;
                 }
+                if stream && index == 0 {
+                    striped[0].len = wider.input_band_bytes(input_height)?;
+                }
                 striped[tile.middle].len = wider.scratch;
-                let mut layout = arena::plan(&striped)?;
+                let mut layout = plan(&striped)?;
                 if layout.0 > candidate.0 {
+                    if stream && index == 0 {
+                        striped[0].len = tile.input_band_bytes(input_height)?;
+                    }
                     striped[tile.middle].len = tile.scratch;
                     break;
                 }
@@ -761,7 +806,7 @@ pub fn compile(
                 candidate = layout;
             }
         }
-        if candidate.0 < placement.0 {
+        if stream || candidate.0 < placement.0 {
             placement = candidate;
             life = striped;
         } else {
@@ -845,7 +890,13 @@ pub fn compile(
             let [b] = second.as_slice() else {
                 bail!("expected one consumer")
             };
-            tile.emit(a, b, c.spans[&f.as_ref().unwrap_or(n).outs[0]], &mut ops)?;
+            tile.emit(
+                a,
+                b,
+                c.spans[&f.as_ref().unwrap_or(n).outs[0]],
+                stream && i == 0,
+                &mut ops,
+            )?;
             i += 2;
         } else {
             for op in lowered {
@@ -859,7 +910,14 @@ pub fn compile(
     if outs.len() == 6 && det.iter().all(|s| outs.iter().any(|v| v == s)) {
         outs = det.iter().map(|s| s.to_string()).collect();
     }
-    let input = c.spans[&c.g.input];
+    let input = if stream {
+        Span {
+            start: elems(&c.shapes[&c.g.input])?.try_into()?,
+            len: 0,
+        }
+    } else {
+        c.spans[&c.g.input]
+    };
     let mut blob = MAGIC.to_vec();
     for v in [
         peak,
@@ -869,7 +927,12 @@ pub fn compile(
         outs.len().try_into()?,
         ops.len().try_into()?,
         c.weights.len().try_into()?,
-        2 | u32::from(chip == "p4"),
+        2 | u32::from(chip == "p4")
+            | if stream {
+                nomi::qgraph::STREAM_INPUT
+            } else {
+                0
+            },
     ] {
         blob.extend(v.to_le_bytes());
     }

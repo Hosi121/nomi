@@ -75,6 +75,28 @@ pub fn plan(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
     })
 }
 
+/// Large, long-lived reservations can fragment an input-streamed layout.
+pub fn plan_stream(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
+    let best = plan(values)?;
+    let mut order: Vec<_> = (0..values.len()).collect();
+    order.sort_by_key(|&i| {
+        let v = values[i];
+        let duration = (v.last - v.first) as u128 + 1;
+        (
+            Reverse(u128::from(v.len) * duration),
+            Reverse(v.len),
+            Reverse(v.last),
+            i,
+        )
+    });
+    let by_volume = pack(values, &order)?;
+    Ok(if by_volume.0 < best.0 {
+        by_volume
+    } else {
+        best
+    })
+}
+
 pub struct Binding<'a> {
     pub name: &'a str,
     pub owner: usize,

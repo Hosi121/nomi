@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use nomi::{graph::Span, qgraph::Op};
 use std::collections::HashMap;
 
+#[cfg(test)]
 const TILE_ROWS: u32 = 8;
 
 #[derive(Clone, Copy)]
@@ -68,6 +69,7 @@ impl Pair {
         joined: &HashMap<String, Joined>,
         ids: &HashMap<&str, usize>,
         graph_input: &str,
+        rows: u32,
     ) -> Result<Option<Self>> {
         let (a, b) = (&pair[0], &pair[1]);
         if a.n.op != "Conv"
@@ -96,21 +98,21 @@ impl Pair {
         let mid = &shapes[&a.outputs()[0]];
         let out = &shapes[&b.outputs()[0]];
         let input = &shapes[src];
-        if input[1] < 3 || mid[1] < 3 || out[1] <= TILE_ROWS as usize {
+        if input[1] < 3 || mid[1] < 3 || out[1] <= rows as usize {
             return Ok(None);
         }
         let mid_pitch = elems(&mid[2..])?.try_into()?;
         let source_pitch = elems(&input[2..])?.try_into()?;
-        let mid_capacity = size(2 * TILE_ROWS + 1, mid_pitch)?;
+        let mid_capacity = size(2 * rows + 1, mid_pitch)?;
         // With kernel 3 / stride 2 / padding 1, an even-height input
         // needs padding only at the top. The producer can apply that directly.
         let source_capacity = if joined_point || input[1].is_multiple_of(2) {
             0
         } else {
-            size(4 * TILE_ROWS + 3, source_pitch)?
+            size(4 * rows + 3, source_pitch)?
         };
         Ok(Some(Self {
-            rows: TILE_ROWS,
+            rows,
             middle: ids[a.outputs()[0].as_str()],
             output: ids[b.outputs()[0].as_str()],
             scratch: mid_capacity
@@ -171,11 +173,21 @@ impl Pair {
         Ok(true)
     }
 
+    pub(super) fn input_band_bytes(&self, height: u32) -> Result<u32> {
+        let rows = self
+            .rows
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(3))
+            .context("input band")?;
+        size(rows.min(height), self.source_pitch)
+    }
+
     pub(super) fn emit(
         self,
         first: &Op,
         second: &Op,
         scratch: Span,
+        stream: bool,
         plan: &mut Vec<u8>,
     ) -> Result<()> {
         let (Op::Conv { dst: final_out, .. } | Op::AlignedConv { dst: final_out, .. }) = second
@@ -188,6 +200,7 @@ impl Pair {
             plan.extend(postcard::to_allocvec(op)?);
             Ok(())
         };
+        let mut previous_input: Option<(u32, Span)> = None;
         for y in (0..self.out_rows).step_by(self.rows as usize) {
             let n = self.rows.min(self.out_rows - y);
             let w = window(y, n, self.mid_rows, 3, 2, 1)?;
@@ -241,11 +254,52 @@ impl Pair {
                     src, dst, hwc, pad, ..
                 } => {
                     let raw = window(w.first, w.rows, hwc[0], 3, 2, 1)?;
-                    let live = sub(
-                        *src,
-                        size(raw.first, self.source_pitch)?,
-                        size(raw.rows, self.source_pitch)?,
-                    )?;
+                    let offset = size(raw.first, self.source_pitch)?;
+                    let len = size(raw.rows, self.source_pitch)?;
+                    let live = if stream {
+                        let band = sub(*src, 0, len)?;
+                        let mut keep = 0;
+                        if let Some((last_offset, last_band)) = previous_input {
+                            let advance = offset
+                                .checked_sub(last_offset)
+                                .context("input band order")?;
+                            keep = last_band
+                                .len
+                                .checked_sub(advance)
+                                .context("gap between input bands")?;
+                            if keep != 0 {
+                                // The two entry convolutions advance by at least four rows per
+                                // output row and share at most three halo rows.
+                                ensure!(advance >= keep, "overlapping input halo move");
+                                emit(
+                                    &Op::PadCopy {
+                                        src: sub(last_band, advance, keep)?,
+                                        dst: sub(band, 0, keep)?,
+                                        prefix: 0,
+                                    },
+                                    plan,
+                                )?;
+                            }
+                        }
+                        let tail = sub(
+                            band,
+                            keep,
+                            len.checked_sub(keep).context("input halo extent")?,
+                        )?;
+                        if tail.len != 0 {
+                            emit(
+                                &Op::ReadInput {
+                                    dst: tail,
+                                    offset: offset.checked_add(keep).context("input offset")?,
+                                },
+                                plan,
+                            )?;
+                        }
+                        previous_input = Some((offset, band));
+                        band
+                    } else {
+                        sub(*src, offset, len)?
+                    };
                     let top_padding = raw.prefix == 1 && raw.rows / 2 + raw.rows % 2 == w.rows;
                     let keep = raw.rows == raw.total || top_padding;
                     *src = if keep {
@@ -368,14 +422,21 @@ mod tests {
                 for width in widths {
                     let band = span(scratch.start, width.scratch);
                     let mut ops = Vec::new();
-                    width.emit(&first, &second, band, &mut ops).unwrap();
-                    plans.push((ops, out));
+                    width.emit(&first, &second, band, false, &mut ops).unwrap();
+                    plans.push((ops, out, false));
+                    if !joined {
+                        let mut streamed = Vec::new();
+                        width
+                            .emit(&first, &second, band, true, &mut streamed)
+                            .unwrap();
+                        plans.push((streamed, out, true));
+                    }
                     if !joined && width.can_reuse_image(h).unwrap() {
                         let overlapping = span(0, out.len);
                         let next = conv(mid, overlapping, mid_h);
                         let mut ops = Vec::new();
-                        width.emit(&first, &next, band, &mut ops).unwrap();
-                        plans.push((ops, overlapping));
+                        width.emit(&first, &next, band, false, &mut ops).unwrap();
+                        plans.push((ops, overlapping, false));
                     }
                 }
                 let input = (0..scratch.start + scratch.len)
@@ -386,13 +447,29 @@ mod tests {
                     for op in [&first, &second] {
                         op.execute(data, rounding, &mut reference).unwrap();
                     }
-                    for (ops, dest) in &plans {
+                    for (ops, dest, streamed) in &plans {
                         let mut actual = input.clone();
+                        let mut cursor = 0;
+                        if *streamed {
+                            actual.fill(-1);
+                        }
                         let mut remaining = ops.as_slice();
                         while !remaining.is_empty() {
                             let (op, rest) = postcard::take_from_bytes::<Op>(remaining).unwrap();
-                            op.execute(data, rounding, &mut actual).unwrap();
+                            match op {
+                                Op::ReadInput { dst, offset } => {
+                                    assert_eq!(cursor, offset as usize);
+                                    let end = cursor + dst.len as usize;
+                                    actual[dst.start as usize..][..dst.len as usize]
+                                        .copy_from_slice(&input[cursor..end]);
+                                    cursor = end;
+                                }
+                                op => op.execute(data, rounding, &mut actual).unwrap(),
+                            }
                             remaining = rest;
+                        }
+                        if *streamed {
+                            assert_eq!(cursor, h as usize);
                         }
                         assert_eq!(
                             dest.read(&actual),

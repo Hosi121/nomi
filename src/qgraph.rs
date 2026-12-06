@@ -7,7 +7,7 @@ pub use block::{
     ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
     RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
 };
-pub use rows::{RowExecutor, RowWork};
+pub use rows::{RowExecutor, RowWork, Serial};
 
 use crate::{
     Error, Image,
@@ -17,6 +17,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 pub const MAGIC: &[u8; 8] = b"NOMIQ801";
+/// In a reader plan the input start word stores the extent in the external source.
+pub const STREAM_INPUT: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
@@ -115,6 +117,11 @@ pub enum Op {
         src: Span,
         dst: Span,
         prefix: u32,
+    },
+    /// Read a contiguous NHWC input band. Adjacent bands can request a halo twice.
+    ReadInput {
+        dst: Span,
+        offset: u32,
     },
 }
 
@@ -476,6 +483,7 @@ impl Op {
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
+            ReadInput { .. } => return Err(Error::ReadFailed),
             PadCopy { src, dst, prefix } => {
                 let (inputs, out) = separate(arena, dst)?;
                 let at = prefix as usize;
@@ -1195,7 +1203,7 @@ impl<'a> Model<'a> {
                     .ok_or(Error::SizeOverflow)?..,
             )
             .ok_or(Error::Length)?;
-        let rounding = match prefix[7] & !2 {
+        let rounding = match prefix[7] & !(2 | STREAM_INPUT) {
             0 => Rounding::HalfUp,
             1 => Rounding::HalfEven,
             _ => return Err(Error::InvalidModel),
@@ -1206,7 +1214,8 @@ impl<'a> Model<'a> {
             weights,
             rounding,
         };
-        if weights.len() != prefix[6] as usize
+        if (model.streams_input() && (prefix[1] == 0 || prefix[2] != 0))
+            || weights.len() != prefix[6] as usize
             || !(-126..=126).contains(&model.input().1)
             || model.input().0.range()?.end > model.arena_bytes()
         {
@@ -1229,12 +1238,28 @@ impl<'a> Model<'a> {
     pub fn input(&self) -> (Span, i32) {
         (
             Span {
-                start: self.words[1],
+                start: if self.streams_input() {
+                    0
+                } else {
+                    self.words[1]
+                },
                 len: self.words[2],
             },
             self.words[3] as i32,
         )
     }
+    /// Logical input length, including when only a band resides in the arena.
+    pub fn input_bytes(&self) -> u32 {
+        if self.streams_input() {
+            self.words[1]
+        } else {
+            self.words[2]
+        }
+    }
+    pub fn streams_input(&self) -> bool {
+        self.words[7] & STREAM_INPUT != 0
+    }
+
     pub fn output_count(&self) -> usize {
         self.words[4] as usize
     }
@@ -1274,6 +1299,52 @@ impl<'a> Model<'a> {
         self.run_scheduled(arena, completed, backend, &rows::Serial)
     }
 
+    pub fn run_from_reader(
+        &self,
+        arena: &mut [i8],
+        read: impl FnMut(usize, &mut [i8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.run_from_reader_scheduled(arena, read, || {}, &Portable, &rows::Serial)
+    }
+
+    pub fn run_from_reader_scheduled<K: BlockKernel>(
+        &self,
+        arena: &mut [i8],
+        mut read: impl FnMut(usize, &mut [i8]) -> Result<(), Error>,
+        mut completed: impl FnMut(),
+        backend: &K,
+        executor: &impl RowExecutor<K>,
+    ) -> Result<(), Error> {
+        if !self.streams_input() {
+            read(0, self.input_mut(arena)?)?;
+            return self.run_scheduled(arena, completed, backend, executor);
+        }
+        let arena = arena
+            .get_mut(..self.arena_bytes())
+            .ok_or(Error::ScratchTooSmall {
+                required: self.arena_bytes(),
+            })?;
+        for op in self.operations() {
+            match op? {
+                Op::ReadInput { dst, offset } => {
+                    if offset
+                        .checked_add(dst.len)
+                        .is_none_or(|end| end > self.input_bytes())
+                    {
+                        return Err(Error::Length);
+                    }
+                    read(
+                        offset as usize,
+                        arena.get_mut(dst.range()?).ok_or(Error::Length)?,
+                    )?;
+                }
+                op => op.execute_with(self.weights, self.rounding, arena, backend, executor)?,
+            }
+            completed();
+        }
+        Ok(())
+    }
+
     /// Complete all spatial bands of an operator before its output can be reused.
     pub fn run_scheduled<K: BlockKernel>(
         &self,
@@ -1282,6 +1353,9 @@ impl<'a> Model<'a> {
         backend: &K,
         executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
+        if self.streams_input() {
+            return Err(Error::ReadFailed);
+        }
         let arena = arena
             .get_mut(..self.arena_bytes())
             .ok_or(Error::ScratchTooSmall {

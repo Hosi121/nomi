@@ -83,19 +83,19 @@ fn int8(
     result: &mut [Detection],
 ) -> Result<usize> {
     let model = qgraph::Model::load(bytes).map_err(error)?;
-    let (input, exponent) = model.input();
-    let input_side = input_side(input.len, model.output_count())?;
+    let (_, exponent) = model.input();
+    let input_side = input_side(model.input_bytes(), model.output_count())?;
     let transform = Letterbox::new(width, height, input_side).map_err(error)?;
     let mut arena = vec![0; model.arena_bytes()];
-    transform
-        .prepare_i8(
-            rgb,
-            model.input_mut(&mut arena).map_err(error)?,
-            exponent,
-            model.rounding(),
-        )
+    let pitch = input_side * 3;
+    model
+        .run_from_reader(&mut arena, |offset, dst| {
+            if !offset.is_multiple_of(pitch) {
+                return Err(nomi::Error::InvalidShape);
+            }
+            transform.prepare_i8_rows(rgb, offset / pitch, dst, exponent, model.rounding())
+        })
         .map_err(error)?;
-    model.run(&mut arena).map_err(error)?;
     let out = |i| -> Result<_> {
         let (s, e) = model.output(i).map_err(error)?;
         Ok((s.read(&arena).map_err(error)?, 2f32.powi(e)))

@@ -49,7 +49,9 @@ parser.add_argument("chip", choices=GOLD)
 parser.add_argument("model", type=Path)
 parser.add_argument("output", type=Path, help="Directory for plan, input, and verified reference")
 parser.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
-parser.add_argument("--small", action="store_true", help="Use the row-tiled INT8 plan")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--small", action="store_true", help="Use the row-tiled INT8 plan")
+mode.add_argument("--stream", action="store_true", help="Read NHWC input bands on demand")
 parser.add_argument("--pattern", type=int, choices=range(4), default=0, help="0 original, 1 signed random, 2 extrema, 3 zeros")
 parser.add_argument("--bench-photo", type=Path, metavar="BUS.JPG", help="Prepare the five-input ESP-DL bank and the timed Nomi photo reference")
 args = parser.parse_args()
@@ -57,8 +59,9 @@ src, expected = GOLD[args.chip]
 if sha256(args.model.read_bytes()).hexdigest() != src:
     parser.error("Model hash differs from the pinned export")
 args.output.mkdir(parents=True, exist_ok=True)
-pack = args.output / (args.chip + ("-small.q8" if args.small else ".q8"))
-subprocess.run([args.binary, "compile-espdl-small" if args.small else "compile-espdl", args.chip, args.model, pack], check=True)
+suffix = "-stream" if args.stream else "-small" if args.small else ""
+pack = args.output / f"{args.chip}{suffix}.q8"
+subprocess.run([args.binary, f"compile-espdl{suffix}", args.chip, args.model, pack], check=True)
 
 
 def check(pattern, values, digest):

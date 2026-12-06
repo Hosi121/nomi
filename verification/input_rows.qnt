@@ -66,4 +66,23 @@ module input_rows {
     1.to(6).forall(dstPitch => 1.to(((h+1)/2+1)/2-1).forall(y =>
         safePrefix(h,srcPitch,dstPitch,y))))))
   run haloOverlapWitnessTest = assert(8*4 > (4*8-3)*1)
+  // The two stride-two 3x3 stages leave at most three raw rows in common.
+  // Shifting that suffix to the beginning of the stage uses disjoint ranges.
+  pure def rawFirst(h,y) = first(first(y,2,1,(h+1)/2),2,1,h)
+  pure def rawEnd(h,y,n) = {
+    val m = (h+1)/2
+    val f = first(y,2,1,m)
+    stop(f,stop(y,n,3,2,1,m)-f,3,2,1,h)
+  }
+  run sequentialHaloTest = assert(17.to(80).forall(h => {
+    val out = ((h+1)/2+1)/2
+    4.to(8).forall(n => 0.to(out-1).forall(y =>
+      y+n >= out or {
+        val old = rawFirst(h,y)
+        val nextFirst = rawFirst(h,y+n)
+        val end = rawEnd(h,y,n)
+        val overlap = end-nextFirst
+        0 <= overlap and overlap <= 3 and overlap <= nextFirst-old
+      }))
+  }))
 }

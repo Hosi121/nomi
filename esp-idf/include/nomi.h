@@ -45,6 +45,16 @@ int32_t nomi_i8_output(const uint8_t *model, size_t bytes, uint32_t index,
 int32_t nomi_i8_run(const uint8_t *model, size_t bytes, int8_t *arena,
                     size_t arena_bytes, void (*after_op)(void));
 
+// A streamed input has input_bytes == 0 in nomi_i8_info. Query its logical
+// length here. compile-espdl-stream requests NHWC image bytes once, in order.
+int32_t nomi_i8_input_bytes(const uint8_t *model, size_t bytes, uint32_t *count);
+typedef struct {
+    void *user;
+    int32_t (*read)(void *user, size_t offset, int8_t *dest, size_t count);
+} nomi_i8_reader_t;
+int32_t nomi_i8_run_from_reader(const uint8_t *model, size_t bytes, int8_t *arena,
+                                size_t arena_bytes, const nomi_i8_reader_t *reader, void (*after_op)(void));
+
 // CONFIG_NOMI_DUAL_CORE. Create on the inference task; the persistent worker
 // is pinned to the opposite core and reserves a 4096-byte stack. Independent
 // callers can share a worker; callbacks run on the caller and must not reenter
@@ -53,6 +63,9 @@ typedef struct nomi_worker nomi_worker_t;
 nomi_worker_t *nomi_worker_create(void);
 int32_t nomi_i8_run_dual(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
                          int8_t *arena, size_t arena_bytes, void (*after_op)(void));
+int32_t nomi_i8_run_dual_from_reader(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
+                                    int8_t *arena, size_t arena_bytes, const nomi_i8_reader_t *reader,
+                                    void (*after_op)(void));
 // A null reader uses the resident CHW input. All hooks execute on the caller.
 typedef struct {
     void *user;

@@ -303,6 +303,54 @@ pub unsafe extern "C" fn nomi_i8_info(
 }
 
 /// # Safety
+/// The model must remain readable and count must be writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_input_bytes(ptr: *const u8, len: usize, count: *mut u32) -> i32 {
+    if count.is_null() || !count.is_aligned() {
+        return -1;
+    }
+    match unsafe { quantized(ptr, len) } {
+        Ok(model) => {
+            unsafe { count.write(model.input_bytes()) };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+#[repr(C)]
+pub struct QuantReader {
+    user: *mut core::ffi::c_void,
+    read: Option<extern "C" fn(*mut core::ffi::c_void, usize, *mut i8, usize) -> i32>,
+}
+
+/// # Safety
+/// As for nomi_i8_run. A live reader may fill only the requested destination.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_run_from_reader(
+    ptr: *const u8,
+    len: usize,
+    arena: *mut i8,
+    arena_bytes: usize,
+    reader: *const QuantReader,
+    after_op: Option<extern "C" fn()>,
+) -> i32 {
+    if reader.is_null() || !reader.is_aligned() {
+        return -1;
+    }
+    unsafe {
+        run_i8(
+            core::ptr::null_mut(),
+            ptr,
+            len,
+            arena,
+            arena_bytes,
+            after_op,
+            reader.as_ref(),
+        )
+    }
+}
+/// # Safety
 /// The mapping must remain readable. All three output pointers must be writable and disjoint.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nomi_i8_output(
@@ -358,6 +406,7 @@ pub unsafe extern "C" fn nomi_i8_run(
             arena,
             arena_bytes,
             after_op,
+            None,
         )
     }
 }
@@ -377,8 +426,22 @@ pub unsafe extern "C" fn nomi_i8_run_dispatched(
     arena: *mut i8,
     arena_bytes: usize,
     after_op: Option<extern "C" fn()>,
+    reader: *const QuantReader,
 ) -> i32 {
-    unsafe { run_i8(worker, ptr, len, arena, arena_bytes, after_op) }
+    if !reader.is_null() && !reader.is_aligned() {
+        return -1;
+    }
+    unsafe {
+        run_i8(
+            worker,
+            ptr,
+            len,
+            arena,
+            arena_bytes,
+            after_op,
+            reader.as_ref(),
+        )
+    }
 }
 
 unsafe fn run_i8(
@@ -388,6 +451,7 @@ unsafe fn run_i8(
     arena: *mut i8,
     arena_bytes: usize,
     after_op: Option<extern "C" fn()>,
+    reader: Option<&QuantReader>,
 ) -> i32 {
     if arena.is_null() || arena_bytes > isize::MAX as usize {
         return -1;
@@ -413,9 +477,29 @@ unsafe fn run_i8(
         }
     };
     #[cfg(feature = "esp-dual-core")]
-    let result = m.run_scheduled(arena, completed, &backend, &rows::DeviceRows(_worker));
+    let rows = rows::DeviceRows(_worker);
     #[cfg(not(feature = "esp-dual-core"))]
-    let result = m.run_with_kernel(arena, completed, &backend);
+    let rows = nomi::qgraph::Serial;
+    let result = if let Some(reader) = reader {
+        let Some(read) = reader.read else {
+            return -1;
+        };
+        m.run_from_reader_scheduled(
+            arena,
+            |at, dst| {
+                if read(reader.user, at, dst.as_mut_ptr(), dst.len()) == 0 {
+                    Ok(())
+                } else {
+                    Err(nomi::Error::ReadFailed)
+                }
+            },
+            completed,
+            &backend,
+            &rows,
+        )
+    } else {
+        m.run_scheduled(arena, completed, &backend, &rows)
+    };
     result.map_or_else(status, |_| 0)
 }
 mod llm;

@@ -73,9 +73,12 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
             "weights=I8 rounding={:?} arena_bytes={} input_bytes={} outputs={}",
             m.rounding(),
             m.arena_bytes(),
-            m.input().0.len,
+            m.input_bytes(),
             m.output_count()
         );
+        if m.streams_input() {
+            println!("input_mode=stream");
+        }
         operations(m.operations(), option.is_some())
     } else {
         let m = graph::Model::load(&bytes).map_err(error)?;

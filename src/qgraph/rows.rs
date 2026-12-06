@@ -42,7 +42,8 @@ pub trait RowExecutor<K> {
         F: Fn(&K, usize, &mut [i8]) -> Result<(), Error> + Sync;
 }
 
-pub(super) struct Serial;
+/// Execute each operator on the calling thread.
+pub struct Serial;
 
 impl<K> RowExecutor<K> for Serial {
     #[inline(always)]
