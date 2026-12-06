@@ -86,6 +86,29 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                     y = vec![1, c.output().height, c.output().width, oc];
                 }
+                "InsertZeros" => {
+                    ensure!(n.ins.len() == 1 && n.outs.len() == 1);
+                    let input = g
+                        .vals
+                        .get(name)
+                        .context("missing InsertZeros input scale")?;
+                    let output = g
+                        .vals
+                        .get(&n.outs[0])
+                        .context("missing InsertZeros output scale")?;
+                    ensure!(
+                        input.dtype == 3 && output.dtype == 3 && input.exp == output.exp,
+                        "InsertZeros requires equal INT8 scales"
+                    );
+                    let (stride, pad) = super::insert_zeros::geometry(n, x.len())?;
+                    for (i, (&step, &extra)) in stride.iter().zip(&pad).enumerate() {
+                        y[i + 1] = (x[i + 1] - 1)
+                            .checked_mul(step)
+                            .and_then(|v| v.checked_add(1))
+                            .and_then(|v| v.checked_add(extra))
+                            .context("InsertZeros shape overflow")?;
+                    }
+                }
                 "Swish" => {
                     ensure!(
                         g.constants.contains_key(n.text("lut")?),

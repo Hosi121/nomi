@@ -1,5 +1,6 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
 mod energy;
+mod insert_zeros;
 mod output_split;
 mod reader;
 mod shape;
@@ -423,6 +424,23 @@ impl Compiler<'_> {
                     });
                 }
             }
+            "InsertZeros" => {
+                let (factors, _) = insert_zeros::geometry(n, shape.len())?;
+                let mut write = strides(&self.shapes[y])?;
+                for (i, factor) in factors.iter().enumerate() {
+                    if shape[i + 1] > 1 {
+                        write[i + 1] = write[i + 1]
+                            .checked_mul(*factor)
+                            .context("InsertZeros stride")?;
+                    }
+                }
+                ops.push(Op::PadCopy {
+                    src: Span { start: 0, len: 0 },
+                    dst,
+                    prefix: 0,
+                });
+                self.add_copy(&mut ops, (x, y), &shape, &strides(&shape)?, &write, (0, 0))?;
+            }
             "Swish" => {
                 let t = &self.g.constants[n.text("lut")?];
                 ensure!(t.dtype == 3 && t.raw.len() == 256);
@@ -596,6 +614,15 @@ pub fn compile(
     mode: PlanMode,
     report_path: Option<&std::path::Path>,
 ) -> Result<Vec<u8>> {
+    compile_graph(reader::parse(data)?, chip, mode, report_path)
+}
+
+fn compile_graph(
+    g: Graph<'_>,
+    chip: &str,
+    mode: PlanMode,
+    report_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
     let small = mode != PlanMode::Full;
     let stream = mode == PlanMode::Stream;
     let rounding = match chip {
@@ -603,7 +630,6 @@ pub fn compile(
         "p4" => Rounding::HalfEven,
         _ => bail!("target must be s3 or p4"),
     };
-    let g = reader::parse(data)?;
     let shapes = shape::infer(&g)?;
     let (joined, skip) = joined_inputs(&g, &shapes)?;
     let steps: Vec<_> = steps(&g)

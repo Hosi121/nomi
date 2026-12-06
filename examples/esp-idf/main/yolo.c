@@ -116,7 +116,7 @@ void app_main(void) {
 #if defined(CONFIG_NOMI_DUAL_CORE)
     nomi_worker_t *worker = NULL;
 #endif
-    if (err || !capacity || info.outputs != 6 || capacity > SIZE_MAX / sizeof(value_t)) {
+    if (err || !capacity || !info.outputs || capacity > SIZE_MAX / sizeof(value_t)) {
         ESP_LOGE("nomi", "unexpected model");
         goto done;
     }
