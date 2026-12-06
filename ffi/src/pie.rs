@@ -152,8 +152,13 @@ impl BlockKernel for Pie {
         let projection = {
             let sources = [block.input_band(out.len())];
             let measured = (!block.is_depthwise()).then_some((block.range_cache, &sources[..]));
-            let bias = s3::projection_bias(&block.channels, measured)
-                .or_else(|| s3::energy_bias(block, sources[0]));
+            let signed = || s3::projection_bias(&block.channels, measured);
+            let energy = || s3::energy_bias(block, sources[0]);
+            let bias = if matches!(block.filter_geometry(), [3, 3, c] if c >= 128) {
+                energy().or_else(signed)
+            } else {
+                signed().or_else(energy)
+            };
             bias.map(|bias| Projection::with_bias(&block.channels, bias))
         };
         #[cfg(target_arch = "riscv32")]
