@@ -1,0 +1,899 @@
+{
+  "measured_date_jst": "2026-12-06",
+  "physical_board": false,
+  "environment": {
+    "sdk": "ESP-IDF 5.5.2",
+    "emulator": "espressif/esp-emulator 1.4.0, built-in S3 / P4 rev3 ROM",
+    "s3": "160 MHz, 8 MiB PSRAM",
+    "p4": "400 MHz, 32 MiB PSRAM",
+    "runtime": "09dabab",
+    "int8_compiler": "470b33d",
+    "baseline_runtime": "db046fd",
+    "espdl": "3.3.16, 1fedcc4a67ce1dcedb7132526df2e089d2d6f798, default parameter placement",
+    "nomi": "mapped parameters; default release optimizer; CONFIG_NOMI_PIE=y",
+    "int8_sample": "YOLO11n 320; no per-operator yields in timed frames; both core counts run in one image; no warm-up discard; input restoration and verification outside esp_timer interval. ESP-DL runs its explicit single/multi modes. Numbers are virtual guest times.",
+    "firmware_size": "Comparable IDF test application binaries with three timed photo frames per mode, includes IDF and sample; excludes bootloader, partitions, model and reference. Baseline uses current serial benchmark harness and db046fd library/pack."
+  },
+  "int8": {
+    "inputs": [
+      "(i*37)%65",
+      "signed xorshift32",
+      "signed extrema, alternating runs of 33",
+      "all zero",
+      "bus photo, letterboxed 320x320"
+    ],
+    "photo_jpeg_sha256": "c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63",
+    "photo_rgb_sha256": "8739ae2c34b8713bcc185201414014011b601159d5ec717275e4a2625f9fbded",
+    "patterns_note": "Nomi boots each pattern separately, one frame per core for 0-3 and three per core for 4. ESP-DL uses one boot and repeats patterns 0 and 4 three times per core. All completed frames compare the six raw heads byte-for-byte against the ESP-DL goldens; 302400 values per frame. Hashes are in kernel_results.json.",
+    "chips": {
+      "s3": {
+        "baseline_photo_one_us": [
+          730488,
+          730486,
+          730486
+        ],
+        "app_bin_bytes": {
+          "before": 216336,
+          "single": 226384,
+          "dual": 230848
+        },
+        "espdl_variable_tensor_bytes": 1024000,
+        "espdl_by_pattern_us": {
+          "one": [
+            [
+              692855,
+              690773,
+              690773
+            ],
+            [
+              690773
+            ],
+            [
+              690774
+            ],
+            [
+              690775
+            ],
+            [
+              690775,
+              690775,
+              690775
+            ]
+          ],
+          "two": [
+            [
+              375296,
+              375234,
+              375234
+            ],
+            [
+              375230
+            ],
+            [
+              375283
+            ],
+            [
+              375302
+            ],
+            [
+              375290,
+              375283,
+              375283
+            ]
+          ]
+        },
+        "full": {
+          "arena_bytes": 716800,
+          "pack": {
+            "bytes": 2656240,
+            "sha256": "608833d0044935bcb0c02360a7104eb5f6bf2f742efffd8f51cd0cdfc4facc93"
+          },
+          "plan_bytes": 5508,
+          "parameter_bytes": 2650608,
+          "by_pattern": [
+            {
+              "one": {
+                "elapsed_us": [
+                  599463
+                ],
+                "cycles": [
+                  95913647
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  321049
+                ],
+                "cycles": [
+                  51366626
+                ]
+              },
+              "runtime": "09dabab"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  615548
+                ],
+                "cycles": [
+                  98487437
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  330624
+                ],
+                "cycles": [
+                  52898760
+                ]
+              },
+              "runtime": "09dabab"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  608828
+                ],
+                "cycles": [
+                  97412242
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  326518
+                ],
+                "cycles": [
+                  52241819
+                ]
+              },
+              "runtime": "09dabab"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  601116
+                ],
+                "cycles": [
+                  96178404
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  321879
+                ],
+                "cycles": [
+                  51499425
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  599835,
+                  599833,
+                  599833
+                ],
+                "cycles": [
+                  95973267,
+                  95973045,
+                  95973045
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  321578,
+                  321607,
+                  321582
+                ],
+                "cycles": [
+                  51451332,
+                  51455933,
+                  51452094
+                ]
+              },
+              "runtime": "09dabab"
+            }
+          ],
+          "operations": 153,
+          "imported_operations": 252,
+          "quint_checked_placement": {
+            "bindings": 167,
+            "peak_simultaneous_bytes": 716800
+          },
+          "min_worker_stack_free_bytes": 1592,
+          "median_photo_us": {
+            "one": 599833,
+            "two": 321582
+          },
+          "jobs_per_photo": 112,
+          "earlier_parity_suite": {
+            "runtime": "1ef8beb",
+            "patterns": [
+              0,
+              1,
+              2,
+              3,
+              4
+            ],
+            "core_counts": [
+              1,
+              2
+            ],
+            "differing_bytes": 0
+          }
+        },
+        "small": {
+          "arena_bytes": 512000,
+          "pack": {
+            "bytes": 2656832,
+            "sha256": "542be3677f458968ada17accf38f5bbb1e937588807eccdb292f9ad4b976f4d6"
+          },
+          "plan_bytes": 6107,
+          "parameter_bytes": 2650608,
+          "by_pattern": [
+            {
+              "one": {
+                "elapsed_us": [
+                  605020
+                ],
+                "cycles": [
+                  96802903
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  325851
+                ],
+                "cycles": [
+                  52134700
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  621112
+                ],
+                "cycles": [
+                  99377614
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  335371
+                ],
+                "cycles": [
+                  53658017
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  614386
+                ],
+                "cycles": [
+                  98301435
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  331250
+                ],
+                "cycles": [
+                  52998693
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  605115
+                ],
+                "cycles": [
+                  96818131
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  325817
+                ],
+                "cycles": [
+                  52129658
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  605397,
+                  605392,
+                  605392
+                ],
+                "cycles": [
+                  96863276,
+                  96862427,
+                  96862427
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  326266,
+                  326283,
+                  326283
+                ],
+                "cycles": [
+                  52201522,
+                  52204186,
+                  52204186
+                ]
+              },
+              "runtime": "1ef8beb"
+            }
+          ],
+          "operations": 167,
+          "imported_operations": 252,
+          "quint_checked_placement": {
+            "bindings": 167,
+            "peak_simultaneous_bytes": 512000
+          },
+          "min_worker_stack_free_bytes": 1512,
+          "median_photo_us": {
+            "one": 605392,
+            "two": 326283
+          },
+          "jobs_per_photo": 124,
+          "earlier_parity_suite": {
+            "runtime": "1ef8beb",
+            "patterns": [
+              0,
+              1,
+              2,
+              3,
+              4
+            ],
+            "core_counts": [
+              1,
+              2
+            ],
+            "differing_bytes": 0
+          }
+        },
+        "standalone_single_photo_elapsed_us": [
+          600913,
+          600911,
+          600910
+        ],
+        "size_optimized_single": {
+          "firmware_bytes": 210448,
+          "photo_elapsed_us": [
+            612337,
+            612332,
+            612332
+          ],
+          "opt_level": "s"
+        },
+        "worker_internal_heap_bytes": 4748
+      },
+      "p4": {
+        "baseline_photo_one_us": [
+          209305,
+          209302,
+          209302
+        ],
+        "app_bin_bytes": {
+          "before": 227824,
+          "single": 235904,
+          "dual": 238704
+        },
+        "espdl_variable_tensor_bytes": 1024000,
+        "espdl_by_pattern_us": {
+          "one": [
+            [
+              225977,
+              225891,
+              225891
+            ],
+            [
+              225891
+            ],
+            [
+              225893
+            ],
+            [
+              225892
+            ],
+            [
+              225894,
+              225894,
+              225894
+            ]
+          ],
+          "two": [
+            [
+              121422,
+              121400,
+              121400
+            ],
+            [
+              121401
+            ],
+            [
+              121409
+            ],
+            [
+              121407
+            ],
+            [
+              121412,
+              121411,
+              121411
+            ]
+          ]
+        },
+        "full": {
+          "arena_bytes": 716800,
+          "pack": {
+            "bytes": 2661408,
+            "sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6"
+          },
+          "plan_bytes": 5509,
+          "parameter_bytes": 2655776,
+          "by_pattern": [
+            {
+              "one": {
+                "elapsed_us": [
+                  194752
+                ],
+                "cycles": [
+                  77900755
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  100590
+                ],
+                "cycles": [
+                  40004429
+                ]
+              },
+              "runtime": "09dabab"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  194747
+                ],
+                "cycles": [
+                  77898844
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  100571
+                ],
+                "cycles": [
+                  39990790
+                ]
+              },
+              "runtime": "09dabab"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  194752
+                ],
+                "cycles": [
+                  77901105
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  100585
+                ],
+                "cycles": [
+                  39996671
+                ]
+              },
+              "runtime": "09dabab"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  194744
+                ],
+                "cycles": [
+                  77897499
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  100580
+                ],
+                "cycles": [
+                  39996160
+                ]
+              },
+              "runtime": "09dabab"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  194785,
+                  194783,
+                  194783
+                ],
+                "cycles": [
+                  77913784,
+                  77912949,
+                  77912949
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  100608,
+                  100603,
+                  100603
+                ],
+                "cycles": [
+                  40005103,
+                  40002489,
+                  40002489
+                ]
+              },
+              "runtime": "09dabab"
+            }
+          ],
+          "operations": 153,
+          "imported_operations": 252,
+          "quint_checked_placement": {
+            "bindings": 167,
+            "peak_simultaneous_bytes": 716800
+          },
+          "min_worker_stack_free_bytes": 2352,
+          "median_photo_us": {
+            "one": 194783,
+            "two": 100603
+          },
+          "jobs_per_photo": 112,
+          "earlier_parity_suite": {
+            "runtime": "1ef8beb",
+            "patterns": [
+              0,
+              1,
+              2,
+              3,
+              4
+            ],
+            "core_counts": [
+              1,
+              2
+            ],
+            "differing_bytes": 0
+          }
+        },
+        "small": {
+          "arena_bytes": 512000,
+          "pack": {
+            "bytes": 2662000,
+            "sha256": "ff3910795f08b97ce25d158c872b09b662d396f6102ac145fcedc689f32212cb"
+          },
+          "plan_bytes": 6104,
+          "parameter_bytes": 2655776,
+          "by_pattern": [
+            {
+              "one": {
+                "elapsed_us": [
+                  196118
+                ],
+                "cycles": [
+                  78447019
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  101724
+                ],
+                "cycles": [
+                  40261845
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  196113
+                ],
+                "cycles": [
+                  78444946
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  101715
+                ],
+                "cycles": [
+                  40261037
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  196119
+                ],
+                "cycles": [
+                  78447369
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  101707
+                ],
+                "cycles": [
+                  40255574
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  196110
+                ],
+                "cycles": [
+                  78443763
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  101702
+                ],
+                "cycles": [
+                  40254008
+                ]
+              },
+              "runtime": "1ef8beb"
+            },
+            {
+              "one": {
+                "elapsed_us": [
+                  196151,
+                  196148,
+                  196148
+                ],
+                "cycles": [
+                  78460048,
+                  78459213,
+                  78459213
+                ]
+              },
+              "two": {
+                "elapsed_us": [
+                  101733,
+                  101729,
+                  101729
+                ],
+                "cycles": [
+                  40265768,
+                  40263760,
+                  40263760
+                ]
+              },
+              "runtime": "1ef8beb"
+            }
+          ],
+          "operations": 167,
+          "imported_operations": 252,
+          "quint_checked_placement": {
+            "bindings": 167,
+            "peak_simultaneous_bytes": 512000
+          },
+          "min_worker_stack_free_bytes": 2352,
+          "median_photo_us": {
+            "one": 196148,
+            "two": 101729
+          },
+          "jobs_per_photo": 124,
+          "earlier_parity_suite": {
+            "runtime": "1ef8beb",
+            "patterns": [
+              0,
+              1,
+              2,
+              3,
+              4
+            ],
+            "core_counts": [
+              1,
+              2
+            ],
+            "differing_bytes": 0
+          }
+        },
+        "standalone_single_photo_elapsed_us": [
+          194689,
+          194687,
+          194687
+        ],
+        "size_optimized_single": {
+          "firmware_bytes": 222352,
+          "photo_elapsed_us": [
+            197844,
+            197843,
+            197843
+          ],
+          "opt_level": "s"
+        },
+        "worker_internal_heap_bytes": 4748
+      }
+    }
+  },
+  "fp32": {
+    "s3": {
+      "320": {
+        "pack": {
+          "bytes": 10468832,
+          "sha256": "a2642bfa8ccf44c413061121d20393280c1e2e335cecbb70d38b6158ef3d4c69"
+        },
+        "arena_bytes": 1740800,
+        "output_values": 302400,
+        "ort_max_abs": 0.0001297,
+        "ordered_reference_differing_values_per_core_mode": [
+          0,
+          0
+        ],
+        "single_us": 31254886,
+        "dual_us": 17260774,
+        "jobs": 963
+      },
+      "640": {
+        "pack": {
+          "bytes": 10468992,
+          "sha256": "0dbc814c32af89e8eb9be7f5d9288f164f77e2cddc18121502fd69b8ceecdb56"
+        },
+        "arena_bytes": 6963200,
+        "output_values": 1209600,
+        "ort_max_abs": 0.0001335,
+        "ordered_reference_differing_values_per_core_mode": [
+          0,
+          0
+        ],
+        "single_us": 121177587,
+        "dual_us": 67574419,
+        "jobs": 2380
+      },
+      "704": {
+        "budget_bytes": 8200000,
+        "previous_arena_bytes": 8425472,
+        "reordered_arena_only_bytes": 8332544,
+        "largest_allocatable_psram_block_bytes": 8257536,
+        "arena_bytes": 7953088,
+        "pack": {
+          "bytes": 10468988,
+          "sha256": "8dfdaeab311cb1a59a3ee725a9f9094918a034e294f55cdd91875cf510f6d003"
+        },
+        "output_values": 1463616,
+        "ort_max_abs": 8.96e-05,
+        "ort_failures_both_modes": 0,
+        "single_us": 145612201,
+        "dual_us": 81957375,
+        "jobs": 3291,
+        "host_tight_vs_original_differing_values": 0,
+        "device_ordered_reference_differing_values": [
+          0,
+          0
+        ]
+      }
+    },
+    "p4": {
+      "320": {
+        "pack": {
+          "bytes": 10468832,
+          "sha256": "a2642bfa8ccf44c413061121d20393280c1e2e335cecbb70d38b6158ef3d4c69"
+        },
+        "arena_bytes": 1740800,
+        "output_values": 302400,
+        "ort_max_abs": 0.0001297,
+        "ordered_reference_differing_values_per_core_mode": [
+          0,
+          0
+        ],
+        "single_us": 10534392,
+        "dual_us": 5753862,
+        "jobs": 963
+      },
+      "640": {
+        "pack": {
+          "bytes": 10468992,
+          "sha256": "0dbc814c32af89e8eb9be7f5d9288f164f77e2cddc18121502fd69b8ceecdb56"
+        },
+        "arena_bytes": 6963200,
+        "output_values": 1209600,
+        "ort_max_abs": 0.0001335,
+        "ordered_reference_differing_values_per_core_mode": [
+          0,
+          0
+        ],
+        "single_us": 40098503,
+        "dual_us": 22125156,
+        "jobs": 2380
+      },
+      "1280": {
+        "arena_bytes": 27852800,
+        "output_values": 4838400,
+        "host_ordered_vs_ort": {
+          "default": {
+            "max_abs": 0.00025463104248046875,
+            "outside": [
+              4710699,
+              4710703
+            ]
+          },
+          "disabled": {
+            "max_abs": 0.00023365020751953125,
+            "outside": []
+          }
+        },
+        "default_ort_device_single": {
+          "outside_tolerance": 2,
+          "max_abs": 0.0002546
+        },
+        "device_ordered_single_differing_values": 0,
+        "single_us": 157441206,
+        "status": "Exploratory. Default ORT exceeded tolerance at two values. Only completed device checks are recorded; full two-core parity remains open."
+      }
+    },
+    "conditions": "Fixed CHW input (i*37)%251 / 250 in FP32, input-row plans, one frame per core mode. Includes periodic watchdog yields. Ordered FP32 reference bytes come from the host scalar runtime; ORT threshold abs(error) <= 1e-4 + 1e-5*abs(reference)."
+  },
+  "llm": {
+    "s3": {
+      "w4": {
+        "arena_bytes": 122592,
+        "mapped_pack_bytes": 8558272,
+        "single_us": 5009467,
+        "dual_us": 2589908,
+        "jobs": 836,
+        "worst_absolute_error": 2.29e-05,
+        "worker_stack_free_bytes": 3288
+      },
+      "w8": {
+        "arena_bytes": 122592,
+        "mapped_pack_bytes": 16152256,
+        "single_us": 5889457,
+        "dual_us": 3039911,
+        "jobs": 836,
+        "worst_absolute_error": 3.05e-05,
+        "worker_stack_free_bytes": 3304
+      }
+    },
+    "p4": {
+      "w4": {
+        "arena_bytes": 122592,
+        "mapped_pack_bytes": 8558272,
+        "single_us": 1709154,
+        "dual_us": 879952,
+        "jobs": 836,
+        "worst_absolute_error": 2.29e-05,
+        "worker_stack_free_bytes": 3720
+      },
+      "w8": {
+        "arena_bytes": 122592,
+        "mapped_pack_bytes": 16152256,
+        "single_us": 1949145,
+        "dual_us": 999952,
+        "jobs": 836,
+        "worst_absolute_error": 3.05e-05,
+        "worker_stack_free_bytes": 3752
+      }
+    },
+    "conditions": "TinyStories 15M. Once upon a time (5 IDs), four greedy tokens, context 8, 256 vocabulary rows per tile, FP32 KV, mapped W4/W8, no PSRAM. Times include prefill, decode, checking all 128000 logits against independently quantized llama2.c, token printing and four RTOS delays; one run per core mode. Both modes generated [29892,727,471,263]."
+  }
+}

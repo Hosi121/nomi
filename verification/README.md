@@ -1,5 +1,7 @@
 # 推論プランの検証
 
+S3・P4 の現行版で YOLO11n を比較する手順と計測値は「[1コアと2コアの YOLO を比較する](#dual-core-benchmark)」に掲載している。
+
 検証時は Java 21 と Quint 0.35.0 を使用した。Node.js 環境では `npm exec --yes --package=@informalsystems/quint@0.35.0 -- quint --version` で固定版を呼び出せる。以下の `quint` は同じ版の CLI を指す。
 
 ## テンソルの共有と寿命
@@ -112,21 +114,112 @@ P4 rev3 は `chip=p4`、32 MiB PSRAM と `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n` 
 
 検証アプリのサイズには ESP-IDF と比較コードを含む。モデルと参照は別パーティションに置く。`merged-binary.bin` はこれらに加え、ブートローダー、パーティション表、オフセット間の詰め物を含む。サイズやサイクルを再計測するときは、同じボードと設定で同じビルドディレクトリを使い、`nomi_inference.bin` とモデルを個別に比較する。測定結果にはメインタスクの最少空きスタックも記録した。[カーネル測定結果](kernel_results.json)
 
-### Flash に載る量
+### 1コア版の Flash 使用量（09bff9e）
 
-同じ ESP-IDF v5.5.2 の検証アプリでリンク後のサイズを比較した。単位はバイト。改善前は `b62690d`。通常版と行分割版は同じファームウェアを使える。
+同じ ESP-IDF v5.5.2 の検証アプリでリンク後のサイズを比較した。単位はバイト。改善前は `b62690d`、改善後は `09bff9e`。通常版と行分割版は同じファームウェアを使える。
 
 | 対象 | S3 | P4 rev3 |
 |---|---:|---:|
 | 改善前のアプリ本体 | 196,000 | 210,048 |
-| 現在のアプリ本体 | 216,064 | 227,536 |
-| 現在のアプリ本体、容量優先（固定入力） | 204,512 | 217,536 |
+| 改善後のアプリ本体 | 216,064 | 227,536 |
+| 改善後のアプリ本体、容量優先（固定入力） | 204,512 | 217,536 |
 | 改善前のモデル | 2,681,760 | 2,681,760 |
-| 現在のモデル、通常版 | 2,656,608 | 2,661,776 |
-| 現在のモデル、行分割版 | 2,657,216 | 2,662,384 |
+| 改善後のモデル、通常版 | 2,656,608 | 2,661,776 |
+| 改善後のモデル、行分割版 | 2,657,216 | 2,662,384 |
 
 同じシフト列を複数の畳み込みが使うときは、モデル内に 1 コピーを置く。S3 のパラメータ領域で 5,168 B を節約し、端末は従来と同じ形式で参照する。モデルを含めた通常版の合計は改善前に比べて S3 が 5,088 B 減、P4 が 2,496 B 減。容量優先と行分割モデルを組み合わせると S3 が 16,032 B 減、P4 が 11,888 B 減になる。行分割の固定入力を容量優先で実行すると、速度優先に比べて S3 は 5.2%、P4 は 1.9% 多くゲストサイクルを使った。アプリとモデルは別パーティションに置くため、各パーティションに個別に収まる必要がある。同じ行分割モデルを Rust の最適化レベル `3`、`2`、`s`、`z` でリンクして比較した。両機種とも `s` が最小で、`z` より固定入力のサイクルも少なかった。リンク後の両 ELF の公開シンボルを調べると、nomi の C API は INT8 用の `nomi_i8_info`、`nomi_i8_run`、`nomi_i8_output` の 3 個のみだった。
 
 ### 写真を使った FP32 検証
 
 バス写真とその左右反転を 320・640 に letterbox して比較した。行入力版と改善前の compact 版はホスト上で全 3,024,000 要素がビット単位で一致した。ONNX Runtime に対しては、320 の元写真と 640 の反転写真で、それぞれ 1 要素が既定の許容誤差を超えた。残りの 3,023,998 要素は許容誤差内。同じ画像を ONNX Runtime 1.24.2 の 4 つのグラフ最適化レベルで再計算したところ、超過は既定の `ORT_ENABLE_ALL` でのみ生じ、他の 3 レベルでは全要素が元の許容誤差内に収まった。640 の元写真は以前と同じ 5 件の検出枠とスコアを返した。`tools/verify_yolo.py MODEL.onnx --stream --input INPUT.f32` で任意の CHW 入力について 6 ヘッドを比較できる。個別の誤差、添字、参照値は測定結果に収録した。[測定値](kernel_results.json)
+
+<a id="dual-core-benchmark"></a>
+
+## 1コアと2コアの YOLO を比較する
+
+ESP-IDF 5.5.2 と ESP-EMU 1.4.0 を使う。Nomi と公式 ESP-DL の両方で機種ごとの同じモデルと入力を使い、毎回6ヘッドを照合する。S3 は 160 MHz・8 MiB PSRAM、P4 は rev3・400 MHz・32 MiB PSRAM。Nomi は各入力で起動し直し、写真を各3回、合成入力4種類を各1回実行する。公式側は同じ起動内で入力を切り替え、写真と先頭の合成入力を各3回、他を各1回実行する。ゲストの `esp_timer` で推論呼び出しを囲み、前処理・NMS・照合を計測から外した。公式のパラメータ配置は既定値、Nomi の重みは Flash マップ。実機のキャッシュ・PSRAM 帯域・消費電力は今後の測定項目。[生データ](multicore_results.json)
+
+5入力・2プラン・2機種の全組合せを `1ef8beb` で照合した。最終カーネル `09dabab` では通常プランの写真を含む9組を再測定した。生データの各入力に、完走した版と各コア数の全測定値を記録している。
+
+以下はリポジトリのルートで実行する。ESP-IDF の環境を有効化し、[機種別の Rust ツールチェーン](../docs/guide.ja.md) を用意する。写真の復元には Python の Pillow と NumPy を使う。
+
+```sh
+chip=s3
+out="$PWD/target/bench-$chip"
+mkdir -p "$out"
+cargo build --release --locked -p nomi-host
+curl -fL "https://raw.githubusercontent.com/espressif/esp-dl/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models/coco_detect/models/$chip/coco_detect_yolo11n_320_s8_v1.espdl" -o "$out/model.espdl"
+curl -fL https://raw.githubusercontent.com/ultralytics/assets/f87be446817321d32d1b6c0d4fec6d0ae1792f71/im/bus.jpg -o "$out/bus.jpg"
+python3 tools/verify_int8.py "$chip" "$out/model.espdl" "$out" --bench-photo "$out/bus.jpg"
+cp examples/esp-idf/sdkconfig.yolo-i8 "$out/defaults"
+cat >> "$out/defaults" <<'CONFIG'
+CONFIG_NOMI_DUAL_CORE=y
+CONFIG_NOMI_BENCHMARK_FRAMES=3
+CONFIG_NOMI_INT8_TEST_PATTERN=4
+CONFIG
+psram=8
+if [ "$chip" = p4 ]; then
+    echo 'CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n' >> "$out/defaults"
+    psram=32
+fi
+idf.py -C examples/esp-idf -B "$out/build" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$out/build/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/defaults" \
+  -D NOMI_YOLO_PACK="$out/$chip.q8" -D NOMI_YOLO_REFERENCE="$out/$chip-photo.bin" build merge-bin
+python3 tools/check_qemu.py "$out/build" --esp-emu esp-emu --chip "esp32$chip" \
+  --psram-mib "$psram" --marker 'nomi: YOLO PASS'
+```
+
+P4 は先頭を `chip=p4` にする。公式側は上の「公式 ESP-DL を使った INT8 の照合」のビルドで `-D NOMI_COMPARE_CORES=ON`、`-D MODEL_PACK="$out/model.espdl"`、`-D REF_PACK="$out/$chip-official.bin"` を指定する。どちらもシリアル・並列を同じファーム内で実行する。通常のアプリは `nomi_worker_create` を推論タスクから一度呼び、連続するフレームで使い回せる。コールバックは呼び出し側で実行される。同じ worker のコールバックからその worker を再取得すると相互待ちになる。[API の契約](../esp-idf/include/nomi.h)
+
+`dual_rows.qnt` は2本のジョブが終了する前に入力領域を解放しないことを検査する。TLC は到達可能な5状態をすべて探索した。片方が終わっただけで解放する変種では古い入力を読む反例が出た。`projection_energy.qnt` は S3 の符号付き20ビット積和に使う上界、`output_filters.qnt` は出力チャネルの分割を検査する。数値の照合は実際の命令セットで行う。
+
+```sh
+quint verify verification/dual_rows.qnt --backend tlc --invariants exclusive fresh
+quint test verification/projection_energy.qnt --backend typescript
+quint test verification/output_filters.qnt --backend typescript
+```
+
+### 容量優先ビルドの効果
+
+同じ INT8 フルプランと写真で、1コア専用にビルドしたアプリの Rust 最適化だけを変えた。アプリ欄は ESP-IDF と照合コード込みの `nomi_inference.bin`、時間は3回の中央値。モデルは別パーティションに置く。[全フレームとバイト数](multicore_results.json)
+
+| ターゲット | 通常ビルド | `CONFIG_NOMI_SIZE_OPT=y` | 推論時間（通常 → 容量優先） |
+| --- | ---: | ---: | ---: |
+| S3 | 226,384 B | 210,448 B | 600.9 → 612.3 ms |
+| P4 rev3 | 235,904 B | 222,352 B | 194.7 → 197.8 ms |
+
+<a id="fp32-budget-test"></a>
+
+## FP32 の704×704を S3 の8 MiB PSRAMに収める
+
+固定版の 320 ONNX を使用し、学習済み重みを保って入力と注意層の形状を変更する。8 MiB PSRAM の S3 エミュレーターで `heap_caps_get_largest_free_block` が返した最大連続領域は 8,257,536 B。行入力だけで必要な 8,425,472 B、出力順の変更だけで必要な 8,332,544 B はどちらも収まらなかった。予算を指定したプランは 7,953,088 B。使用期限を迎えた3個のテンソルの記憶領域を次の畳み込みに渡す。depthwise は上書きする1チャネルを、1×1 は同じ空間位置の32画素以下を全チャネルから先に保存する。各出力の FP32 積和順序を保つ。
+
+```sh
+mkdir -p target/yolo704
+python3 tools/resize_yolo.py target/fixtures/yolo11n_320.onnx 704 target/yolo704/model.onnx
+target/release/nomi-host compile-stream-budget target/yolo704/model.onnx target/yolo704/model.nomi \
+  8200000 --arena-report target/yolo704/placement.json
+python3 tools/verify_arena.py target/yolo704/placement.json --quint quint
+python3 tools/yolo_reference.py target/yolo704/model.onnx target/yolo704/ort.f32 --input-out target/yolo704/input.f32
+target/release/nomi-host run target/yolo704/model.nomi target/yolo704/input.f32 target/yolo704/ordered.f32
+```
+
+以下で1コア・2コアを各1回実行できる。参照を `ordered.f32` に変えて再ビルドすると、各モードの `fp32_reference_bit_differences=0` も確認できる。
+
+```sh
+out="$PWD/target/yolo704"
+cp examples/esp-idf/sdkconfig.yolo32 "$out/defaults"
+cat >> "$out/defaults" <<'CONFIG'
+CONFIG_NOMI_DUAL_CORE=y
+CONFIG_NOMI_BENCHMARK_FRAMES=1
+CONFIG
+idf.py -C examples/esp-idf -B "$out/build" -D IDF_TARGET=esp32s3 \
+  -D SDKCONFIG="$out/build/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/defaults" \
+  -D NOMI_YOLO_PACK="$out/model.nomi" -D NOMI_YOLO_REFERENCE="$out/ort.f32" build merge-bin
+python3 tools/check_qemu.py "$out/build" --esp-emu esp-emu --chip esp32s3 --psram-mib 8 \
+  --timeout 2400 --marker 'nomi: YOLO PASS'
+```
+
+32 MiB Flash はモデルと独立した全出力の参照データを別パーティションに置く検証構成。1コア 145.61 秒、2コア 81.96 秒で、全 1,463,616 値は ONNX Runtime との許容誤差内、最大絶対誤差は 0.0000896。時間にはウォッチドッグ用の定期的な yield を含む。Quint は実プランの150項目と、上書き前の最終読み取り・作業領域・生存する別ビューを検査する。作業領域を入力に重ねた証明書は同じ検査で失敗する。[数値記録](multicore_results.json)
+
+P4 rev3 の 1280×1280 では、行入力版に 27,852,800 B を確保できた。1コアで全 4,838,400 値が同じ演算順のホスト出力にビット一致した。ONNX Runtime 1.24.2 の既定設定に対しては2値が既定の許容誤差を超えた。ホスト上で `tools/yolo_reference.py --disable-optimizations` を使った参照では全値が許容誤差内だった。P4 の2コア照合は未完了。[1280 の誤差と該当添字](multicore_results.json)
