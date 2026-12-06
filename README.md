@@ -10,13 +10,13 @@ On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector
 
 **Skip work that a faster kernel would still have to do.** Consider a channel concatenation feeding a 1×1 convolution. The convolution can read the original branches in order and accumulate their contributions directly. This saves a write of the combined tensor and a read of the same bytes. At a channel split, the compiler can send groups of output filters straight to their consumers. S3 and P4 have separate 128-bit PIE kernels for these paths. On YOLO11n 320, the full plan executes 153 operations from a 252-operation import. You can inspect the count with the command below. [INT8 compiler](host/src/espdl) · [PIE kernels](esp-idf/isa)
 
-**Use the second core without a second arena.** The caller and a persistent FreeRTOS worker share read-only weights and take disjoint rows or output planes. They join before the next operator can reuse the storage. Enable `CONFIG_NOMI_DUAL_CORE` and reuse one worker across frames. The detector sample measured **4,748 bytes** of extra internal heap, including the worker stack, on both chips. The same worker API also handles full-precision convolution and mapped language-model projections. [C API](esp-idf/include/nomi.h) · [Worker protocol](verification/dual_rows.qnt)
+**Use the second core without a second arena.** The caller and a persistent FreeRTOS worker share weights and write to disjoint output regions. A one-row temporal convolution can split along its width. A 7×7 pointwise projection can give the cores 24 and 25 pixels, instead of 21 and 28. In the eight trained MobileNetV2 layers with that geometry, the sum of the individual two-core timings fell from 9.62 to 8.49 ms on the P4 emulator. Enable `CONFIG_NOMI_DUAL_CORE` and reuse one worker across frames. The detector sample measured **4,748 bytes** of extra internal heap, including the stack, on both chips. The same worker API also handles full-precision convolution and mapped language-model projections. [Layer benchmarks](verification/README.md#int8-column-benchmark) · [C API](esp-idf/include/nomi.h) · [Worker protocol](verification/dual_rows.qnt)
 
 **Run the detector at a higher resolution in FP32.** Keeping the same weights and raising the input resolution to 704×704 pushed the row-fed plan to 8,425,472 bytes. The largest available block on the 8 MiB S3 emulator was 8,257,536 bytes. Given an 8,200,000-byte budget, the compiler reordered independent detection heads and let three convolutions overwrite their final input after copying the pixels they still needed. The resulting **7,953,088-byte** plan ran on both one and two cores. All 1,463,616 raw outputs matched the ordered FP32 reference bit for bit and met the ONNX Runtime tolerance. The test uses 32 MiB of flash to hold the model and reference outputs. [Reproduce the memory limit](verification/README.md#fp32-budget-test)
 
 ## Benchmark
 
-YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with its own quantization scales and rounding. The input is the same letterboxed bus photograph. Both programs run under ESP-EMU 1.4.0 and ESP-IDF 5.5.2. Entries are median guest milliseconds for three inferences per core mode, with input preparation, output comparison and NMS outside the timer.
+YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with its own quantization scales and rounding. The input is the same letterboxed bus photograph. Both programs run under ESP-EMU 1.4.0 and ESP-IDF 5.5.2. The tables use Nomi at `fba902a` and report median guest milliseconds for three inferences per core mode, with input preparation, output comparison and NMS outside the timer.
 
 | Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | Nomi 1→2 cores |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -35,7 +35,7 @@ For applications with a tighter RAM budget, the compiler can tile the first two 
 
 The streamed times include copying input bands from flash. The resident plans receive the image before the timer starts. ESP-DL reports 1,024,000 B of variable tensor storage for this model. [Reproduce the streamed comparison](verification/README.md#int8-stream)
 
-The full-plan model files are 2.66 MB on both targets. The dual-core verifier apps are 232,928 B on S3 and 241,152 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and raw timings](verification/int8_stream_results.json)
+The full-plan model files are 2.66 MB on both targets. With pixel splitting enabled at `db7a687`, the dual-core verifier apps are 233,760 B on S3 and 241,696 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and timings](verification/conv_width_results.json)
 
 ## Try it on your computer
 

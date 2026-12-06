@@ -1,0 +1,954 @@
+{
+  "date_jst": "2026-12-06",
+  "baseline": "f396ff4",
+  "runtime": "db7a687",
+  "mobilenet_importer": "df176b4",
+  "esp_dl_source": "1fedcc4a67ce1dcedb7132526df2e089d2d6f798",
+  "physical_board": false,
+  "timing": "ESP-EMU 1.4.0, ESP-IDF 5.5.2. S3 160 MHz and 8 MiB PSRAM, P4 rev3 400 MHz and 32 MiB PSRAM. PIE enabled. Guest esp_timer around inference only. Each before_us/after_us is [three one-core frames, three two-core frames] in one firmware. Output comparison runs after each frame. The baseline and candidate use the same pack, inputs, and reference bytes.",
+  "layers": "One resident INT8 convolution, input[i] = (37*i)%65. TDNN and synthetic shape probes use generated signed weights and an independent scalar reference. The eight named MobileNetV2 projections use published chip-specific trained parameters and activations and an independent NumPy int64 reference. Each projection executes once per frame. The verifier reads the same layer output through six descriptors. These are isolated layers, excluding the rest of each network.",
+  "verification": "Every reported frame passed an exact INT8 comparison. YOLO checks 302400 raw output bytes per frame against the official chip- and input-specific digests in kernel_results.json. Patterns 0 through 4 are nonnegative, signed xorshift, alternating extrema, zero, and a bus photograph.",
+  "models": {
+    "mobilenet": "models/imagenet_cls/models/{chip}/imagenet_cls_mobilenetv2_s8_v1.espdl",
+    "tdnn_shape_source": "models/speaker_verification/models/p4/sv_tdnn_tiny_3s.espdl",
+    "yolo": "models/coco_detect/models/{chip}/coco_detect_yolo11n_320_s8_v1.espdl"
+  },
+  "per_chip": {
+    "s3": {
+      "mobilenet_source_sha256": "4945668ccd054baa6f52f541385dd59336c85f3b80bcae127cce41bab2e18871",
+      "linked_verifier_app_bytes_before_after": {
+        "dual": [232928, 233760],
+        "single_core_build": [228096, 228640]
+      },
+      "worker_internal_heap_bytes": 4748,
+      "temporal_layers": {
+        "tdnn5": {
+          "pack_sha256": "e41b859488e6e400d76fbdeef1e05d1727bca7981bc39c929096d783a2bc847e",
+          "reference_sha256": "979488b1ec1efef9c5027068c214821d91ae95ef61f964f44eaeea302b0f2713",
+          "values": 75776,
+          "arena_bytes": 99776,
+          "pack_bytes": 103840,
+          "before_us": [[14080, 14074, 14074], [14078, 14078, 14078]],
+          "after_us": [[14044, 14037, 14037], [7465, 7464, 7464]],
+          "jobs_2c_before_after": [0, 1]
+        },
+        "tdnn1": {
+          "pack_sha256": "2835fa75bb1309eaa7383dc138bcad0155d5ae522063194fba99f4146e5eb3fd",
+          "reference_sha256": "6072066a24d40230213b6264263132163bfbf09ac7f990d1e48d2b5d410fbe5b",
+          "values": 73216,
+          "arena_bytes": 146432,
+          "pack_bytes": 66976,
+          "before_us": [[9127, 9126, 9127], [9132, 9132, 9132]],
+          "after_us": [[9091, 9089, 9089], [4920, 4912, 4912]],
+          "jobs_2c_before_after": [0, 1]
+        },
+        "tdnn-out": {
+          "pack_sha256": "53306351f08e1efc67b9d559c728677ae98263924c729a1dc2cca369b9557cd5",
+          "reference_sha256": "4b8f884689bd3444a4ecd701f41a7530ec6f311ad8004f93571ccf0f845b6f80",
+          "values": 228800,
+          "arena_bytes": 302016,
+          "pack_bytes": 208960,
+          "before_us": [[28492, 28491, 28489], [28494, 28494, 28494]],
+          "after_us": [[28372, 28371, 28372], [15297, 15287, 15287]],
+          "jobs_2c_before_after": [0, 1]
+        }
+      },
+      "mobilenet_v2": {
+        "/features/features.14/conv/conv.2/Conv": {
+          "channels_in_out": [576, 160],
+          "activation": "Linear",
+          "pack_sha256": "796a6d0242f6060f1fbd8192fcf82150400720c075715960d86cc22a6e660452",
+          "reference_sha256": "939f1a79b05a9e66a7fde7ce20957aa124cc330305e00a6daeadf06cf0db831b",
+          "values": 47040,
+          "arena_bytes": 36064,
+          "pack_bytes": 93120,
+          "before_us": [[2615, 2609, 2609], [1790, 1790, 1790]],
+          "after_us": [[2591, 2584, 2584], [1645, 1645, 1645]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.15/conv/conv.0/conv.0.0/Conv": {
+          "channels_in_out": [160, 960],
+          "activation": "Relu",
+          "pack_sha256": "5adb0d541ef45a863595b5ecf710225e1f40c3fd0bc19dde8f60160cde6c0cf2",
+          "reference_sha256": "8f7dd87a5c313a9d03d15ed374040ceb5154cc6e50c7e0b83ed58c427194f2e5",
+          "values": 282240,
+          "arena_bytes": 54880,
+          "pack_bytes": 158816,
+          "before_us": [[7451, 7446, 7446], [5390, 5389, 5389]],
+          "after_us": [[7308, 7304, 7303], [4949, 4947, 4947]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.15/conv/conv.2/Conv": {
+          "channels_in_out": [960, 160],
+          "activation": "Linear",
+          "pack_sha256": "e9c0d46da81eeb262738ef2251f5ce24df6e04b865ecf402a37b213efab077b3",
+          "reference_sha256": "9ec754a5c561e9bc02dd5a9cd7394cb7d2ed6e4709996c23f66f430712a5cb63",
+          "values": 47040,
+          "arena_bytes": 54880,
+          "pack_bytes": 154560,
+          "before_us": [[21912, 21907, 21907], [17890, 17888, 17888]],
+          "after_us": [[21925, 21920, 21920], [17326, 17326, 17326]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.16/conv/conv.0/conv.0.0/Conv": {
+          "channels_in_out": [160, 960],
+          "activation": "Relu",
+          "pack_sha256": "4865e6cfcb29643b42b54b947d738421d0ea9dd69462198ebad2fa3a1f0cdc40",
+          "reference_sha256": "c85fcf0ab9ddf9931577f3135dd434a4f3733186d6d50939796a124b89a81d33",
+          "values": 282240,
+          "arena_bytes": 54880,
+          "pack_bytes": 158816,
+          "before_us": [[7483, 7477, 7478], [5421, 5421, 5421]],
+          "after_us": [[7340, 7336, 7335], [4979, 4979, 4979]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.16/conv/conv.2/Conv": {
+          "channels_in_out": [960, 160],
+          "activation": "Linear",
+          "pack_sha256": "2cb295b06caee09082522c7fc60e82baee6135ebbf1e4cad02ac76ead26a6c6d",
+          "reference_sha256": "9c0a1d29c683cad901d9be521d8e3e0bfc67abf9a0aaf0eee910bb0b020c7e56",
+          "values": 47040,
+          "arena_bytes": 54880,
+          "pack_bytes": 154560,
+          "before_us": [[22260, 22255, 22253], [18068, 18068, 18068]],
+          "after_us": [[22272, 22268, 22268], [17481, 17480, 17480]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.17/conv/conv.0/conv.0.0/Conv": {
+          "channels_in_out": [160, 960],
+          "activation": "Relu",
+          "pack_sha256": "08114ba64b38b53e668efe3f5f492bd9375e0b3cfab6a65550f580751ce7c846",
+          "reference_sha256": "a246570fceaf4002079cf2d07456544ca2e7a7305c0d54020b8ae1c8c82f8a9a",
+          "values": 282240,
+          "arena_bytes": 54880,
+          "pack_bytes": 158816,
+          "before_us": [[7454, 7449, 7449], [5392, 5392, 5392]],
+          "after_us": [[7311, 7307, 7307], [4951, 4949, 4949]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.17/conv/conv.2/Conv": {
+          "channels_in_out": [960, 320],
+          "activation": "Linear",
+          "pack_sha256": "16ca16fe3e2c1e00988de259452a51f2777d43c587ac1a61bf1786b5ded69c1d",
+          "reference_sha256": "a867827fcad41720944ef41044a477b52013c9d7b981ee82970822f704887c68",
+          "values": 94080,
+          "arena_bytes": 62720,
+          "pack_bytes": 308960,
+          "before_us": [[8079, 8080, 8080], [5352, 5352, 5352]],
+          "after_us": [[8033, 8033, 8033], [4911, 4911, 4911]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.18/features.18.0/Conv": {
+          "channels_in_out": [320, 1280],
+          "activation": "Relu",
+          "pack_sha256": "20087dcb7365964395b550252f54c5236087fce04119e8c8b365e032f99bc885",
+          "reference_sha256": "3b7d2aa6e43141ac77103f428cf5cb405103608488d3dd513ad34c9dd3bdda1b",
+          "values": 376320,
+          "arena_bytes": 78400,
+          "pack_bytes": 416416,
+          "before_us": [[14653, 14647, 14647], [10101, 10099, 10099]],
+          "after_us": [[14462, 14456, 14457], [9257, 9257, 9257]],
+          "jobs_2c_before_after": [1, 1]
+        }
+      },
+      "yolo11n_full_photo": {
+        "pack_sha256": "5aaaf02f6394826a862fa3daff0fc39a38db7cc61567eb89891b7663eb5db4d4",
+        "reference_sha256": "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2",
+        "values": 302400,
+        "arena_bytes": 716800,
+        "pack_bytes": 2656832,
+        "before_us": [[593174, 593166, 593166], [315028, 315029, 315029]],
+        "after_us": [[592577, 592568, 592568], [314324, 314308, 314308]],
+        "jobs_2c_before_after": [112, 112]
+      },
+      "width_sweep_us": {
+        "two": {
+          "original": {
+            "1c_us": [671, 671, 670],
+            "2c_us": [675, 675, 675],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [634, 633, 631],
+            "2c_us": [643, 643, 643],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [633, 633, 633],
+            "2c_us": [636, 636, 636],
+            "worker_jobs": 0
+          }
+        },
+        "three": {
+          "original": {
+            "1c_us": [687, 686, 687],
+            "2c_us": [691, 691, 691],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [648, 647, 647],
+            "2c_us": [660, 658, 658],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [650, 649, 649],
+            "2c_us": [654, 654, 654],
+            "worker_jobs": 0
+          }
+        },
+        "four": {
+          "original": {
+            "1c_us": [702, 701, 702],
+            "2c_us": [707, 707, 707],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [664, 664, 663],
+            "2c_us": [658, 658, 658],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [665, 665, 664],
+            "2c_us": [659, 659, 659],
+            "worker_jobs": 1
+          }
+        },
+        "eight": {
+          "original": {
+            "1c_us": [767, 766, 764],
+            "2c_us": [769, 769, 769],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [727, 726, 726],
+            "2c_us": [689, 689, 689],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [728, 728, 727],
+            "2c_us": [691, 691, 691],
+            "worker_jobs": 1
+          }
+        },
+        "short": {
+          "original": {
+            "1c_us": [85, 84, 83],
+            "2c_us": [88, 88, 88],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [81, 80, 78],
+            "2c_us": [83, 83, 83],
+            "worker_jobs": 0
+          },
+          "min_four_pixels": {
+            "1c_us": [81, 80, 78],
+            "2c_us": [83, 83, 83],
+            "worker_jobs": 0
+          }
+        },
+        "below": {
+          "original": {
+            "1c_us": [351, 349, 351],
+            "2c_us": [354, 354, 354],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [333, 330, 331],
+            "2c_us": [335, 335, 335],
+            "worker_jobs": 0
+          },
+          "min_four_pixels": {
+            "1c_us": [332, 332, 332],
+            "2c_us": [337, 337, 337],
+            "worker_jobs": 0
+          }
+        }
+      },
+      "change_only_serialized_axes_on_baseline_us": {
+        "tdnn5": {
+          "1c_us": [21106, 21106, 21105],
+          "2c_us": [11006, 11008, 11008]
+        },
+        "tdnn1": {
+          "1c_us": [9127, 9126, 9127],
+          "2c_us": [4959, 4951, 4951]
+        },
+        "mobile7": {
+          "1c_us": [2573, 2568, 2568],
+          "2c_us": [1645, 1644, 1644]
+        },
+        "short": {
+          "1c_us": [85, 84, 83],
+          "2c_us": [88, 88, 88]
+        }
+      },
+      "generated_spatial_shape_probes": {
+        "mobile7": {
+          "pack_sha256": "4d5d1f5d338f3e183cd6b67b005e2e281ba0ccaf742e145e838da89c389c6ded",
+          "reference_sha256": "f6b2ef8133aadfa19009f8bb35877da2ac988b5718291c09fdb42ee81bea8a05",
+          "values": 7840,
+          "arena_bytes": 36064,
+          "pack_bytes": 93120,
+          "before_us": [[2573, 2568, 2568], [1763, 1763, 1763]],
+          "after_us": [[2550, 2543, 2543], [1620, 1620, 1620]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-expand": {
+          "pack_sha256": "9acf3ecd7a87bc16df225eefe1d95448ed5b9d7359461f904b710d0ddaf03467",
+          "reference_sha256": "ab9d3ab0bdb0e645140f6a44786c926ebc1ecc14f98fc050357557baf1888c05",
+          "values": 47040,
+          "arena_bytes": 54880,
+          "pack_bytes": 158560,
+          "before_us": [[5970, 5964, 5964], [4493, 4492, 4492]],
+          "after_us": [[5827, 5822, 5821], [4131, 4129, 4129]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-project": {
+          "pack_sha256": "09184522d63539ac89d83109a3292484a74a7e6ee5c0009d3ed5e09447fd8364",
+          "reference_sha256": "82851dcfbcf7f9bd83350dda7ad3a48c2a1e590ba5f7cf7c9e3fd6a4e3faff1a",
+          "values": 7840,
+          "arena_bytes": 54880,
+          "pack_bytes": 154560,
+          "before_us": [[4114, 4107, 4107], [2752, 2752, 2752]],
+          "after_us": [[4091, 4085, 4085], [2530, 2528, 2528]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-last": {
+          "pack_sha256": "272db8514d6c8c40dfde93b793eae40b5118fbb37f40922e731bea97acae9ff1",
+          "reference_sha256": "bbc31bdf99134053bc4b82f62bcf69a1e8c995861246701307c03f71661e16d5",
+          "values": 15680,
+          "arena_bytes": 62720,
+          "pack_bytes": 308960,
+          "before_us": [[8140, 8141, 8141], [5413, 5411, 5411]],
+          "after_us": [[8094, 8093, 8093], [4971, 4971, 4971]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-head": {
+          "pack_sha256": "55f67bc9df970d0aced13f7f4e83d46f9b089d93f780c93e92b5ad99602833d8",
+          "reference_sha256": "bf3ae1f1f2d623973990092e21bc3657a52e57d7ebcfc25d7a8e7f44bbbc235d",
+          "values": 62720,
+          "arena_bytes": 78400,
+          "pack_bytes": 416160,
+          "before_us": [[12759, 12757, 12758], [8997, 8996, 8996]],
+          "after_us": [[12568, 12567, 12567], [8264, 8264, 8264]],
+          "jobs_2c_before_after": [1, 1]
+        }
+      },
+      "yolo_regression": {
+        "full": {
+          "pack_sha256": "5aaaf02f6394826a862fa3daff0fc39a38db7cc61567eb89891b7663eb5db4d4",
+          "conv_and_aligned_conv_ops": 74,
+          "eligible_ops": 0,
+          "patterns": {
+            "0": {
+              "reference_sha256": "94699dc1f7a3b5cf195ffc21b7431852269a6708e22cfe203b197cc3172de226",
+              "1c_us": [592197],
+              "2c_us": [313845],
+              "worker_jobs": 112,
+              "min_main_stack_free": 616,
+              "min_worker_stack_free": 1640
+            },
+            "1": {
+              "reference_sha256": "a1286427ecff14d2833fe328123a16c4e53f790e4f1c799c4e592849f588973c",
+              "1c_us": [608258],
+              "2c_us": [323401],
+              "worker_jobs": 112,
+              "min_main_stack_free": 468,
+              "min_worker_stack_free": 1576
+            },
+            "2": {
+              "reference_sha256": "67972b31e009457709533bf4ca2ec8a1953c3ae2265d83c0efc273a1bf52da49",
+              "1c_us": [601549],
+              "2c_us": [319321],
+              "worker_jobs": 112,
+              "min_main_stack_free": 468,
+              "min_worker_stack_free": 1608
+            },
+            "3": {
+              "reference_sha256": "b1e2032b5de10472277e6315065f636ca6dd2ecc3939da854a3cda3664247c43",
+              "1c_us": [592294],
+              "2c_us": [313833],
+              "worker_jobs": 112,
+              "min_main_stack_free": 468,
+              "min_worker_stack_free": 1576
+            },
+            "4": {
+              "reference_sha256": "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2",
+              "1c_us": [592577, 592568, 592568],
+              "2c_us": [314324, 314308, 314308],
+              "worker_jobs": 112,
+              "min_main_stack_free": 468,
+              "min_worker_stack_free": 1640
+            }
+          },
+          "arena_bytes": 716800
+        },
+        "small": {
+          "pack_sha256": "b31edfa168e866e23a43018511a0c4e46cba4b638c1f371f73203f8a18cf77bd",
+          "conv_and_aligned_conv_ops": 82,
+          "eligible_ops": 0,
+          "patterns": {
+            "0": {
+              "reference_sha256": "94699dc1f7a3b5cf195ffc21b7431852269a6708e22cfe203b197cc3172de226",
+              "1c_us": [596154],
+              "2c_us": [317710],
+              "worker_jobs": 124,
+              "min_main_stack_free": 596,
+              "min_worker_stack_free": 1640
+            },
+            "1": {
+              "reference_sha256": "a1286427ecff14d2833fe328123a16c4e53f790e4f1c799c4e592849f588973c",
+              "1c_us": [612215],
+              "2c_us": [327299],
+              "worker_jobs": 124,
+              "min_main_stack_free": 484,
+              "min_worker_stack_free": 1448
+            },
+            "2": {
+              "reference_sha256": "67972b31e009457709533bf4ca2ec8a1953c3ae2265d83c0efc273a1bf52da49",
+              "1c_us": [605513],
+              "2c_us": [323164],
+              "worker_jobs": 124,
+              "min_main_stack_free": 500,
+              "min_worker_stack_free": 1576
+            },
+            "3": {
+              "reference_sha256": "b1e2032b5de10472277e6315065f636ca6dd2ecc3939da854a3cda3664247c43",
+              "1c_us": [596250],
+              "2c_us": [317786],
+              "worker_jobs": 124,
+              "min_main_stack_free": 500,
+              "min_worker_stack_free": 1640
+            },
+            "4": {
+              "reference_sha256": "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2",
+              "1c_us": [596532, 596524, 596525],
+              "2c_us": [318257, 318253, 318253],
+              "worker_jobs": 124,
+              "min_main_stack_free": 324,
+              "min_worker_stack_free": 1448
+            }
+          },
+          "arena_bytes": 512000
+        },
+        "stream": {
+          "pack_sha256": "67c08eb7f254ec12d82982127f08ec74a2f63e7b7ce75f1424aaab962795848d",
+          "conv_and_aligned_conv_ops": 91,
+          "eligible_ops": 0,
+          "patterns": {
+            "0": {
+              "reference_sha256": "94699dc1f7a3b5cf195ffc21b7431852269a6708e22cfe203b197cc3172de226",
+              "1c_us": [625523],
+              "2c_us": [347378],
+              "worker_jobs": 138,
+              "min_main_stack_free": 452,
+              "min_worker_stack_free": 1608
+            },
+            "1": {
+              "reference_sha256": "a1286427ecff14d2833fe328123a16c4e53f790e4f1c799c4e592849f588973c",
+              "1c_us": [647342],
+              "2c_us": [362687],
+              "worker_jobs": 138,
+              "min_main_stack_free": 452,
+              "min_worker_stack_free": 1448
+            },
+            "2": {
+              "reference_sha256": "67972b31e009457709533bf4ca2ec8a1953c3ae2265d83c0efc273a1bf52da49",
+              "1c_us": [628147],
+              "2c_us": [346186],
+              "worker_jobs": 138,
+              "min_main_stack_free": 436,
+              "min_worker_stack_free": 1640
+            },
+            "3": {
+              "reference_sha256": "b1e2032b5de10472277e6315065f636ca6dd2ecc3939da854a3cda3664247c43",
+              "1c_us": [610241],
+              "2c_us": [332027],
+              "worker_jobs": 138,
+              "min_main_stack_free": 500,
+              "min_worker_stack_free": 1576
+            },
+            "4": {
+              "reference_sha256": "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2",
+              "1c_us": [602122, 602119, 602119],
+              "2c_us": [324128, 324122, 324122],
+              "worker_jobs": 138,
+              "min_main_stack_free": 468,
+              "min_worker_stack_free": 1576
+            }
+          },
+          "arena_bytes": 486400
+        }
+      }
+    },
+    "p4": {
+      "mobilenet_source_sha256": "d55895389251f10289c629d568b1b52afe6403d9589b0c063f890df86eb120c7",
+      "linked_verifier_app_bytes_before_after": {
+        "dual": [241152, 241696],
+        "single_core_build": [237856, 238400]
+      },
+      "worker_internal_heap_bytes": 4748,
+      "temporal_layers": {
+        "tdnn5": {
+          "pack_sha256": "7082b9d5b6dc66aa698bf6befbc767a6fbe044aff2513c5d176d1eab106d5eba",
+          "reference_sha256": "ca56bb738f552b108022de2687517364c79b132eeb74e55e9fc9199b78b57503",
+          "values": 75776,
+          "arena_bytes": 99776,
+          "pack_bytes": 103840,
+          "before_us": [[5345, 5343, 5343], [5345, 5345, 5345]],
+          "after_us": [[5333, 5330, 5330], [2707, 2708, 2708]],
+          "jobs_2c_before_after": [0, 1]
+        },
+        "tdnn1": {
+          "pack_sha256": "8995d8038c0a99a0b2dff1dc98523cc52ea0280972b78792b7d8d5b175ed14b5",
+          "reference_sha256": "4df0fa1d106df4de14a4eda7d419ce5e28011706f0d6733b780928c5bc39beca",
+          "values": 73216,
+          "arena_bytes": 146432,
+          "pack_bytes": 66976,
+          "before_us": [[3412, 3410, 3410], [3412, 3412, 3412]],
+          "after_us": [[3400, 3398, 3398], [1739, 1739, 1739]],
+          "jobs_2c_before_after": [0, 1]
+        },
+        "tdnn-out": {
+          "pack_sha256": "983f49272edb132c3ba26af7a3bba05f0460dca1f64bf91ccb0d3f18f3f12676",
+          "reference_sha256": "cc03ac7e1f9d60a4eaec3add1ef7317acb3ed04c7e0ff1eab592f5bfc4a6101f",
+          "values": 228800,
+          "arena_bytes": 302016,
+          "pack_bytes": 208960,
+          "before_us": [[10648, 10648, 10648], [10650, 10650, 10650]],
+          "after_us": [[10608, 10608, 10608], [5400, 5401, 5401]],
+          "jobs_2c_before_after": [0, 1]
+        }
+      },
+      "mobilenet_v2": {
+        "/features/features.14/conv/conv.2/Conv": {
+          "channels_in_out": [576, 160],
+          "activation": "Linear",
+          "pack_sha256": "cf50ba3583b467f242c204c399f4563f0e7c6addcd312fc579c220111508dc36",
+          "reference_sha256": "f1ea068e060c1d4a95a5bd2273c2e0bd0dff2bc51fcc3db1c290c8673b211419",
+          "values": 47040,
+          "arena_bytes": 36064,
+          "pack_bytes": 93120,
+          "before_us": [[819, 820, 819], [499, 498, 498]],
+          "after_us": [[811, 812, 811], [443, 444, 444]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.15/conv/conv.0/conv.0.0/Conv": {
+          "channels_in_out": [160, 960],
+          "activation": "Relu",
+          "pack_sha256": "f2bdfe6dc6cf88fbdbb9f2472f5caa44ad5df628ee992cfcc42ea31bf43d48ae",
+          "reference_sha256": "f62b2369dfbf9a20b465fb2bf8833a0aa6c8258e3c6e81ca29732fdc09fae65f",
+          "values": 282240,
+          "arena_bytes": 54880,
+          "pack_bytes": 159584,
+          "before_us": [[1835, 1836, 1836], [1168, 1166, 1166]],
+          "after_us": [[1789, 1788, 1788], [1022, 1022, 1022]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.15/conv/conv.2/Conv": {
+          "channels_in_out": [960, 160],
+          "activation": "Linear",
+          "pack_sha256": "35559b8c0a21ecce52b56406ee1ac91ef35f7722e7b71b73db51c62596456b88",
+          "reference_sha256": "10dfba438c514c59554a7f309a3755c9e6010946a9876bb6c5434a4e60c2beef",
+          "values": 47040,
+          "arena_bytes": 54880,
+          "pack_bytes": 154560,
+          "before_us": [[1319, 1319, 1319], [785, 783, 783]],
+          "after_us": [[1312, 1311, 1311], [699, 699, 699]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.16/conv/conv.0/conv.0.0/Conv": {
+          "channels_in_out": [160, 960],
+          "activation": "Relu",
+          "pack_sha256": "3071384c6246f6d08dee3bd59690b7532274ab822886fe5e306f98a08e0976ee",
+          "reference_sha256": "78a96ffef947959d69188543a159c16b4fae79f85c8e17d39f612ca0d70b2761",
+          "values": 282240,
+          "arena_bytes": 54880,
+          "pack_bytes": 159584,
+          "before_us": [[1835, 1836, 1836], [1168, 1166, 1166]],
+          "after_us": [[1789, 1788, 1788], [1022, 1022, 1022]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.16/conv/conv.2/Conv": {
+          "channels_in_out": [960, 160],
+          "activation": "Linear",
+          "pack_sha256": "d80c089de48ad91e6482a3b20d7626756df4675f216055f4b795e3cf3109044b",
+          "reference_sha256": "1d20adb7cf0ea01a3cf2df841db3a52b27598987485f660c6cb05b6624f5393c",
+          "values": 47040,
+          "arena_bytes": 54880,
+          "pack_bytes": 154560,
+          "before_us": [[1319, 1319, 1319], [785, 783, 783]],
+          "after_us": [[1312, 1311, 1311], [699, 699, 699]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.17/conv/conv.0/conv.0.0/Conv": {
+          "channels_in_out": [160, 960],
+          "activation": "Relu",
+          "pack_sha256": "edd38e009363a0de8a3c2898444be975406ce500387a8ad3705ddd896859b44f",
+          "reference_sha256": "90a3dd515e340cd1cd445635cf92552972646b10be7c1e9a433eb7f4d5e5f38f",
+          "values": 282240,
+          "arena_bytes": 54880,
+          "pack_bytes": 159584,
+          "before_us": [[1835, 1836, 1836], [1168, 1166, 1166]],
+          "after_us": [[1789, 1788, 1788], [1022, 1022, 1022]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.17/conv/conv.2/Conv": {
+          "channels_in_out": [960, 320],
+          "activation": "Linear",
+          "pack_sha256": "8ceec54ca0f73c7eb405caf8ce70b47a845f8b8b92247de4d16512cc3670b26b",
+          "reference_sha256": "b3555a3677e65361d58ac6f1e17f492d23e322b528e9fcefdaaffa258a04ae96",
+          "values": 94080,
+          "arena_bytes": 62720,
+          "pack_bytes": 308960,
+          "before_us": [[2634, 2633, 2633], [1552, 1553, 1553]],
+          "after_us": [[2618, 2618, 2618], [1380, 1380, 1380]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "/features/features.18/features.18.0/Conv": {
+          "channels_in_out": [320, 1280],
+          "activation": "Relu",
+          "pack_sha256": "c2271fb9a8ef6b7ede755b606308f2a78ba4e1a0681c38d58ab06018663f8741",
+          "reference_sha256": "61176181e30b26a39014c5f4f9c7e41d9462f148feefc8252943c60589281007",
+          "values": 376320,
+          "arena_bytes": 78400,
+          "pack_bytes": 417184,
+          "before_us": [[4114, 4112, 4112], [2502, 2502, 2502]],
+          "after_us": [[4051, 4048, 4048], [2206, 2206, 2206]],
+          "jobs_2c_before_after": [1, 1]
+        }
+      },
+      "yolo11n_full_photo": {
+        "pack_sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6",
+        "reference_sha256": "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625",
+        "values": 302400,
+        "arena_bytes": 716800,
+        "pack_bytes": 2661408,
+        "before_us": [[194767, 194765, 194765], [100606, 100609, 100609]],
+        "after_us": [[194533, 194531, 194531], [100342, 100341, 100341]],
+        "jobs_2c_before_after": [112, 112]
+      },
+      "width_sweep_us": {
+        "two": {
+          "original": {
+            "1c_us": [82, 82, 82],
+            "2c_us": [84, 84, 84],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [70, 70, 70],
+            "2c_us": [75, 75, 75],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [70, 70, 70],
+            "2c_us": [72, 72, 72],
+            "worker_jobs": 0
+          }
+        },
+        "three": {
+          "original": {
+            "1c_us": [88, 88, 88],
+            "2c_us": [90, 90, 90],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [76, 76, 76],
+            "2c_us": [81, 81, 81],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [76, 76, 75],
+            "2c_us": [77, 77, 77],
+            "worker_jobs": 0
+          }
+        },
+        "four": {
+          "original": {
+            "1c_us": [95, 94, 95],
+            "2c_us": [97, 97, 97],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [82, 82, 82],
+            "2c_us": [81, 81, 81],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [82, 82, 81],
+            "2c_us": [80, 80, 80],
+            "worker_jobs": 1
+          }
+        },
+        "eight": {
+          "original": {
+            "1c_us": [120, 119, 119],
+            "2c_us": [121, 121, 121],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [107, 107, 107],
+            "2c_us": [93, 94, 94],
+            "worker_jobs": 1
+          },
+          "min_four_pixels": {
+            "1c_us": [106, 107, 107],
+            "2c_us": [94, 94, 94],
+            "worker_jobs": 1
+          }
+        },
+        "short": {
+          "original": {
+            "1c_us": [14, 14, 14],
+            "2c_us": [16, 16, 16],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [12, 13, 12],
+            "2c_us": [14, 14, 14],
+            "worker_jobs": 0
+          },
+          "min_four_pixels": {
+            "1c_us": [12, 12, 12],
+            "2c_us": [14, 14, 14],
+            "worker_jobs": 0
+          }
+        },
+        "below": {
+          "original": {
+            "1c_us": [47, 46, 47],
+            "2c_us": [49, 49, 49],
+            "worker_jobs": 0
+          },
+          "allow_two_pixels": {
+            "1c_us": [40, 41, 40],
+            "2c_us": [42, 42, 42],
+            "worker_jobs": 0
+          },
+          "min_four_pixels": {
+            "1c_us": [41, 41, 40],
+            "2c_us": [42, 42, 42],
+            "worker_jobs": 0
+          }
+        }
+      },
+      "change_only_serialized_axes_on_baseline_us": {
+        "tdnn5": {
+          "1c_us": [8379, 8378, 8378],
+          "2c_us": [4237, 4235, 4235]
+        },
+        "tdnn1": {
+          "1c_us": [3412, 3410, 3410],
+          "2c_us": [1752, 1752, 1752]
+        },
+        "mobile7": {
+          "1c_us": [819, 820, 819],
+          "2c_us": [452, 450, 450]
+        },
+        "short": {
+          "1c_us": [14, 14, 14],
+          "2c_us": [16, 16, 16]
+        }
+      },
+      "generated_spatial_shape_probes": {
+        "mobile7": {
+          "pack_sha256": "88f9d626d1ce8a60c9e8de5e8aa554b8d340737b6a67e0f3be696b8e1f5c1bbd",
+          "reference_sha256": "03c190d2a5784fbbf6869b4c105dcf1d9346d32a1ba3a260a5ff0e0ed9655724",
+          "values": 7840,
+          "arena_bytes": 36064,
+          "pack_bytes": 93120,
+          "before_us": [[819, 820, 819], [499, 498, 498]],
+          "after_us": [[811, 812, 811], [443, 444, 444]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-expand": {
+          "pack_sha256": "506150d5c7bb5fd98e762796f46cc28089abe595974e618908f4bec50e9d2180",
+          "reference_sha256": "6741b53e287f6b5757c591092dd863bf29539afcdefc9b1ba5aff69b0d219e7c",
+          "values": 47040,
+          "arena_bytes": 54880,
+          "pack_bytes": 158560,
+          "before_us": [[1644, 1644, 1643], [1056, 1056, 1056]],
+          "after_us": [[1596, 1596, 1596], [923, 923, 923]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-project": {
+          "pack_sha256": "f1d05848463d77e1faa1c040c761ce35a029fa14821d4cad43dba72f28f9ac26",
+          "reference_sha256": "df1d5e53af57fd6a2d8fbe91d5b22eb507ef513be114996af23e515aa3912e7e",
+          "values": 7840,
+          "arena_bytes": 54880,
+          "pack_bytes": 154560,
+          "before_us": [[1319, 1320, 1319], [783, 783, 783]],
+          "after_us": [[1312, 1311, 1311], [699, 699, 699]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-last": {
+          "pack_sha256": "0b7739e7fb616aa289c836eec4232fd03d93411727b011898a07659577be9bdd",
+          "reference_sha256": "c53b7ce25dbfde4a7a93ca2d06607cfec55f359269c047f4c860fd8adc8e35de",
+          "values": 15680,
+          "arena_bytes": 62720,
+          "pack_bytes": 308960,
+          "before_us": [[2634, 2633, 2633], [1552, 1553, 1553]],
+          "after_us": [[2618, 2618, 2618], [1380, 1381, 1381]],
+          "jobs_2c_before_after": [1, 1]
+        },
+        "mobile-head": {
+          "pack_sha256": "09dfa2ce05d76ade2829117cf9ccdfe4053de156fcb2d536064a6f6da9e3920b",
+          "reference_sha256": "637e3aa488b0645f7b1a28784e99b3fbfe5db53b084591922caaa723aaafa4f9",
+          "values": 62720,
+          "arena_bytes": 78400,
+          "pack_bytes": 416160,
+          "before_us": [[3856, 3856, 3856], [2355, 2355, 2355]],
+          "after_us": [[3792, 3792, 3792], [2074, 2074, 2074]],
+          "jobs_2c_before_after": [1, 1]
+        }
+      },
+      "yolo_regression": {
+        "full": {
+          "pack_sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6",
+          "conv_and_aligned_conv_ops": 74,
+          "eligible_ops": 0,
+          "patterns": {
+            "0": {
+              "reference_sha256": "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3",
+              "1c_us": [194501],
+              "2c_us": [100314],
+              "worker_jobs": 112,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "1": {
+              "reference_sha256": "2264ede5f362a2751006121191fa0c287fdf2af021e51f90fc21f95460c19f17",
+              "1c_us": [194496],
+              "2c_us": [100322],
+              "worker_jobs": 112,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "2": {
+              "reference_sha256": "1f221db010a8a4ed9fea3097836a92ac9e16bd4424dd2f35b05c83288729fc74",
+              "1c_us": [194502],
+              "2c_us": [100321],
+              "worker_jobs": 112,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "3": {
+              "reference_sha256": "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
+              "1c_us": [194492],
+              "2c_us": [100339],
+              "worker_jobs": 112,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "4": {
+              "reference_sha256": "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625",
+              "1c_us": [194533, 194531, 194531],
+              "2c_us": [100342, 100341, 100341],
+              "worker_jobs": 112,
+              "min_main_stack_free": 1336,
+              "min_worker_stack_free": 2288
+            }
+          },
+          "arena_bytes": 716800
+        },
+        "small": {
+          "pack_sha256": "ff3910795f08b97ce25d158c872b09b662d396f6102ac145fcedc689f32212cb",
+          "conv_and_aligned_conv_ops": 82,
+          "eligible_ops": 0,
+          "patterns": {
+            "0": {
+              "reference_sha256": "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3",
+              "1c_us": [195367],
+              "2c_us": [101201],
+              "worker_jobs": 124,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "1": {
+              "reference_sha256": "2264ede5f362a2751006121191fa0c287fdf2af021e51f90fc21f95460c19f17",
+              "1c_us": [195362],
+              "2c_us": [101208],
+              "worker_jobs": 124,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "2": {
+              "reference_sha256": "1f221db010a8a4ed9fea3097836a92ac9e16bd4424dd2f35b05c83288729fc74",
+              "1c_us": [195368],
+              "2c_us": [101192],
+              "worker_jobs": 124,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "3": {
+              "reference_sha256": "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
+              "1c_us": [195359],
+              "2c_us": [101192],
+              "worker_jobs": 124,
+              "min_main_stack_free": 1352,
+              "min_worker_stack_free": 2288
+            },
+            "4": {
+              "reference_sha256": "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625",
+              "1c_us": [195399, 195397, 195397],
+              "2c_us": [101212, 101218, 101218],
+              "worker_jobs": 124,
+              "min_main_stack_free": 1336,
+              "min_worker_stack_free": 2288
+            }
+          },
+          "arena_bytes": 512000
+        },
+        "stream": {
+          "pack_sha256": "91555697273c299ec65208b3fb9b016d6393fbd7392610b7fff51a454a1d43a1",
+          "conv_and_aligned_conv_ops": 91,
+          "eligible_ops": 0,
+          "patterns": {
+            "0": {
+              "reference_sha256": "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3",
+              "1c_us": [209304],
+              "2c_us": [115264],
+              "worker_jobs": 138,
+              "min_main_stack_free": 1320,
+              "min_worker_stack_free": 2288
+            },
+            "1": {
+              "reference_sha256": "2264ede5f362a2751006121191fa0c287fdf2af021e51f90fc21f95460c19f17",
+              "1c_us": [209299],
+              "2c_us": [115272],
+              "worker_jobs": 138,
+              "min_main_stack_free": 1320,
+              "min_worker_stack_free": 2288
+            },
+            "2": {
+              "reference_sha256": "1f221db010a8a4ed9fea3097836a92ac9e16bd4424dd2f35b05c83288729fc74",
+              "1c_us": [205849],
+              "2c_us": [111808],
+              "worker_jobs": 138,
+              "min_main_stack_free": 1320,
+              "min_worker_stack_free": 2288
+            },
+            "3": {
+              "reference_sha256": "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
+              "1c_us": [200079],
+              "2c_us": [106037],
+              "worker_jobs": 138,
+              "min_main_stack_free": 1320,
+              "min_worker_stack_free": 2288
+            },
+            "4": {
+              "reference_sha256": "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625",
+              "1c_us": [196770, 196768, 196768],
+              "2c_us": [102710, 102709, 102709],
+              "worker_jobs": 138,
+              "min_main_stack_free": 1320,
+              "min_worker_stack_free": 2288
+            }
+          },
+          "arena_bytes": 486400
+        }
+      }
+    }
+  }
+}

@@ -37,6 +37,23 @@ module dual_rows {
   run columnWindowTest = assert(1.to(24).forall(width => 1.to(width).forall(kernel =>
     1.to(4).forall(stride => columnWindow(width,kernel,stride)))))
 
+  // On an odd-height pointwise map the old row split leaves one entire
+  // row of imbalance. The pixel split leaves at most one output position.
+  run pointwiseBalanceTest = assert(3.to(13).forall(h => 2.to(16).forall(w =>
+    h % 2 == 0 or {
+      val pixels = h*w
+      val first = pixels/2
+      val oldFirst = (h/2)*w
+      pixels-2*first <= 1 and pixels-2*oldFirst == w and
+        0.to(h-1).forall(y => 0.to(w-1).forall(x => {
+          val i = y*w+x
+          val start = if (i < first) 0 else first
+          val count = if (i < first) first else pixels-first
+          val local = i-start
+          0 <= local and local < count and (start+local)/w == y and (start+local)%w == x
+        }))
+    })))
+
   var pending: Set[int]
   var consumed: Set[int]
   var reused: bool

@@ -179,6 +179,43 @@ quint test verification/projection_energy.qnt --backend typescript
 quint test verification/output_filters.qnt --backend typescript
 ```
 
+<a id="int8-column-benchmark"></a>
+
+## 1行の畳み込みと7×7の点ごとの畳み込みを2コアで測る
+
+従来の行分割では、高さ1の畳み込みは片方のコアだけで実行される。幅方向に分けると、2コアが入力の境界付近を読み、出力の別々の位置に書ける。パディングのない1×1・ストライド1の密な畳み込みは各画素が独立なので、画像の行をまたいで分割できる。7×7なら21対28画素だった分担が24対25画素になる。どちらもテンソルのコピーや追加の作業領域を必要としない。この比較のきっかけは、P4実機で幅分割とフィルタ再利用の寄与を個別に測ったHosi121のPRだった。[ESP-DL #333](https://github.com/espressif/esp-dl/pull/333)
+
+以下は変更前 `f396ff4` と変更後 `db7a687` に同じモデルファイルと入力を渡した2コアのゲスト時間。上記と同じエミュレーター設定で各3回の中央値を使った。TDNNは公式3秒モデルにある dilation 1 の3層の形状を取り出し、生成した重みで測った。MobileNetV2は両機種の公式モデルから該当する8層すべてを抽出し、学習済みの重み、バイアス、指数、ReLUを保存した。8層の合計は各層を個別実行した中央値の和。どちらの層テストも固定入力を使う。YOLOのみモデル全体を実行した。[各フレームの時間・モデルと参照出力のSHA-256](conv_width_results.json)
+
+| 対象 | S3 変更前 → 変更後 | P4 rev3 変更前 → 変更後 |
+| --- | ---: | ---: |
+| TDNN 300位置、幅5、80→256チャネル | 14.078 → 7.464 ms | 5.345 → 2.708 ms |
+| TDNN 286位置、幅1、256→256 | 9.132 → 4.912 ms | 3.412 → 1.739 ms |
+| TDNN 286位置、幅1、256→800 | 28.494 → 15.287 ms | 10.650 → 5.401 ms |
+| MobileNetV2 7×7の8層合計 | 69.399 → 65.494 ms | 9.617 → 8.494 ms |
+| YOLO11n 320、通常プラン、写真 | 315.029 → 314.308 ms | 100.609 → 100.341 ms |
+
+公式YOLO11n 320の通常・省メモリ・ストリームの各プランで `Conv` と `AlignedConv` を列挙すると、対象候補は順に74・82・91個あり、今回の分割条件を満たすものは各0個だった。通常プランの写真のジョブ数も変わらなかった。リンク後の検証アプリは2コア対応でS3が832 B増、P4が544 B増。1コア専用では両方544 B増。3種のYOLOプランのモデルサイズとアリーナサイズは従来どおり。ワーカーは両機種とも内部ヒープを4,748 B使用した。3プラン×5入力で302,400個の出力が各フレームとも公式値にバイト単位で一致した。メインタスクのスタック空きは最小でS3が324 B、P4が1,320 Bだった。[従来のプランと照合結果](int8_stream_results.json) · [今回のサイズと入力別の照合](conv_width_results.json)
+
+幅の下限は小さな層で決めた。128→256チャネルで2・3画素だけを2コアに配ると、同じ試作ファーム内の1コア実行よりS3で10・11 µs、P4で各5 µs遅かった。4・8画素では両機種で短くなった。高さ1では出力幅4以上かつ既存の仕事量しきい値65,536積和相当を満たすときに分ける。直列でも入力の縦横を入れ替えて既存の行分割を使う案は、P4の幅5の層の1コア時間が5.343 msから8.378 msに延びたため見送った。
+
+再現にはリポジトリのルートで以下を実行する。公式層の抽出には `flatc`（計測時は2.0.8）とNumPyが必要。期待値は64ビット整数で計算し、S3とP4それぞれの丸めを適用する。公式モデルのダウンロードとビルド結果は `target/` に置く。
+
+```sh
+chip=p4
+out="$PWD/target/width-$chip"
+upstream=https://raw.githubusercontent.com/espressif/esp-dl/1fedcc4a67ce1dcedb7132526df2e089d2d6f798
+mkdir -p "$out"
+cargo build --locked --release -p nomi-host
+cargo run --locked --release -p nomi-host --example width_fixture -- "$chip" tdnn5 "$out/tdnn5"
+curl -fL "$upstream/esp-dl/fbs_loader/espdl.fbs" -o "$out/espdl.fbs"
+curl -fL "$upstream/models/imagenet_cls/models/$chip/imagenet_cls_mobilenetv2_s8_v1.espdl" -o "$out/mobile.espdl"
+python3 verification/mobile_pointwise.py "$chip" "$out/mobile.espdl" "$out/espdl.fbs" "$out/mobile"
+quint test verification/dual_rows.qnt --backend typescript
+```
+
+上の「1コアと2コアの YOLO を比較する」と同じ検証アプリで、新しいビルド先を使う。設定は `CONFIG_NOMI_INT8_TEST_PATTERN=0`、`CONFIG_NOMI_DUAL_CORE=y`、`CONFIG_NOMI_BENCHMARK_FRAMES=3`。測る層のディレクトリ（例 `$out/mobile/0` や `$out/tdnn5`）の `model.q8` を `NOMI_YOLO_PACK` に、`reference.i8` を `NOMI_YOLO_REFERENCE` に渡す。MobileNetV2の検証用モデルは1回の畳み込みの結果を6つの出力記述子で参照する。Quintは幅1〜24、収まるすべてのカーネル幅、ストライド1〜4で、分割後に各出力が元の入力要素を読み、両コアの書き込み先が重ならないことを検査する。さらに高さ3〜13の奇数、幅2〜16の1×1畳み込みで、各画素が元の座標を保ち、コア間の画素数の差が1以下になることを調べる。
+
 ### 容量優先ビルドの効果（マルチコア導入時の計測）
 
 同じ INT8 フルプランと写真で、1コア専用にビルドしたアプリの Rust 最適化だけを変えた。アプリ欄は ESP-IDF と照合コード込みの `nomi_inference.bin`、時間は3回の中央値。モデルは別パーティションに置く。[全フレームとバイト数](multicore_results.json)
