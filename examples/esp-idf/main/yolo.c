@@ -1,4 +1,5 @@
 #include "nomi.h"
+#include "check_input.h"
 #include "esp_heap_caps.h"
 #include "esp_cpu.h"
 #include "esp_log.h"
@@ -83,9 +84,12 @@ void app_main(void) {
         goto done;
     }
     value_t *input = arena + info.input_offset;
+#ifdef NOMI_INT8
+    uint32_t input_state = 0x6d2b79f5;
+#endif
     for (size_t i = 0; i < input_count; ++i) {
 #ifdef NOMI_INT8
-        input[i] = (int8_t)((i*37)%65);
+        input[i] = nomi_check_input(i, CONFIG_NOMI_INT8_TEST_PATTERN, &input_state);
 #else
         input[i] = (float)((i*37)%251) / 250.f;
 #endif

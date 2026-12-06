@@ -11,20 +11,57 @@ GOLD = {
     "p4": ("383b67556c491b7f5ded02f1f9542d512f454f6339cbd12528048f0ce64977a6",
            "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3"),
 }
+# Each list follows CONFIG_NOMI_INT8_TEST_PATTERN. The additional outputs
+# were compared byte-for-byte against the same ESP-DL commit on both ISAs.
+EXTRA = {
+    "s3": (
+        "a1286427ecff14d2833fe328123a16c4e53f790e4f1c799c4e592849f588973c",
+        "67972b31e009457709533bf4ca2ec8a1953c3ae2265d83c0efc273a1bf52da49",
+        "b1e2032b5de10472277e6315065f636ca6dd2ecc3939da854a3cda3664247c43",
+    ),
+    "p4": (
+        "2264ede5f362a2751006121191fa0c287fdf2af021e51f90fc21f95460c19f17",
+        "1f221db010a8a4ed9fea3097836a92ac9e16bd4424dd2f35b05c83288729fc74",
+        "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
+    ),
+}
+
+
+def input_bytes(pattern, size):
+    if pattern == 0:
+        return bytes(i * 37 % 65 for i in range(size))
+    if pattern == 2:
+        return bytes(127 if i // 33 % 2 else 128 for i in range(size))
+    if pattern == 3:
+        return bytes(size)
+    state = 0x6d2b79f5
+    out = bytearray(size)
+    for i in range(size):
+        state ^= (state << 13) & 0xffffffff
+        state ^= state >> 17
+        state ^= (state << 5) & 0xffffffff
+        out[i] = ((state >> 24) - 128) & 255
+    return out
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("chip", choices=GOLD)
 parser.add_argument("model", type=Path)
 parser.add_argument("output", type=Path, help="Directory for plan, input, and verified reference")
 parser.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
+parser.add_argument("--pattern", type=int, choices=range(4), default=0, help="0 original, 1 signed random, 2 extrema, 3 zeros")
 args = parser.parse_args()
 src, expected = GOLD[args.chip]
 if sha256(args.model.read_bytes()).hexdigest() != src:
     parser.error("Model hash differs from the pinned export")
 args.output.mkdir(parents=True, exist_ok=True)
 pack = args.output / (args.chip + ".q8")
-raw = args.output / "input.i8"
-actual = args.output / (args.chip + "-verified.i8")
-raw.write_bytes(bytes(i * 37 % 65 for i in range(320 * 320 * 3)))
+suffix = f"-p{args.pattern}" if args.pattern else ""
+raw = args.output / f"input{suffix}.i8"
+actual = args.output / (args.chip + suffix + "-verified.i8")
+raw.write_bytes(input_bytes(args.pattern, 320 * 320 * 3))
+if args.pattern:
+    expected = EXTRA[args.chip][args.pattern-1]
 subprocess.run([args.binary, "compile-espdl", args.chip, args.model, pack], check=True)
 subprocess.run([args.binary, "run-i8", pack, raw, actual], check=True)
 data = actual.read_bytes()

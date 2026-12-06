@@ -3,6 +3,10 @@ config NOMI_LOGIT_ROWS
     int "Vocabulary rows per output tile (0 for full logits)"
     range 0 32000
     default 256
+config NOMI_INT8_TEST_PATTERN
+    int "INT8 verification input (0 original, 1 signed random, 2 extrema, 3 zeros)"
+    range 0 3
+    default 0
 config NOMI_PROFILE_OPS
     bool "Print guest cycle counts per INT8 graph operation"
     default n
