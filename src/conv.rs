@@ -287,8 +287,7 @@ fn add_pointwise_strip<const PLANE: usize, const WIDTH: usize>(
 // Project adjacent pixels together with an arbitrary input-plane stride.
 // A short final strip reads the same channels in the same order.
 #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
-fn add_pointwise_strided(out: &mut [f32], weights: &[f32], source: &[f32]) {
-    const WIDTH: usize = 8;
+fn add_pointwise_strided<const WIDTH: usize>(out: &mut [f32], weights: &[f32], source: &[f32]) {
     let plane = out.len();
     let (tiles, tail) = out.as_chunks_mut::<WIDTH>();
     for (i, tile) in tiles.iter_mut().enumerate() {
@@ -322,8 +321,11 @@ pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
         return add_pointwise_strip::<392, 14>(plane, weights, source);
     }
     #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
-    if out.len() >= 8 && weights.len() >= 8 {
-        return add_pointwise_strided(out, weights, source);
+    {
+        const WIDTH: usize = 14;
+        if out.len() >= WIDTH && weights.len() >= 8 {
+            return add_pointwise_strided::<WIDTH>(out, weights, source);
+        }
     }
     let n = out.len();
     // Keep each output in a register across four input channels.
@@ -999,7 +1001,7 @@ mod tests {
             let weights: Vec<_> = (0..channels)
                 .map(|i| ((37 * i % 19) as f32 - 9.) / 7.)
                 .collect();
-            for plane in [7, 8, 9, 48, 49, 50, 100, 391, 392, 393, 400, 1600] {
+            for plane in [7, 13, 14, 15, 48, 49, 50, 100, 391, 392, 393, 400, 1600] {
                 let input: Vec<_> = (0..channels * plane)
                     .map(|i| ((13 * i % 71) as f32 - 35.) / 23.)
                     .collect();
