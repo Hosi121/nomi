@@ -208,6 +208,12 @@ impl Layout {
                     len: elements(&[c, t.min(3), h, w])?,
                 });
                 len
+            } else if name != input
+                && nodes[first].0.kind == channel_tiles::KIND
+                && *name != nodes[first].0.output[0]
+            {
+                let channels = shapes[name][1];
+                len / channels * u32::try_from(nodes[first].0.attrs[0].int)?
             } else if name != input && nodes[first].0.kind == "NomiAttention" {
                 let keys = *shapes
                     .get(&nodes[first].0.input[1])
@@ -1335,10 +1341,13 @@ fn pair_op(operations: &[Op], chw: [u32; 3], rows: u32) -> Result<Op> {
     })
 }
 
+mod channel_tiles;
 mod heads;
 mod inplace;
 mod shuffle;
 mod slice;
+#[cfg(test)]
+mod test_model;
 mod video;
 
 struct Plan {
@@ -1574,6 +1583,7 @@ pub fn compile(
             branches = blocks;
         }
     }
+    let tiles = channel_tiles::select(&g, &mut nodes, &mut chosen, mode)?;
     let Plan {
         layout,
         pairs,
@@ -1605,6 +1615,8 @@ pub fn compile(
         }
         if n.kind == shuffle::KIND {
             branches[&n.output[0]].lower(&mut c, n)
+        } else if n.kind == channel_tiles::KIND {
+            tiles[&n.output[0]].lower(&mut c, n)
         } else {
             c.lower(n, *fused)
         }
