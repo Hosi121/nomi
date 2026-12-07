@@ -326,6 +326,10 @@ pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
         return add_pointwise_strip::<392, 14>(plane, weights, source);
     }
     #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
+    if let Ok(plane) = (&mut *out).try_into() {
+        return add_pointwise_strip::<3136, 14>(plane, weights, source);
+    }
+    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
     {
         const WIDTH: usize = 14;
         if out.len() >= WIDTH && weights.len() >= 8 {
@@ -1103,7 +1107,9 @@ mod tests {
             let weights: Vec<_> = (0..channels)
                 .map(|i| ((37 * i % 19) as f32 - 9.) / 7.)
                 .collect();
-            for plane in [7, 13, 14, 15, 48, 49, 50, 100, 391, 392, 393, 400, 1600] {
+            for plane in [
+                7, 13, 14, 15, 48, 49, 50, 100, 391, 392, 393, 400, 1600, 3136,
+            ] {
                 let input: Vec<_> = (0..channels * plane)
                     .map(|i| ((13 * i % 71) as f32 - 35.) / 23.)
                     .collect();
