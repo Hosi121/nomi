@@ -1,0 +1,405 @@
+{
+  "model": "Trained YOWOv2-Nano UCF101-24, complete 3D backbone; parameters and export pinned in yowo_backbone_results.json. The 2D backbone, detection head and camera are outside this experiment.",
+  "environment": "esp-emu 1.4.0, ESP-IDF 5.5.2, 2 cores, P4 rev3 400 MHz / 32 MiB PSRAM, S3 160 MHz / 8 MiB PSRAM, FP32 release opt-level 3.",
+  "workload": "Four consecutive windows of 16 RGB888 synthetic frames, hop 1, 224x224. Input normalization x/250. Each window runs independent and cached inference on the same ring and arena; order alternates by window. Cold window at start=0, steady numbers use median of starts 1,2,3. Wall time includes plane reads, normalization and RTOS checkpoints. Source generation, UART, camera capture and output checks are outside the timer. Separate cached window start=4 for operator timing.",
+  "reference": "All 22736 FP32 outputs for both paths compared bitwise on each of four windows with the corresponding ordered host reference. Independent PyTorch/ONNX Runtime comparisons use absolute and relative tolerance 1e-5.",
+  "onnx_sha256": "0cf8b3ffaa27da6e8faa31e5c444f0b5e7a1e62c2613c2a9e60ac095875d53b2",
+  "reference_sha256": "cd8a3684f16262c9ca13597b74f6f998e591a561921ceb727e3b7bdc4800cbf0",
+  "host_checks": [
+    {
+      "start": 0,
+      "max_abs_pytorch": 1.996755599975586e-06,
+      "max_abs_onnxruntime": 2.8908252716064453e-06,
+      "output_sha256": "c457ddd5c8b51765b91a9ae6f175d99fcff0ef039ddd96eac1d6cf27928465ec"
+    },
+    {
+      "start": 1,
+      "max_abs_pytorch": 2.9653310775756836e-06,
+      "max_abs_onnxruntime": 3.375113010406494e-06,
+      "output_sha256": "7ef2f9a1f073c735e0d79e84166fdbb8730f1c88761c784c703a0ac233603579"
+    },
+    {
+      "start": 2,
+      "max_abs_pytorch": 3.159046173095703e-06,
+      "max_abs_onnxruntime": 3.7848949432373047e-06,
+      "output_sha256": "4bdb36eea0477c66189b70b2568e8939a9b54824b2fc8000520335b0ddd4fea1"
+    },
+    {
+      "start": 3,
+      "max_abs_pytorch": 2.2649765014648438e-06,
+      "max_abs_onnxruntime": 2.078711986541748e-06,
+      "output_sha256": "af596c7c20d21165fec99f32694bf862c7c3357e66c7daa27536200fd62eea5f"
+    }
+  ],
+  "arena_bytes": 4214784,
+  "rgb_source_ring_bytes": 2408448,
+  "cache_frame_bytes": 301056,
+  "opaque_state_bytes": 104,
+  "comparison_output_bytes": 90944,
+  "plans": {
+    "old": {
+      "sha256": "50b3036ffe74df5c0fc504ccbc370ca53e1800a5ab71182772bce36eae7fed06",
+      "bytes": 3200180,
+      "ops": 325
+    },
+    "private_relu": {
+      "sha256": "f34b609417d1e5dd7e6283386ec4956236c73068d68163c8083d8e3885a9b17a",
+      "bytes": 3198264,
+      "ops": 238
+    }
+  },
+  "variant_revisions": {
+    "cache": "7692ccb",
+    "pixel_ranges": "37b2cc5",
+    "private_relu": "53a231d",
+    "fixed_stride": "8f1ec85",
+    "five_frames": "bf3cd3c"
+  },
+  "runs": {
+    "esp32p4": {
+      "cache": {
+        "cache_frames": 13,
+        "start": [0, 1, 2, 3],
+        "full_us": [4188834, 4190802, 4188372, 4190802],
+        "window_us": [4249456, 2317027, 2318111, 2318372],
+        "full_stem_us": [2260276, 2262244, 2259814, 2262244],
+        "window_stem_us": [2328679, 398705, 399789, 400050],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 15, 15, 15],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 398702,
+          "VideoDepthwise": 136031,
+          "Conv": 1680004,
+          "Relu": 62970,
+          "CopyBlocks": 39318
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 23174,
+          "25088 pixels, 24 to 1 channels": 375540,
+          "3136 pixels, 58 to 58 channels": 454026,
+          "392 pixels, 116 to 116 channels": 401456,
+          "3136 pixels, 116 to 116 channels": 212415,
+          "196 pixels, 464 to 232 channels": 3246,
+          "49 pixels, 232 to 232 channels": 105592,
+          "392 pixels, 232 to 232 channels": 104555
+        }
+      },
+      "pixel_ranges": {
+        "cache_frames": 13,
+        "start": [0, 1, 2, 3],
+        "full_us": [3994286, 3994909, 3998370, 3994909],
+        "window_us": [4072433, 2139942, 2134003, 2138372],
+        "full_stem_us": [2260276, 2260899, 2264360, 2260899],
+        "window_stem_us": [2333227, 400276, 394337, 398706],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 15, 15, 15],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 403247,
+          "VideoDepthwise": 142235,
+          "Conv": 1495099,
+          "Relu": 72703,
+          "CopyBlocks": 29629
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 23202,
+          "25088 pixels, 24 to 1 channels": 181322,
+          "3136 pixels, 58 to 58 channels": 453014,
+          "392 pixels, 116 to 116 channels": 412385,
+          "3136 pixels, 116 to 116 channels": 213145,
+          "196 pixels, 464 to 232 channels": 3238,
+          "49 pixels, 232 to 232 channels": 105018,
+          "392 pixels, 232 to 232 channels": 103775
+        }
+      },
+      "private_relu": {
+        "cache_frames": 13,
+        "start": [0, 1, 2, 3],
+        "full_us": [4003773, 4004396, 4008372, 4004396],
+        "window_us": [4072947, 2139943, 2134518, 2138372],
+        "full_stem_us": [2260277, 2260900, 2264876, 2260900],
+        "window_stem_us": [2333742, 400276, 394851, 398705],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 15, 15, 15],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 403763,
+          "VideoDepthwise": 139875,
+          "Conv": 1494006,
+          "Relu": 76156,
+          "CopyBlocks": 29629
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 23202,
+          "25088 pixels, 24 to 2 channels": 180501,
+          "3136 pixels, 58 to 58 channels": 452744,
+          "392 pixels, 116 to 116 channels": 412386,
+          "3136 pixels, 116 to 116 channels": 213145,
+          "196 pixels, 464 to 232 channels": 3237,
+          "49 pixels, 232 to 232 channels": 105017,
+          "392 pixels, 232 to 232 channels": 103774
+        }
+      },
+      "fixed_stride": {
+        "cache_frames": 13,
+        "start": [0, 1, 2, 3],
+        "full_us": [3939935, 3939647, 3938371, 3939647],
+        "window_us": [4005825, 2081812, 2079265, 2078371],
+        "full_stem_us": [2260277, 2259989, 2258713, 2259989],
+        "window_stem_us": [2327579, 401236, 398689, 397795],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 15, 15, 15],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 397602,
+          "VideoDepthwise": 139574,
+          "Conv": 1435217,
+          "Relu": 76161,
+          "CopyBlocks": 29625
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 21035,
+          "25088 pixels, 24 to 2 channels": 182665,
+          "3136 pixels, 58 to 58 channels": 417712,
+          "392 pixels, 116 to 116 channels": 405565,
+          "3136 pixels, 116 to 116 channels": 194246,
+          "196 pixels, 464 to 232 channels": 3238,
+          "49 pixels, 232 to 232 channels": 106008,
+          "392 pixels, 232 to 232 channels": 104748
+        }
+      },
+      "five_frames": {
+        "cache_frames": 5,
+        "start": [0, 1, 2, 3],
+        "full_us": [3942194, 3942124, 3938371, 3942124],
+        "window_us": [3965825, 3239336, 3236789, 3238371],
+        "full_stem_us": [2262536, 2262466, 2258713, 2262466],
+        "window_stem_us": [2287579, 1563463, 1560916, 1562498],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 39, 39, 39],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 1559828,
+          "VideoDepthwise": 140579,
+          "Conv": 1419758,
+          "Relu": 76162,
+          "CopyBlocks": 39375
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 21038,
+          "25088 pixels, 24 to 2 channels": 182782,
+          "3136 pixels, 58 to 58 channels": 405289,
+          "392 pixels, 116 to 116 channels": 403288,
+          "3136 pixels, 116 to 116 channels": 194412,
+          "196 pixels, 464 to 232 channels": 3240,
+          "49 pixels, 232 to 232 channels": 107145,
+          "392 pixels, 232 to 232 channels": 102564
+        }
+      }
+    },
+    "esp32s3": {
+      "cache": {
+        "cache_frames": 4,
+        "start": [0, 1, 2, 3],
+        "full_us": [13155067, 13148502, 13154216, 13148502],
+        "window_us": [13178502, 11334214, 11328502, 11334216],
+        "full_stem_us": [7575238, 7568650, 7574375, 7568658],
+        "window_stem_us": [7598673, 5754362, 5748661, 5754372],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 42, 42, 42],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 5754361,
+          "VideoDepthwise": 426089,
+          "Conv": 4788165,
+          "Relu": 283845,
+          "CopyBlocks": 81748
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 71073,
+          "25088 pixels, 24 to 1 channels": 1014971,
+          "3136 pixels, 58 to 58 channels": 1306163,
+          "392 pixels, 116 to 116 channels": 1190376,
+          "3136 pixels, 116 to 116 channels": 584648,
+          "196 pixels, 464 to 232 channels": 8408,
+          "49 pixels, 232 to 232 channels": 314246,
+          "392 pixels, 232 to 232 channels": 298280
+        }
+      },
+      "pixel_ranges": {
+        "cache_frames": 4,
+        "start": [0, 1, 2, 3],
+        "full_us": [12630842, 12628505, 12624216, 12628505],
+        "window_us": [12658507, 10804214, 10808508, 10804218],
+        "full_stem_us": [7575240, 7572881, 7568602, 7572889],
+        "window_stem_us": [7602905, 5748588, 5752894, 5748600],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 42, 42, 42],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 5748591,
+          "VideoDepthwise": 418971,
+          "Conv": 4256637,
+          "Relu": 298640,
+          "CopyBlocks": 81376
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 71100,
+          "25088 pixels, 24 to 1 channels": 497956,
+          "3136 pixels, 58 to 58 channels": 1294697,
+          "392 pixels, 116 to 116 channels": 1192904,
+          "3136 pixels, 116 to 116 channels": 586008,
+          "196 pixels, 464 to 232 channels": 8393,
+          "49 pixels, 232 to 232 channels": 307067,
+          "392 pixels, 232 to 232 channels": 298512
+        }
+      },
+      "private_relu": {
+        "cache_frames": 4,
+        "start": [0, 1, 2, 3],
+        "full_us": [12555064, 12548502, 12554216, 12548502],
+        "window_us": [12578502, 10734215, 10728502, 10734216],
+        "full_stem_us": [7575239, 7568652, 7574377, 7568662],
+        "window_stem_us": [7598677, 5754365, 5748663, 5754376],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 42, 42, 42],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 5754365,
+          "VideoDepthwise": 396908,
+          "Conv": 4275408,
+          "Relu": 235391,
+          "CopyBlocks": 72138
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 71116,
+          "25088 pixels, 24 to 2 channels": 504503,
+          "3136 pixels, 58 to 58 channels": 1308945,
+          "392 pixels, 116 to 116 channels": 1188973,
+          "3136 pixels, 116 to 116 channels": 580940,
+          "196 pixels, 464 to 232 channels": 8396,
+          "49 pixels, 232 to 232 channels": 314233,
+          "392 pixels, 232 to 232 channels": 298302
+        }
+      },
+      "fixed_stride": {
+        "cache_frames": 4,
+        "start": [0, 1, 2, 3],
+        "full_us": [12349222, 12348508, 12344221, 12348508],
+        "window_us": [12378506, 10524220, 10528507, 10524222],
+        "full_stem_us": [7575238, 7574499, 7570223, 7574507],
+        "window_stem_us": [7604522, 5750211, 5754509, 5750221],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 42, 42, 42],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 5750212,
+          "VideoDepthwise": 397566,
+          "Conv": 4068882,
+          "Relu": 235420,
+          "CopyBlocks": 72136
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 67815,
+          "25088 pixels, 24 to 2 channels": 507781,
+          "3136 pixels, 58 to 58 channels": 1153130,
+          "392 pixels, 116 to 116 channels": 1189498,
+          "3136 pixels, 116 to 116 channels": 532821,
+          "196 pixels, 464 to 232 channels": 8404,
+          "49 pixels, 232 to 232 channels": 320186,
+          "392 pixels, 232 to 232 channels": 289247
+        }
+      },
+      "five_frames": {
+        "cache_frames": 5,
+        "start": [0, 1, 2, 3],
+        "full_us": [12348634, 12348508, 12344221, 12348508],
+        "window_us": [12378506, 10044220, 10048507, 10044222],
+        "full_stem_us": [7574650, 7574499, 7570223, 7574507],
+        "window_stem_us": [7604522, 5270211, 5274509, 5270221],
+        "full_planes": [48, 48, 48, 48],
+        "window_planes": [48, 39, 39, 39],
+        "bit_differences": [0, 0, 0, 0],
+        "profile_groups_us": {
+          "InputVideoPool": 5270212,
+          "VideoDepthwise": 397566,
+          "Conv": 4068882,
+          "Relu": 235420,
+          "CopyBlocks": 72136
+        },
+        "pointwise_shapes_us": {
+          "3136 pixels, 24 to 58 channels": 67815,
+          "25088 pixels, 24 to 2 channels": 507781,
+          "3136 pixels, 58 to 58 channels": 1153130,
+          "392 pixels, 116 to 116 channels": 1189498,
+          "3136 pixels, 116 to 116 channels": 532821,
+          "196 pixels, 464 to 232 channels": 8404,
+          "49 pixels, 232 to 232 channels": 320186,
+          "392 pixels, 232 to 232 channels": 289247
+        }
+      }
+    }
+  },
+  "small_firmware": {
+    "esp32p4": {
+      "before": 223520,
+      "after": 224736
+    },
+    "esp32s3": {
+      "before": 220560,
+      "after": 221520
+    },
+    "conditions": "Default single-core example without CONFIG_NOMI_VIDEO or CONFIG_NOMI_DUAL_CORE; same sdkconfig per chip; revision 1393cfa versus bf3cd3c. Both firmware images executed the sigmoid fixture."
+  },
+  "benchmark_app_bytes": {
+    "esp32p4": {
+      "cache": 269392,
+      "pixel_ranges": 270336,
+      "private_relu": 270464,
+      "fixed_stride": 270832
+    },
+    "esp32s3": {
+      "cache": 259904,
+      "pixel_ranges": 260560,
+      "private_relu": 260672,
+      "fixed_stride": 260976
+    }
+  },
+  "first_shufflenet_block": {
+    "reproduction": "verification/yowo_stage.py --first-block; compare compile-small and compile-budget on the same official features[0] ONNX. The tight budget is the capacity of an accepted plan found by bisection. The compact and tight outputs match bitwise before and after.",
+    "before_revision": "7692ccb",
+    "after_revision": "53a231d",
+    "onnx_sha256": "0d79ad01019f4c6e0a4c9f354ec5dd5960c9c92dea7ef8cb55aa8eb442fd7e68",
+    "input_sha256": "30017d17a9043d033d9c96c4fa1d4e1c9c99d5e2ee961cd52d024ee37abc124c",
+    "ordered_sha256": "6c12a1dc24edf621516e3293c08193effd37b40493eeaf05cfebd11cc5d42598",
+    "arena_units": "bytes",
+    "configs": {
+      "before": {
+        "standard": 12368384,
+        "compact": 9683968,
+        "minimum": 4064256,
+        "output_elements": 363776,
+        "pytorch_max_abs": 1.0728836059570312e-06
+      },
+      "after": {
+        "standard": 12368384,
+        "compact": 6773760,
+        "minimum": 3963904,
+        "output_elements": 363776,
+        "pytorch_max_abs": 1.0728836059570312e-06
+      }
+    }
+  },
+  "rejected_whole_strips": {
+    "method": "One dynamically strided kernel of typed 14-float arrays for every plane divisible by 14 with at least eight inputs, replacing the two fixed 392- and 3136-pixel specializations. Same final pack, ESP-IDF settings, feature cache, target output checks and input as fixed_stride. Dropped after the latency comparison.",
+    "esp32p4": {
+      "window_us": [4127792, 2184582, 2194002, 2188372],
+      "app_bytes": 270784
+    },
+    "esp32s3": {
+      "window_us": [12718502, 10874215, 10868502, 10874217],
+      "app_bytes": 260944
+    }
+  }
+}

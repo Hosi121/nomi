@@ -66,7 +66,7 @@ Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3
 | Workload | Verified configuration | Reference |
 | --- | --- | --- |
 | YOLO11n, INT8 | S3 and P4 rev3, 320×320. Resident, tiled and streamed input plans, one or two cores | ESP-DL, all six raw heads |
-| YOWOv2-Nano, complete FP32 3D backbone | All 16 ShuffleNet blocks on S3 and P4. A 16-frame 224×224 RGB clip occupies 9,633,792 B in FP32. Streaming it brings the activation arena down from 28,901,376 to 4,214,784 B | [Trained backbone and chip timings](verification/README.md#yowo-backbone) · [Final-stage plans](verification/README.md#yowo-stage) |
+| YOWOv2-Nano, complete FP32 3D backbone | All 16 ShuffleNet blocks on S3 and P4. Streaming a 16-frame 224×224 clip cuts the arena from 28,901,376 to 4,214,784 B. On the P4 emulator, a one-frame shift takes 2.08 s with a 3,913,728 B feature cache, versus 3.94 s for full recomputation | [Trained backbone](verification/README.md#yowo-backbone) · [Overlapping clips, memory and output checks](verification/README.md#yowo-windows) |
 | YOLO11n-seg, INT8 | 640×640 on S3 and P4 rev3, one or two cores, 4,710,400 B arena | [ESP-DL, all ten raw outputs](verification/README.md#yolo11n-seg) |
 | YOLO11n, FP32 | Row-fed 320×320 and 640×640 on both chips. Budgeted 704×704 on S3 | [Ordered FP32, ONNX Runtime and projection timings](verification/README.md#fp32-yolo-projections) |
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |

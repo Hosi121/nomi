@@ -626,6 +626,45 @@ python3 tools/verify_arena.py "$out/full/arena.json" --quint quint
 quint test verification/video_depthwise.qnt --backend typescript
 ```
 
+<a id="yowo-windows"></a>
+
+## YOWOv2-Nano の連続する16フレーム窓
+
+学習済みの3Dバックボーンに、224×224のRGB888画像を1枚ずつ追加して16枚の窓をずらした。各窓を独立に計算する経路と、前の窓の先頭畳み込みを再利用する経路を、同じ入力リング、同じFP32重み、同じ2コアで比較した。窓ごとに実行順を入れ替えた。各窓の22,736出力は両経路ともホスト参照とビット一致し、4窓を通じたホストと公式PyTorchの最大絶対誤差は3.16×10⁻⁶、ONNX Runtimeとは3.79×10⁻⁶だった。[全サンプル・ハッシュ・演算別計時](yowo_windows_results.json)
+
+| エミュレータ | 窓ごとの再計算 | 連続窓 | キャッシュ | アリーナ・キャッシュ・入力リングの合計 |
+|---|---:|---:|---:|---:|
+| P4、5枚保持 | 3.942 s | 3.238 s | 1,505,280 B | 8,128,512 B |
+| P4、13枚保持 | 3.940 s | 2.079 s | 3,913,728 B | 10,536,960 B |
+| S3、4枚保持 | 12.349 s | 10.524 s | 1,204,224 B | 7,827,456 B |
+| S3、5枚保持 | 12.349 s | 10.044 s | 1,505,280 B | 8,128,512 B |
+
+esp-emu 1.4.0、P4 rev3は400 MHz・PSRAM 32 MiB、S3は160 MHz・PSRAM 8 MiB。表の時間はキャッシュ初期化後に異なる3窓を処理したときのゲスト時刻の中央値。初回はP4の13枚構成で4.006 s、S3の5枚構成で12.379 s。計時にはRGB888からFP32への変換、2コアの同期、RTOSのyieldを含む。合計には16枚分の入力リング2,408,448 Bを含む。ほかにセッション状態104 B、タスクとスタックが必要で、検証アプリは出力照合にも90,944 Bを使う。カメラ、2Dバックボーン、検出ヘッド、NMS、実機のレイテンシーは未計測。
+
+先頭の3×3×3畳み込みのあとに空間方向の最大値までを保存する。時間方向の最大値は新しい窓のストライドに合わせて取り直す。両端ではゼロパディングの位置が変わるので、窓内の3枚の近傍が一致するときだけ保存値を使う。16枚の窓を1枚ずらすと、13枚キャッシュでは畳み込みが16時刻から3時刻に減り、RGB入力は5枚だけ読む。5枚キャッシュでは11時刻を計算して13枚を読む。残りのグラフは毎回実行する。30 fpsのカメラで処理終了時の最新16枚を選ぶと、今回の推論時間では前回の窓と重ならず、独立に計算する時間が目安になる。[Rustのウィンドウ実行](../src/graph/video_window.rs) · [キャッシュの有限検査](video_windows.qnt)
+
+旧パックの1チャネル出力の1×1畳み込みは、画素範囲を2コアで分担すると、該当演算の合計がP4で375.5 msから181.3 ms、S3で1,015.0 msから498.0 msになった。コンパイラは、ほかから読まれないチャネルタイルのReLUを元の領域に書き戻せる。4,214,784 Bの上限でタイル幅が1から2へ、命令数が325から238へ、パックが3,200,180 Bから3,198,264 Bになった。この配置変更だけでのP4の連続窓中央値は2.138 sのまま、S3は10.804 sから10.734 s。3,136画素の1×1畳み込みに14画素単位の固定ストライドを使った結果が上表。Quintで新パックの182個の割り当てと同時生存量4,214,784 Bを検査した。[コンパイラ](../host/src/compile/channel_tiles.rs) · [カーネル](../src/conv.rs)
+
+同じバッファの共有を学習済みの最初のShuffleNetブロック `features[0]` 単体で比較すると、`compile-small` のアリーナは9,683,968 Bから6,773,760 Bに減った（30.1%減）。363,776出力は全要素が変更前とビット一致した。バックボーン全体では最初のプーリングがピークなので、全体のアリーナは4,214,784 Bのまま。ブロックは `verification/yowo_stage.py … --first-block` で再現できる。
+
+残る時間の内訳もチップで異なる。連続窓の追加計測でP4の13枚構成は1×1畳み込みが1.435 s（69%）、先頭畳み込みとプーリングが0.398 s（19%）。S3の5枚構成はそれぞれ4.069 s（41%）、5.270 s（52%）だった。14の倍数の画素数を一つのカーネルで処理する試作は、同じP4の連続窓が2.188 s、S3の4枚構成が10.874 sとなったため見送った。
+
+動画・デュアルコア機能を無効にした標準サンプルも、基準 `1393cfa` と今回のランタイムでビルドし、それぞれエミュレータで実行した。アプリのフラッシュ使用量はP4で223,520 Bから224,736 B（+1,216 B）、S3で220,560 Bから221,520 B（+960 B）。動画キャッシュの確保は呼び出し側が選ぶ。
+
+既存の動画パックをアプリから開いたら、必要な追加領域をRustの `Model::video_cache_elements` またはCの `nomi_video_sizes` で取得する。呼び出し側が領域を確保し、`VideoWindows::run` または `nomi_video_run_dual` に窓先頭の絶対サンプル番号を渡す。番号は前処理後の同じ画素を指し、読み取りコールバックのCTHWオフセットは窓先頭からの相対値。別動画・別の前処理へ切り替える際はリセットする。`nomi-host inspect` でも1枚あたりの追加バイト数を確認できる。[ESP-IDF API](../esp-idf/include/nomi.h) · [RGB888リングを使う例](../examples/esp-idf/main/video_windows.c)
+
+再現には上の3Dバックボーンの手順でパックを作る。P4の例では `$out/defaults` に `sdkconfig.yolo32`、`CONFIG_NOMI_VIDEO=y`、`CONFIG_NOMI_DUAL_CORE=y`、`CONFIG_NOMI_PROFILE_OPS=y`、`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n` を設定する。S3はターゲットを `esp32s3` にし、P4のリビジョン指定を外し、メインスタック6,144 BとPSRAM 8 MiBを使う。S3の5枚構成はビルドに `-D NOMI_VIDEO_CACHE_FRAMES=5` を追加する。
+
+```sh
+python3 verification/yowo_windows.py "$host" "$out/full/block.onnx" "$out/full/backbone.nomi" "$out/windows.f32"
+idf.py -C examples/esp-idf -B "$out/window-p4" -D IDF_TARGET=esp32p4 \
+  -D SDKCONFIG="$out/window-p4/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/defaults" \
+  -D NOMI_VIDEO_WINDOWS_BENCH=1 -D NOMI_YOLO_PACK="$out/full/backbone.nomi" \
+  -D NOMI_YOLO_REFERENCE="$out/windows.f32" build merge-bin
+python3 tools/check_qemu.py "$out/window-p4" --chip esp32p4 --psram-mib 32 --esp-emu esp-emu --marker 'nomi: WINDOW PASS'
+quint test verification/video_windows.qnt --backend typescript
+```
+
 <a id="fp32-yolo-projections"></a>
 
 ## FP32のYOLO11nをモデル全体で測る
