@@ -1,6 +1,22 @@
 // NHWC convolution clips each axis independently. An interior run can advance
 // the input by stride samples while keeping the filter and row count fixed.
 module conv_strips {
+  // A full 16-lane output can end midway through a larger NHWC pixel.
+  // The counted hardware loop must stop at the same store as the end-pointer loop.
+  run point16CountTest = assert(1.to(8).forall(pixels =>
+    Set(16,32,96).forall(inputStep => Set(16,48,96).forall(outputStep =>
+      0.to(outputStep/16-1).forall(block => {
+        val base = 16*block
+        val end = base + (pixels-1)*outputStep + 16
+        range(0, pixels).foldl({ x: 0, y: base, ok: true }, (s, p) => {
+          val last = s.y+16 == end
+          { x: s.x+inputStep, y: s.y+outputStep,
+            ok: s.ok and s.x == p*inputStep and s.y == p*outputStep + base and
+              s.x+16 <= (pixels-1)*inputStep+16 and s.y+16 <= end and
+              last == (p+1 == pixels) }
+        }).ok
+      })))))
+
   // S3 reads two four-float vectors per input channel. The first load
   // advances by four floats and the second by the remaining plane stride.
   pure def project8(stride, offset, width, channels) = {

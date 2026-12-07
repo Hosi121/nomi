@@ -39,7 +39,13 @@ unsafe extern "C" {
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
     fn nomi_point8in_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point_partial16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
-    fn nomi_point_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_point_strip16(
+        param: &Projection,
+        x: *const i8,
+        w: *const i8,
+        out: *mut i8,
+        pixels: usize,
+    );
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth3_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -257,6 +263,7 @@ impl BlockKernel for Pie {
                         strip.input.as_ptr(),
                         strip.weights.as_ptr(),
                         dest.as_mut_ptr(),
+                        strip.pixels,
                     );
                 } else {
                     // The dense row loop consumes all visited input and weight
@@ -475,6 +482,7 @@ impl BlockKernel for Pie {
                         input.as_ptr(),
                         filters[high].as_ptr(),
                         cells.as_mut_ptr(),
+                        2,
                     )
                 };
                 if let Some(table) = block.channels.lut.filter(|_| fine.needs_software_lut()) {

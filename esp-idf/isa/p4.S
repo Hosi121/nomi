@@ -584,6 +584,12 @@ nomi_copy_rows:
     esp.vld.128.ip q7, a2, 16
     addi t2, t2, -1
     mv t6, a2
+    .if !\partial
+        bnez t2, 5f
+        lw t4, 116(a0)
+        li a5, 4
+        beq t4, a5, .Lpoint16_relu\@
+    .endif
 5:  mv t4, a0
     esp.ld.qacc.l.l.128.ip t4, 16
     esp.ld.qacc.l.h.128.ip t4, 16
@@ -617,6 +623,32 @@ nomi_copy_rows:
     j 5b
 6:  esp.movx.w.cfg t5
     ret
+    .if !\partial
+// With one input vector the hardware loop can advance complete pixels.
+.Lpoint16_relu\@:
+    addi a5, t3, 16
+    mv t2, a4
+    addi a4, a7, 16
+    esp.zero.q q4
+    esp.lp.setup 0, t2, .Lpoint16_store\@
+    mv t4, a0
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 0
+    mv a2, t6
+    esp.vld.128.xp q0, a1, a5
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q6, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp q2, a2, q7, q0, 1
+    nomi_mac12
+    esp.vsmulas.s8.qacc q1, q0, 14
+    esp.vsmulas.s8.qacc q2, q0, 15
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    esp.vmax.s8 q0, q0, q4
+.Lpoint16_store\@:
+    esp.vst.128.xp q0, a3, a4
+    j 6b
+    .endif
     .size \name, .-\name
 .endm
 nomi_point_kernel nomi_point_strip16, 0

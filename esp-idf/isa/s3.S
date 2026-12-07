@@ -661,6 +661,11 @@ nomi_weight_squares:
     ee.vld.128.ip q5, a4, 16
     addi a11, a11, -1
     mov a15, a4
+    .if !\partial
+        bnez a11, 5f
+        l32i a8, a2, 116
+        beqi a8, 4, .Lpoint16_relu\@
+    .endif
 5:  nomi_load_bias
     nomi_strip_first
     nomi_strip_tiles a11
@@ -685,6 +690,29 @@ nomi_weight_squares:
     add a5, a5, a8
     j 5b
 6:  retw
+    .if !\partial
+// Hoist the shift, output stride and ReLU zero for the single-tile loop.
+.Lpoint16_relu\@:
+    addi a13, a12, 16
+    l32i a12, a2, 104
+    addi a12, a12, 16
+    l8ui a7, a2, 64
+    ee.zero.q q3
+    loopnez a6, .Lpoint16_done\@
+    nomi_load_bias
+    mov a4, a15
+    ee.vld.128.xp q0, a3, a13
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q4, q0, 0
+    ee.vsmulas.s8.qacc.ld.incp q2, a4, q5, q0, 1
+    nomi_mac12
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
+    ee.srcmb.s8.qacc q0, a7, 0
+    ee.vmax.s8 q0, q0, q3
+    ee.vst.128.xp q0, a5, a12
+.Lpoint16_done\@:
+    retw
+    .endif
     .size \name, .-\name
 .endm
 nomi_point_kernel nomi_point_strip16, 0
