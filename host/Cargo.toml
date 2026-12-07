@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 bytemuck = { version = "1", default-features = false }
-nomi = { path = "..", features = ["espdl-transformer"] }
+nomi = { path = "..", features = ["espdl-transformer", "video"] }
 prost = "0.14"
 postcard = { version = "1", features = ["alloc"], default-features = false }
 anyhow = "1"

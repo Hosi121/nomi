@@ -11,6 +11,7 @@ doctest = false
 
 [features]
 esp-pie = []
+video = ["nomi/video"]
 esp-dual-core = []
 espdl-transformer = ["nomi/espdl-transformer"]
 

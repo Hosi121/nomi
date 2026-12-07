@@ -17,6 +17,9 @@ config NOMI_ESPDL_TRANSFORMER
     default n
     help
         Enables the attention, proposal and decoder operations used by LTDETRv2 packs.
+config NOMI_VIDEO
+    bool "Include FP32 video convolution and pooling kernels"
+    default n
 config NOMI_SIZE_OPT
     bool "Optimize Rust firmware code for flash size"
     default n

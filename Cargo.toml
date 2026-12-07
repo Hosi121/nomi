@@ -6,6 +6,7 @@ description = "Allocation-free inference kernels for ESP32-S3 and ESP32-P4"
 
 [features]
 espdl-transformer = []
+video = []
 
 [dependencies]
 bytemuck = { version = "1.25.2", default-features = false }

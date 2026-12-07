@@ -195,6 +195,21 @@ impl Layout {
                 || (name != input && pairs.contains(&first))
             {
                 0
+            } else if name != input
+                && first == 0
+                && tiling.stream_input
+                && nodes[first].0.kind == "NomiVideoReluPool"
+            {
+                let dims = shapes.get(input).context("video input")?;
+                let &[1, c, t, h, w] = dims.as_slice() else {
+                    bail!("expected NCTHW video input");
+                };
+                input_scratch = Some(crate::arena::Lifetime {
+                    first,
+                    last: first,
+                    len: elements(&[c, t.min(3), h, w])?,
+                });
+                len
             } else if name != input && nodes[first].0.kind == "NomiAttention" {
                 let keys = *shapes
                     .get(&nodes[first].0.input[1])
@@ -343,7 +358,11 @@ impl Layout {
         }
         if let Some((span, life)) = self.input_scratch {
             bindings.push(crate::arena::Binding {
-                name: "input row workspace",
+                name: if life.first == 0 {
+                    "video frame history"
+                } else {
+                    "input row workspace"
+                },
                 owner: bindings.len(),
                 offset: 0,
                 span,
@@ -437,7 +456,7 @@ fn attention_node(g: &Graph, nodes: &[Node], uses: &HashMap<&String, usize>) -> 
     })
 }
 
-fn fused_nodes(g: &Graph) -> Vec<(Node, bool)> {
+fn fused_nodes(g: &Graph, mode: Mode) -> Vec<(Node, bool)> {
     let mut uses = HashMap::new();
     for n in &g.nodes {
         for name in &n.input {
@@ -450,6 +469,13 @@ fn fused_nodes(g: &Graph) -> Vec<(Node, bool)> {
     let mut nodes = vec![];
     let mut i = 0;
     while i < g.nodes.len() {
+        if let Some((node, count)) =
+            video::node(&g.nodes[i..], &uses, !matches!(mode, Mode::Standard))
+        {
+            nodes.push((node, false));
+            i += count;
+            continue;
+        }
         if let Some(n) = attention_node(g, &g.nodes[i..], &uses) {
             nodes.push((n, false));
             i += 6;
@@ -655,6 +681,14 @@ impl Compiler<'_> {
             ensure!(n.output.len() == 1);
         }
         match n.kind.as_str() {
+            "NomiVideoConv" | "NomiVideoRelu" | "NomiVideoReluPool" => {
+                return video::lower(self, n);
+            }
+            "MaxPool" if shape(x)?.len() == 5 => return video::lower(self, n),
+            "Relu" => {
+                ensure!(n.input.len() == 1 && shape(x)? == shape(y)?);
+                self.ops.push(Op::Relu { src: span(x)?, dst });
+            }
             "Conv" | "MaxPool" => {
                 let s = shape(x)?;
                 ensure!(s.len() == 4 && s[0] == 1);
@@ -1103,13 +1137,18 @@ fn compact_layout(
     let mut pairs = HashSet::new();
     if tiling.stream_input {
         let input = &g.inputs[0].name;
+        let video = nodes
+            .first()
+            .is_some_and(|(n, _)| n.kind == "NomiVideoReluPool");
         ensure!(
-            candidates.iter().any(|&(_, i)| i == 0)
+            (video || candidates.iter().any(|&(_, i)| i == 0))
                 && nodes[0].0.input.first() == Some(input)
                 && uses.get(input.as_str()) == Some(&1),
-            "streamed input needs a single-consumer two-convolution stem"
+            "streamed input needs a single-consumer convolution pair or fused video stem"
         );
-        pairs.insert(0);
+        if !video {
+            pairs.insert(0);
+        }
     }
     for &(_, i) in &candidates {
         if !pairs.contains(&(i + 1)) && !i.checked_sub(1).is_some_and(|j| pairs.contains(&j)) {
@@ -1208,6 +1247,7 @@ fn pair_op(operations: &[Op], chw: [u32; 3], rows: u32) -> Result<Op> {
 
 mod heads;
 mod inplace;
+mod video;
 
 struct Plan {
     layout: Layout,
@@ -1376,10 +1416,10 @@ pub fn compile(
     );
     let g = model.graph.context("missing graph")?;
     ensure!(
-        g.nodes.iter().all(|n| n.kind != "NomiAttention"),
+        g.nodes.iter().all(|n| !n.kind.starts_with("Nomi")),
         "reserved compiler operation"
     );
-    let mut nodes = fused_nodes(&g);
+    let mut nodes = fused_nodes(&g, mode);
     let mut chosen = plan(&g, &nodes, mode)?;
     if let Mode::Budget(bytes) | Mode::StreamBudget(bytes) = mode
         && u64::from(chosen.layout.peak) * 4 > bytes

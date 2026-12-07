@@ -1,5 +1,7 @@
 //! Direct grouped convolution and row-tiled composition. Weights use OIHW order.
 mod planes;
+#[cfg(feature = "video")]
+pub(crate) mod video;
 pub(crate) use planes::Schedule;
 pub use planes::{PlaneExecutor, PlaneJob, SerialPlanes};
 

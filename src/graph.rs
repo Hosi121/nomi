@@ -218,6 +218,34 @@ pub enum Op {
         chw: [u32; 3],
         params: ConvParams,
     },
+    Relu {
+        src: Span,
+        dst: Span,
+    },
+    #[cfg(feature = "video")]
+    VideoConv {
+        src: Span,
+        dst: Span,
+        cthw: [u32; 4],
+        weights: Span,
+        bias: Span,
+        relu: bool,
+        pool: bool,
+    },
+    #[cfg(feature = "video")]
+    InputVideoPool {
+        scratch: Span,
+        dst: Span,
+        cthw: [u32; 4],
+        weights: Span,
+        bias: Span,
+    },
+    #[cfg(feature = "video")]
+    VideoPool {
+        src: Span,
+        dst: Span,
+        cthw: [u32; 4],
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -289,7 +317,48 @@ impl Op {
     ) -> Result<(), Error> {
         use Op::*;
         match *self {
+            #[cfg(feature = "video")]
+            InputVideoPool { .. } => return Err(Error::ReadFailed),
             InputConvPairRows { .. } => return Err(Error::ReadFailed),
+            Relu { src, dst } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let input = inputs.get(src)?;
+                if input.len() != out.len() {
+                    return Err(Error::Length);
+                }
+                for (o, &v) in out.iter_mut().zip(input) {
+                    *o = v.max(0.);
+                }
+            }
+            #[cfg(feature = "video")]
+            VideoConv {
+                src,
+                dst,
+                cthw,
+                weights: w,
+                bias,
+                relu,
+                pool,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                let stem = crate::conv::video::Stem {
+                    cthw: cthw.map(|v| v as usize),
+                    weights: w.read(weights)?,
+                    bias: bias.read(weights)?,
+                    relu,
+                };
+                stem.run(inputs.get(src)?, out, pool, schedule)?;
+            }
+            #[cfg(feature = "video")]
+            VideoPool { src, dst, cthw } => {
+                let (inputs, out) = separate(arena, dst)?;
+                crate::conv::video::max_pool(
+                    cthw.map(|v| v as usize),
+                    inputs.get(src)?,
+                    out,
+                    schedule,
+                )?;
+            }
             InPlaceConv {
                 data,
                 scratch,
@@ -782,6 +851,10 @@ impl<'a> Model<'a> {
             return Ok(self.input().len as usize);
         }
         match self.operations().next().transpose()? {
+            #[cfg(feature = "video")]
+            Some(Op::InputVideoPool { cthw, .. }) => {
+                crate::conv::video::size(&cthw.map(|v| v as usize))
+            }
             Some(Op::InputConvPairRows { chw, .. }) => image(chw).elements(),
             _ => Err(Error::InvalidModel),
         }
@@ -817,9 +890,9 @@ impl<'a> Model<'a> {
         self.run_with(arena, || {})
     }
 
-    /// Fetch original FP32 values by flat CHW element offset. The reader fills
-    /// its complete destination or returns an error. Streamed plans request
-    /// consecutive rows of one channel at a time, including convolution halos.
+    /// Fetch FP32 values by flat input element offset. Fill the complete
+    /// destination or return an error. Image plans request CHW row bands.
+    /// Video plans read CTHW planes in time-major, then channel order.
     pub fn run_from_reader(
         &self,
         arena: &mut [f32],
@@ -830,7 +903,7 @@ impl<'a> Model<'a> {
         self.run_from_reader_scheduled(arena, read, completed, checkpoint, &SerialPlanes)
     }
 
-    /// Execute an input-row plan with a shared synchronous plane executor.
+    /// Execute a streamed input plan with a shared synchronous plane executor.
     pub fn run_from_reader_scheduled(
         &self,
         arena: &mut [f32],
@@ -849,35 +922,55 @@ impl<'a> Model<'a> {
             return self.run_scheduled(arena, completed, checkpoint, executor);
         }
         let mut ops = self.operations();
-        let Some(Op::InputConvPairRows {
-            dst,
-            scratch,
-            chw,
-            first,
-            next,
-            rows,
-        }) = ops.next().transpose()?
-        else {
-            return Err(Error::InvalidModel);
-        };
-        let first = first.layer(image(chw), self.weights)?;
-        let next = next.layer(first.shape().output(), self.weights)?;
-        let [output, scratch] = arena
-            .get_disjoint_mut([dst.range()?, scratch.range()?])
-            .map_err(|_| Error::InvalidModel)?;
         let mut schedule = Schedule {
             executor,
             checkpoint: &mut checkpoint,
         };
-        crate::conv::channel_pair_from_reader(
-            &first,
-            &next,
-            &mut read,
-            output,
-            rows as usize,
-            scratch,
-            &mut schedule,
-        )?;
+        match ops.next().transpose()? {
+            Some(Op::InputConvPairRows {
+                dst,
+                scratch,
+                chw,
+                first,
+                next,
+                rows,
+            }) => {
+                let first = first.layer(image(chw), self.weights)?;
+                let next = next.layer(first.shape().output(), self.weights)?;
+                let [output, scratch] = arena
+                    .get_disjoint_mut([dst.range()?, scratch.range()?])
+                    .map_err(|_| Error::InvalidModel)?;
+                crate::conv::channel_pair_from_reader(
+                    &first,
+                    &next,
+                    &mut read,
+                    output,
+                    rows as usize,
+                    scratch,
+                    &mut schedule,
+                )?;
+            }
+            #[cfg(feature = "video")]
+            Some(Op::InputVideoPool {
+                dst,
+                scratch,
+                cthw,
+                weights,
+                bias,
+            }) => {
+                let [out, ring] = arena
+                    .get_disjoint_mut([dst.range()?, scratch.range()?])
+                    .map_err(|_| Error::InvalidModel)?;
+                let stem = crate::conv::video::Stem {
+                    cthw: cthw.map(|v| v as usize),
+                    weights: weights.read(self.weights)?,
+                    bias: bias.read(self.weights)?,
+                    relu: true,
+                };
+                stem.run_from_reader(read, out, ring, &mut schedule)?;
+            }
+            _ => return Err(Error::InvalidModel),
+        }
         completed();
         for op in ops {
             op?.execute_with(self.weights, arena, &mut schedule)?;
