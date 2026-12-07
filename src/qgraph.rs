@@ -564,6 +564,46 @@ fn finish_block(
     }
 }
 
+// Keep the target rounding sequence out of the unrolled sixteen-lane store.
+#[inline(never)]
+fn average_value(sum: f32, factor: f32, rounding: Rounding) -> i8 {
+    rounding.to_i8(sum * factor)
+}
+
+// Share the reduction loop across serial and parallel executor instantiations.
+#[inline(never)]
+fn average_channels(
+    backend: &impl BlockKernel,
+    input: &[i8],
+    channels: usize,
+    first: usize,
+    dst: &mut [i8],
+    factor: f32,
+    rounding: Rounding,
+) {
+    let pixels = input.len() / channels;
+    for (block, lanes) in dst.chunks_mut(16).enumerate() {
+        let channel = first + block * 16;
+        let span = (pixels - 1) * channels + lanes.len();
+        let values = &input[channel..][..span];
+        let mut sums = [0i32; 16];
+        if lanes.len() == 16 && backend.sum_channels(values, channels, &mut sums) {
+            for (value, sum) in lanes.iter_mut().zip(sums) {
+                *value = average_value(sum as f32, factor, rounding);
+            }
+        } else {
+            for (c, value) in lanes.iter_mut().enumerate() {
+                let sum: i64 = values[c..]
+                    .iter()
+                    .step_by(channels)
+                    .map(|&x| i64::from(x))
+                    .sum();
+                *value = average_value(sum as f32, factor, rounding);
+            }
+        }
+    }
+}
+
 impl Op {
     pub fn execute(&self, data: &[u8], rounding: Rounding, arena: &mut [i8]) -> Result<(), Error> {
         self.execute_with(data, rounding, arena, &Portable, &rows::Serial)
@@ -1118,28 +1158,15 @@ impl Op {
                     out,
                     RowWork::new(16, pixels),
                     |backend, first, dst| {
-                        for (block, lanes) in dst.chunks_mut(16).enumerate() {
-                            let channel = (first + block) * 16;
-                            let span = (pixels - 1) * channels + lanes.len();
-                            let values = &input[channel..][..span];
-                            let mut sums = [0i32; 16];
-                            if lanes.len() == 16
-                                && backend.sum_channels(values, channels, &mut sums)
-                            {
-                                for (value, sum) in lanes.iter_mut().zip(sums) {
-                                    *value = rounding.to_i8(sum as f32 * factor);
-                                }
-                            } else {
-                                for (c, value) in lanes.iter_mut().enumerate() {
-                                    let sum: i64 = values[c..]
-                                        .iter()
-                                        .step_by(channels)
-                                        .map(|&x| i64::from(x))
-                                        .sum();
-                                    *value = rounding.to_i8(sum as f32 * factor);
-                                }
-                            }
-                        }
+                        average_channels(
+                            backend,
+                            input,
+                            channels,
+                            first * 16,
+                            dst,
+                            factor,
+                            rounding,
+                        );
                         Ok(())
                     },
                 )?;
