@@ -517,3 +517,6 @@ mod tests {
         assert_eq!(kinds(&g, Mode::Compact), ["Conv", "Relu", "MaxPool"]);
     }
 }
+
+#[cfg(test)]
+mod window_tests;

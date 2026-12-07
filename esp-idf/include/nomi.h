@@ -82,6 +82,22 @@ int32_t nomi_fp32_run_dual(nomi_worker_t *worker, const uint8_t *model, size_t b
 void nomi_worker_stats(nomi_worker_t *worker, uint32_t *jobs, uint32_t *free_stack_bytes);
 void nomi_worker_destroy(nomi_worker_t *worker);
 
+// CONFIG_NOMI_VIDEO, compile-stream FP32 clip starting with the fused video stem.
+// Align state to eight bytes (e.g. heap_caps_aligned_calloc) and initialize cache floats.
+// Keep the model read-only and the cache exclusive until the state is discarded.
+// Calls on a state are exclusive. Reset on a new video or preprocessing change.
+// Readers receive relative CTHW offsets in frame order and can skip cache hits.
+typedef struct nomi_video_windows nomi_video_windows_t;
+int32_t nomi_video_sizes(const uint8_t *model, size_t bytes, size_t frames,
+                         size_t *state_bytes, size_t *cache_floats);
+int32_t nomi_video_init(nomi_video_windows_t *state, size_t state_bytes, const uint8_t *model,
+                        size_t bytes, size_t frames, float *cache, size_t cache_floats);
+void nomi_video_reset(nomi_video_windows_t *state);
+int32_t nomi_video_run(nomi_video_windows_t *state, uint64_t first_frame, float *arena,
+                       size_t arena_floats, const nomi_fp32_hooks_t *hooks);
+int32_t nomi_video_run_dual(nomi_worker_t *worker, nomi_video_windows_t *state, uint64_t first_frame,
+                            float *arena, size_t arena_floats, const nomi_fp32_hooks_t *hooks);
+
 // Greedy generation for external NOMILM01 files and mapped llama2.c v0 models.
 typedef struct {
     uint64_t file_bytes;

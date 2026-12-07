@@ -540,3 +540,6 @@ mod llm;
     any(target_arch = "xtensa", target_arch = "riscv32")
 ))]
 mod pie;
+
+#[cfg(feature = "video")]
+mod video;

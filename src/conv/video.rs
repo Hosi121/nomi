@@ -187,10 +187,10 @@ impl Filter<'_> {
             }
         }
     }
-    fn pool_frame(&self, time: usize, out: &mut [f32]) {
+    fn pool_frame(&self, time: usize, out: &mut [f32], frames: core::ops::Range<usize>) {
         let [t, h, w] = self.thw;
         let (ch, cw) = (h.div_ceil(2), w.div_ceil(2));
-        let [pt, ph, pw] = pooled([t, ch, cw]);
+        let [_, ph, pw] = pooled([t, ch, cw]);
         // Private to the executing core, independent of image width. Carry the
         // final convolution sample into the next tile's overlapping left tap.
         let mut tile = [0.; 2 * POOL_TILE];
@@ -210,7 +210,7 @@ impl Filter<'_> {
                     tile[i] = left.max(center).max(right);
                     left = right;
                 }
-                for f in consumers(time, pt) {
+                for f in frames.clone() {
                     for iy in consumers(y, ph) {
                         let start = (f * ph + iy) * pw + x0;
                         for (dst, &v) in
@@ -226,7 +226,7 @@ impl Filter<'_> {
 }
 
 // Which centers of stride-two, pad-one windows consume this coordinate?
-fn consumers(i: usize, n: usize) -> core::ops::Range<usize> {
+pub(crate) fn consumers(i: usize, n: usize) -> core::ops::Range<usize> {
     i / 2..(i.div_ceil(2) + 1).min(n)
 }
 
@@ -237,7 +237,7 @@ pub(crate) struct Stem<'a> {
     pub relu: bool,
 }
 impl Stem<'_> {
-    fn validate(&self, output: &[f32], pool: bool) -> Result<(), Error> {
+    pub(crate) fn validate(&self, output: &[f32], pool: bool) -> Result<(), Error> {
         let [c, t, h, w] = self.cthw;
         size(&self.cthw)?;
         let mut shape = [t, h.div_ceil(2), w.div_ceil(2)];
@@ -253,12 +253,12 @@ impl Stem<'_> {
         Ok(())
     }
 
-    fn frame(
+    pub(crate) fn frame(
         &self,
         time: usize,
         input: &[f32],
         output: &mut [f32],
-        pool: bool,
+        destinations: Option<core::ops::Range<usize>>,
         schedule: &mut Schedule,
     ) {
         let [c, t, h, w] = self.cthw;
@@ -280,8 +280,8 @@ impl Stem<'_> {
                     weights: &self.weights[oc * c * 27..(oc + 1) * c * 27],
                     bias: self.bias[oc],
                 };
-                if pool {
-                    filter.pool_frame(time, out);
+                if let Some(frames) = &destinations {
+                    filter.pool_frame(time, out, frames.clone());
                 } else {
                     let plane = &mut out[time * ch * cw..(time + 1) * ch * cw];
                     for (y, row) in plane.chunks_exact_mut(cw).enumerate() {
@@ -317,7 +317,35 @@ impl Stem<'_> {
             self.init_pool(output);
         }
         for time in 0..self.cthw[1] {
-            self.frame(time, input, output, pool, schedule);
+            self.frame(
+                time,
+                input,
+                output,
+                pool.then(|| consumers(time, self.cthw[1].div_ceil(2))),
+                schedule,
+            );
+        }
+        Ok(())
+    }
+
+    // Load the three real input planes needed for this convolution time.
+    // A window cache can jump over times whose spatial outputs are available.
+    pub(crate) fn read_neighbors(
+        &self,
+        time: usize,
+        next: &mut usize,
+        ring: &mut [f32],
+        read: &mut impl FnMut(usize, &mut [f32]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let [_, t, h, w] = self.cthw;
+        let plane = h * w;
+        *next = (*next).max(time.saturating_sub(1));
+        while *next < (time + 2).min(t) {
+            for (channel, history) in ring.chunks_exact_mut(t.min(3) * plane).enumerate() {
+                let at = (*next % 3) * plane;
+                read((channel * t + *next) * plane, &mut history[at..at + plane])?;
+            }
+            *next += 1;
         }
         Ok(())
     }
@@ -336,19 +364,16 @@ impl Stem<'_> {
             return Err(Error::Length);
         }
         self.init_pool(output);
-        let plane = h * w;
         let mut next = 0;
         for time in 0..t {
-            // Read each channel plane once. At time t the only live frames
-            // are t-1, t and t+1, including at both padded clip boundaries.
-            while next < (time + 2).min(t) {
-                for (channel, history) in ring.chunks_exact_mut(frames * plane).enumerate() {
-                    let at = (next % 3) * plane;
-                    read((channel * t + next) * plane, &mut history[at..at + plane])?;
-                }
-                next += 1;
-            }
-            self.frame(time, ring, output, true, schedule);
+            self.read_neighbors(time, &mut next, ring, &mut read)?;
+            self.frame(
+                time,
+                ring,
+                output,
+                Some(consumers(time, t.div_ceil(2))),
+                schedule,
+            );
         }
         Ok(())
     }

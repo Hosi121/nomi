@@ -9,6 +9,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "video")]
+mod video_window;
+#[cfg(feature = "video")]
+pub use video_window::VideoWindows;
+
 pub const MAGIC: &[u8; 8] = b"NOMIFP01";
 
 pub(crate) fn decode_plan<T: serde::de::DeserializeOwned>(
@@ -819,6 +824,7 @@ fn matrix_size(a: usize, b: usize) -> Result<usize, Error> {
 
 /// Layout: magic, arena/input.start/input.len/output_count/plan_bytes/weight_count as
 /// little-endian u32, output span pairs, postcard operations, padding to 4, and FP32 weights.
+#[derive(Clone, Copy)]
 pub struct Model<'a> {
     words: &'a [u32],
     ops: &'a [u8],
