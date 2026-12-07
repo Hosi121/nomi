@@ -64,6 +64,31 @@ module conv_strips {
       })
     }))))
 
+  // Across three nine-tap RGB rows, odd rows swap the two weight registers.
+  // The second aligned load also sets the rotation for this row before advancing.
+  run rgbRowsTest = assert(9.to(32).forall(pitch => 0.to(15).forall(offset => {
+    val inputs = range(0, 3).foldl({ addr: offset, ok: true }, (s, row) => {
+      val second = s.addr + 16
+      val rotation = second % 16
+      { addr: second + (if (row == 2) 0 else pitch - 16),
+        ok: s.ok and 0.to(8).forall(lane => {
+          val index = rotation + lane
+          val aligned = if (index < 16) (s.addr/16)*16 else (second/16)*16
+          aligned + index%16 == offset + row*pitch + lane
+        }) }
+    })
+    val weights = range(0, 27).foldl({ even: 0, odd: 1, next: 2, ok: true }, (s, tap) => {
+      val lane = tap%9
+      val useEven = (lane%2 == (tap/9)%2)
+      val loaded = tap < 25
+      { even: if (loaded and useEven) s.next else s.even,
+        odd: if (loaded and not(useEven)) s.next else s.odd,
+        next: if (loaded) s.next+1 else s.next,
+        ok: s.ok and (if (useEven) s.even else s.odd) == tap and (not(loaded) or s.next < 27) }
+    })
+    inputs.ok and weights.ok and weights.next == 27
+  })))
+
   pure def ceilDiv(n, d) = (n + d - 1) / d
   pure def lo(x, stride, pad) = if (pad > x * stride) pad - x * stride else 0
   pure def hi(x, w, k, stride, pad) = if (w + pad - x * stride < k) w + pad - x * stride else k

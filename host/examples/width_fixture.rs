@@ -27,12 +27,16 @@ fn main() -> Result<()> {
         Some("four") => (1, 4, 128, 1, 256),
         Some("eight") => (1, 8, 128, 1, 256),
         Some("below") => (1, 3, 128, 1, 128),
+        // A 57-byte row pitch varies the input alignment. Each output pixel
+        // holds two 16-channel blocks with independent filter cursors.
+        Some("rgb3") => (16, 19, 3, 3, 32),
         Some("clipped3") => (5, 7, 16, 3, 32),
         _ => bail!("unknown convolution fixture"),
     };
     // Padding by two exposes every 1..3 row/column combination, including
     // a single 16-channel tile and singleton output strips at the boundary.
-    let (kernel_rows, pad) = if fixture.as_deref() == Some("clipped3") {
+    let rgb = fixture.as_deref() == Some("rgb3");
+    let (kernel_rows, pad) = if rgb || fixture.as_deref() == Some("clipped3") {
         (3, 2)
     } else {
         (1, 0)
@@ -49,6 +53,10 @@ fn main() -> Result<()> {
         for t in 0..taps {
             data.extend((block..block + 16).map(|f| weight(f, t) as i8 as u8));
         }
+        if rgb {
+            // AlignedConv pads each 16-output filter to a whole input vector.
+            data.resize(data.len() + (taps.next_multiple_of(16) - taps) * 16, 0);
+        }
     }
     let bias_at = data.len();
     for f in 0..filters {
@@ -64,19 +72,25 @@ fn main() -> Result<()> {
     let rows = height + 2 * pad - kernel_rows + 1;
     let cols = width + 2 * pad - kernel + 1;
     let outputs = rows * cols * filters;
-    let plan = postcard::to_allocvec(&Op::Conv {
-        src: span(0, inputs),
-        dst: span(inputs, outputs),
-        weights: span(0, bias_at),
-        bias: span(bias_at, filters * 4),
-        shifts: span(shift_at, filters),
-        hwc: [height as u32, width as u32, channels as u32],
-        kernel: [kernel_rows as u32, kernel as u32],
-        stride: [1, 1],
-        pad: [pad as u32; 2],
-        groups: 1,
-        lut: None,
-    })?;
+    macro_rules! conv {
+        ($kind:ident) => {
+            Op::$kind {
+                src: span(0, inputs),
+                dst: span(inputs, outputs),
+                weights: span(0, bias_at),
+                bias: span(bias_at, filters * 4),
+                shifts: span(shift_at, filters),
+                hwc: [height as u32, width as u32, channels as u32],
+                kernel: [kernel_rows as u32, kernel as u32],
+                stride: [1, 1],
+                pad: [pad as u32; 2],
+                groups: 1,
+                lut: None,
+            }
+        };
+    }
+    let op = if rgb { conv!(AlignedConv) } else { conv!(Conv) };
+    let plan = postcard::to_allocvec(&op)?;
     let mut pack = nomi::qgraph::MAGIC.to_vec();
     for word in [
         inputs + outputs,

@@ -475,9 +475,38 @@ nomi_weight_sums:
     retw
     .size nomi_weight_sums, .-nomi_weight_sums
 
-// Interior 3x3 input rows contain 9, 24 or 48 bytes. The first two sizes
-// share two aligned loads; at an eight-byte boundary the final eight lanes
-// of a 24-byte row are a rotation of the second vector.
+#include "rgb_rows.inc"
+
+    .section .text.nomi_rgb_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_rgb_strip16
+    .type nomi_rgb_strip16, @function
+nomi_rgb_strip16:
+    entry sp, 16
+    nomi_prepare_lut
+    l32i a14, a3, 0
+    l32i a11, a3, 4
+    addi a11, a11, -16
+    l32i a5, a3, 12
+    ee.vld.128.ip q3, a4, 16
+    ee.vld.128.ip q6, a4, 16
+    mov a15, a4
+1:  nomi_load_bias
+    mov a12, a14
+    mov a4, a15
+    nomi_rgb_rows ee, a12, a11, a4, q3, q6
+    nomi_finish
+    l32i a8, a3, 16
+    beq a5, a8, 2f
+    l32i a8, a3, 8
+    add a14, a14, a8
+    l32i a8, a3, 20
+    add a5, a5, a8
+    j 1b
+2:  retw
+    .size nomi_rgb_strip16, .-nomi_rgb_strip16
+
+// Direct 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
 .macro nomi_small_strip name, ic, oc
     .section .text.\name, "ax", @progbits
     .p2align 2
@@ -499,29 +528,21 @@ nomi_weight_sums:
         movi a7, 3
         nomi_dense_row a7, a9
     .else
-    ee.ld.128.usar.ip q4, a9, 16
-    ee.ld.128.usar.ip q5, a9, 0
-    ee.src.q q0, q4, q5
-    ee.vld.128.ip q1, a4, 16
-    ee.vld.128.ip q2, a4, 16
-    .if \ic == 8
+        ee.ld.128.usar.ip q4, a9, 16
+        ee.ld.128.usar.ip q5, a9, 0
+        ee.src.q q0, q4, q5
+        ee.vld.128.ip q1, a4, 16
+        ee.vld.128.ip q2, a4, 16
         nomi_mac14
         ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
         ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 15
         ee.src.q q0, q5, q5
-    .endif
-    .irp lane,0,2,4
-        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
-        ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
-    .endr
-    .if \ic == 3
-    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 6
-    ee.vsmulas.s8.qacc q2, q0, 7
-    ee.vsmulas.s8.qacc q1, q0, 8
-    .else
-    ee.vsmulas.s8.qacc q1, q0, 6
-    ee.vsmulas.s8.qacc q2, q0, 7
-    .endif
+        .irp lane,0,2,4
+            ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
+            ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
+        .endr
+        ee.vsmulas.s8.qacc q1, q0, 6
+        ee.vsmulas.s8.qacc q2, q0, 7
     .endif
     add a12, a12, a8
     addi a13, a13, -1
@@ -549,18 +570,10 @@ nomi_weight_sums:
     l32i a8, a3, 8
     add a14, a14, a8
     l32i a8, a3, 16
-    .if \ic == 3
-        beq a5, a8, 6f
-        l32i a8, a3, 20
-        add a5, a5, a8
-        j 5b
-    .else
-        bne a5, a8, 5b
-    .endif
-6:  retw
+    bne a5, a8, 5b
+    retw
     .size \name, .-\name
 .endm
-nomi_small_strip nomi_rgb_strip16, 3, 16
 nomi_small_strip nomi_8in_strip16, 8, 16
 nomi_small_strip nomi_16in_strip8, 16, 8
 
