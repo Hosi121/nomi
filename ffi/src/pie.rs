@@ -269,6 +269,10 @@ impl BlockKernel for Pie {
                     // The dense row loop consumes all visited input and weight
                     // vectors. Advance only across the gap to the next row.
                     let row_bytes = (strip.columns * strip.input_channels) as u32;
+                    // After the last load, the cursor points just past the last
+                    // row. Overlapping windows need a negative correction.
+                    let consumed = (params.rows - 1) * params.input_row_stride + row_bytes;
+                    params.input_step = params.input_step.wrapping_sub(consumed);
                     params.input_row_stride -= row_bytes;
                     params.weight_row_stride -= row_bytes * 16;
                     nomi_strip16(
@@ -670,6 +674,7 @@ struct Projection {
     input_row_stride: u32,
     weight_row_stride: u32,
     channels: u32,
+    // Dense multi-row strips step from the last load to the next window.
     input_step: u32,
     output_gap: u32,
     output_end: *const i8,

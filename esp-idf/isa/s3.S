@@ -294,11 +294,13 @@ nomi_depth3_strip16:
     addi a9, a9, -1
     nomi_strip_rows ee, a9, a6, a3, a4, a11, a12, \full
     nomi_finish
-    l32i a8, a2, 108
-    beq a5, a8, .Lstrip_done
-    l32i a8, a2, 100
-    add a14, a14, a8
-    mov a3, a14
+    .if \full
+        beq a5, a12, .Lstrip_done
+    .else
+        l32i a8, a2, 108
+        beq a5, a8, .Lstrip_done
+    .endif
+    add a3, a3, a14
     mov a4, a15
     l32i a8, a2, 104
     add a5, a5, a8
@@ -315,7 +317,7 @@ nomi_depth3_strip16:
 nomi_strip16:
     entry sp, 16
     nomi_prepare_lut
-    mov a14, a3
+    l32i a14, a2, 100
     ee.vld.128.ip q4, a4, 16
     ee.vld.128.ip q5, a4, 16
     mov a15, a4
@@ -323,8 +325,10 @@ nomi_strip16:
     l32i a11, a2, 88
     bnez a12, .Lstrip_generic
     l32i a8, a2, 80
-    beqi a8, 3, .Lstrip_three
+    beqi a8, 3, .Lstrip_three_setup
     nomi_spatial_pixels .Lstrip_generic, 0
+.Lstrip_three_setup:
+    l32i a12, a2, 108
     nomi_spatial_pixels .Lstrip_three, 1
 .Lstrip_done:
     retw

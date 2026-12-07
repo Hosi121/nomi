@@ -64,6 +64,22 @@ module conv_strips {
       })
     }))))
 
+  // A dense strip leaves its input cursor after the final 16-byte tile.
+  // Reuse that cursor for the next window, including clipped and overlapping windows.
+  run denseCursorTest = assert(Set(16,48).forall(ch => 2.to(3).forall(rows =>
+    1.to(3).forall(cols => Set(3,7).forall(width => Set(1,2,5).forall(stride => {
+      val pitch = width*ch
+      val step = stride*ch
+      val pixels = (width-cols)/stride+1
+      val extent = (rows-1)*pitch + width*ch
+      val correction = step - ((rows-1)*pitch + cols*ch)
+      range(0, pixels).foldl({ base: 0, ok: true }, (s, p) => {
+        val end = range(0, rows).foldl(s.base, (addr, r) =>
+          addr + cols*ch + (if (r+1 == rows) 0 else pitch-cols*ch))
+        { base: end + correction, ok: s.ok and s.base == p*step and end <= extent }
+      }).ok
+    }))))))
+
   // Across three nine-tap RGB rows, odd rows swap the two weight registers.
   // The second aligned load also sets the rotation for this row before advancing.
   run rgbRowsTest = assert(9.to(32).forall(pitch => 0.to(15).forall(offset => {

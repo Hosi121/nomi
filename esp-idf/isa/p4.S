@@ -313,11 +313,8 @@ nomi_depth3_strip16:
     esp.srcmb.s8.q.qacc q0, q3, 1
     nomi_fused_lut
     esp.vst.128.ip q0, a3, 16
-    lw t4, 108(a0)
-    beq a3, t4, .Lstrip_done
-    lw t4, 100(a0)
-    add t3, t3, t4
-    mv a1, t3
+    beq a3, t1, .Lstrip_done
+    add a1, a1, t3
     mv a2, t6
     lw t4, 104(a0)
     add a3, a3, t4
@@ -332,7 +329,8 @@ nomi_depth3_strip16:
     .global nomi_strip16
     .type nomi_strip16, @function
 nomi_strip16:
-    mv t3, a1
+    lw t3, 100(a0)
+    lw t1, 108(a0)
     esp.vld.128.ip q6, a2, 16
     esp.vld.128.ip q7, a2, 16
     mv t6, a2
@@ -348,8 +346,8 @@ nomi_strip16:
     esp.movx.w.cfg t4
     bnez a6, .Lstrip_generic
     lw t4, 80(a0)
-    li t1, 3
-    beq t4, t1, .Lstrip_three
+    li a5, 3
+    beq t4, a5, .Lstrip_three
     nomi_spatial_pixels .Lstrip_generic, 0
     nomi_spatial_pixels .Lstrip_three, 1
 .Lstrip_done:
