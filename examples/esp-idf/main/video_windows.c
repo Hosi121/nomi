@@ -24,6 +24,17 @@ typedef struct {
     unsigned start, reads;
 } source_t;
 
+#if CONFIG_IDF_TARGET_ESP32S3
+// S3 uses software division. Keep the benchmark's exact quotients in flash.
+#define RGB4(i) (i) / 250.f, ((i) + 1) / 250.f, ((i) + 2) / 250.f, ((i) + 3) / 250.f
+#define RGB16(i) RGB4(i), RGB4((i) + 4), RGB4((i) + 8), RGB4((i) + 12)
+#define RGB64(i) RGB16(i), RGB16((i) + 16), RGB16((i) + 32), RGB16((i) + 48)
+static const float normalized[256] = { RGB64(0), RGB64(64), RGB64(128), RGB64(192) };
+#undef RGB64
+#undef RGB16
+#undef RGB4
+#endif
+
 static void append_frame(source_t *src, unsigned absolute) {
     uint8_t *frame = src->ring + (absolute % frames) * pixels * channels;
     for (unsigned p = 0; p < pixels; ++p)
@@ -37,7 +48,14 @@ static int32_t read_plane(void *arg, size_t offset, float *dest, size_t length) 
     unsigned c = offset / (pixels * frames);
     if (c >= channels || offset % pixels || length != pixels) return -1;
     const uint8_t *frame = src->ring + ((src->start + t) % frames) * pixels * channels;
-    for (size_t i = 0; i < length; ++i) dest[i] = (float)frame[i * channels + c] / 250.f;
+    for (size_t i = 0; i < length; ++i) {
+        uint8_t sample = frame[i * channels + c];
+#if CONFIG_IDF_TARGET_ESP32S3
+        dest[i] = normalized[sample];
+#else
+        dest[i] = (float)sample / 250.f;
+#endif
+    }
     ++src->reads;
     return 0;
 }
