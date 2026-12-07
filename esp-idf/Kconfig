@@ -1,10 +1,11 @@
 menu "nomi inference kernels"
 config NOMI_PIE
-    bool "Use aligned INT8 PIE kernels"
+    bool "Use aligned PIE kernels"
     depends on IDF_TARGET_ESP32S3 || (IDF_TARGET_ESP32P4 && !ESP32P4_SELECTS_REV_LESS_V3)
     default y
     help
-        Accelerates 16-channel blocks. Other lengths and alignments use Rust scalar kernels.
+        Accelerates INT8 channel blocks and aligned FP32 pointwise projections on S3.
+        Other shapes and alignments use the portable kernels.
 config NOMI_DUAL_CORE
     bool "Enable a persistent second core for inference"
     depends on !FREERTOS_UNICORE

@@ -585,3 +585,49 @@ nomi_point_strip16:
     j 5b
 6:  retw
     .size nomi_point_strip16, .-nomi_point_strip16
+
+// Add an ordered CHW projection to eight independent pixels at a time.
+// a2 = output, a3 = source, a4 = weights, a5 = channels,
+// a6 = input plane stride in bytes, a7 = eight-pixel strips.
+    .section .text.nomi_project8, "ax", @progbits
+    .p2align 2
+    .global nomi_project8
+    .type nomi_project8, @function
+nomi_project8:
+    entry sp, 16
+    addi a6, a6, -16
+.Lproject_strip:
+    mov a8, a3
+    mov a9, a4
+    mov a10, a2
+    ee.ldf.128.ip f3, f2, f1, f0, a10, 16
+    ee.ldf.128.ip f7, f6, f5, f4, a10, 0
+    loopnez a5, .Lproject_store
+    lsi f12, a9, 0
+    addi a9, a9, 4
+    ee.ldf.128.ip f11, f10, f9, f8, a8, 16
+    mul.s f8, f12, f8
+    mul.s f9, f12, f9
+    mul.s f10, f12, f10
+    mul.s f11, f12, f11
+    add.s f0, f0, f8
+    add.s f1, f1, f9
+    add.s f2, f2, f10
+    add.s f3, f3, f11
+    ee.ldf.128.xp f11, f10, f9, f8, a8, a6
+    mul.s f8, f12, f8
+    mul.s f9, f12, f9
+    mul.s f10, f12, f10
+    mul.s f11, f12, f11
+    add.s f4, f4, f8
+    add.s f5, f5, f9
+    add.s f6, f6, f10
+    add.s f7, f7, f11
+.Lproject_store:
+    ee.stf.128.ip f3, f2, f1, f0, a2, 16
+    ee.stf.128.ip f7, f6, f5, f4, a2, 16
+    addi a3, a3, 32
+    addi a7, a7, -1
+    bnez a7, .Lproject_strip
+    retw
+    .size nomi_project8, .-nomi_project8

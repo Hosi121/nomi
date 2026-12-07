@@ -317,6 +317,17 @@ fn add_pointwise_strided<const WIDTH: usize>(
 
 // The caller supplies one contiguous input plane per weight, in channel order.
 pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
+    add_pointwise_range(out, weights, source, out.len());
+}
+
+fn add_pointwise_range(out: &mut [f32], weights: &[f32], source: &[f32], stride: usize) {
+    #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+    if nomi_esp32s3::project(out, weights, source, stride) {
+        return;
+    }
+    if out.len() != stride {
+        return add_pointwise_strided::<14>(out, weights, source, stride);
+    }
     #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
     if let Ok(plane) = (&mut *out).try_into() {
         return add_pointwise_strip::<49, 7>(plane, weights, source);
@@ -471,11 +482,7 @@ impl<'a> Layer<'a, Fp32<'a>> {
                 .executor
                 .for_ranges(output, cost, schedule.checkpoint, &|offset, out| {
                     out.fill(self.math.bias[0]);
-                    if out.len() == ip {
-                        add_pointwise(out, self.weights, input);
-                    } else {
-                        add_pointwise_strided::<14>(out, self.weights, &input[offset..], ip);
-                    }
+                    add_pointwise_range(out, self.weights, &input[offset..], ip);
                     if self.math.use_silu {
                         for v in out {
                             *v = silu(*v);

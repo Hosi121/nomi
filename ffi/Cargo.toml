@@ -10,7 +10,7 @@ test = false
 doctest = false
 
 [features]
-esp-pie = []
+esp-pie = ["nomi/esp32s3-fp"]
 video = ["nomi/video"]
 esp-dual-core = []
 espdl-transformer = ["nomi/espdl-transformer"]
