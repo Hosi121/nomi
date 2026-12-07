@@ -395,7 +395,7 @@ Nomi の計時には `examples/esp-idf/sdkconfig.yolo32` に `CONFIG_NOMI_DUAL_C
 <a id="espdl-model-catalog"></a>
 ## ESP-DL 配布モデルの照合
 
-対象は ESP-DL 3.3.16 の `models/*/models/{s3,p4}/*.espdl` 全52ファイル。同一モデルのチップ別・解像度別の配布物も1ファイルずつ数える。変更前の Nomi（`0a33904`）は21件を変換でき、固定入力に対する全出力が18件で一致した。現在は50件がホストとターゲット向けファームの両方で一致する。S3 は22/22件、P4 rev3 は28/30件。残る2件は P4 の LTDETRv2 512・640。各行にモデルの SHA-256、入力要素のバイト幅、出力バイト数、参照 SHA-256、検証状態を記録した。[モデル別の結果](espdl_catalog.json) · [対象のリビジョン](https://github.com/espressif/esp-dl/tree/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models)
+対象は ESP-DL 3.3.16 の `models/*/models/{s3,p4}/*.espdl` 全52ファイル。同一モデルのチップ別・解像度別の配布物も1ファイルずつ数える。変更前の Nomi（`0a33904`）は21件を変換でき、固定入力に対する全出力が18件で一致した。現在の通常プランはホストとターゲット向けファームの両方で S3 の22件、P4 rev3 の30件がすべて一致する。モデルごとの入力型、arena とパックのバイト数、入力ファイルと出力の SHA-256 を記録した。[モデル別の結果](espdl_catalog.json) · [公式の配布ファイル](https://github.com/espressif/esp-dl/tree/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models)
 
 入力の第 `i` 要素は `(37 * i) % 65`。INT16 はリトルエンディアンで格納する。出力は宣言順に全テンソルを連結する。従来の6ヘッド検出器は公開 API の順序（box0、score0、box1、score1、box2、score2）を使う。参照値は各モデルを公式ランタイムで単一コア実行して採取した。ターゲットは ESP-EMU 1.4.0、ESP-IDF 5.5.2、S3 は PSRAM 8 MiB、P4 rev3 は32 MiB。この試験が確認するのは固定入力での数値互換性で、検出 AP、実機速度、消費電力には別の計測が必要になる。
 
@@ -406,7 +406,7 @@ cargo build --locked --release -p nomi-host
 python3 tools/verify_espdl_catalog.py /tmp/esp-dl-catalog
 ```
 
-ターゲットで再照合する場合は ESP-IDF の環境を読み込み、同じチップ用に2つのファームをビルドする。Nomi 用の Rust ツールチェーンは [ESP-IDF の手順](../docs/guide.ja.md) に従う。モデルは検証ごとに一時ファイルのパーティションへ書き込む。以下の例は P4 の話者照合モデルを検証する。`--filter` を省略すると指定チップの全件を検査する。`--try-pending` を加えると未対応のモデルについても成功を要求する。
+ターゲットで再照合する場合は ESP-IDF の環境を読み込み、同じチップ用に2つのファームをビルドする。Nomi 用の Rust ツールチェーンは [ESP-IDF の手順](../docs/guide.ja.md) に従う。モデルは検証ごとに一時ファイルのパーティションへ書き込む。以下の例は P4 の話者照合モデルを検証する。`--filter` を省略すると指定チップの全件を検査する。`--try-pending` を加えると選択したプランを使えないモデルについても成功を要求する。
 
 ```sh
 idf.py -C verification/catalog -B /tmp/nomi-p4 -D SDKCONFIG=/tmp/nomi-p4.cfg -D IDF_TARGET=esp32p4 build merge-bin
@@ -416,4 +416,21 @@ python3 tools/verify_espdl_catalog.py /tmp/esp-dl-catalog --chip p4 --filter sv_
   --nomi-image /tmp/nomi-p4/merged-binary.bin --reference-image /tmp/ref-p4/merged-binary.bin
 ```
 
-P4 の YOLO26n 512 では、Quint で237個の配置と参照を検査した。この実行順で同時に生存する領域の下限と、実際に予約した arena はともに 1,835,008 B。[配置を再検査する手順](#s3-の-20-ビット積和)
+ホストでは `--plan small` でも52件すべてが一致した。`--plan stream` は入力を行単位で読むプランを生成できた30件で一致する。残る22件には通常・省メモリのプランを使える。ターゲット用カタログ検証ファームは入力を arena に置く。既存の6ヘッド YOLO 用ストリーム検証は別のファームで実行する。[行入力の検証](#int8-stream)
+
+P4 で LTDETRv2 を使う場合は、公式ファイルから次のようにパックを生成する。`inspect` で入出力の要素幅、各出力のバイト数と量子化指数を確認できる。バイナリ入力でホスト推論するコマンドは `run-quant PACK INPUT OUTPUT`。符号付き INT16 の要素はリトルエンディアンで渡す。
+
+```sh
+target/release/nomi-host compile-espdl p4 /tmp/esp-dl-catalog/models/ltdetrv2/models/p4/ltdetrv2_s_512.espdl /tmp/ltdetrv2.q8
+target/release/nomi-host inspect /tmp/ltdetrv2.q8
+```
+
+Flash に置くパックと推論用 arena のサイズは次のとおり。Quint で全予約とビューの寿命・重なりを検査した。
+
+| モデル | パック | arena | 同じ実行順で同時に必要な容量 | 検査した配置・参照 |
+| --- | ---: | ---: | ---: | ---: |
+| LTDETRv2-S 512 | 14,065,993 B | 3,391,488 B | 3,391,488 B | 1,038 |
+| LTDETRv2-S 640 | 15,891,625 B | 5,299,200 B | 5,299,200 B | 1,041 |
+| YOLO26n 512 | 2,831,856 B | 1,835,008 B | 1,835,008 B | 237 |
+
+通常の P4 検証アプリは 285,056 B。`CONFIG_NOMI_ESPDL_TRANSFORMER=y` で LTDETRv2 の Attention とデコーダを含めると 316,704 B（+31,648 B）。同じ ESP-IDF 設定で両者のリンク済み `nomi_catalog.bin` を比較した。S3 の通常ビルドは 272,224 B。モデルは別パーティションに置く。配置を再検査するには `compile-espdl` に `--arena-report placement.json` を加え、`python3 tools/verify_arena.py placement.json` を実行する。

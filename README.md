@@ -61,7 +61,7 @@ On an ESP, add `esp-idf/` to the application's `EXTRA_COMPONENT_DIRS`, map the m
 
 ## Models and precision
 
-Nomi runs 50 of the 52 model files distributed for S3 and P4 in ESP-DL 3.3.16. On one deterministic input per file, the host and target firmware reproduced every output byte from ESP-DL for all 22 S3 exports and 28 of 30 P4 exports. These include mixed-precision YOLO26, PP-OCR text recognition and speaker verification. Both P4 LTDETRv2 exports are pending. The catalog records the input convention, source hashes and output digests so the comparison can be repeated. [Catalog and reproduction](verification/README.md#espdl-model-catalog)
+Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3.16. With a fixed input, the Rust host and emulated target firmware reproduced every output byte from ESP-DL for all 22 S3 exports and all 30 P4 exports. These include mixed-precision YOLO26, PP-OCR recognition and speaker verification. P4 applications that run LTDETRv2 enable `CONFIG_NOMI_ESPDL_TRANSFORMER`. Its 512 and 640 exports use 3.23 and 5.05 MiB of activation arena, respectively. [Model hashes, memory and reproduction](verification/README.md#espdl-model-catalog)
 
 | Workload | Verified configuration | Reference |
 | --- | --- | --- |
