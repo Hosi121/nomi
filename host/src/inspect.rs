@@ -97,6 +97,12 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
             m.input_elements().map_err(error)?,
             m.output_count()
         );
+        if m.input().len == 0 {
+            println!("input_mode=stream");
+            if let Ok(elements) = m.video_cache_elements(1) {
+                println!("video_window_cache_bytes_per_frame={}", elements as u64 * 4);
+            }
+        }
         operations(m.operations(), option.is_some())
     }
 }

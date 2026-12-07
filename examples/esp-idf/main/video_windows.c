@@ -10,11 +10,14 @@
 #include <string.h>
 
 enum { frames = 16, pixels = 224 * 224, channels = 3 };
-#ifdef CONFIG_IDF_TARGET_ESP32S3
+#ifdef NOMI_VIDEO_CACHE_FRAMES
+enum { cache_frames = NOMI_VIDEO_CACHE_FRAMES };
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
 enum { cache_frames = 4 };
 #else
 enum { cache_frames = 13 };
 #endif
+_Static_assert(cache_frames > 0 && cache_frames <= frames - 3, "cache must hold 1 to T-3 frames");
 
 typedef struct {
     uint8_t *ring;

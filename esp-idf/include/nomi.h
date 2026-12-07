@@ -85,7 +85,8 @@ void nomi_worker_destroy(nomi_worker_t *worker);
 // CONFIG_NOMI_VIDEO, compile-stream FP32 clip starting with the fused video stem.
 // Align state to eight bytes (e.g. heap_caps_aligned_calloc) and initialize cache floats.
 // Keep the model read-only and the cache exclusive until the state is discarded.
-// Calls on a state are exclusive. Reset on a new video or preprocessing change.
+// Keep one owner of the state and call it exclusively. After a failed init,
+// initialize successfully before use. Reset on a new video or preprocessing change.
 // Readers receive relative CTHW offsets in frame order and can skip cache hits.
 typedef struct nomi_video_windows nomi_video_windows_t;
 int32_t nomi_video_sizes(const uint8_t *model, size_t bytes, size_t frames,

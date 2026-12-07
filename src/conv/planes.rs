@@ -1,5 +1,5 @@
-//! Synchronous execution of complete CHW output planes. Each plane keeps the
-//! original input-channel and tap order, including all FP32 additions.
+//! Synchronous execution over disjoint CHW output planes or pixel ranges.
+//! Each output keeps the original input-channel and tap order.
 pub type PlaneJob<'a> = dyn Fn(usize, &mut [f32]) + Sync + 'a;
 
 /// Call the job once per plane and join all jobs before returning. Checkpoints
