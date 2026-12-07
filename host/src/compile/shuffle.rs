@@ -41,7 +41,7 @@ impl Match<'_> {
     fn branch(&self, nodes: &[(Node, bool)]) -> Option<(Node, Branch, usize)> {
         let split = &nodes.first()?.0;
         if !layout_op(split, "Split", Some("axis"))
-            || split.input.len() != 2
+            || !(1..=2).contains(&split.input.len())
             || split.output.len() != 2
         {
             return None;
@@ -62,7 +62,11 @@ impl Match<'_> {
             || full[0] != 1
             || full[1] != channels.checked_mul(2)?
             || &full[2..] != spatial
-            || self.constants.get(split.input[1].as_str())?.i64s().ok()? != [i64::from(channels); 2]
+        {
+            return None;
+        }
+        if let Some(name) = split.input.get(1).filter(|v| !v.is_empty())
+            && self.constants.get(name.as_str())?.i64s().ok()? != [i64::from(channels); 2]
         {
             return None;
         }

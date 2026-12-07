@@ -94,8 +94,33 @@ pub struct Attr {
     pub int: i64,
     #[prost(bytes = "vec", tag = "4")]
     pub string: Vec<u8>,
+    #[prost(message, optional, boxed, tag = "5")]
+    pub tensor: Option<Box<Tensor>>,
     #[prost(int64, repeated, tag = "8")]
     pub ints: Vec<i64>,
+}
+
+impl Value {
+    pub fn fp32_shape(&self) -> anyhow::Result<Vec<u32>> {
+        use anyhow::{Context, ensure};
+        let tensor = self
+            .ty
+            .as_ref()
+            .and_then(|v| v.tensor.as_ref())
+            .context("missing tensor type")?;
+        ensure!(tensor.elem == 1, "{} is not FP32", self.name);
+        tensor
+            .shape
+            .as_ref()
+            .context("missing shape")?
+            .dims
+            .iter()
+            .map(|dim| {
+                u32::try_from(dim.size.context("static shape required")?)
+                    .context("invalid dimension")
+            })
+            .collect()
+    }
 }
 
 impl Tensor {

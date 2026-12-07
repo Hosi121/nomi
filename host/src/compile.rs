@@ -138,22 +138,7 @@ impl Layout {
         );
         let mut shapes = HashMap::new();
         for v in g.inputs.iter().chain(&g.outputs).chain(&g.values) {
-            let t =
-                v.ty.as_ref()
-                    .and_then(|v| v.tensor.as_ref())
-                    .context("missing tensor type")?;
-            ensure!(t.elem == 1, "{} is not FP32", v.name);
-            let dims = t
-                .shape
-                .as_ref()
-                .context("missing shape")?
-                .dims
-                .iter()
-                .map(|x| {
-                    u32::try_from(x.size.context("static shape required")?)
-                        .context("invalid dimension")
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let dims = v.fp32_shape()?;
             elements(&dims)?;
             shapes.insert(v.name.clone(), dims);
         }
@@ -986,15 +971,22 @@ impl Compiler<'_> {
                 }
                 ensure!(offset == block);
                 if !concat {
-                    ensure!(
-                        n.input.len() == 2
-                            && sizes
+                    ensure!((1..=2).contains(&n.input.len()));
+                    if let Some(name) = n.input.get(1).filter(|v| !v.is_empty()) {
+                        ensure!(
+                            sizes
                                 == self
                                     .constants
-                                    .get(input(1)?)
+                                    .get(name.as_str())
                                     .context("constant split sizes")?
                                     .i64s()?
-                    );
+                        );
+                    } else {
+                        ensure!(
+                            sizes.windows(2).all(|pair| pair[0] == pair[1]),
+                            "unequal implicit split"
+                        );
+                    }
                 }
             }
             "Reshape" => {
@@ -1019,6 +1011,24 @@ impl Compiler<'_> {
                         count: a.len,
                     });
                 }
+            }
+            "Slice" => {
+                let dims = shape(x)?;
+                let (axis, start, end) = slice::bounds(n, dims, &self.constants)?;
+                let mut expected = dims.to_vec();
+                expected[axis] = end - start;
+                ensure!(shape(y)? == expected, "slice output shape");
+                let inner = elements(&dims[axis + 1..])?;
+                let count = (end - start) * inner;
+                self.ops.push(Op::CopyBlocks {
+                    src: span(x)?,
+                    dst,
+                    from_block: dims[axis] * inner,
+                    to_block: count,
+                    from: start * inner,
+                    to: 0,
+                    count,
+                });
             }
             "Transpose" => {
                 let a = shape(x)?;
@@ -1328,6 +1338,7 @@ fn pair_op(operations: &[Op], chw: [u32; 3], rows: u32) -> Result<Op> {
 mod heads;
 mod inplace;
 mod shuffle;
+mod slice;
 mod video;
 
 struct Plan {
@@ -1518,24 +1529,18 @@ pub fn compile(
             .any(|o| o.domain.is_empty() && o.version == 13),
         "requires ONNX opset 13"
     );
-    let g = model.graph.context("missing graph")?;
+    let mut g = model.graph.context("missing graph")?;
     ensure!(
         g.nodes.iter().all(|n| !n.kind.starts_with("Nomi")),
         "reserved compiler operation"
     );
-    let mut nodes = fused_nodes(&g, mode);
-    let constants = g
-        .initializers
-        .iter()
-        .map(|t| (t.name.as_str(), t))
-        .collect::<HashMap<_, _>>();
     let mut seen: HashSet<_> = g
         .inputs
         .iter()
         .map(|v| v.name.as_str())
-        .chain(constants.keys().copied())
+        .chain(g.initializers.iter().map(|t| t.name.as_str()))
         .collect();
-    for (n, _) in &nodes {
+    for n in &g.nodes {
         for i in &n.input {
             ensure!(
                 i.is_empty() || seen.contains(i.as_str()),
@@ -1547,6 +1552,13 @@ pub fn compile(
             ensure!(seen.insert(o), "duplicate tensor {o}");
         }
     }
+    slice::normalize(&mut g)?;
+    let mut nodes = fused_nodes(&g, mode);
+    let constants = g
+        .initializers
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect::<HashMap<_, _>>();
     let mut chosen = plan(&g, &nodes, mode)?;
     fit_budget(&g, &mut nodes, &mut chosen, mode)?;
     let mut branches = HashMap::new();

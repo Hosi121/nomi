@@ -171,3 +171,32 @@ fn shared_reshape_owner_survives_a_later_shuffle() {
         run(&pack(&g, Mode::Standard).unwrap()).1
     );
 }
+
+#[test]
+fn pytorch_half_slices_compile_to_the_same_plan_as_split() {
+    let mut g = graph(7, 2);
+    let expected = pack(&g, Mode::Compact).unwrap();
+    let mut prefix: Vec<_> = [("zero", 0), ("mid", 7), ("end", i64::MAX), ("axis", -2)]
+        .into_iter()
+        .map(|(name, v)| {
+            let mut n = node("Constant", &[], &[name]);
+            n.attrs.push(Attr {
+                name: "value".into(),
+                tensor: Some(Box::new(Tensor {
+                    dtype: 7,
+                    dims: vec![1],
+                    ints: vec![v],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            n
+        })
+        .collect();
+    prefix.push(node("Slice", &["x", "zero", "mid", "axis"], &["left"]));
+    prefix.push(node("Slice", &["x", "mid", "end", "axis"], &["right"]));
+    g.nodes.splice(0..1, prefix);
+    assert_eq!(pack(&g, Mode::Compact).unwrap(), expected);
+    g.nodes[5].input[1] = "zero".into();
+    assert!(pack(&g, Mode::Compact).is_err()); // overlapping crop contradicts its declared shape
+}
