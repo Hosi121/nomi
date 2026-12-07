@@ -87,8 +87,8 @@ fn bias(c: &mut Compiler<'_>, n: &Node, oc: u32) -> Result<Span> {
     }
 }
 
-/// With one time step, only the temporal tap aligned to the input is live.
-/// A pointwise filter also works on longer clips by flattening T and H.
+/// A single output time can fold all real frames into the input-channel axis.
+/// Pointwise convolutions that preserve time instead flatten T and H.
 pub(super) fn planar_conv(c: &mut Compiler<'_>, n: &Node, silu: bool) -> Result<()> {
     ensure!(matches!(n.input.len(), 2 | 3) && n.output.len() == 1);
     let x = &n.input[0];
@@ -131,22 +131,33 @@ pub(super) fn planar_conv(c: &mut Compiler<'_>, n: &Node, silu: bool) -> Result<
     let pointwise = kt == 1 && kh == 1 && kw == 1 && pads == [0; 6] && strides == [1; 3];
     let kt = u32::try_from(kt)?;
     let tp = u32::try_from(pads[0])?;
-    ensure!(
-        pointwise
-            || (t == 1
-                && tp < kt
-                && (1 + 2 * u64::from(tp))
+    let (chw, output_time) = if pointwise {
+        (
+            [ic, t.checked_mul(h).context("video plane height")?, width],
+            t,
+        )
+    } else {
+        // Output time zero visits tap tp+i for input frame i. Restrict the
+        // reduction to windows containing every real frame so no fabricated
+        // zero weight is applied to an unused (possibly non-finite) sample.
+        ensure!(
+            u64::from(tp) + u64::from(t) <= u64::from(kt)
+                && (u64::from(t) + 2 * u64::from(tp))
                     .checked_sub(u64::from(kt))
-                    .is_some_and(|span| span < strides[0] as u64)),
-        "temporal convolution requires a single live time slice or a pointwise filter"
-    );
+                    .is_some_and(|span| span < strides[0] as u64),
+            "temporal convolution requires a single full window or a pointwise filter"
+        );
+        (
+            [ic.checked_mul(t).context("video input channels")?, h, width],
+            1,
+        )
+    };
     let kernel = [u32::try_from(kh)?, u32::try_from(kw)?];
     let stride = [u32::try_from(strides[1])?, u32::try_from(strides[2])?];
     let pad = [u32::try_from(pads[1])?, u32::try_from(pads[2])?];
-    let chw = [ic, t.checked_mul(h).context("video plane height")?, width];
     let spec = nomi::conv::Conv2d::new(
         nomi::Image {
-            channels: ic as usize,
+            channels: chw[0] as usize,
             height: chw[1] as usize,
             width: width as usize,
         },
@@ -163,21 +174,22 @@ pub(super) fn planar_conv(c: &mut Compiler<'_>, n: &Node, silu: bool) -> Result<
             == [
                 1,
                 oc,
-                t,
-                u32::try_from(out.height)? / t,
+                output_time,
+                u32::try_from(out.height)? / output_time,
                 u32::try_from(out.width)?
             ],
         "video output shape"
     );
-    let weights = if kt == 1 {
+    let weights = if pointwise || (kt == t && tp == 0) {
         c.weight(w)?
     } else {
         let plane = elements(&kernel)? as usize;
         let taps = filter.f32s()?;
         let start = u32::try_from(c.weights.len())?;
         for temporal in taps.chunks_exact(kt as usize * plane) {
-            c.weights
-                .extend_from_slice(&temporal[tp as usize * plane..(tp as usize + 1) * plane]);
+            c.weights.extend_from_slice(
+                &temporal[tp as usize * plane..(tp as usize + t as usize) * plane],
+            );
         }
         Span {
             start,
@@ -366,20 +378,33 @@ mod tests {
                 None,
             )
         };
-        let bytes = compile_block(&graph).unwrap();
-        let model = nomi::graph::Model::load(&bytes).unwrap();
-        let mut arena = vec![0.; model.arena_elements()];
-        for (i, v) in model.input_mut(&mut arena).unwrap().iter_mut().enumerate() {
-            *v = i as f32;
-        }
-        model.run(&mut arena).unwrap();
-        let y = model.output(0).unwrap();
+        let run = |g: &Graph| {
+            let bytes = compile_block(g).unwrap();
+            let model = nomi::graph::Model::load(&bytes).unwrap();
+            let mut arena = vec![0.; model.arena_elements()];
+            for (i, v) in model.input_mut(&mut arena).unwrap().iter_mut().enumerate() {
+                *v = i as f32;
+            }
+            model.run(&mut arena).unwrap();
+            model.output(0).unwrap().read(&arena).unwrap().to_vec()
+        };
         assert_eq!(
-            &arena[y.start as usize..][..y.len as usize],
-            &[0., 2., -18., -21., 4., 6., -24., -27., 8., 10., -30., -33.]
+            run(&graph),
+            [0., 2., -18., -21., 4., 6., -24., -27., 8., 10., -30., -33.]
         );
         graph.inputs[0] = tensor("x", &[1, 2, 2, 3, 2]);
         assert!(compile_block(&graph).is_err());
+        graph.nodes[0].attrs.push(Attr {
+            name: "strides".into(),
+            ints: vec![2, 1, 1],
+            ..Default::default()
+        });
+        assert_eq!(
+            run(&graph),
+            [
+                42., 51., 162., 170., 60., 69., 178., 186., 78., 87., 194., 202.
+            ]
+        );
     }
 
     #[test]
