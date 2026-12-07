@@ -12,9 +12,23 @@ module projection_energy {
   }
   run clippedDotTest = assert(samples.forall(x => samples.forall(y =>
     samples.forall(u => samples.forall(v => bound(x,y,u,v))))))
+  // Same-sign inputs can increase the sum with only one sign of weight.
+  // For mixed signs the full squared norm is at most twice the larger half.
+  run signedPointwiseTest = assert(samples.forall(x => samples.forall(y =>
+    samples.forall(u => samples.forall(v => {
+      val signs = Set(true,false).map(pos =>
+        (if ((u >= 0) == pos) sq(u) else 0) + (if ((v >= 0) == pos) sq(v) else 0))
+      val norm = (sq(x)+sq(y)) * signs.fold(0,(a,b) => if (a > b) a else b)
+      val limit = if (x*y >= 0) norm else 2*norm
+      sq(x*u) <= limit and sq(y*v) <= limit and sq(x*u+y*v) <= limit
+    })))))
   // Any prefix of three rows has at most three times the maximum row energy.
   run windowTest = assert(0.to(8).forall(a => 0.to(8).forall(b => 0.to(8).forall(c =>
     a+b+c <= 3*Set(a,b,c).fold(0,(m,x)=>if (x>m) x else m)))))
+  run shortFilterTest = assert(0.to(31).forall(taps => {
+    val room = 524287 - taps*16384
+    room + taps*16384 <= 524287 and 0-room-taps*16384 >= -524288
+  }) and 32*16384 > 524287)
   run weightChunkTest = assert(31*sq(-128) <= 524287 and 32*sq(-128) > 524287)
   // For a nonzero filter norm, integer division yields the greatest safe
   // input energy. A zero filter adds nothing for every input.

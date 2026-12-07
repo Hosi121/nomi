@@ -665,14 +665,14 @@ impl Op {
                 } else {
                     spec.weight_elements()
                 };
-                // S3 dense 3×3 records optionally append a weight-energy limit to
+                // S3 dense 1×1 and 3×3 records can append a weight-energy limit to
                 // each sixteen bias words. Original packs have only bias words.
                 let has_limits = bias.len() != oc;
                 if has_limits
                     && !(rounding == Rounding::HalfUp
                         && !aligned
                         && groups == 1
-                        && [kh, kw] == [3, 3]
+                        && matches!([kh, kw], [3, 3] | [1, 1])
                         && oc.is_multiple_of(16)
                         && bias.len().checked_sub(oc) == Some(oc / 16))
                 {

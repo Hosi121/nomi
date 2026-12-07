@@ -521,14 +521,18 @@ nomi_copy_rows:
 // Maximum sum of squares over three consecutive NHWC pixels. Maintain the two
 // preceding pixel energies in registers; extra windows crossing a row boundary
 // only make the upper bound more conservative. Graph validation bounds sums.
-    .section .text.nomi_three_pixel_energy, "ax", @progbits
+// Save the maximum squared norm of one pixel (1x1) or three neighbors (3x3).
+.macro nomi_energy_scan name, triple
+    .section .text.\name, "ax", @progbits
     .align 4
-    .global nomi_three_pixel_energy
-    .type nomi_three_pixel_energy, @function
-nomi_three_pixel_energy:
+    .global \name
+    .type \name, @function
+\name:
     entry sp, 16
-    movi a5, 0
-    movi a6, 0
+    .if \triple
+        movi a5, 0
+        movi a6, 0
+    .endif
     movi a7, 0
     movi a8, 0
 1:  ee.zero.accx
@@ -536,16 +540,23 @@ nomi_three_pixel_energy:
     ee.vld.128.ip q0, a2, 16
     ee.vmulas.s8.accx q0, q0
 2:  ee.srs.accx a9, a8, 0
-    add a10, a5, a6
-    add a10, a10, a9
-    maxu a7, a7, a10
-    mov a5, a6
-    mov a6, a9
+    .if \triple
+        add a10, a5, a6
+        add a10, a10, a9
+        maxu a7, a7, a10
+        mov a5, a6
+        mov a6, a9
+    .else
+        maxu a7, a7, a9
+    .endif
     addi a3, a3, -1
     bnez a3, 1b
     mov a2, a7
     retw
-    .size nomi_three_pixel_energy, .-nomi_three_pixel_energy
+    .size \name, .-\name
+.endm
+nomi_energy_scan nomi_pixel_energy, 0
+nomi_energy_scan nomi_three_pixel_energy, 1
 
     .section .text.nomi_weight_squares, "ax", @progbits
     .align 4

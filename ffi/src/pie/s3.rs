@@ -86,17 +86,8 @@ fn initial_bias(block: &ChannelBlock<'_>) -> Option<([i32; 16], [u32; 16])> {
     rounded_bias(block.bias, s as u8)
 }
 
-pub(super) fn projection_bias(
-    block: &ChannelBlock<'_>,
-    measured: Option<(&RangeCache, &[&[i8]])>,
-) -> Option<[u32; 16]> {
-    let (initial, packed) = initial_bias(block)?;
-    let sums = WeightSums::collect(block.weights, 16);
-    if sums.fits(&initial, -128, 127) {
-        return Some(packed);
-    }
-    let (cache, sources) = measured?;
-    let bounds = cache.get_or_init(|| {
+fn lane_bounds<'a>(cache: &'a RangeCache, sources: &[&[i8]]) -> &'a LaneBounds {
+    cache.get_or_init(|| {
         let mut extrema = LaneBounds::default();
         for &source in sources {
             // Native dense projections accept aligned, whole 16-channel pixels.
@@ -105,7 +96,29 @@ pub(super) fn projection_bias(
             }
         }
         extrema
-    });
+    })
+}
+
+pub(super) fn projection_bias(
+    block: &ChannelBlock<'_>,
+    measured: Option<(&RangeCache, &[&[i8]])>,
+) -> Option<[u32; 16]> {
+    let (initial, packed) = initial_bias(block)?;
+    // Every tap contributes at most 128² per lane. Short filters can be
+    // certified before reading a single weight (in particular depthwise 3×3).
+    let taps = block.weights.len() / 16;
+    if taps < 32 {
+        let headroom = 524287 - (taps as i32) * 16384;
+        if initial.iter().all(|b| b.unsigned_abs() <= headroom as u32) {
+            return Some(packed);
+        }
+    }
+    let sums = WeightSums::collect(block.weights, 16);
+    if sums.fits(&initial, -128, 127) {
+        return Some(packed);
+    }
+    let (cache, sources) = measured?;
+    let bounds = lane_bounds(cache, sources);
     let low = *bounds.low.iter().min()?;
     let high = *bounds.high.iter().max()?;
     if sums.fits(&initial, low, high) {
@@ -131,6 +144,7 @@ pub(super) fn projection_bias(
 }
 
 unsafe extern "C" {
+    fn nomi_pixel_energy(x: *const i8, pixels: usize, vectors: usize) -> u32;
     fn nomi_three_pixel_energy(x: *const i8, pixels: usize, vectors: usize) -> u32;
     fn nomi_weight_squares(w: *const i8, taps: usize, output: *mut Packed);
 }
@@ -141,20 +155,39 @@ unsafe extern "C" {
 pub(super) fn energy_bias(block: &nomi::qgraph::ConvBlock<'_>, input: &[i8]) -> Option<[u32; 16]> {
     let [kh, kw, channels] = block.filter_geometry();
     let weights = block.channels.weights;
-    if block.is_depthwise() || kw != 3 || input.is_empty() {
+    let pointwise = kh == 1 && kw == 1 && block.energy_limit.is_some();
+    if block.is_depthwise()
+        || (!pointwise && kw != 3)
+        || input.is_empty()
+        || !channels.is_multiple_of(16)
+    {
         return None;
     }
     let (bias, packed) = initial_bias(&block.channels)?;
     let input_sq = *block.energy_cache.get_or_init(|| {
-        // Aligned full pixels. Each clipped filter row is contained in a run
-        // of three pixels. Including runs across rows can only raise the bound.
-        let row = unsafe {
-            nomi_three_pixel_energy(input.as_ptr(), input.len() / channels, channels / 16)
+        // Scan complete aligned pixels. For a 3x3 filter, a clipped row is
+        // contained in a three-pixel window; crossing rows only raises the bound.
+        let scan = if pointwise {
+            nomi_pixel_energy
+        } else {
+            nomi_three_pixel_energy
         };
+        let row = unsafe { scan(input.as_ptr(), input.len() / channels, channels / 16) };
         row.saturating_mul(kh as u32)
     });
     if let Some(limit) = block.energy_limit {
-        return (input_sq <= limit).then_some(packed);
+        if input_sq > limit {
+            return None;
+        }
+        if pointwise && input_sq > limit / 2 {
+            // The compiler used the larger of the positive and negative weight
+            // norms squared. A mixed-sign input needs at most twice that bound.
+            let bounds = lane_bounds(block.range_cache, &[input]);
+            if bounds.low.iter().any(|&v| v < 0) && bounds.high.iter().any(|&v| v > 0) {
+                return None;
+            }
+        }
+        return Some(packed);
     }
     let mut sums = [0u32; 16];
     for chunk in weights.chunks(31 * 16) {

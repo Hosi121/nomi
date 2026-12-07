@@ -158,7 +158,10 @@ impl BlockKernel for Pie {
                 .then_some((block.range_cache, &sources[..]));
             let signed = || s3::projection_bias(&block.channels, measured);
             let energy = || s3::energy_bias(block, sources[0]);
-            let bias = if matches!(block.filter_geometry(), [3, 3, c] if c >= 128) {
+            let bias = if block.energy_limit.is_some()
+                && matches!(block.filter_geometry(), [1, 1, _])
+                || matches!(block.filter_geometry(), [3, 3, c] if c >= 128)
+            {
                 energy().or_else(signed)
             } else {
                 signed().or_else(energy)

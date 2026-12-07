@@ -495,13 +495,18 @@ impl Compiler<'_> {
                 } else {
                     raw
                 };
+                let wide_pointwise =
+                    [kh, kw] == [1, 1] && ic >= 128 && !subpixel && !self.joined.contains_key(x);
                 let biases = if self.rounding == Rounding::HalfUp
-                    && [kh, kw] == [3, 3]
+                    && ([kh, kw] == [3, 3] || wide_pointwise)
                     && groups == 1
                     && ic.is_multiple_of(16)
                     && out.is_multiple_of(16)
                 {
-                    self.store(&energy::bias_records(b, &packed, &shifts), 4)?
+                    self.store(
+                        &energy::bias_records(b, &packed, &shifts, wide_pointwise),
+                        4,
+                    )?
                 } else {
                     self.store(b, 4)?
                 };
