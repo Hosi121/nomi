@@ -684,6 +684,7 @@ impl Compiler<'_> {
             "NomiVideoConv" | "NomiVideoRelu" | "NomiVideoReluPool" => {
                 return video::lower(self, n);
             }
+            "Conv" if shape(x)?.len() == 5 => return video::planar_conv(self, n, silu),
             "MaxPool" if shape(x)?.len() == 5 => return video::lower(self, n),
             "Relu" => {
                 ensure!(n.input.len() == 1 && shape(x)? == shape(y)?);
@@ -993,6 +994,38 @@ impl Compiler<'_> {
             "Transpose" => {
                 let a = shape(x)?;
                 ensure!(n.input.len() == 1 && a.len() >= 2);
+                // Interleave channel groups without adding a runtime opcode.
+                // A CopyBlocks instruction moves one group's contiguous planes.
+                if a.len() >= 4 && a[0] == 1 {
+                    let mut swap: Vec<_> = (0..a.len() as i64).collect();
+                    swap.swap(1, 2);
+                    if vec("perm", &[]) == swap {
+                        ensure!(
+                            shape(y)? == swap.iter().map(|&i| a[i as usize]).collect::<Vec<_>>()
+                        );
+                        let plane = elements(&a[3..])?;
+                        let group_size = elements(&a[2..])?;
+                        let src = span(x)?;
+                        for g in 0..a[1] {
+                            self.ops.push(Op::CopyBlocks {
+                                src: Span {
+                                    start: src
+                                        .start
+                                        .checked_add(g * group_size)
+                                        .context("transpose offset")?,
+                                    len: group_size,
+                                },
+                                dst,
+                                from_block: plane,
+                                to_block: a[1] * plane,
+                                from: 0,
+                                to: g * plane,
+                                count: plane,
+                            });
+                        }
+                        return Ok(());
+                    }
+                }
                 let mut perm: Vec<_> = (0..a.len() as i64).collect();
                 let last = a.len() - 1;
                 perm.swap(last, last - 1);
@@ -1117,8 +1150,11 @@ fn compact_layout(
         let (a, b) = (&pair[0].0, &pair[1].0);
         if a.kind == "Conv"
             && b.kind == "Conv"
+            && a.input
+                .first()
+                .and_then(|v| base.shapes.get(v))
+                .is_some_and(|s| s.len() == 4)
             && a.output.len() == 1
-            && !a.input.is_empty()
             && b.input.first() == a.output.first()
             && uses.get(a.output[0].as_str()) == Some(&1)
             && joins

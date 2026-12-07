@@ -21,17 +21,10 @@ static esp_err_t map_data(const char *name, size_t size, const void **data, esp_
 // RTOS yield is excluded. ESP-IDF runs the main task pinned to core 0 by default.
 static uint32_t op_start;
 static uint64_t active_cycles;
-#if defined(CONFIG_NOMI_PROFILE_OPS) && defined(NOMI_INT8) && CONFIG_NOMI_BENCHMARK_FRAMES
+#if defined(CONFIG_NOMI_PROFILE_OPS) && CONFIG_NOMI_BENCHMARK_FRAMES
 #define TIMED_OP_PROFILE 1
 static uint32_t *op_ends;
 static size_t profile_ops, profile_capacity;
-
-static void count_op(void) { ++profile_ops; }
-
-static void record_op_end(void) {
-    if (profile_ops < profile_capacity) op_ends[profile_ops] = (uint32_t)esp_timer_get_time();
-    ++profile_ops;
-}
 #endif
 #if defined(CONFIG_NOMI_PROFILE_OPS) && defined(NOMI_INT8)
 static unsigned op_index;
@@ -79,6 +72,23 @@ static void checkpoint(void) {
         after_op();
         last_yield_us = esp_timer_get_time();
     }
+}
+#endif
+
+#ifdef TIMED_OP_PROFILE
+static void count_op(void) {
+#ifndef NOMI_INT8
+    checkpoint();
+#endif
+    ++profile_ops;
+}
+
+static void record_op_end(void) {
+#ifndef NOMI_INT8
+    checkpoint();
+#endif
+    if (profile_ops < profile_capacity) op_ends[profile_ops] = (uint32_t)esp_timer_get_time();
+    ++profile_ops;
 }
 #endif
 
@@ -214,15 +224,19 @@ void app_main(void) {
 #endif
 #else
         last_yield_us = start;
+        void (*completed)(void) = checkpoint;
+#ifdef TIMED_OP_PROFILE
+        completed = warmup ? count_op : (capture ? record_op_end : checkpoint);
+#endif
 #if defined(CONFIG_NOMI_DUAL_CORE)
         const nomi_fp32_hooks_t hooks = {.read = input_count ? NULL : read_input,
-                                         .after_op = checkpoint, .checkpoint = checkpoint};
+                                         .after_op = completed, .checkpoint = checkpoint};
         if (dual)
             err = nomi_fp32_run_dual(worker, model, MODEL_BYTES, arena, capacity, &hooks);
         else
 #endif
-        err = input_count ? nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, checkpoint, checkpoint)
-                          : nomi_run_from_reader(model, MODEL_BYTES, arena, capacity, NULL, read_input, checkpoint, checkpoint);
+        err = input_count ? nomi_run_with_callbacks(model, MODEL_BYTES, arena, capacity, completed, checkpoint)
+                          : nomi_run_from_reader(model, MODEL_BYTES, arena, capacity, NULL, read_input, completed, checkpoint);
 #endif
         active_cycles += (uint32_t)(esp_cpu_get_cycle_count()-op_start);
         int64_t elapsed = esp_timer_get_time() - start;

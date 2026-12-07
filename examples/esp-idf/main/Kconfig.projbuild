@@ -15,11 +15,11 @@ config NOMI_BENCHMARK_FRAMES
         Restore the input and verify all outputs after each timed inference.
         With a dual-core worker, run this many frames in each mode.
 config NOMI_PROFILE_OPS
-    bool "Profile INT8 graph operations"
+    bool "Profile graph operations"
     default n
     help
         With timed frames, buffer operator wall times and print them after
         each inference. Pair every profile with a clean frame on the same
         core count. The warmup sizes the four-byte-per-operator buffer.
-        With zero timed frames, print cycles at the yielding checkpoints.
+        For INT8 with zero timed frames, print cycles at the yielding checkpoints.
 endmenu

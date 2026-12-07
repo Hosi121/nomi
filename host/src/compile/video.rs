@@ -1,4 +1,4 @@
-//! Fixed-shape NCTHW video stem. Only collapse private tensors when every
+//! Fixed-shape NCTHW convolutions and video stem. Only collapse private tensors when every
 //! operator has the exact geometry implemented by the target kernel.
 use super::*;
 
@@ -65,6 +65,134 @@ pub(super) fn node(
     }
 }
 
+fn bias(c: &mut Compiler<'_>, n: &Node, oc: u32) -> Result<Span> {
+    if let Some(name) = n.input.get(2).filter(|s| !s.is_empty()) {
+        ensure!(
+            c.constants.get(name.as_str()).context("video bias")?.dims == [i64::from(oc)],
+            "video bias shape"
+        );
+        c.weight(name)
+    } else {
+        let start = u32::try_from(c.weights.len())?;
+        let end = start.checked_add(oc).context("video bias size")?;
+        c.weights.resize(end as usize, 0.);
+        Ok(Span { start, len: oc })
+    }
+}
+
+/// With one time step, only the temporal tap aligned to the input is live.
+/// A pointwise filter also works on longer clips by flattening T and H.
+pub(super) fn planar_conv(c: &mut Compiler<'_>, n: &Node, silu: bool) -> Result<()> {
+    ensure!(matches!(n.input.len(), 2 | 3) && n.output.len() == 1);
+    let x = &n.input[0];
+    let w = &n.input[1];
+    let y = &n.output[0];
+    let &[1, ic, t, h, width] = c.layout.shapes[x].as_slice() else {
+        bail!("expected batch-one NCTHW");
+    };
+    let src = *c.layout.spans.get(x).context("video input storage")?;
+    let dst = c.layout.spans[y];
+    let filter = c
+        .constants
+        .get(w.as_str())
+        .context("constant video weights")?;
+    let &[oc, per_group, kt, kh, kw] = filter.dims.as_slice() else {
+        bail!("expected [output, input/group, time, height, width] video weights");
+    };
+    let oc = u32::try_from(oc)?;
+    let attr = |name: &str| n.attrs.iter().find(|a| a.name == name);
+    let vector = |name: &str, default: &[i64]| {
+        attr(name).map_or_else(|| default.to_vec(), |a| a.ints.clone())
+    };
+    let pads = vector("pads", &[0; 6]);
+    let strides = vector("strides", &[1; 3]);
+    ensure!(
+        kt > 0
+            && kh > 0
+            && kw > 0
+            && vector("kernel_shape", &[kt, kh, kw]) == [kt, kh, kw]
+            && vector("dilations", &[1; 3]) == [1; 3]
+            && attr("auto_pad").is_none_or(|a| a.string == b"NOTSET")
+            && pads.len() == 6
+            && pads[..3] == pads[3..]
+            && strides.len() == 3
+            && strides.iter().all(|s| *s > 0),
+        "unsupported video convolution geometry"
+    );
+    let groups = u32::try_from(attr("group").map_or(1, |a| a.int))?;
+    ensure!(groups > 0 && ic.is_multiple_of(groups) && i64::from(ic / groups) == per_group);
+    let pointwise = kt == 1 && kh == 1 && kw == 1 && pads == [0; 6] && strides == [1; 3];
+    let kt = u32::try_from(kt)?;
+    let tp = u32::try_from(pads[0])?;
+    ensure!(
+        pointwise
+            || (t == 1
+                && tp < kt
+                && (1 + 2 * u64::from(tp))
+                    .checked_sub(u64::from(kt))
+                    .is_some_and(|span| span < strides[0] as u64)),
+        "temporal convolution requires a single live time slice or a pointwise filter"
+    );
+    let kernel = [u32::try_from(kh)?, u32::try_from(kw)?];
+    let stride = [u32::try_from(strides[1])?, u32::try_from(strides[2])?];
+    let pad = [u32::try_from(pads[1])?, u32::try_from(pads[2])?];
+    let chw = [ic, t.checked_mul(h).context("video plane height")?, width];
+    let spec = nomi::conv::Conv2d::new(
+        nomi::Image {
+            channels: ic as usize,
+            height: chw[1] as usize,
+            width: width as usize,
+        },
+        oc as usize,
+        kernel.map(|v| v as usize),
+        stride.map(|v| v as usize),
+        pad.map(|v| v as usize),
+        groups as usize,
+    )
+    .map_err(|e| anyhow!("video convolution: {e:?}"))?;
+    let out = spec.output();
+    ensure!(
+        c.layout.shapes[y]
+            == [
+                1,
+                oc,
+                t,
+                u32::try_from(out.height)? / t,
+                u32::try_from(out.width)?
+            ],
+        "video output shape"
+    );
+    let weights = if kt == 1 {
+        c.weight(w)?
+    } else {
+        let plane = elements(&kernel)? as usize;
+        let taps = filter.f32s()?;
+        let start = u32::try_from(c.weights.len())?;
+        for temporal in taps.chunks_exact(kt as usize * plane) {
+            c.weights
+                .extend_from_slice(&temporal[tp as usize * plane..(tp as usize + 1) * plane]);
+        }
+        Span {
+            start,
+            len: u32::try_from(c.weights.len())? - start,
+        }
+    };
+    let bias = bias(c, n, oc)?;
+    c.ops.push(Op::Conv {
+        src,
+        dst,
+        chw,
+        weights,
+        bias,
+        kernel,
+        stride,
+        pad,
+        groups,
+        silu,
+    });
+    Ok(())
+}
+
 pub(super) fn lower(c: &mut Compiler<'_>, n: &Node) -> Result<()> {
     let x = &n.input[0];
     let y = &n.output[0];
@@ -108,18 +236,7 @@ pub(super) fn lower(c: &mut Compiler<'_>, n: &Node) -> Result<()> {
             "video conv output shape"
         );
         let weights = c.weight(&n.input[1])?;
-        let bias = if let Some(name) = n.input.get(2).filter(|s| !s.is_empty()) {
-            ensure!(
-                c.constants.get(name.as_str()).context("video bias")?.dims == [i64::from(oc)],
-                "video bias shape"
-            );
-            c.weight(name)?
-        } else {
-            let start = u32::try_from(c.weights.len())?;
-            let end = start.checked_add(oc).context("video bias size")?;
-            c.weights.resize(end as usize, 0.);
-            Span { start, len: oc }
-        };
+        let bias = bias(c, n, oc)?;
         if src.len == 0 {
             ensure!(pool, "streamed video needs a fused pool");
             c.ops.push(Op::InputVideoPool {
@@ -148,6 +265,115 @@ pub(super) fn lower(c: &mut Compiler<'_>, n: &Node) -> Result<()> {
 mod tests {
     use super::*;
     use crate::onnx::{Attr, Value};
+
+    // Exercise the public pack compiler and runtime so that the selected temporal
+    // taps, contiguous layout and channel permutation are checked together.
+    fn tensor(name: &str, dims: &[i64]) -> Value {
+        Value {
+            name: name.into(),
+            ty: Some(onnx::Type {
+                tensor: Some(onnx::TensorType {
+                    elem: 1,
+                    shape: Some(onnx::Shape {
+                        dims: dims
+                            .iter()
+                            .map(|&size| onnx::Dim { size: Some(size) })
+                            .collect(),
+                    }),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn singleton_time_convolution_then_channel_interleave() {
+        let shape = [1, 2, 1, 3, 2];
+        let mut graph = Graph {
+            inputs: vec![tensor("x", &shape)],
+            values: vec![tensor("filtered", &shape), tensor("groups", &[1, 2, 3, 2])],
+            outputs: vec![tensor("y", &[1, 3, 2, 2])],
+            initializers: vec![
+                Tensor {
+                    name: "w".into(),
+                    dtype: 1,
+                    dims: vec![2, 1, 3, 1, 1],
+                    floats: vec![19., 2., 7., 17., -3., 11.],
+                    ..Default::default()
+                },
+                Tensor {
+                    name: "shape".into(),
+                    dtype: 7,
+                    dims: vec![4],
+                    ints: vec![1, 2, 3, 2],
+                    ..Default::default()
+                },
+            ],
+            nodes: vec![
+                Node {
+                    kind: "Conv".into(),
+                    input: vec!["x".into(), "w".into()],
+                    output: vec!["filtered".into()],
+                    attrs: vec![
+                        Attr {
+                            name: "group".into(),
+                            int: 2,
+                            ..Default::default()
+                        },
+                        Attr {
+                            name: "pads".into(),
+                            ints: vec![1, 0, 0, 1, 0, 0],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                Node {
+                    kind: "Reshape".into(),
+                    input: vec!["filtered".into(), "shape".into()],
+                    output: vec!["groups".into()],
+                    ..Default::default()
+                },
+                Node {
+                    kind: "Transpose".into(),
+                    input: vec!["groups".into()],
+                    output: vec!["y".into()],
+                    attrs: vec![Attr {
+                        name: "perm".into(),
+                        ints: vec![0, 2, 1, 3],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+        };
+        let compile_block = |g: &Graph| {
+            compile(
+                onnx::Model {
+                    graph: Some(g.clone()),
+                    opset: vec![onnx::Opset {
+                        domain: String::new(),
+                        version: 13,
+                    }],
+                },
+                Mode::Compact,
+                None,
+            )
+        };
+        let bytes = compile_block(&graph).unwrap();
+        let model = nomi::graph::Model::load(&bytes).unwrap();
+        let mut arena = vec![0.; model.arena_elements()];
+        for (i, v) in model.input_mut(&mut arena).unwrap().iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        model.run(&mut arena).unwrap();
+        let y = model.output(0).unwrap();
+        assert_eq!(
+            &arena[y.start as usize..][..y.len as usize],
+            &[0., 2., -18., -21., 4., 6., -24., -27., 8., 10., -30., -33.]
+        );
+        graph.inputs[0] = tensor("x", &[1, 2, 2, 3, 2]);
+        assert!(compile_block(&graph).is_err());
+    }
 
     #[test]
     fn only_absorb_unobservable_edges_and_matching_pool_geometry() {

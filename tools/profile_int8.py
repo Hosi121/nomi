@@ -1,4 +1,4 @@
-"""Export a checked ESP-IDF INT8 profile frame as a Chrome/Perfetto trace."""
+"""Export a checked ESP-IDF INT8 or FP32 graph profile frame as a Chrome/Perfetto trace."""
 import argparse
 import hashlib
 import json
@@ -11,7 +11,7 @@ import subprocess
 def describe(line):
     op = line.split(" ", 2)[1]
     attrs = {}
-    for key in ("hwc", "kernel", "stride", "pad", "spatial", "channels", "dims"):
+    for key in ("chw", "hwc", "kernel", "stride", "pad", "spatial", "channels", "dims"):
         m = re.search(rf"\b{key}: (\[[0-9, ]+\])", line)
         if m:
             attrs[key] = json.loads(m[1])
@@ -26,14 +26,17 @@ def describe(line):
         kh, kw = attrs["kernel"]
         category += f" {kh}x{kw}"
         if attrs.get("groups", 1) > 1:
-            category += " depthwise"
+            channels = attrs["chw"][0] if "chw" in attrs else attrs.get("hwc", [None])[-1]
+            category += " depthwise" if channels == attrs["groups"] else " grouped"
     return op, category, attrs
 
 
 def captured_frames(log, model, count):
-    if re.findall(r"profile model_sha256=([0-9a-f]{64})", log) != [hashlib.sha256(model.read_bytes()).hexdigest()]:
+    pack = model.read_bytes()
+    if re.findall(r"profile model_sha256=([0-9a-f]{64})", log) != [hashlib.sha256(pack).hexdigest()]:
         raise ValueError("expected a single capture of the supplied model")
-    if not re.search(r"YOLO PASS values=\d+ failures=0 max_abs=0\.0+ ", log):
+    passed = re.search(r"YOLO PASS values=\d+ failures=0 max_abs=(\d+\.\d+) ", log)
+    if not passed or (pack.startswith(b"NOMIQ801") and float(passed[1]) != 0):
         raise ValueError("missing successful output check")
     samples = {}
     for frame, op, us in re.findall(r"profile frame=(\d+) op=(\d+) us=(\d+)", log):
