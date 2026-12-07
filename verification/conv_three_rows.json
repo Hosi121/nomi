@@ -1,0 +1,197 @@
+{
+  "baseline": "4149e45c74d948bce4c7758649f4131742bbaea4",
+  "unrolled": "771314cd39798724b43f18dfc33fa21b29e2a9f9",
+  "internal_ram_probe": "conv_filter_staging.patch applied to baseline",
+  "esp_dl_revision": "1fedcc4a67ce1dcedb7132526df2e089d2d6f798",
+  "conditions": "ESP-EMU 1.4.0, ESP-IDF 5.5.2, release speed profile. S3 160 MHz/8 MiB PSRAM, P4 rev3 400 MHz/32 MiB PSRAM. 32 MiB flash, resident inputs, flash-mapped model. esp_timer guest microseconds. Three unprofiled samples per core count after warm-up, interleaved with profile frames.",
+  "rust_targets": {"s3": "Xtensa Rust 1.97.0.0", "p4": "rustc 1.97.1, riscv32imafc-unknown-none-elf"},
+  "patterns": ["deterministic", "signed xorshift32", "alternating extremes", "zeros", "bus photo"],
+  "chips": {
+    "s3": {
+      "pack_sha256": "9017626a5bfe2ac6e1461ad2a8521642fbd002be4d7b3646da7dd316cc8cc215",
+      "photo_input_sha256": "f2ab4a2c85d2818a77423698f3d5cae291e67b6889750130184368d41d5a2c22",
+      "reference_output_sha256_by_pattern": [
+        "94699dc1f7a3b5cf195ffc21b7431852269a6708e22cfe203b197cc3172de226",
+        "a1286427ecff14d2833fe328123a16c4e53f790e4f1c799c4e592849f588973c",
+        "67972b31e009457709533bf4ca2ec8a1953c3ae2265d83c0efc273a1bf52da49",
+        "b1e2032b5de10472277e6315065f636ca6dd2ecc3939da854a3cda3664247c43",
+        "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2"
+      ],
+      "output_bytes": 302400,
+      "arena_bytes": 716800,
+      "worker_heap_bytes": 4748,
+      "photo": {
+        "baseline": {
+          "clean_by_cores_us": {
+            "1": [581119, 581119, 581119],
+            "2": [307002, 307025, 307025]
+          },
+          "dense_3x3_2core_us": [130178, 130178, 130178],
+          "op9_2core_us": [14822, 14822, 14822],
+          "op106_2core_us": [14592, 14592, 14592],
+          "verifier_app_bytes": 251232,
+          "min_worker_stack_free_bytes": 1448,
+          "filter_workspace_bytes": 0
+        },
+        "internal_ram": {
+          "clean_by_cores_us": {
+            "1": [585240, 585240, 585240],
+            "2": [310460, 310427, 310427]
+          },
+          "dense_3x3_2core_us": [133349, 133349, 133349],
+          "op9_2core_us": [14997, 14997, 14997],
+          "op106_2core_us": [14768, 14768, 14768],
+          "verifier_app_bytes": 251904,
+          "min_worker_stack_free_bytes": 1416,
+          "filter_workspace_bytes": 18432
+        },
+        "unrolled": {
+          "clean_by_cores_us": {
+            "1": [577677, 577677, 577677],
+            "2": [305257, 305258, 305258]
+          },
+          "dense_3x3_2core_us": [128416, 128416, 128416],
+          "op9_2core_us": [14628, 14628, 14628],
+          "op106_2core_us": [14416, 14416, 14416],
+          "verifier_app_bytes": 251744,
+          "min_worker_stack_free_bytes": 1320,
+          "filter_workspace_bytes": 0
+        }
+      },
+      "baseline_synthetic_by_pattern_us": {
+        "0": {
+          "1": [580747, 580747, 580747],
+          "2": [306503, 306513, 306512]
+        },
+        "1": {
+          "1": [597355, 597355, 597355],
+          "2": [316329, 316347, 316347]
+        },
+        "2": {
+          "1": [590368, 590368, 590368],
+          "2": [312106, 312117, 312117]
+        },
+        "3": {
+          "1": [580839, 580839, 580839],
+          "2": [306568, 306555, 306566]
+        }
+      },
+      "unrolled_synthetic_by_pattern_us": {
+        "0": {
+          "1": [577307, 577307, 577307],
+          "2": [304742, 304770, 304770]
+        },
+        "1": {
+          "1": [593963, 593963, 593963],
+          "2": [314647, 314640, 314640]
+        },
+        "2": {
+          "1": [586950, 586950, 586950],
+          "2": [310383, 310377, 310377]
+        },
+        "3": {
+          "1": [577397, 577396, 577396],
+          "2": [304814, 304814, 304814]
+        }
+      },
+      "unrolled_mobilenetv2_photo_us": {
+        "1": [239124, 239124, 239124],
+        "2": [135517, 135518, 135518]
+      },
+      "unrolled_clipped3_output_bytes": 2016
+    },
+    "p4": {
+      "pack_sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6",
+      "photo_input_sha256": "422bfcdd0d724e8d672cb5ac526ed7d060d05091885f267041ed66e88390dfa2",
+      "reference_output_sha256_by_pattern": [
+        "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3",
+        "2264ede5f362a2751006121191fa0c287fdf2af021e51f90fc21f95460c19f17",
+        "1f221db010a8a4ed9fea3097836a92ac9e16bd4424dd2f35b05c83288729fc74",
+        "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
+        "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625"
+      ],
+      "output_bytes": 302400,
+      "arena_bytes": 716800,
+      "worker_heap_bytes": 4748,
+      "photo": {
+        "baseline": {
+          "clean_by_cores_us": {
+            "1": [191733, 191733, 191733],
+            "2": [98889, 98889, 98889]
+          },
+          "dense_3x3_2core_us": [46551, 46551, 46551],
+          "op9_2core_us": [5490, 5490, 5490],
+          "op106_2core_us": [5413, 5413, 5413],
+          "verifier_app_bytes": 254256,
+          "min_worker_stack_free_bytes": 2264,
+          "filter_workspace_bytes": 0
+        },
+        "internal_ram": {
+          "clean_by_cores_us": {
+            "1": [192980, 192980, 192980],
+            "2": [100071, 100080, 100080]
+          },
+          "dense_3x3_2core_us": [47680, 47680, 47680],
+          "op9_2core_us": [5554, 5554, 5554],
+          "op106_2core_us": [5473, 5473, 5473],
+          "verifier_app_bytes": 254768,
+          "min_worker_stack_free_bytes": 2216,
+          "filter_workspace_bytes": 18432
+        },
+        "unrolled": {
+          "clean_by_cores_us": {
+            "1": [190207, 190207, 190207],
+            "2": [98118, 98120, 98120]
+          },
+          "dense_3x3_2core_us": [45766, 45766, 45766],
+          "op9_2core_us": [5404, 5404, 5404],
+          "op106_2core_us": [5335, 5335, 5335],
+          "verifier_app_bytes": 254784,
+          "min_worker_stack_free_bytes": 2264,
+          "filter_workspace_bytes": 0
+        }
+      },
+      "baseline_synthetic_by_pattern_us": {
+        "0": {
+          "1": [191700, 191700, 191700],
+          "2": [98868, 98885, 98885]
+        },
+        "1": {
+          "1": [191695, 191695, 191695],
+          "2": [98864, 98864, 98864]
+        },
+        "2": {
+          "1": [191701, 191701, 191701],
+          "2": [98869, 98868, 98868]
+        },
+        "3": {
+          "1": [191693, 191693, 191693],
+          "2": [98865, 98870, 98870]
+        }
+      },
+      "unrolled_synthetic_by_pattern_us": {
+        "0": {
+          "1": [190175, 190175, 190175],
+          "2": [98102, 98104, 98104]
+        },
+        "1": {
+          "1": [190169, 190169, 190169],
+          "2": [98098, 98101, 98101]
+        },
+        "2": {
+          "1": [190175, 190175, 190175],
+          "2": [98094, 98104, 98104]
+        },
+        "3": {
+          "1": [190167, 190167, 190167],
+          "2": [98087, 98100, 98100]
+        }
+      },
+      "unrolled_mobilenetv2_photo_us": {
+        "1": [88852, 88852, 88852],
+        "2": [47529, 47526, 47526]
+      },
+      "unrolled_clipped3_output_bytes": 2016
+    }
+  }
+}
