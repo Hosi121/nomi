@@ -469,9 +469,12 @@ fn fused_nodes(g: &Graph, mode: Mode) -> Vec<(Node, bool)> {
     let mut nodes = vec![];
     let mut i = 0;
     while i < g.nodes.len() {
-        if let Some((node, count)) =
-            video::node(&g.nodes[i..], &uses, !matches!(mode, Mode::Standard))
-        {
+        if let Some((node, count)) = video::node(
+            &g.nodes[i..],
+            &g.initializers,
+            &uses,
+            !matches!(mode, Mode::Standard),
+        ) {
             nodes.push((node, false));
             i += count;
             continue;

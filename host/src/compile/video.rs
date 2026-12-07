@@ -30,11 +30,18 @@ fn geometry(n: &Node, pool: bool) -> bool {
 
 pub(super) fn node(
     nodes: &[Node],
+    initializers: &[Tensor],
     uses: &HashMap<&String, usize>,
     compact: bool,
 ) -> Option<(Node, usize)> {
     let conv = nodes.first()?;
     if !geometry(conv, false) {
+        return None;
+    }
+    // ONNX can omit kernel_shape. Padding and stride alone do not identify
+    // a 3x3x3 stem: other filters may still lower to an ordinary 2D kernel.
+    let filter = initializers.iter().find(|w| w.name == conv.input[1])?;
+    if !matches!(filter.dims.as_slice(), [_, _, 3, 3, 3]) {
         return None;
     }
     let mut n = conv.clone();
@@ -394,6 +401,11 @@ mod tests {
             }
         }
         let mut g = Graph {
+            initializers: vec![Tensor {
+                name: "weight".into(),
+                dims: vec![6, 4, 3, 3, 3],
+                ..Default::default()
+            }],
             nodes: vec![
                 op(
                     "Conv",
@@ -440,5 +452,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(kinds(&g, Mode::Compact), ["NomiVideoRelu", "MaxPool"]);
+        g.initializers[0].dims[3] = 2;
+        assert_eq!(kinds(&g, Mode::Compact), ["Conv", "Relu", "MaxPool"]);
     }
 }
