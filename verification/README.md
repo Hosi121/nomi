@@ -434,3 +434,57 @@ Flash に置くパックと推論用 arena のサイズは次のとおり。Quin
 | YOLO26n 512 | 2,831,856 B | 1,835,008 B | 1,835,008 B | 237 |
 
 通常の P4 検証アプリは 285,056 B。`CONFIG_NOMI_ESPDL_TRANSFORMER=y` で LTDETRv2 の Attention とデコーダを含めると 316,704 B（+31,648 B）。同じ ESP-IDF 設定で両者のリンク済み `nomi_catalog.bin` を比較した。S3 の通常ビルドは 272,224 B。モデルは別パーティションに置く。配置を再検査するには `compile-espdl` に `--arena-report placement.json` を加え、`python3 tools/verify_arena.py placement.json` を実行する。
+
+<a id="yowo-video-stem"></a>
+
+## YOWOv2-Nano の時空間畳み込み
+
+UCF101-24 用の16フレーム版から、3D経路の先頭の Conv3d・BatchNorm・ReLU・MaxPool3d を取り出した。入力は FP32 の `[1,3,16,224,224]`。エクスポート時に推論用 BatchNorm を畳み込みの重みとバイアスに畳み込む。独立した PyTorch 参照では元の4演算を実行する。固定の合成クリップで、602,112 出力の最大絶対誤差は 8.35×10⁻⁷ 未満。ホストの3プラン、P4 の全試行、S3 のストリーム実行は相互にビット一致した。[公式チェックポイント](https://github.com/yjh0410/YOWOv2#experiment) · [測定値とハッシュ](yowo_stem_results.json)
+
+| ターゲットとプラン | FP32 アリーナ | 1コア | 2コア |
+| --- | ---: | ---: | ---: |
+| P4 通常 | 28,901,376 B | 6.174 s | 3.077 s |
+| P4 融合・入力常駐 | 12,042,240 B | 5.802 s | 2.902 s |
+| P4 融合・3フレーム入力 | 4,214,784 B | 5.951 s | 3.051 s |
+| S3 融合・3フレーム入力 | 4,214,784 B | 18.336 s | 9.640 s |
+
+ESP-EMU 1.4.0 のゲスト時間。P4 rev3 は 400 MHz・32 MiB PSRAM で各3回の中央値、S3 は 160 MHz・8 MiB PSRAM で各1回。入力常駐版は値の用意を計測前に行い、ストリーム版はコールバック内で同じ値を生成する時間も含む。計測区間には RTOS への yield が含まれる。P4 の同じ検証アプリは動画カーネル無効時 241,584 B、有効時 256,800 B。ストリーム版のモデルパックは別途 7,936 B。
+
+P4 の1コアでは、畳み込みの1行を PSRAM に置く試作の融合版は 6.301 s で、同じ試作の一括版 6.112 s を上回った。表の実装は行片を各コアのスタックに置き、3×3 の空間フィルターを加算してから部分和を書き戻す。学習済みの重み、積和の順序、出力はどの試作でも同じ。
+
+通常プランでも畳み込みと ReLU は1演算にする。融合版では、畳み込みの結果を最大64個のプーリング出力に対応する行片ごとに計算し、その場で出力に最大値を書き込む。行片の左端が前の行片と共有する1値を引き継ぐ。各コアの一時配列は512 B。両コアは別々の出力チャネルを担当する。途中のテンソルをグラフ出力などが参照する場合はその値を保持する。入力をストリームにすると、各フレームの各チャネル面を1回ずつ読み、3フレーム分の入力 1,806,336 B とプーリング出力 2,408,448 B で実行できる。このアリーナ容量はタスクのスタック、ワーカー、カメラ用バッファを含まない。
+
+```sh
+out="$PWD/target/yowo-stem"
+mkdir -p "$out"
+curl -fL https://github.com/yjh0410/YOWOv2/releases/download/yowo_v2_weight/yowo_v2_nano_ucf24.pth -o "$out/trained.pth"
+python3 verification/yowo_stem.py "$out/trained.pth" "$out"
+cargo build --locked --release -p nomi-host
+for mode in compile compile-small compile-stream; do
+  target/release/nomi-host "$mode" "$out/stem.onnx" "$out/$mode.nomi" --arena-report "$out/$mode.json"
+  target/release/nomi-host run "$out/$mode.nomi" "$out/clip.f32" "$out/$mode.f32"
+  python3 tools/verify_arena.py "$out/$mode.json" --quint quint
+done
+cmp "$out/compile.f32" "$out/compile-small.f32"
+cmp "$out/compile.f32" "$out/compile-stream.f32"
+python3 -c 'import numpy as n,sys; a,b=(n.fromfile(f,"<f4") for f in sys.argv[1:]); n.testing.assert_allclose(a,b,rtol=1e-5,atol=1e-4)' "$out/compile.f32" "$out/pytorch.f32"
+quint test verification/video_pool.qnt --backend typescript
+```
+
+ESP-IDF では同梱の FP32 検証アプリを使う。P4 用の例を示す。S3 の上記の計測ではチップを `esp32s3` にし、ESP32-P4 のリビジョン指定を外し、PSRAM を 8 MiB、`CONFIG_NOMI_BENCHMARK_FRAMES=1`、`CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144` に設定した。
+
+```sh
+cp examples/esp-idf/sdkconfig.yolo32 "$out/defaults"
+cat >> "$out/defaults" <<'CONFIG'
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_NOMI_VIDEO=y
+CONFIG_NOMI_DUAL_CORE=y
+CONFIG_NOMI_BENCHMARK_FRAMES=3
+CONFIG
+idf.py -C examples/esp-idf -B "$out/p4" -D IDF_TARGET=esp32p4 \
+  -D SDKCONFIG="$out/p4/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/defaults" \
+  -D NOMI_YOLO_PACK="$out/compile-stream.nomi" -D NOMI_YOLO_REFERENCE="$out/compile.f32" build merge-bin
+python3 tools/check_qemu.py "$out/p4" --chip esp32p4 --psram-mib 32 --esp-emu esp-emu --marker 'nomi: YOLO PASS'
+```
+
+この検証が扱うのは学習済みの先頭ブロックまで。後続の 3D depthwise 畳み込み、チャネルシャッフル、2D 経路との合流を含めた行動検出精度と実機での速度は未測定。

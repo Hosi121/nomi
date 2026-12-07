@@ -1,0 +1,192 @@
+{
+  "nomi_revision": "7501276fe66425bcceeed72a83ff86895914fff1",
+  "upstream": "https://github.com/yjh0410/YOWOv2/tree/9e8d23c11ad26ef5e6cfc01e3f4f1112dee634bf",
+  "checkpoint": "https://github.com/yjh0410/YOWOv2/releases/download/yowo_v2_weight/yowo_v2_nano_ucf24.pth",
+  "checkpoint_sha256": "d78de29481c5feef22e143350d810efaa4bf097619b672794295df35d6cf4f9c",
+  "block": "backbone_3d.backbone.conv1 (Conv3d, inference BatchNorm, ReLU) and maxpool",
+  "input": "[1,3,16,224,224] FP32 NCTHW, scalar[i] = ((37*i) % 251)/250",
+  "output_shape": [
+    1,
+    24,
+    8,
+    56,
+    56
+  ],
+  "reference": {
+    "torch": "2.10.0+cu128",
+    "onnx": "1.20.1",
+    "pytorch_unfolded_sha256": "393bfe02375b2d233a5d82b3f5071b229ef958527bae40f9a28d00a9dfb9a8ba",
+    "host_fp32_sha256": "a3de941a81080724d6c5a7044b32b930755234b87999ee3662a66ea40386da57",
+    "max_absolute_error": 8.344650268554688e-07
+  },
+  "environment": {
+    "esp_emu": "1.4.0",
+    "esp_idf": "5.5.2",
+    "p4": "rev3, 400 MHz, 32 MiB PSRAM, main stack 3584 B, rustc 1.97.1",
+    "s3": "160 MHz, 8 MiB PSRAM, main stack 6144 B, Xtensa rustc 1.100.0.0",
+    "flash_mib": 32,
+    "clock": "Guest esp_timer. Includes watchdog yields and streamed input generation. Resident input prepared before measurement. Output checks outside timed interval."
+  },
+  "p4_stream_firmware_bytes": {
+    "video_off": 241584,
+    "video_on": 256800
+  },
+  "runs": [
+    {
+      "chip": "p4",
+      "plan": "compile",
+      "pack_bytes": 7960,
+      "arena_bytes": 28901376,
+      "stack_free_min_bytes": 528,
+      "worker_internal_heap_bytes": 4748,
+      "samples": [
+        {
+          "cores": 1,
+          "elapsed_us": [
+            6181308,
+            6173768,
+            6173768
+          ],
+          "active_cycles": [
+            2308621576,
+            2308621576,
+            2308621576
+          ],
+          "jobs_per_clip": 0,
+          "worker_stack_free_min_bytes": null
+        },
+        {
+          "cores": 2,
+          "elapsed_us": [
+            3077288,
+            3077288,
+            3077288
+          ],
+          "active_cycles": [
+            1153947016,
+            1153946694,
+            1153946694
+          ],
+          "jobs_per_clip": 208,
+          "worker_stack_free_min_bytes": 2904
+        }
+      ],
+      "output_bit_differences_vs_host_per_frame": 0
+    },
+    {
+      "chip": "p4",
+      "plan": "compile-small",
+      "pack_bytes": 7940,
+      "arena_bytes": 12042240,
+      "stack_free_min_bytes": 528,
+      "worker_internal_heap_bytes": 4748,
+      "samples": [
+        {
+          "cores": 1,
+          "elapsed_us": [
+            5795620,
+            5802271,
+            5802271
+          ],
+          "active_cycles": [
+            2198710671,
+            2198711652,
+            2198711652
+          ],
+          "jobs_per_clip": 0,
+          "worker_stack_free_min_bytes": null
+        },
+        {
+          "cores": 2,
+          "elapsed_us": [
+            2901802,
+            2901802,
+            2901802
+          ],
+          "active_cycles": [
+            1100404866,
+            1100403707,
+            1100403707
+          ],
+          "jobs_per_clip": 192,
+          "worker_stack_free_min_bytes": 2904
+        }
+      ],
+      "output_bit_differences_vs_host_per_frame": 0
+    },
+    {
+      "chip": "p4",
+      "plan": "compile-stream",
+      "pack_bytes": 7936,
+      "arena_bytes": 4214784,
+      "stack_free_min_bytes": 1648,
+      "worker_internal_heap_bytes": 4748,
+      "samples": [
+        {
+          "cores": 1,
+          "elapsed_us": [
+            5941714,
+            5951023,
+            5951023
+          ],
+          "active_cycles": [
+            2257529796,
+            2257530046,
+            2257530046
+          ],
+          "jobs_per_clip": 0,
+          "worker_stack_free_min_bytes": null
+        },
+        {
+          "cores": 2,
+          "elapsed_us": [
+            3050730,
+            3050730,
+            3050730
+          ],
+          "active_cycles": [
+            1157522524,
+            1157522524,
+            1157522524
+          ],
+          "jobs_per_clip": 192,
+          "worker_stack_free_min_bytes": 2904
+        }
+      ],
+      "output_bit_differences_vs_host_per_frame": 0
+    },
+    {
+      "chip": "s3",
+      "plan": "compile-stream",
+      "pack_bytes": 7936,
+      "arena_bytes": 4214784,
+      "stack_free_min_bytes": 3644,
+      "worker_internal_heap_bytes": 4748,
+      "samples": [
+        {
+          "cores": 1,
+          "elapsed_us": [
+            18336093
+          ],
+          "active_cycles": [
+            2844452492
+          ],
+          "jobs_per_clip": 0,
+          "worker_stack_free_min_bytes": null
+        },
+        {
+          "cores": 2,
+          "elapsed_us": [
+            9640001
+          ],
+          "active_cycles": [
+            1485094538
+          ],
+          "jobs_per_clip": 192,
+          "worker_stack_free_min_bytes": 2456
+        }
+      ],
+      "output_bit_differences_vs_host_per_frame": 0
+    }
+  ]
+}
