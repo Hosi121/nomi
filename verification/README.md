@@ -639,6 +639,8 @@ quint test verification/video_depthwise.qnt --backend typescript
 | S3、4枚保持 | 12.349 s | 10.524 s | 1,204,224 B | 7,827,456 B |
 | S3、5枚保持 | 12.349 s | 10.044 s | 1,505,280 B | 8,128,512 B |
 
+変更を分けて比較した。計測アプリを追加した時点（`7692ccb`）で窓ごとに再計算するとP4で4.191 s、S3で13.149 sだった。カーネル・プラン・窓の再利用を合わせると、連続窓の処理量はP4の13枚構成で2.02倍、S3の5枚構成で1.31倍になる。
+
 esp-emu 1.4.0、P4 rev3は400 MHz・PSRAM 32 MiB、S3は160 MHz・PSRAM 8 MiB。表の時間はキャッシュ初期化後に異なる3窓を処理したときのゲスト時刻の中央値。初回はP4の13枚構成で4.006 s、S3の5枚構成で12.379 s。計時にはRGB888からFP32への変換、2コアの同期、RTOSのyieldを含む。合計には16枚分の入力リング2,408,448 Bを含む。ほかにセッション状態104 B、タスクとスタックが必要で、検証アプリは出力照合にも90,944 Bを使う。カメラ、2Dバックボーン、検出ヘッド、NMS、実機のレイテンシーは未計測。
 
 先頭の3×3×3畳み込みのあとに空間方向の最大値までを保存する。時間方向の最大値は新しい窓のストライドに合わせて取り直す。両端ではゼロパディングの位置が変わるので、窓内の3枚の近傍が一致するときだけ保存値を使う。16枚の窓を1枚ずらすと、13枚キャッシュでは畳み込みが16時刻から3時刻に減り、RGB入力は5枚だけ読む。5枚キャッシュでは11時刻を計算して13枚を読む。残りのグラフは毎回実行する。30 fpsのカメラで処理終了時の最新16枚を選ぶと、今回の推論時間では前回の窓と重ならず、独立に計算する時間が目安になる。[Rustのウィンドウ実行](../src/graph/video_window.rs) · [キャッシュの有限検査](video_windows.qnt)
@@ -651,7 +653,7 @@ esp-emu 1.4.0、P4 rev3は400 MHz・PSRAM 32 MiB、S3は160 MHz・PSRAM 8 MiB。
 
 動画・デュアルコア機能を無効にした標準サンプルも、基準 `1393cfa` と今回のランタイムでビルドし、それぞれエミュレータで実行した。アプリのフラッシュ使用量はP4で223,520 Bから224,736 B（+1,216 B）、S3で220,560 Bから221,520 B（+960 B）。動画キャッシュの確保は呼び出し側が選ぶ。
 
-既存の動画パックをアプリから開いたら、必要な追加領域をRustの `Model::video_cache_elements` またはCの `nomi_video_sizes` で取得する。呼び出し側が領域を確保し、`VideoWindows::run` または `nomi_video_run_dual` に窓先頭の絶対サンプル番号を渡す。番号は前処理後の同じ画素を指し、読み取りコールバックのCTHWオフセットは窓先頭からの相対値。別動画・別の前処理へ切り替える際はリセットする。`nomi-host inspect` でも1枚あたりの追加バイト数を確認できる。[ESP-IDF API](../esp-idf/include/nomi.h) · [RGB888リングを使う例](../examples/esp-idf/main/video_windows.c)
+既存の動画パックをアプリから開いたら、必要な追加領域をRustの `Model::video_cache_elements` またはCの `nomi_video_sizes` で取得する。呼び出し側が領域を確保し、`VideoWindows::run` または `nomi_video_run_dual` に窓先頭の絶対サンプル番号を渡す。ホストでCの単コアAPIも4窓の参照出力、キャッシュ容量不足、読み取り失敗後の再試行、リセットを照合した。番号は前処理後の同じ画素を指し、読み取りコールバックのCTHWオフセットは窓先頭からの相対値。別動画・別の前処理へ切り替える際はリセットする。`nomi-host inspect` でも1枚あたりの追加バイト数を確認できる。[ESP-IDF API](../esp-idf/include/nomi.h) · [RGB888リングを使う例](../examples/esp-idf/main/video_windows.c)
 
 再現には上の3Dバックボーンの手順でパックを作る。P4の例では `$out/defaults` に `sdkconfig.yolo32`、`CONFIG_NOMI_VIDEO=y`、`CONFIG_NOMI_DUAL_CORE=y`、`CONFIG_NOMI_PROFILE_OPS=y`、`CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n` を設定する。S3はターゲットを `esp32s3` にし、P4のリビジョン指定を外し、メインスタック6,144 BとPSRAM 8 MiBを使う。S3の5枚構成はビルドに `-D NOMI_VIDEO_CACHE_FRAMES=5` を追加する。
 
