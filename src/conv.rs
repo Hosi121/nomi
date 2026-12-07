@@ -260,16 +260,23 @@ fn add_plane3<const STEP: usize>(
     }
 }
 
-// A 7x7 projection fits a full spatial row in seven FP registers. Consume
-// every input channel before storing that row back to the output plane.
+// Keep a short spatial strip in FP registers across the full channel reduction.
+// The plane stride and strip length are constants in the P4 inner loop.
 #[cfg(any(target_arch = "riscv32", test))]
-fn add_pointwise_7x7(out: &mut [f32; 49], weights: &[f32], source: &[f32]) {
-    let (planes, _) = source.as_chunks::<49>();
-    for (y, row) in out.as_chunks_mut::<7>().0.iter_mut().enumerate() {
+fn add_pointwise_strip<const PLANE: usize, const WIDTH: usize>(
+    out: &mut [f32; PLANE],
+    weights: &[f32],
+    source: &[f32],
+) {
+    const {
+        assert!(PLANE.is_multiple_of(WIDTH));
+    }
+    let (planes, _) = source.as_chunks::<PLANE>();
+    for (y, row) in out.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
         let mut sum = *row;
         for (&weight, plane) in weights.iter().zip(planes) {
-            let input = &plane.as_chunks::<7>().0[y];
-            for x in 0..7 {
+            let input = &plane.as_chunks::<WIDTH>().0[y];
+            for x in 0..WIDTH {
                 sum[x] += weight * input[x];
             }
         }
@@ -281,7 +288,11 @@ fn add_pointwise_7x7(out: &mut [f32; 49], weights: &[f32], source: &[f32]) {
 pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
     #[cfg(any(target_arch = "riscv32", test))]
     if let Ok(plane) = (&mut *out).try_into() {
-        return add_pointwise_7x7(plane, weights, source);
+        return add_pointwise_strip::<49, 7>(plane, weights, source);
+    }
+    #[cfg(any(target_arch = "riscv32", test))]
+    if let Ok(plane) = (&mut *out).try_into() {
+        return add_pointwise_strip::<392, 14>(plane, weights, source);
     }
     let n = out.len();
     // Keep each output in a register across four input channels.
@@ -957,7 +968,7 @@ mod tests {
             let weights: Vec<_> = (0..channels)
                 .map(|i| ((37 * i % 19) as f32 - 9.) / 7.)
                 .collect();
-            for plane in [48, 49, 50] {
+            for plane in [48, 49, 50, 391, 392, 393] {
                 let input: Vec<_> = (0..channels * plane)
                     .map(|i| ((13 * i % 71) as f32 - 35.) / 23.)
                     .collect();
