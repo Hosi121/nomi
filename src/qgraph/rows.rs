@@ -116,13 +116,18 @@ mod tests {
             (1, 18, [1, 3], [1, 2], [0, 0]),
             (5, 7, [1, 1], [1, 1], [0, 0]),
         ] {
-            for (ic, oc, g, aligned) in [(16, 19, 1, false), (17, 17, 17, false), (3, 13, 1, true)]
-            {
+            for (ic, oc, g, aligned) in [
+                (16, 19, 1, false),
+                (17, 17, 17, false),
+                (3, 13, 1, true),
+                (3, 32, 1, true),
+                (3, 24, 1, true),
+            ] {
                 let input = h * w * ic;
                 let output = ((h + 2 * py - kh) / sy + 1) * ((w + 2 * px - kw) / sx + 1) * oc;
                 let taps: usize = kh * kw * ic / g;
                 let n = if aligned {
-                    taps.next_multiple_of(16) * 16
+                    taps.next_multiple_of(16) * oc.next_multiple_of(16)
                 } else {
                     taps * oc
                 };

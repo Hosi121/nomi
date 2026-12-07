@@ -19,6 +19,21 @@ module conv_strips {
     0.to(stride/4-2).forall(start => 1.to((stride-4*start)/8).forall(tiles =>
       Set(1,2,5,58).forall(channels => project8(stride,4*start,8*tiles,channels))))))
 
+  // One 8-byte INT8 load feeds eight MACs into sixteen output lanes.
+  // Each pixel restarts the filter cursor, including at an 8-byte offset.
+  run halfVectorTest = assert(Set(8,24,40,56).forall(channels =>
+    Set(0,8).forall(base => 1.to(5).forall(pixels =>
+      0.to(pixels * channels / 8 - 1).forall(b => {
+        val x = base + 8*b
+        val first = (8*b) % channels
+        x % 8 == 0 and x + 8 <= base + pixels * channels and
+          0.to(7).forall(lane => {
+            val weight = 16 * (first + lane)
+            weight % 16 == 0 and weight + 16 <= 16 * channels and
+              (x + lane - base) % channels == first + lane
+          })
+      })))))
+
   pure def ceilDiv(n, d) = (n + d - 1) / d
   pure def lo(x, stride, pad) = if (pad > x * stride) pad - x * stride else 0
   pure def hi(x, w, k, stride, pad) = if (w + pad - x * stride < k) w + pad - x * stride else k

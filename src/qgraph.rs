@@ -433,6 +433,10 @@ pub trait BlockKernel {
     fn tile_limit(&self, _weights: &[i8]) -> usize {
         1
     }
+    /// A bound shared by all filters of a single-pixel dense projection.
+    fn input_tile_limit(&self, _input: &[i8]) -> Option<usize> {
+        None
+    }
     fn accumulate_bounded(
         &self,
         sums: &mut [i32; 16],
@@ -490,9 +494,24 @@ fn dot_block(
     if lanes == 16 && kernel.accumulate_bounded(sums, x, weights, limit) {
         return;
     }
-    for (&a, f) in x.iter().zip(weights.chunks_exact(lanes)) {
-        for (s, &b) in sums.iter_mut().zip(f) {
-            *s += i32::from(a) * i32::from(b);
+    match lanes {
+        16 => dot_lanes::<16>(sums, x, weights),
+        8 => dot_lanes::<8>(sums, x, weights),
+        _ => {
+            for (&a, f) in x.iter().zip(weights.chunks_exact(lanes)) {
+                for (s, &b) in sums.iter_mut().zip(f) {
+                    *s += i32::from(a) * i32::from(b);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn dot_lanes<const N: usize>(sums: &mut [i32; 16], input: &[i8], weights: &[i8]) {
+    for (&value, row) in input.iter().zip(weights.as_chunks::<N>().0) {
+        for j in 0..N {
+            sums[j] += i32::from(value) * i32::from(row[j]);
         }
     }
 }
@@ -627,10 +646,12 @@ impl Op {
                     .checked_next_multiple_of(16)
                     .ok_or(Error::SizeOverflow)?;
                 let weight_count = if aligned {
-                    if groups != 1 || oc > 16 || padded > 144 {
+                    if groups != 1 || padded > 144 {
                         return Err(Error::InvalidShape);
                     }
-                    padded * 16
+                    oc.div_ceil(16)
+                        .checked_mul(padded * 16)
+                        .ok_or(Error::SizeOverflow)?
                 } else {
                     spec.weight_elements()
                 };
@@ -682,34 +703,50 @@ impl Op {
                     let w = spec.input().width;
                     let h = spec.input().height;
                     if aligned {
-                        let scales = scales(bias, shifts, taps, rounding)?;
-                        let mut biases = [0; 16];
-                        biases[..oc].copy_from_slice(bias);
-                        let block = GatheredBlock {
-                            spec,
-                            first_row,
-                            input: x,
-                            padded,
-                            channels: ChannelBlock {
-                                weights,
-                                bias: &biases,
-                                shifts: &scales.shifts.0,
-                                rounding,
-                                lut,
-                            },
-                        };
-                        if !backend.gathered(&block, out) {
-                            let limit = backend.tile_limit(weights);
-                            block.visit_patches(out, |patch, output| {
-                                let mut sums = Aligned(biases);
-                                dot_block(backend, &mut sums.0, patch, weights, 16, limit);
-                                finish_block(backend, output, &sums.0, &scales, lut);
-                            });
+                        for (index, (block_bias, weights)) in bias
+                            .chunks(16)
+                            .zip(weights.chunks_exact(padded * 16))
+                            .enumerate()
+                        {
+                            let first_channel = index * 16;
+                            let len = block_bias.len();
+                            let shifts = &shifts[first_channel..first_channel + len];
+                            let scales = scales(block_bias, shifts, taps, rounding)?;
+                            let mut biases = [0; 16];
+                            biases[..len].copy_from_slice(block_bias);
+                            let block = GatheredBlock {
+                                spec,
+                                first_row,
+                                first_channel,
+                                input: x,
+                                padded,
+                                channels: ChannelBlock {
+                                    weights,
+                                    bias: &biases,
+                                    shifts: &scales.shifts.0,
+                                    rounding,
+                                    lut,
+                                },
+                            };
+                            if !backend.gathered(&block, out) {
+                                let limit = backend.tile_limit(weights);
+                                block.visit_patches(out, |patch, output| {
+                                    let mut sums = Aligned(biases);
+                                    dot_block(backend, &mut sums.0, patch, weights, 16, limit);
+                                    finish_block(backend, output, &sums.0, &scales, lut);
+                                });
+                            }
                         }
                         return Ok(());
                     }
                     let ig = ic / groups;
                     let taps = kh * kw * ig;
+                    let input_limit =
+                        if [h, w, kh, kw] == [1; 4] && [py, px] == [0, 0] && groups == 1 {
+                            backend.input_tile_limit(x)
+                        } else {
+                            None
+                        };
                     let range_cache = RangeCache::new();
                     let energy_cache = core::cell::OnceCell::new();
                     for (block, record) in bias.chunks(16 + usize::from(has_limits)).enumerate() {
@@ -718,7 +755,8 @@ impl Op {
                         let lanes = biases.len();
                         let scales = scales(biases, &shifts[base..], taps, rounding)?;
                         let block_weights = &weights[base * taps..][..lanes * taps];
-                        if let Ok(bias) = biases.try_into()
+                        if input_limit.is_none()
+                            && let Ok(bias) = biases.try_into()
                             && backend.convolve(
                                 &ConvBlock {
                                     range_cache: &range_cache,
@@ -742,7 +780,7 @@ impl Op {
                             continue;
                         }
                         let limit = if groups == 1 && lanes == 16 {
-                            backend.tile_limit(block_weights)
+                            input_limit.unwrap_or_else(|| backend.tile_limit(block_weights))
                         } else {
                             1
                         };

@@ -586,6 +586,39 @@ nomi_point_strip16:
 6:  retw
     .size nomi_point_strip16, .-nomi_point_strip16
 
+// Each eight-byte input load is paired with exactly eight 16-lane weights.
+// Adjacent pixels can alternate between 16-byte and 8-byte alignment.
+    .section .text.nomi_point8in_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_point8in_strip16
+    .type nomi_point8in_strip16, @function
+nomi_point8in_strip16:
+    entry sp, 16
+    nomi_prepare_lut
+    l32i a11, a2, 96
+    srli a11, a11, 3
+    l32i a12, a2, 104
+    l32i a14, a2, 108
+    mov a15, a4
+5:  nomi_load_bias
+    mov a4, a15
+    loopnez a11, 4f
+    ee.vld.l.64.ip q0, a3, 8
+    ee.vld.128.ip q1, a4, 16
+    ee.vld.128.ip q2, a4, 16
+    .irp lane,0,2,4
+        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
+        ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
+    .endr
+    ee.vsmulas.s8.qacc q1, q0, 6
+    ee.vsmulas.s8.qacc q2, q0, 7
+4:  nomi_finish
+    beq a5, a14, 6f
+    add a5, a5, a12
+    j 5b
+6:  retw
+    .size nomi_point8in_strip16, .-nomi_point8in_strip16
+
 // Add an ordered CHW projection to eight independent pixels at a time.
 // a2 = output, a3 = source, a4 = weights, a5 = channels,
 // a6 = input plane stride in bytes, a7 = eight-pixel strips.

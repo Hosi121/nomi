@@ -450,16 +450,26 @@ impl Compiler<'_> {
                 for &s in &shifts {
                     scale(i32::from(s as i8), self.rounding)?;
                 }
+                let rgb = ic == 3 && [kh, kw] == [3, 3] && out.is_multiple_of(16);
+                let pointwise_tail = [kh, kw] == [1, 1] && ic.is_multiple_of(16) && out % 16 == 8;
                 let aligned = !subpixel
                     && groups == 1
-                    && out <= 16
+                    && (out <= 16 || rgb || pointwise_tail)
                     && taps <= 144
                     && (!ic.is_multiple_of(16) || !out.is_multiple_of(16))
                     && !self.joined.contains_key(x);
                 if aligned {
-                    let mut padded = vec![0; taps.next_multiple_of(16) * 16];
-                    for (row, dst) in packed.chunks_exact(out).zip(padded.chunks_exact_mut(16)) {
-                        dst[..out].copy_from_slice(row);
+                    let block_bytes = taps.next_multiple_of(16) * 16;
+                    let mut padded = vec![0; out.div_ceil(16) * block_bytes];
+                    // ESP-DL already groups full filters in blocks of sixteen.
+                    for (block, dest) in padded.chunks_exact_mut(block_bytes).enumerate() {
+                        let first = block * 16;
+                        let lanes = (out - first).min(16);
+                        let source = &packed[first * taps..(first + lanes) * taps];
+                        for (row, dst) in source.chunks_exact(lanes).zip(dest.chunks_exact_mut(16))
+                        {
+                            dst[..lanes].copy_from_slice(row);
+                        }
                     }
                     packed = padded;
                 }

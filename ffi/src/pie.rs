@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
+    fn nomi_point8in_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -148,10 +149,13 @@ impl BlockKernel for Pie {
         if !block.supports_aligned_strips(out) {
             return false;
         }
+        let half_vector = block.filter_geometry()[2] % 16 == 8;
         #[cfg(target_arch = "xtensa")]
         let projection = {
             let sources = [block.input_band(out.len())];
-            let measured = (!block.is_depthwise()).then_some((block.range_cache, &sources[..]));
+            // The lane range scanner assumes whole 16-byte input pixels.
+            let measured = (!block.is_depthwise() && !half_vector)
+                .then_some((block.range_cache, &sources[..]));
             let signed = || s3::projection_bias(&block.channels, measured);
             let energy = || s3::energy_bias(block, sources[0]);
             let bias = if matches!(block.filter_geometry(), [3, 3, c] if c >= 128) {
@@ -185,6 +189,13 @@ impl BlockKernel for Pie {
             unsafe {
                 if depthwise {
                     nomi_depth_strip16(
+                        &params,
+                        strip.input.as_ptr(),
+                        strip.weights.as_ptr(),
+                        dest.as_mut_ptr(),
+                    );
+                } else if half_vector {
+                    nomi_point8in_strip16(
                         &params,
                         strip.input.as_ptr(),
                         strip.weights.as_ptr(),
@@ -425,6 +436,20 @@ impl BlockKernel for Pie {
     #[cfg(target_arch = "xtensa")]
     fn tile_limit(&self, weights: &[i8]) -> usize {
         nomi::qgraph::s3_tile_limit(weights)
+    }
+    #[cfg(target_arch = "xtensa")]
+    fn input_tile_limit(&self, input: &[i8]) -> Option<usize> {
+        // Every prefix of one 16-tap tile has magnitude <= 128 * sum(abs(x)).
+        // The same pixel feeds all output filters. Scan its channels once.
+        let max_sum = input
+            .chunks(16)
+            .map(|tile| {
+                tile.iter()
+                    .map(|v| usize::from(v.unsigned_abs()))
+                    .sum::<usize>()
+            })
+            .max()?;
+        Some((524287 / 128) / max_sum.max(1))
     }
     #[inline]
     fn accumulate_bounded(

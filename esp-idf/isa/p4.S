@@ -524,3 +524,41 @@ nomi_point_strip16:
 6:  esp.movx.w.cfg t5
     ret
     .size nomi_point_strip16, .-nomi_point_strip16
+
+// Each eight-byte input load is paired with exactly eight 16-lane weights.
+// Adjacent pixels can alternate between 16-byte and 8-byte alignment.
+    .section .text.nomi_point8in_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_point8in_strip16
+    .type nomi_point8in_strip16, @function
+nomi_point8in_strip16:
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+    lw t2, 96(a0)
+    srli t2, t2, 3
+    lw a7, 104(a0)
+    lw a6, 108(a0)
+    mv t6, a2
+5:  nomi_load_bias
+    mv a2, t6
+    esp.lp.setup 0, t2, 4f
+    esp.vld.l.64.ip q0, a1, 8
+    esp.vld.128.ip q1, a2, 16
+    esp.vld.128.ip q2, a2, 16
+    .irp lane,0,2,4
+        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
+        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
+    .endr
+    esp.vsmulas.s8.qacc q1, q0, 6
+4:  esp.vsmulas.s8.qacc q2, q0, 7
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
+    esp.vst.128.ip q0, a3, 16
+    beq a3, a6, 6f
+    add a3, a3, a7
+    j 5b
+6:  esp.movx.w.cfg t5
+    ret
+    .size nomi_point8in_strip16, .-nomi_point8in_strip16

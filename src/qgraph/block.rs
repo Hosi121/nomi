@@ -40,6 +40,7 @@ pub struct JoinedBlock<'a> {
 /// Small filters whose flattened input and output channels were padded by the compiler.
 pub struct GatheredBlock<'a> {
     pub(super) spec: Conv2d,
+    pub(super) first_channel: usize,
     pub(super) first_row: usize,
     pub(super) input: &'a [i8],
     pub(super) padded: usize,
@@ -122,9 +123,27 @@ impl GatheredBlock<'_> {
     ) {
         let i = self.spec.input();
         let o = self.spec.output();
+        let first = self.first_channel;
+        let end = (first + 16).min(o.channels);
+        let visit = &mut |patch: &[i8], cell: &mut [i8]| visit(patch, &mut cell[first..end]);
         let [kh, kw] = self.spec.kernel;
         let [sy, sx] = self.spec.stride;
         let [py, px] = self.spec.padding;
+        if [kh, kw] == [1, 1]
+            && [sy, sx] == [1, 1]
+            && [py, px] == [0, 0]
+            && i.channels.is_multiple_of(16)
+            && (self.input.as_ptr() as usize).is_multiple_of(16)
+        {
+            let start = self.first_row * i.width * i.channels;
+            for (pixel, cell) in self.input[start..]
+                .chunks_exact(i.channels)
+                .zip(out.chunks_exact_mut(o.channels))
+            {
+                visit(pixel, cell);
+            }
+            return;
+        }
         let taps = kh * kw * i.channels;
         let mut work = super::Aligned([0; 144]);
         let fast_rows = kh == 3
@@ -272,17 +291,24 @@ impl ConvBlock<'_> {
         let o = self.spec.output();
         let [kh, kw] = self.spec.kernel;
         let [py, px] = self.spec.padding;
-        i.channels.is_multiple_of(16)
+        let input_alignment = if !self.is_depthwise()
+            && [kh, kw] == [1, 1]
+            && self.spec.stride == [1, 1]
+            && [py, px] == [0, 0]
+            && i.channels % 16 == 8
+        {
+            8
+        } else {
+            16
+        };
+        i.channels.is_multiple_of(input_alignment)
+            && (self.input.as_ptr() as usize).is_multiple_of(input_alignment)
             && o.channels.is_multiple_of(16)
             && i.height >= kh
             && i.width >= kw
             && py < kh
             && px < kw
-            && (self.input.as_ptr() as usize
-                | self.channels.weights.as_ptr() as usize
-                | output.as_ptr() as usize)
-                & 15
-                == 0
+            && (self.channels.weights.as_ptr() as usize | output.as_ptr() as usize) & 15 == 0
     }
 
     /// Visit all destination pixels in order. Each callback writes the first
@@ -458,6 +484,7 @@ mod tests {
                     };
                     let spec = Conv2d::new(image, oc, [3, 3], [stride; 2], [1; 2], 1).unwrap();
                     let block = GatheredBlock {
+                        first_channel: 0,
                         first_row: 0,
                         spec,
                         input: &input.0[..image.elements().unwrap()],
@@ -514,6 +541,7 @@ mod tests {
                 };
                 let spec = Conv2d::new(shape, 7, [3, 3], [stride; 2], [pad; 2], 1).unwrap();
                 let block = GatheredBlock {
+                    first_channel: 0,
                     first_row: 0,
                     spec,
                     input: &input[..shape.elements().unwrap()],
