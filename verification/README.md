@@ -541,3 +541,50 @@ idf.py -C examples/esp-idf -B "$out/p4" -D IDF_TARGET=esp32p4 \
 python3 tools/check_qemu.py "$out/p4" --chip esp32p4 --psram-mib 32 --esp-emu esp-emu --marker 'nomi: YOLO PASS'
 python3 tools/profile_int8.py "$out/block.nomi" "$out/p4/verification.log" "$out/trace.json" --binary "$host" --cores 2
 ```
+
+<a id="yowo-stage"></a>
+
+## YOWOv2-Nano の最終段を通して測る
+
+公式の学習済み3Dバックボーンから `features[12:16]` を直接 ONNX opset 13 に書き出した。入力は `[1,232,2,14,14]`。先頭のブロックが時間と空間を半分にし、残り3ブロックが `[1,464,1,7,7]` を保つ。コンパイラは PyTorch が出力する2つの固定 Slice を Split として扱う。時間を2から1に減らす畳み込みでは、入力に重なる2フレーム分の係数を使い、既存のグループ畳み込みを呼ぶ。[上流実装](https://github.com/yjh0410/YOWOv2/blob/9e8d23c11ad26ef5e6cfc01e3f4f1112dee634bf/models/backbone/backbone_3d/cnn_3d/shufflnetv2.py) · [エクスポート](yowo_stage.py)
+
+| 最終段4ブロックの条件 | FP32アリーナ | パック | P4 1コア / 2コア | S3 1コア / 2コア |
+|---|---:|---:|---:|---:|
+| 通常配置・従来カーネル | 773,024 B | 2,010,008 B | 505.989 / 260.931 ms | 1,568.108 / 801.718 ms |
+| 32チャネルずつ・従来カーネル | 555,072 B | 2,010,512 B | 506.916 / 260.930 ms | 1,573.471 / 791.717 ms |
+| 通常配置・新カーネル | 773,024 B | 2,010,008 B | 405.938 / 201.911 ms | 1,230.523 / 622.738 ms |
+| `compile-small`・新カーネル | 555,072 B | 2,010,512 B | 406.453 / 201.266 ms | 1,233.914 / 622.737 ms |
+| `compile-budget 480000`・新カーネル | 479,808 B | 2,012,048 B | 406.969 / 200.128 ms | 未計測 |
+| `compile-budget 460000`・新カーネル | 457,856 B | 2,026,400 B | 408.514 / 298.882 ms | 未計測 |
+
+時間は esp-emu 1.4.0・ESP-IDF 5.5.2 のゲスト時刻。P4 rev3 は400 MHz・PSRAM 32 MiB・各3試行の中央値、S3 は160 MHz・PSRAM 8 MiB・各1試行。ウォームアップ後に計時のみの推論と演算別計測を交互に実行した。RTOS の yield を含む。入力は学習済みの段に与える固定の合成特徴量。4ブロックの全22,736出力は各フレームで最適化前のホスト出力とビット一致し、ホストと公式 PyTorch の最大絶対誤差は5.49×10⁻⁶未満だった。実機、検出器全体のレイテンシー、検出精度はこの比較の対象外。[パックと参照のハッシュ、各試行、主要演算の時間](yowo_stage_results.json)
+
+**メモリ**　最終段の入口では、1×1畳み込みの出力と ReLU の出力がそれぞれ363,776 Bを占める。後続の depthwise 畳み込みはチャネルごとに独立なので、両者の中間値を32チャネル分だけ確保し、depthwise の結果を最終位置に直接書ける。重みの複製はない。480,000 B の予算では8チャネルずつに分ける。460,000 B では1チャネルずつになり、2コアで分担できる仕事が減る。Quint は各プランの同時予約量・非重複を検査した。別の有限検査で、端数を含むタイルが元のチャネルと係数を読むことを確かめた。[メモリ配置の仕様](arena_certificate.qnt) · [タイル境界の検査](depthwise_tiles.qnt)
+
+ダウンサンプリング後の `features[13:16]` だけを同じ境界で測ると、シャッフル時に捨てる入力への上書きで通常配置の227,360 Bが136,416 Bになる（40%減）。最終ブロック単体は181,888 Bから136,416 B（25%減）。この改善だけでは4ブロック全体のピークは下がらない。[上書き順序の検査](channel_shuffle.qnt) · [単体・連結時の比較](yowo_stage_results.json)
+
+**時間**　通常配置のP4・2コアで、段の入口にある1×1畳み込みが147.273 msを占めた。14画素の部分和をレジスタに保ち、232入力チャネルを読み終えた時点で書き戻すと、同じパックのこの演算は100.8 msになった。FP32の積和順序を維持する。検証アプリは P4 が242,576 Bから242,944 B（+368 B）、S3 が229,392 Bから229,872 B（+480 B）。モデルパックは別パーティションに置く。
+
+### 最終段の再現手順
+
+PyTorch 2.10.0、ONNX 1.20.1、NumPy 2.4.2 を使った。基準カーネルは `91b47b8`、両機種の改善版は `c556d5f`。同じモデルパックを両方のファームに渡す。`--first 13` で後段3ブロック、`--first 15` で最終ブロックだけを書き出せる。
+
+```sh
+out=$(mktemp -d)
+curl -fL https://raw.githubusercontent.com/yjh0410/YOWOv2/9e8d23c11ad26ef5e6cfc01e3f4f1112dee634bf/models/backbone/backbone_3d/cnn_3d/shufflnetv2.py -o "$out/shufflnetv2.py"
+curl -fL https://github.com/yjh0410/YOWOv2/releases/download/yowo_v2_weight/yowo_v2_nano_ucf24.pth -o "$out/trained.pth"
+python3 verification/yowo_stage.py "$out/shufflnetv2.py" "$out/trained.pth" "$out" --first 12
+cargo build --locked --release -p nomi-host --target-dir "$out/cargo"
+host="$out/cargo/release/nomi-host"
+"$host" compile "$out/block.onnx" "$out/regular.nomi"
+"$host" run "$out/regular.nomi" "$out/input.f32" "$out/ordered.f32"
+"$host" compile-small "$out/block.onnx" "$out/block.nomi" --arena-report "$out/arena.json"
+"$host" run "$out/block.nomi" "$out/input.f32" "$out/compact.f32"
+cmp "$out/ordered.f32" "$out/compact.f32"
+python3 -c 'import numpy as n,sys; a,b=(n.fromfile(f,"<f4") for f in sys.argv[1:]); n.testing.assert_allclose(a,b,rtol=1e-5,atol=1e-4)' "$out/ordered.f32" "$out/pytorch.f32"
+python3 tools/verify_arena.py "$out/arena.json" --quint quint
+quint test verification/channel_shuffle.qnt --backend typescript
+quint test verification/depthwise_tiles.qnt --backend typescript
+```
+
+ESP-IDF での計測は直前の単体ブロックと同じ手順で、`block.nomi` と `ordered.f32` を使う。S3 はチップ指定を `esp32s3` にし、P4 のリビジョン指定を外す。メインスタックを6,144 B、ベンチマーク回数を1、エミュレータの PSRAM を8 MiBに設定した。
