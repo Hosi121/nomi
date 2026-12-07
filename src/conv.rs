@@ -358,7 +358,9 @@ pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
 
 fn add_pointwise_range(out: &mut [f32], weights: &[f32], source: &[f32], stride: usize) {
     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
-    if nomi_esp_kernels::project(out, weights, source, stride) {
+    if nomi_esp_kernels::project::<{ cfg!(feature = "pointwise-fma") }>(
+        out, weights, source, stride,
+    ) {
         return;
     }
     if out.len() != stride {

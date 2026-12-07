@@ -5,10 +5,15 @@
     feature(asm_experimental_arch)
 )]
 
-/// Accumulate one ordered CHW projection. The source may start partway
-/// through the first plane when two cores share an output channel.
+/// Accumulate one CHW projection in channel order. The caller selects the
+/// rounding policy and may pass a subrange when two cores share a plane.
 #[cfg(target_arch = "xtensa")]
-pub fn project(out: &mut [f32], weights: &[f32], src: &[f32], stride: usize) -> bool {
+pub fn project<const FUSED: bool>(
+    out: &mut [f32],
+    weights: &[f32],
+    src: &[f32],
+    stride: usize,
+) -> bool {
     if out.is_empty()
         || !out.len().is_multiple_of(8)
         || stride < out.len()
@@ -27,7 +32,6 @@ pub fn project(out: &mut [f32], weights: &[f32], src: &[f32], stride: usize) -> 
         return false;
     };
     unsafe extern "C" {
-        #[cfg_attr(feature = "fma", link_name = "nomi_project8_fma")]
         fn nomi_project8(
             out: *mut f32,
             src: *const f32,
@@ -36,10 +40,23 @@ pub fn project(out: &mut [f32], weights: &[f32], src: &[f32], stride: usize) -> 
             stride: usize,
             strips: usize,
         );
+        fn nomi_project8_fma(
+            out: *mut f32,
+            src: *const f32,
+            weights: *const f32,
+            channels: usize,
+            stride: usize,
+            strips: usize,
+        );
     }
+    let kernel = if FUSED {
+        nomi_project8_fma
+    } else {
+        nomi_project8
+    };
     // Every eight-pixel load and store is aligned and in its respective slice.
     unsafe {
-        nomi_project8(
+        kernel(
             out.as_mut_ptr(),
             src.as_ptr(),
             weights.as_ptr(),
