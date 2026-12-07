@@ -260,10 +260,31 @@ fn add_plane3<const STEP: usize>(
     }
 }
 
-// Keep the output in a register across four input channels, in OIHW order.
-// The caller supplies one contiguous input plane per weight.
+// A 7x7 projection fits a full spatial row in seven FP registers. Consume
+// every input channel before storing that row back to the output plane.
+#[cfg(any(target_arch = "riscv32", test))]
+fn add_pointwise_7x7(out: &mut [f32; 49], weights: &[f32], source: &[f32]) {
+    let (planes, _) = source.as_chunks::<49>();
+    for (y, row) in out.as_chunks_mut::<7>().0.iter_mut().enumerate() {
+        let mut sum = *row;
+        for (&weight, plane) in weights.iter().zip(planes) {
+            let input = &plane.as_chunks::<7>().0[y];
+            for x in 0..7 {
+                sum[x] += weight * input[x];
+            }
+        }
+        *row = sum;
+    }
+}
+
+// The caller supplies one contiguous input plane per weight, in channel order.
 pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
+    #[cfg(any(target_arch = "riscv32", test))]
+    if let Ok(plane) = (&mut *out).try_into() {
+        return add_pointwise_7x7(plane, weights, source);
+    }
     let n = out.len();
+    // Keep each output in a register across four input channels.
     let (blocks, tail) = weights.as_chunks::<4>();
     let mut planes = source.chunks_exact(n);
     for &[a, b, c, d] in blocks {
@@ -921,4 +942,37 @@ fn pair_rows<'a, 'b>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use self::std::vec::Vec;
+    use super::add_pointwise;
+
+    #[test]
+    fn pointwise_adds_to_existing_pixels_in_channel_order() {
+        for channels in [1, 3, 4, 17, 232] {
+            let weights: Vec<_> = (0..channels)
+                .map(|i| ((37 * i % 19) as f32 - 9.) / 7.)
+                .collect();
+            for plane in [48, 49, 50] {
+                let input: Vec<_> = (0..channels * plane)
+                    .map(|i| ((13 * i % 71) as f32 - 35.) / 23.)
+                    .collect();
+                let mut output: Vec<_> = (0..plane).map(|i| (i as f32 - 16.) / 3.).collect();
+                let mut expected = output.clone();
+                for (p, sum) in expected.iter_mut().enumerate() {
+                    for (c, w) in weights.iter().enumerate() {
+                        *sum += w * input[c * plane + p];
+                    }
+                }
+                add_pointwise(&mut output, &weights, &input);
+                for (actual, want) in output.iter().zip(expected) {
+                    assert_eq!(actual.to_bits(), want.to_bits());
+                }
+            }
+        }
+    }
 }
