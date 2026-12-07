@@ -261,8 +261,8 @@ fn add_plane3<const STEP: usize>(
 }
 
 // Keep a short spatial strip in FP registers across the full channel reduction.
-// The plane stride and strip length are constants in the P4 inner loop.
-#[cfg(any(target_arch = "riscv32", test))]
+// The plane stride and strip length are constants in the ESP inner loop.
+#[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
 fn add_pointwise_strip<const PLANE: usize, const WIDTH: usize>(
     out: &mut [f32; PLANE],
     weights: &[f32],
@@ -286,11 +286,11 @@ fn add_pointwise_strip<const PLANE: usize, const WIDTH: usize>(
 
 // The caller supplies one contiguous input plane per weight, in channel order.
 pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
-    #[cfg(any(target_arch = "riscv32", test))]
+    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
     if let Ok(plane) = (&mut *out).try_into() {
         return add_pointwise_strip::<49, 7>(plane, weights, source);
     }
-    #[cfg(any(target_arch = "riscv32", test))]
+    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
     if let Ok(plane) = (&mut *out).try_into() {
         return add_pointwise_strip::<392, 14>(plane, weights, source);
     }
