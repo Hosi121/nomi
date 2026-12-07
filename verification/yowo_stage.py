@@ -1,4 +1,4 @@
-"""Export the trained YOWOv2-Nano 3D backbone or its final ShuffleNet stage."""
+"""Export the trained YOWOv2-Nano 3D backbone or individual ShuffleNet blocks."""
 
 import argparse
 import hashlib
@@ -15,6 +15,7 @@ parser.add_argument("checkpoint", type=Path, help="16-frame yowo_v2_nano_ucf24.p
 parser.add_argument("out", type=Path)
 scope = parser.add_mutually_exclusive_group()
 scope.add_argument("--first", type=int, choices=[12, 13, 15], default=12)
+scope.add_argument("--first-block", action="store_true", help="isolate features[0] after the video stem")
 scope.add_argument("--backbone", action="store_true", help="run the upstream forward on a 16-frame clip")
 args = parser.parse_args()
 
@@ -36,6 +37,9 @@ net.load_state_dict({k[len(prefix):]: v for k, v in state.items() if k.startswit
 if args.backbone:
     stage = net
     shape = (1, 3, 16, 224, 224)
+elif args.first_block:
+    stage = net.features[0]
+    shape = (1, 24, 8, 56, 56)
 else:
     stage = net.features[args.first:].eval()
     shape = (1, 232, 2, 14, 14) if args.first == 12 else (1, 464, 1, 7, 7)

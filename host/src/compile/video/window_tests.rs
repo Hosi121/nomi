@@ -3,10 +3,9 @@ use crate::compile::test_model::{node, pack, value};
 use crate::onnx::{Attr, Graph, Tensor};
 use nomi::{Error, conv::SerialPlanes, graph::Model};
 
-const T: usize = 16;
 const PIXELS: usize = 5 * 7;
 
-fn stem_pack() -> Vec<u8> {
+fn stem_pack<const T: usize>() -> Vec<u8> {
     let attr = |name: &str, ints: &[i64]| Attr {
         name: name.into(),
         ints: ints.to_vec(),
@@ -23,7 +22,7 @@ fn stem_pack() -> Vec<u8> {
     ];
     let g = Graph {
         inputs: vec![value("x", &[1, 2, T as i64, 5, 7])],
-        outputs: vec![value("y", &[1, 3, T as i64 / 2, 2, 2])],
+        outputs: vec![value("y", &[1, 3, T.div_ceil(2) as i64, 2, 2])],
         nodes: vec![conv, relu, pool],
         initializers: vec![
             Tensor {
@@ -48,7 +47,7 @@ fn stem_pack() -> Vec<u8> {
     pack(&g, Mode::StreamInput).unwrap()
 }
 
-fn fill(start: u64, seed: u64, offset: usize, dst: &mut [f32]) {
+fn fill<const T: usize>(start: u64, seed: u64, offset: usize, dst: &mut [f32]) {
     let channel = offset / (T * PIXELS);
     let absolute = start + (offset / PIXELS % T) as u64;
     assert_eq!(offset % PIXELS, 0);
@@ -61,9 +60,14 @@ fn fill(start: u64, seed: u64, offset: usize, dst: &mut [f32]) {
 
 #[test]
 fn windows_match_full_for_each_hop_budget_reset_and_retry() {
-    let bytes = stem_pack();
-    let load = || Model::load(&bytes).unwrap();
-    let model = load();
+    check_windows::<4>();
+    check_windows::<7>();
+    check_windows::<16>();
+}
+
+fn check_windows<const T: usize>() {
+    let bytes = stem_pack::<T>();
+    let model = Model::load(&bytes).unwrap();
     let output = model.output(0).unwrap();
     let mut arena = vec![0.; model.arena_elements()];
     let mut baseline = arena.clone();
@@ -73,12 +77,24 @@ fn windows_match_full_for_each_hop_budget_reset_and_retry() {
         let capacity = model.video_cache_elements(k).unwrap();
         assert_eq!(capacity, k * 3 * 2 * 2);
         let mut cache = vec![f32::NAN; capacity];
-        assert!(load().video_windows(k, &mut cache[..capacity - 1]).is_err());
-        let mut windows = load().video_windows(k, &mut cache).unwrap();
+        assert!(model.video_windows(k, &mut cache[..capacity - 1]).is_err());
+        let mut windows = model.video_windows(k, &mut cache).unwrap();
         let mut seed = 0;
-        for (step, start) in [0, 1, 3, 8, 38, 16, 16, 17, 18, 19, u64::MAX - 15]
-            .into_iter()
-            .enumerate()
+        for (step, start) in [
+            0,
+            1,
+            3,
+            8,
+            38,
+            16,
+            16,
+            17,
+            18,
+            19,
+            u64::MAX - (T as u64 - 1),
+        ]
+        .into_iter()
+        .enumerate()
         {
             if step == 8 {
                 windows.reset();
@@ -92,7 +108,7 @@ fn windows_match_full_for_each_hop_budget_reset_and_retry() {
                         if o == (2 * T - 1) * PIXELS {
                             return Err(Error::ReadFailed);
                         }
-                        fill(start, seed, o, dst);
+                        fill::<T>(start, seed, o, dst);
                         Ok(())
                     },
                     || {},
@@ -105,7 +121,7 @@ fn windows_match_full_for_each_hop_budget_reset_and_retry() {
                 .run_from_reader(
                     &mut baseline,
                     |o, dst| {
-                        fill(start, seed, o, dst);
+                        fill::<T>(start, seed, o, dst);
                         Ok(())
                     },
                     || {},
@@ -120,7 +136,7 @@ fn windows_match_full_for_each_hop_budget_reset_and_retry() {
                     &mut arena,
                     |o, dst| {
                         planes += 1;
-                        fill(start, seed, o, dst);
+                        fill::<T>(start, seed, o, dst);
                         Ok(())
                     },
                     || ops += 1,
@@ -129,10 +145,10 @@ fn windows_match_full_for_each_hop_budget_reset_and_retry() {
                 )
                 .unwrap();
             assert_eq!(ops, 1);
-            if step == 1 && k == 13 {
+            if T == 16 && step == 1 && k == 13 {
                 assert_eq!(planes, 5 * 2);
             }
-            if step == 1 && k == 4 {
+            if T == 16 && step == 1 && k == 4 {
                 assert_eq!(planes, 14 * 2);
             }
             if [0, 4, 5, 6, 8, 9, 10].contains(&step) {
@@ -149,7 +165,7 @@ fn windows_match_full_for_each_hop_budget_reset_and_retry() {
         }
         assert_eq!(
             windows.run(
-                u64::MAX - 14,
+                u64::MAX - (T as u64 - 2),
                 &mut arena,
                 |_, _| unreachable!(),
                 || {},
