@@ -1,6 +1,6 @@
 # 推論プランの検証
 
-S3・P4 で YOLO11n を動かす手順と、同じ画像で比較した推論時間・メモリ使用量を掲載している。[1コアと2コアの比較](#dual-core-benchmark) · [INT8 行入力の計測](#int8-stream)
+S3・P4 で画像モデルを動かす手順と、同じ入力で比較した推論時間・メモリ使用量を掲載している。[MobileNetV2・YOLO11n のモデル全体での比較](#mobilenetv2-benchmark) · [1コアと2コアの比較](#dual-core-benchmark) · [INT8 行入力の計測](#int8-stream)
 
 検証時は Java 21 と Quint 0.35.0 を使用した。Node.js 環境では `npm exec --yes --package=@informalsystems/quint@0.35.0 -- quint --version` で固定版を呼び出せる。以下の `quint` は同じ版の CLI を指す。
 
@@ -245,6 +245,84 @@ quint test verification/conv_strips.qnt --backend typescript
 ```
 
 Quintの `filterPipelineTest` は1～4タイル、1～3行、1～3出力画素、0・16・32ベクトルの行間ギャップで、読み出した重みのアドレスと積和の順序を検査する。行間ギャップの加算を1積和遅らせた変種では検査が失敗する。実際の命令と融合した活性化の動作はエミュレーター上の数値照合で確認した。
+
+<a id="mobilenetv2-benchmark"></a>
+
+## MobileNetV2 と YOLO11n を ESP-DL とモデル全体で比較する
+
+対象は ESP-DL 3.3.16 の ImageNet MobileNetV2 S8（224×224）と COCO YOLO11n S8（320×320）。以下は同じ機種の同じモデルと量子化済み写真を Nomi `8e11d22` と ESP-DL で実行した結果。ESP-EMU 1.4.0、ESP-IDF 5.5.2、速度優先ビルド、32 MiB Flash。S3 は 160 MHz・8 MiB PSRAM、P4 rev3 は 400 MHz・32 MiB PSRAM。Nomi は通常の常駐入力プランと Flash マップの重み、ESP-DL は既定のパラメータ配置を使用した。[全サンプル・照合ハッシュ・演算別時間](mobilenetv2_results.json)
+
+| モデル | 機種 | ESP-DL 2コア | Nomi 2コア | ESP-DL 時間 ÷ Nomi 時間 | ESP-DL 比10倍に必要な時間 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| YOLO11n | S3 | 374.840 ms | 310.237 ms | 1.21× | 37.484 ms |
+| YOLO11n | P4 | 120.997 ms | 99.065 ms | 1.22× | 12.100 ms |
+| MobileNetV2 | S3 | 143.837 ms | 256.433 ms | 0.56× | 14.384 ms |
+| MobileNetV2 | P4 | 50.524 ms | 68.099 ms | 0.74× | 5.052 ms |
+
+表は前処理済み写真の推論呼び出しを `esp_timer` で計った各3回の中央値。Nomi はウォームアップ後、各コア数で通常計測と演算別計測を3組交互に行い、通常計測だけを採用した。ESP-DL は同じ起動内で各コア数について4種類の合成入力を試したあと、写真を3回実行した。入力準備・モデル構築・出力照合・top-k・NMS は計時外。分類器は公式サンプルの猫写真を Pillow 12.1.1 で RGB・224×224 に bilinear resize し、各色の平均と標準偏差、入力指数 −6 で量子化した。検出器は既存のバス写真の letterbox。写真に加え、固定パターン・符号付き乱数・極値・全ゼロの4入力でも、両ランタイム・両コア数で分類器の全1,000バイトと検出器の6ヘッド全302,400バイトを照合した。これらは固定入力での数値一致の検査で、データセット上の top-1 精度や mAP は測っていない。Espressif の実機表では MobileNetV2 の2コア推論は S3 が389.7 ms（240 MHz）、P4 が125.1 ms（400 MHz）。上表の倍率はすべて同じエミュレーター内の計測から求めた。[公式実機表](https://github.com/espressif/esp-dl/blob/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models/imagenet_cls/README.md#model-latency)
+
+### MobileNetV2 で何が効いたか
+
+変更前の Nomi `f06607c` では、RGB の入口と 56×56×24 → 144 の1×1畳み込み2層だけで、2コア時間の S3 67.2%、P4 75.8% を占めていた。24入力チャネルの端数8チャネルを PIE 命令で積和し、RGB と端数出力チャネルの重みをホストでブロック化した。S3 では全結合に相当する1画素の畳み込みで、符号付き20ビット累積の安全範囲判定を出力フィルター間で再利用する。さらに、256入力すべてで表が `max(x, 0)` と一致する場合に限り、丸めた出力にベクトル最大値命令を適用する。[重みの配置](../host/src/espdl/mod.rs) · [S3・P4 の命令列](../esp-idf/isa) · [20ビット累積の境界検査](qacc.qnt)
+
+| 累積した変更、写真の2コア中央値 | S3 | P4 |
+| --- | ---: | ---: |
+| 変更前の Nomi | 1,799.244 ms | 620.652 ms |
+| 端数8チャネルの SIMD と端数ブロックのスカラー処理 | 764.977 ms | 190.931 ms |
+| RGB の入口もパック | 526.760 ms | 112.356 ms |
+| 端数出力のパックと1画素の累積範囲判定 | 339.435 ms | 78.182 ms |
+| ReLU のベクトル化まで | **256.433 ms** | **68.099 ms** |
+
+同じ写真・同じ出力で、旧 Nomi 比は S3 **7.02×**、P4 **9.11×**。アリーナは両機種とも 1,505,280 B、2コア用ワーカーは内部ヒープ 4,748 B。パックの増分は S3 が1,744 B、P4 が2,016 B。計測付き検証アプリの増分は S3 が1,936 B、P4 が1,792 B。新しい重み配置と ReLU 表現を使うには、ファームを更新し、元の `.espdl` を再コンパイルする。旧パックでも新ランタイムは同じ出力を返し、2コア時間は 684.487 / 192.087 ms だった。YOLO11n の今回の通常プランは 716,800 B。従来の検証では2コアで 308.6 / 98.4 ms を記録しており、今回の YOLO の値には MobileNetV2 と同程度の短縮は現れていない。[以前の YOLO 計測条件](#conv-filter-reuse)
+
+### 10倍の目標から見た次のボトルネック
+
+現在の MobileNetV2 は2コアの1×1畳み込み（整列付きと分類層を含む）に S3 が164.925 ms、P4 が33.910 ms を使う。depthwise 3×3 はそれぞれ61.736 / 21.088 ms。1×1だけを2倍速くしても、他が一定なら全体は S3 が約1.47倍、P4 が約1.33倍になる。YOLO11n では通常の密な3×3だけで130.084 / 46.564 msを使う。こちらは重みの再利用とメモリからの読み出しを調べる対象になる。[演算群ごとの内訳](mobilenetv2_results.json)
+
+MobileNetV2 の空間方向の1×1畳み込みは34層で、`高さ × 幅 × 入力チャネル × 出力チャネル` の合計は **267,939,840 MAC**。これだけを上表の10倍の時間内に収めるには、2コアが均等に働いても、1コア・1サイクルあたり S3 で約58、P4 で約66 MAC を要する。仮に各コアが毎サイクル16要素の積和を1命令実行でき、ロード・保存・丸め・他の全層にかかる時間をゼロとしても、この直接畳み込みには52.33 / 20.93 ms かかる。これは指定した命令スループットでの試算。10倍を狙うには、実機の命令スループットとメモリ待ちを確認しながら、同じ出力で省略できる積和の数も評価する必要がある。
+
+### 同じ比較を再現する
+
+リポジトリのルートから実行する。ESP-IDF 5.5.2 の環境、機種別 Rust ツールチェーン、ESP-EMU 1.4.0、Pillow 12.1.1 を用意する。以下の `espdl` を ESP-DL のチェックアウトの絶対パスに設定する。YOLO11n には[検出器の入力生成手順](#dual-core-benchmark)を使い、下の2つのビルドに対応するモデル・参照ファイルを渡す。
+
+```sh
+chip=s3                            # P4 は chip=p4
+espdl=/absolute/path/to/esp-dl
+test "$(git -C "$espdl" rev-parse HEAD)" = 1fedcc4a67ce1dcedb7132526df2e089d2d6f798 || exit 1
+out="$PWD/target/mobilenet-$chip"
+mkdir -p "$out"
+cargo build --release --locked -p nomi-host
+python3 tools/prepare_mobilenet_bench.py "$chip" "$espdl" "$out"
+cp examples/esp-idf/sdkconfig.yolo32 "$out/nomi.defaults"
+cat >> "$out/nomi.defaults" <<'CONFIG'
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_NOMI_DUAL_CORE=y
+CONFIG_NOMI_PROFILE_OPS=y
+CONFIG_NOMI_INT8_TEST_PATTERN=4
+CONFIG_NOMI_BENCHMARK_FRAMES=3
+CONFIG
+sed -e 's/0x380000/6M/' -e 's/0x270000/2M/' verification/espdl/partitions.csv > "$out/benchmark.csv"
+sed -e 's/8MB/32MB/' -e "s@partitions.csv@$out/benchmark.csv@" verification/espdl/sdkconfig.defaults > "$out/official.defaults"
+psram=8
+if [ "$chip" = p4 ]; then psram=32; fi
+for cfg in "$out/nomi.defaults" "$out/official.defaults"; do
+    echo 'CONFIG_COMPILER_OPTIMIZATION_PERF=y' >> "$cfg"
+    if [ "$chip" = p4 ]; then echo 'CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n' >> "$cfg"; fi
+done
+idf.py -C examples/esp-idf -B "$out/nomi" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$out/nomi/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/nomi.defaults" \
+  -D NOMI_YOLO_PACK="$out/model.q8" -D NOMI_YOLO_REFERENCE="$out/photo.bin" build merge-bin
+idf.py -C verification/espdl -B "$out/official" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$out/official/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/official.defaults" \
+  -D EXTRA_COMPONENT_DIRS="$espdl/esp-dl" -D NOMI_COMPARE_CORES=ON \
+  -D MODEL_PACK="$espdl/models/imagenet_cls/models/$chip/imagenet_cls_mobilenetv2_s8_v1.espdl" \
+  -D REF_PACK="$out/official.bin" build merge-bin
+python3 tools/check_qemu.py "$out/nomi" --esp-emu esp-emu --chip "esp32$chip" \
+  --psram-mib "$psram" --marker 'nomi: YOLO PASS' > "$out/nomi.log"
+python3 tools/check_qemu.py "$out/official" --esp-emu esp-emu --chip "esp32$chip" \
+  --psram-mib "$psram" --marker 'nomi: official PASS' > "$out/official.log"
+python3 tools/profile_int8.py "$out/model.q8" "$out/nomi.log" "$out/profile.json" --cores 2
+```
 
 <a id="int8-column-benchmark"></a>
 

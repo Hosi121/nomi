@@ -2,7 +2,7 @@
 
 Nomi is a Rust inference framework for the ESP32-S3 and ESP32-P4. Its compiler runs on your PC and puts the weights, execution order and tensor addresses in one model file. The `no_std` runtime maps the file from flash and executes it in a caller-owned arena. C and C++ applications can use the ESP-IDF component.
 
-On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector in **98.4 ms** on two cores. ESP-DL takes **121.4 ms** on the same image and returns the same 302,400 output bytes. On the S3 emulator the times are **308.6 ms** and **375.3 ms**. These are inference times for a prepared input. Physical-board timing and power measurements are still open. [Benchmark details](verification/README.md#conv-filter-reuse) · [日本語の使い方](docs/guide.ja.md)
+On two emulated ESP32-P4 cores, Nomi runs the INT8 YOLO11n 320 detector in **99.1 ms** to ESP-DL’s **121.0 ms**, with identical raw outputs. ESP-DL leads on the MobileNetV2 224 classifier at **50.5 ms** to Nomi’s **68.1 ms**. The ESP32-S3 shows the same split. [Full-model comparison](#nomi-and-esp-dl-on-two-int8-models) · [日本語の使い方](docs/guide.ja.md)
 
 ## Why Nomi?
 
@@ -16,20 +16,26 @@ On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector
 
 ## Benchmark
 
+### Nomi and ESP-DL on two INT8 models
+
+Each pair runs the same Espressif model export, quantized photograph and core count. These are median guest inference times across three runs per mode in ESP-EMU 1.4.0 with ESP-IDF 5.5.2. The last column divides ESP-DL time by Nomi time. A value above 1 favors Nomi.
+
+| Model | Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | ESP-DL / Nomi, 2 cores |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| YOLO11n 320 | S3 | 690.51 ms | 584.31 ms | 374.84 ms | **310.24 ms** | 1.21× |
+| YOLO11n 320 | P4 rev3 | 225.72 ms | 192.07 ms | 121.00 ms | **99.07 ms** | 1.22× |
+| MobileNetV2 224 | S3 | 275.85 ms | 427.24 ms | **143.84 ms** | 256.43 ms | 0.56× |
+| MobileNetV2 224 | P4 rev3 | 95.80 ms | 127.23 ms | **50.52 ms** | 68.10 ms | 0.74× |
+
+Every run checks all 302,400 detector output bytes or all 1,000 classifier output bytes. Timing starts after the photograph is ready and ends before output comparison, class selection or NMS. Nomi uses flash-mapped weights and a resident-input arena of 700 KiB for YOLO11n or 1,470 KiB for MobileNetV2. ESP-DL uses its default parameter placement. Physical-board latency and power remain unmeasured for Nomi. [Full samples, model hashes and build sizes](verification/mobilenetv2_results.json) · [Reproduction](verification/README.md#mobilenetv2-benchmark)
+
+MobileNetV2 originally took 1,799.24 ms on S3 and 620.65 ms on P4 with Nomi at `f06607c`. The RGB stem and two 24-input-channel projections accounted for 67% and 76% of those times. Packing partial filter blocks, handling eight input channels at a time and applying exact ReLU with a vector maximum brought the **whole classifier** to the times above, a **7.02× / 9.11×** improvement over that Nomi baseline. Beating ESP-DL by 10× would require **14.38 ms on S3 or 5.05 ms on P4** for this classifier. [Operator costs and 10× budgets](verification/README.md#mobilenetv2-benchmark)
+
 ### YOLO11n image detection
 
-To profile an ESP-IDF application, `esp-profile` samples program counters against its ELF and ranks hot functions. Its wall-time report also accepts named spans from other programs. On YOLO11n 320, the profiler identified dense 3×3 convolution as the largest cost. The kernels now retain two 16-byte filter vectors across neighboring pixels and fetch the next row’s weights during the current row’s final multiply-adds. Two-core inference fell from 313.6 to 308.6 ms on S3 and from 100.3 to 98.4 ms on P4 in ESP-EMU. Dense 3×3 convolutions still account for 42.0% and 47.1% of total time. [Standalone profiler](tools/esp-profile) · [Operator timings](verification/README.md#yolo-operator-profile) · [Kernel comparison](verification/README.md#conv-filter-reuse)
+The YOLO11n photo profile at `8e11d22` attributes 41.9% of S3 time and 47.0% of P4 time to the dense 3×3 `Conv` kernels. The separate `JoinedPointwise` kernels, which read concatenated branches directly, take another 22.8% and 21.7%. Halving the dense 3×3 time alone would speed up the entire detector by about 1.27× on S3 and 1.31× on P4. [Standalone profiler](tools/esp-profile) · [Measured operator groups](verification/mobilenetv2_results.json) · [Kernel comparison](verification/README.md#conv-filter-reuse)
 
-YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with its own quantization scales and rounding. The input is the same letterboxed bus photograph. Both programs run under ESP-EMU 1.4.0 and ESP-IDF 5.5.2. The tables use Nomi at `8d5bae7` and report median guest milliseconds for three inferences per core mode, with input preparation, output comparison and NMS outside the timer.
-
-| Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | Nomi 1→2 cores |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ESP32-S3 | 690.8 ms | 581.9 ms | 375.3 ms | **308.6 ms** | 1.89× |
-| ESP32-P4 rev3 | 225.9 ms | 190.6 ms | 121.4 ms | **98.4 ms** | 1.94× |
-
-Nomi uses the 700 KiB plan and flash-mapped weights here. ESP-DL uses its default parameter placement and its explicit single- or multi-core execution mode. ESP-DL also supports static memory planning and dual-core convolutions. S3 kernel selection depends on activation ranges. The tests also cover signed random values, extremes, zeros and a deterministic pattern. [Nomi measurements](verification/conv_filter_results.json) · [ESP-DL measurements and conditions](verification/multicore_results.json) · [Reproduce the timing](verification/README.md#dual-core-benchmark) · [ESP-DL verifier](verification/espdl) · [ESP-DL design](https://github.com/espressif/esp-dl/blob/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/README.md)
-
-For applications with a tighter RAM budget, the compiler can tile the first two convolutions and accept the image a band at a time. On the same two-core photo test, this saves 225 KiB and adds 9.7 ms on S3 or 2.4 ms on P4.
+For applications with a tighter RAM budget, the compiler can tile the first two convolutions and accept the image a band at a time. The following input-plan comparison used Nomi at `8d5bae7`. Streaming saved 225 KiB and added 9.7 ms on S3 or 2.4 ms on P4 in that run.
 
 | Input plan | Arena | S3 | P4 rev3 |
 | --- | ---: | ---: | ---: |
@@ -39,7 +45,7 @@ For applications with a tighter RAM budget, the compiler can tile the first two 
 
 The streamed times include copying input bands from flash. The resident plans receive the image before the timer starts. ESP-DL reports 1,024,000 B of variable tensor storage for this model. [Reproduce the streamed comparison](verification/README.md#int8-stream)
 
-The full-plan model files are 2.66 MB on both targets. With the default release profile, the dual-core verifier apps for this benchmark are 232,928 B on S3 and 241,744 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and timings](verification/conv_filter_results.json)
+The full-plan model files at `8d5bae7` are 2.66 MB on both targets. With the default release profile, its dual-core verifier apps are 232,928 B on S3 and 241,744 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and timings](verification/conv_filter_results.json)
 
 ### YOWOv2-Nano video inference
 
@@ -81,6 +87,7 @@ Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3
 | Workload | Verified configuration | Reference |
 | --- | --- | --- |
 | YOLO11n, INT8 | S3 and P4 rev3, 320×320. Resident, tiled and streamed input plans, one or two cores | ESP-DL, all six raw heads |
+| MobileNetV2, INT8 | S3 and P4 rev3, 224×224, one or two cores | [ESP-DL, all 1,000 classifier outputs](verification/README.md#mobilenetv2-benchmark) |
 | YOWOv2-Nano, complete FP32 3D backbone | All 16 ShuffleNet blocks on S3 and P4. Streaming a 16-frame 224×224 clip cuts the arena from 28,901,376 to 4,214,784 B | [Trained backbone](verification/README.md#yowo-backbone) · [Overlapping video benchmark](#yowov2-nano-video-inference) |
 | YOLO11n-seg, INT8 | 640×640 on S3 and P4 rev3, one or two cores, 4,710,400 B arena | [ESP-DL, all ten raw outputs](verification/README.md#yolo11n-seg) |
 | YOLO11n, FP32 | Row-fed 320×320 and 640×640 on both chips. Budgeted 704×704 on S3 | [Ordered FP32, ONNX Runtime and projection timings](verification/README.md#fp32-yolo-projections) |
