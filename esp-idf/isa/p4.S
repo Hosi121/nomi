@@ -187,17 +187,16 @@ nomi_lut16:
     lw t2, 88(a0)
     lw a6, 92(a0)
     .if \depthwise
-        lw a7, 96(a0)
+        lw t4, 96(a0)
     .endif
 3:  mv t0, a1
     mv t1, a2
     lw a5, 84(a0)
     .if \depthwise
         esp.lp.setup 0, a5, 4f
-        esp.vld.128.ip q0, a1, 0
+        esp.vld.128.xp q0, a1, t4
         esp.vld.128.ip q1, a2, 16
-        esp.vmulas.s8.qacc q0, q1
-4:      add a1, a1, a7
+4:      esp.vmulas.s8.qacc q0, q1
     .else
         nomi_dense_row a5
     .endif
@@ -228,6 +227,55 @@ nomi_lut16:
 
 nomi_project nomi_dense16, 0
 nomi_project nomi_depth_strip16, 1, 1
+
+#include "depth3.inc"
+
+    .section .text.nomi_depth3_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_depth3_strip16
+    .type nomi_depth3_strip16, @function
+nomi_depth3_strip16:
+    esp.vld.128.ip q4, a2, 16
+    esp.vld.128.ip q5, a2, 16
+    esp.vld.128.ip q6, a2, 16
+    esp.vld.128.ip q7, a2, 16
+    mv t6, a2
+    lw a7, 96(a0)
+    lw t2, 88(a0)
+    lw t3, 100(a0)
+    sub t3, t3, a7
+    sub t3, t3, a7
+    addi t4, a0, 64
+    esp.vld.128.ip q3, t4, 0
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+    lw a7, 116(a0)
+    lw a6, 108(a0)
+    lw t1, 104(a0)
+1:  mv t4, a0
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 0
+    add a4, a1, t2
+    add a5, a4, t2
+    mv a2, t6
+    lw t4, 96(a0)
+    nomi_depth3_taps esp, a1, a4, a5, t4, a2
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    beqz a7, 2f
+    esp.zero.q q1
+    esp.vmax.s8 q0, q0, q1
+2:  esp.vst.128.ip q0, a3, 16
+    beq a3, a6, 3f
+    add a3, a3, t1
+    add a1, a1, t3
+    j 1b
+3:  esp.movx.w.cfg t5
+    ret
+    .size nomi_depth3_strip16, .-nomi_depth3_strip16
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.

@@ -190,10 +190,9 @@ nomi_lut16:
     l32i a7, a2, 84
     .if \depthwise
         loopnez a7, 4f
-        ee.vld.128.ip q0, a3, 0
+        ee.vld.128.xp q0, a3, a13
         ee.vld.128.ip q1, a4, 16
         ee.vmulas.s8.qacc q0, q1
-        add a3, a3, a13
 4:
     .else
         nomi_dense_row a7
@@ -221,6 +220,48 @@ nomi_lut16:
 
 nomi_project nomi_dense16, 0
 nomi_project nomi_depth_strip16, 1, 1
+
+#include "depth3.inc"
+
+    .section .text.nomi_depth3_strip16, "ax", @progbits
+    .p2align 2
+    .global nomi_depth3_strip16
+    .type nomi_depth3_strip16, @function
+nomi_depth3_strip16:
+    entry sp, 16
+    ee.vld.128.ip q4, a4, 16
+    ee.vld.128.ip q5, a4, 16
+    ee.vld.128.ip q6, a4, 16
+    ee.vld.128.ip q7, a4, 16
+    mov a15, a4
+    l32i a12, a2, 96
+    l32i a11, a2, 88
+    l32i a14, a2, 100
+    sub a14, a14, a12
+    sub a14, a14, a12
+    l8ui a6, a2, 64
+    l32i a7, a2, 108
+    l32i a13, a2, 104
+    ee.zero.q q3
+    l32i a8, a2, 116
+    bnez a8, 1f
+    // A max with -128 preserves all signed bytes on the linear path.
+    movi a8, .Lnomi_lut_flip
+    ee.vld.128.ip q3, a8, 0
+1:  nomi_load_bias
+    add a9, a3, a11
+    add a10, a9, a11
+    mov a4, a15
+    nomi_depth3_taps ee, a3, a9, a10, a12, a4
+    ee.srcmb.s8.qacc q0, a6, 0
+    ee.vmax.s8 q0, q0, q3
+    ee.vst.128.ip q0, a5, 16
+    beq a5, a7, 2f
+    add a5, a5, a13
+    add a3, a3, a14
+    j 1b
+2:  retw
+    .size nomi_depth3_strip16, .-nomi_depth3_strip16
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.

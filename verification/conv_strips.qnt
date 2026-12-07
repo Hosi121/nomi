@@ -34,6 +34,20 @@ module conv_strips {
           })
       })))))
 
+  // The depthwise pipeline advances row 0 by two pixels. Its correction
+  // lands at the next window, including stride 1 where that correction is negative.
+  run depth3Test = assert(Set(16,32,144).forall(ch => Set(1,2).forall(stride =>
+    3.to(13).forall(width => {
+      val pitch = width*ch
+      val step = stride*ch
+      val pixels = (width-3)/stride+1
+      0.to(pixels-1).forall(p => {
+        val base = p*step
+        base+2*ch+(step-2*ch) == (p+1)*step and
+        0.to(8).forall(t => base+(t/3)*pitch+(t%3)*ch+16 <= 3*pitch)
+      })
+    }))))
+
   pure def ceilDiv(n, d) = (n + d - 1) / d
   pure def lo(x, stride, pad) = if (pad > x * stride) pad - x * stride else 0
   pure def hi(x, w, k, stride, pad) = if (w + pad - x * stride < k) w + pad - x * stride else k
