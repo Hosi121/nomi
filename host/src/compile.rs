@@ -38,6 +38,19 @@ fn contiguous_views(
 ) -> Result<HashMap<String, View>> {
     let mut views: HashMap<String, View> = HashMap::new();
     for (node, _) in nodes {
+        if node.kind == shuffle::KIND {
+            let input = &node.input[0];
+            let owner = views.get(input).map_or(input, |v| &v.owner).clone();
+            views.insert(
+                node.output[0].clone(),
+                View {
+                    owner,
+                    offset: 0,
+                    len: elements(&shapes[input])?,
+                },
+            );
+            continue;
+        }
         if !matches!(node.kind.as_str(), "Split" | "Reshape")
             || !node.output.iter().any(|name| enabled.contains(name))
         {
@@ -334,7 +347,7 @@ impl Layout {
             peak,
         })
     }
-    fn report(&self) -> Result<serde_json::Value> {
+    fn report(&self, nodes: &[(Node, bool)], outputs: &[onnx::Value]) -> Result<serde_json::Value> {
         let mut names: Vec<_> = self.lifetimes.keys().collect();
         names.sort_unstable();
         let mut bindings = Vec::with_capacity(names.len());
@@ -384,6 +397,30 @@ impl Layout {
                 }
             }
             report["donations"] = writes.into();
+        }
+        let mut shuffles = Vec::new();
+        for (node, _) in nodes.iter().filter(|(n, _)| n.kind == shuffle::KIND) {
+            let id = |s: &String| {
+                names
+                    .binary_search(&s)
+                    .map_err(|_| anyhow!("missing shuffle binding"))
+            };
+            let source = &node.input[0];
+            let last_read = if outputs.iter().any(|o| &o.name == source) {
+                nodes.len()
+            } else {
+                nodes
+                    .iter()
+                    .rposition(|(n, _)| n.input.contains(source))
+                    .context("shuffle source reader")?
+            };
+            shuffles.push(serde_json::json!({
+                "src": id(source)?, "dst": id(&node.output[0])?,
+                "scratch": id(&node.output[1])?, "last_read": last_read
+            }));
+        }
+        if !shuffles.is_empty() {
+            report["shuffles"] = shuffles.into();
         }
         Ok(report)
     }
@@ -970,18 +1007,7 @@ impl Compiler<'_> {
                     .context("constant reshape shape")?
                     .i64s()?;
                 let out = shape(y)?;
-                ensure!(requested.len() == out.len());
-                let mut inferred = false;
-                for (i, (&v, &actual)) in requested.iter().zip(out).enumerate() {
-                    match v {
-                        -1 => {
-                            ensure!(!inferred);
-                            inferred = true;
-                        }
-                        0 => ensure!(shape(x)?.get(i) == Some(&actual)),
-                        _ => ensure!(v == i64::from(actual)),
-                    }
-                }
+                ensure!(valid_reshape(shape(x)?, out, &requested), "invalid reshape");
                 if a != dst {
                     self.ops.push(Op::CopyBlocks {
                         src: a,
@@ -1120,6 +1146,21 @@ impl Compiler<'_> {
         }
         Ok(())
     }
+}
+
+fn valid_reshape(input: &[u32], output: &[u32], requested: &[i64]) -> bool {
+    requested.len() == output.len()
+        && elements(input).is_ok_and(|n| elements(output).is_ok_and(|m| m == n))
+        && requested.iter().filter(|&&n| n == -1).count() <= 1
+        && requested
+            .iter()
+            .zip(output)
+            .enumerate()
+            .all(|(i, (&n, &size))| match n {
+                -1 => true,
+                0 => input.get(i) == Some(&size),
+                _ => n == i64::from(size),
+            })
 }
 
 fn normalize_axis(axis: i64, rank: usize) -> Result<usize> {
@@ -1286,6 +1327,7 @@ fn pair_op(operations: &[Op], chw: [u32; 3], rows: u32) -> Result<Op> {
 
 mod heads;
 mod inplace;
+mod shuffle;
 mod video;
 
 struct Plan {
@@ -1441,6 +1483,29 @@ fn plan(g: &Graph, nodes: &[(Node, bool)], mode: Mode) -> Result<Plan> {
     })
 }
 
+fn fit_budget(
+    g: &Graph,
+    nodes: &mut Vec<(Node, bool)>,
+    chosen: &mut Plan,
+    mode: Mode,
+) -> Result<()> {
+    if let Mode::Budget(bytes) | Mode::StreamBudget(bytes) = mode
+        && u64::from(chosen.layout.peak) * 4 > bytes
+    {
+        if let Some(candidate) = heads::smallest_first(g, nodes, &chosen.layout.shapes)
+            && let Ok(alternative) = plan(g, &candidate, mode)
+            && alternative.layout.peak < chosen.layout.peak
+        {
+            *nodes = candidate;
+            *chosen = alternative;
+        }
+        if u64::from(chosen.layout.peak) * 4 > bytes {
+            inplace::fit(chosen, g, nodes, bytes)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn compile(
     model: onnx::Model,
     mode: Mode,
@@ -1459,36 +1524,6 @@ pub fn compile(
         "reserved compiler operation"
     );
     let mut nodes = fused_nodes(&g, mode);
-    let mut chosen = plan(&g, &nodes, mode)?;
-    if let Mode::Budget(bytes) | Mode::StreamBudget(bytes) = mode
-        && u64::from(chosen.layout.peak) * 4 > bytes
-    {
-        if let Some(candidate) = heads::smallest_first(&g, &nodes, &chosen.layout.shapes)
-            && let Ok(alternative) = plan(&g, &candidate, mode)
-            && alternative.layout.peak < chosen.layout.peak
-        {
-            nodes = candidate;
-            chosen = alternative;
-        }
-        if u64::from(chosen.layout.peak) * 4 > bytes {
-            inplace::fit(&mut chosen, &g, &nodes, bytes)?;
-        }
-    }
-    let Plan {
-        layout,
-        pairs,
-        rows: tile_rows,
-        joins,
-        resizes,
-    } = chosen;
-    let stream_input = matches!(mode, Mode::StreamInput | Mode::StreamBudget(_));
-    if let Mode::Budget(bytes) | Mode::StreamBudget(bytes) = mode {
-        ensure!(
-            u64::from(layout.peak) * 4 <= bytes,
-            "no candidate fits {bytes} bytes; selected plan needs {} bytes",
-            u64::from(layout.peak) * 4
-        );
-    }
     let constants = g
         .initializers
         .iter()
@@ -1512,6 +1547,36 @@ pub fn compile(
             ensure!(seen.insert(o), "duplicate tensor {o}");
         }
     }
+    let mut chosen = plan(&g, &nodes, mode)?;
+    fit_budget(&g, &mut nodes, &mut chosen, mode)?;
+    let mut branches = HashMap::new();
+    if (matches!(mode, Mode::Compact)
+        || matches!(mode, Mode::Budget(bytes) if u64::from(chosen.layout.peak) * 4 > bytes))
+        && let Some((mut candidate, blocks)) = shuffle::candidate(&g, &nodes, &chosen.layout)
+    {
+        let mut alternative = plan(&g, &candidate, mode)?;
+        fit_budget(&g, &mut candidate, &mut alternative, mode)?;
+        if alternative.layout.peak < chosen.layout.peak {
+            nodes = candidate;
+            chosen = alternative;
+            branches = blocks;
+        }
+    }
+    let Plan {
+        layout,
+        pairs,
+        rows: tile_rows,
+        joins,
+        resizes,
+    } = chosen;
+    let stream_input = matches!(mode, Mode::StreamInput | Mode::StreamBudget(_));
+    if let Mode::Budget(bytes) | Mode::StreamBudget(bytes) = mode {
+        ensure!(
+            u64::from(layout.peak) * 4 <= bytes,
+            "no candidate fits {bytes} bytes; selected plan needs {} bytes",
+            u64::from(layout.peak) * 4
+        );
+    }
     let mut c = Compiler {
         layout,
         joins,
@@ -1526,8 +1591,12 @@ pub fn compile(
         if pairs.contains(&i) {
             first_op = c.ops.len();
         }
-        c.lower(n, *fused)
-            .with_context(|| format!("{} ({})", n.name, n.kind))?;
+        if n.kind == shuffle::KIND {
+            branches[&n.output[0]].lower(&mut c, n)
+        } else {
+            c.lower(n, *fused)
+        }
+        .with_context(|| format!("{} ({})", n.name, n.kind))?;
         if i.checked_sub(1).is_some_and(|prev| pairs.contains(&prev)) {
             let input = &nodes[i - 1].0.input[0];
             let shape = &c.layout.shapes[input];
@@ -1593,7 +1662,10 @@ pub fn compile(
         u64::from(c.layout.peak) * 4
     );
     if let Some(path) = report {
-        std::fs::write(path, serde_json::to_vec_pretty(&c.layout.report()?)?)?;
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&c.layout.report(&nodes, &g.outputs)?)?,
+        )?;
     }
     Ok(bytes)
 }

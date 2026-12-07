@@ -53,4 +53,22 @@ module arena_certificate {
       }
     }
   }
+  type Shuffle = { src: int, dst: int, scratch: int, last_read: int }
+  pure def safeShuffle(rows: List[Binding], r: Shuffle): bool = {
+    val ids = rows.indices()
+    and {ids.contains(r.src), ids.contains(r.dst), ids.contains(r.scratch)} and {
+      val src = rows[r.src]
+      val dst = rows[r.dst]
+      val tmp = rows[r.scratch]
+      and {
+        r.src != r.dst, dst.owner != r.dst, src.owner == dst.owner,
+        src.offset == 0, dst.offset == 0, src.length == dst.length,
+        rows[src.owner].length == src.length, src.first <= dst.first,
+        r.last_read == dst.first, tmp.first == dst.first, tmp.last == dst.first,
+        tmp.owner == r.scratch, tmp.owner != dst.owner, 2*tmp.length == dst.length,
+        ids.forall(i => i == src.owner or i == r.src or i == r.dst
+          or rows[i].owner != src.owner or rows[i].last < dst.first or rows[i].first > dst.first)
+      }
+    }
+  }
 }

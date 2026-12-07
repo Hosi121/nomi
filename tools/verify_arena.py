@@ -26,6 +26,10 @@ writes = quint_records(report.get("donations", []), ("src", "dst", "last_read", 
 extra = (f"  pure val writes = [{writes}]\n"
          "  run scratchTest = assert(writes.indices().forall(i => safeWrite(rows,writes[i])))\n"
          if writes else "")
+shuffles = quint_records(report.get("shuffles", []), ("src", "dst", "scratch", "last_read"))
+if shuffles:
+    extra += (f"  pure val shuffles = [{shuffles}]\n"
+              "  run shuffleTest = assert(shuffles.indices().forall(i => safeShuffle(rows,shuffles[i])))\n")
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
     shutil.copy(Path(__file__).resolve().parents[1] / "verification/arena_certificate.qnt", directory)
