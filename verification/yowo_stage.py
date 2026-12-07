@@ -1,4 +1,4 @@
-"""Export the trained final ShuffleNet stage directly from YOWOv2's PyTorch module."""
+"""Export the trained YOWOv2-Nano 3D backbone or its final ShuffleNet stage."""
 
 import argparse
 import hashlib
@@ -13,7 +13,9 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("upstream", type=Path, help="pinned upstream shufflnetv2.py")
 parser.add_argument("checkpoint", type=Path, help="16-frame yowo_v2_nano_ucf24.pth")
 parser.add_argument("out", type=Path)
-parser.add_argument("--first", type=int, choices=[12, 13, 15], default=12)
+scope = parser.add_mutually_exclusive_group()
+scope.add_argument("--first", type=int, choices=[12, 13, 15], default=12)
+scope.add_argument("--backbone", action="store_true", help="run the upstream forward on a 16-frame clip")
 args = parser.parse_args()
 
 for path, digest in [
@@ -31,8 +33,12 @@ with torch.serialization.safe_globals([argparse.Namespace]):
 prefix = "backbone_3d.backbone."
 net.load_state_dict({k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)})
 # Slicing Sequential constructs a new container. Set eval on that container too.
-stage = net.features[args.first:].eval()
-shape = (1, 232, 2, 14, 14) if args.first == 12 else (1, 464, 1, 7, 7)
+if args.backbone:
+    stage = net
+    shape = (1, 3, 16, 224, 224)
+else:
+    stage = net.features[args.first:].eval()
+    shape = (1, 232, 2, 14, 14) if args.first == 12 else (1, 464, 1, 7, 7)
 x = ((np.arange(np.prod(shape)) * 37 % 251).astype("<f4") / 250).reshape(shape)
 args.out.mkdir(parents=True, exist_ok=True)
 dest = args.out / "block.onnx"

@@ -39,7 +39,11 @@ fn matches(g: &Graph, nodes: &[(Node, bool)], layout: &Layout, mode: Mode) -> Ve
     // Optimize where live storage peaks. Operators outside those steps can
     // keep the unbroken channel range for the worker and avoid extra dispatch.
     let mut delta = vec![0i64; nodes.len() + 2];
-    for l in layout.lifetimes.values() {
+    for l in layout
+        .lifetimes
+        .values()
+        .chain(layout.input_scratch.iter().map(|(_, l)| l))
+    {
         delta[l.first] += i64::from(l.len);
         delta[l.last + 1] -= i64::from(l.len);
     }
@@ -53,7 +57,7 @@ fn matches(g: &Graph, nodes: &[(Node, bool)], layout: &Layout, mode: Mode) -> Ve
         .collect();
     let peak = pressure.iter().copied().max().unwrap_or(0);
     let threshold = match mode {
-        Mode::Budget(limit) => peak.min(limit.saturating_add(1)),
+        Mode::Budget(limit) | Mode::StreamBudget(limit) => peak.min(limit.saturating_add(1)),
         _ => peak,
     };
     let mut chosen = Vec::new();
@@ -110,8 +114,8 @@ pub(super) fn select(
     mode: Mode,
 ) -> Result<HashMap<String, Chain>> {
     let budget = match mode {
-        Mode::Compact => None,
-        Mode::Budget(n) if u64::from(chosen.layout.peak) * 4 > n => Some(n),
+        Mode::Compact | Mode::StreamInput => None,
+        Mode::Budget(n) | Mode::StreamBudget(n) if u64::from(chosen.layout.peak) * 4 > n => Some(n),
         _ => return Ok(HashMap::new()),
     };
     let starts = matches(g, nodes, &chosen.layout, mode);
@@ -199,6 +203,28 @@ fn channel_range(s: Span, channels: u32, first: u32, count: u32) -> Result<Span>
 }
 
 fn tile(op: &Op, src: Span, dst: Span, first: u32, count: u32, depthwise: bool) -> Result<Op> {
+    if let Op::VideoDepthwise {
+        mut cthw,
+        weights,
+        bias,
+        stride,
+        silu,
+        ..
+    } = *op
+    {
+        ensure!(depthwise && cthw[0] == bias.len);
+        let channels = cthw[0];
+        cthw[0] = count;
+        return Ok(Op::VideoDepthwise {
+            src,
+            dst,
+            cthw,
+            weights: channel_range(weights, channels, first, count)?,
+            bias: channel_range(bias, channels, first, count)?,
+            stride,
+            silu,
+        });
+    }
     let Op::Conv {
         weights,
         bias,

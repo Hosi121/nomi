@@ -59,3 +59,37 @@ pub(super) fn run(bytes: &[u8]) -> (usize, Vec<Vec<u32>>) {
         .collect();
     (arena.len(), outputs)
 }
+
+#[test]
+fn squeeze_checks_singleton_axes_before_sharing_storage() {
+    let mut g = Graph {
+        inputs: vec![value("x", &[1, 3, 1, 5])],
+        outputs: vec![value("y", &[1, 3, 5])],
+        nodes: vec![node("Squeeze", &["x", "axes"], &["y"])],
+        initializers: vec![Tensor {
+            name: "axes".into(),
+            dtype: 7,
+            dims: vec![1],
+            ints: vec![-2],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bytes = pack(&g, Mode::Compact).unwrap();
+    assert_eq!(run(&bytes).0, 15);
+    assert_eq!(
+        nomi::graph::Model::load(&bytes)
+            .unwrap()
+            .operations()
+            .count(),
+        0
+    );
+    g.initializers[0].ints[0] = 1;
+    assert!(pack(&g, Mode::Compact).is_err());
+    g.initializers[0].ints = vec![2, -2];
+    g.initializers[0].dims = vec![2];
+    assert!(pack(&g, Mode::Compact).is_err());
+    g.nodes[0].input.truncate(1);
+    g.outputs[0] = value("y", &[3, 5]);
+    assert_eq!(run(&pack(&g, Mode::Compact).unwrap()).0, 15);
+}

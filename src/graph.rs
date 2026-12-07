@@ -246,6 +246,17 @@ pub enum Op {
         dst: Span,
         cthw: [u32; 4],
     },
+    /// Multiframe depthwise 3x3x3, one output plane per channel and time.
+    #[cfg(feature = "video")]
+    VideoDepthwise {
+        src: Span,
+        dst: Span,
+        cthw: [u32; 4],
+        weights: Span,
+        bias: Span,
+        stride: u32,
+        silu: bool,
+    },
 }
 
 pub(crate) struct Sources<'a, T> {
@@ -348,6 +359,26 @@ impl Op {
                     relu,
                 };
                 stem.run(inputs.get(src)?, out, pool, schedule)?;
+            }
+            #[cfg(feature = "video")]
+            VideoDepthwise {
+                src,
+                dst,
+                cthw,
+                weights: filter,
+                bias,
+                stride,
+                silu,
+            } => {
+                let (inputs, out) = separate(arena, dst)?;
+                crate::conv::video::Depthwise {
+                    cthw: cthw.map(|n| n as usize),
+                    weights: filter.read(weights)?,
+                    bias: bias.read(weights)?,
+                    stride: stride as usize,
+                    silu,
+                }
+                .run(inputs.get(src)?, out, schedule)?;
             }
             #[cfg(feature = "video")]
             VideoPool { src, dst, cthw } => {

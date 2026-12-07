@@ -192,7 +192,7 @@ pub(super) fn candidate(g: &Graph, nodes: &[(Node, bool)], layout: &Layout) -> O
             i += consumed;
         } else {
             if n.kind == "Split"
-                || (n.kind == "Reshape"
+                || (matches!(n.kind.as_str(), "Reshape" | "Squeeze")
                     && n.input.first().is_some_and(|src| {
                         shared.contains(src) || m.uses.get(src.as_str()) != Some(&1)
                     }))

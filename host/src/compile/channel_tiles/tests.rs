@@ -79,3 +79,39 @@ fn exporting_a_producer_or_activation_keeps_every_channel() {
         );
     }
 }
+
+#[test]
+fn video_depthwise_tiles_keep_per_channel_time_taps_and_partial_tail() {
+    let channels = 35;
+    let mut g = chain(channels);
+    g.inputs[0] = value("x", &[1, 3, 4, 7, 5]);
+    g.values[0] = value("large", &[1, channels, 4, 7, 5]);
+    g.values[1] = value("relu", &[1, channels, 4, 7, 5]);
+    g.outputs[0] = value("y", &[1, channels, 2, 4, 3]);
+    g.initializers[0].dims.insert(2, 1);
+    let dw = &mut g.initializers[2];
+    dw.dims.insert(2, 3);
+    dw.floats = (0..channels * 27)
+        .map(|i| ((i * 17 % 31) as f32 - 15.0) / 8.0)
+        .collect();
+    g.nodes[0].attrs[0].ints = vec![1; 3];
+    for attr in &mut g.nodes[2].attrs {
+        match attr.name.as_str() {
+            "kernel_shape" => attr.ints = vec![3; 3],
+            "strides" => attr.ints = vec![2; 3],
+            "pads" => attr.ints = vec![1; 6],
+            _ => {}
+        }
+    }
+    let (before, want) = run(&pack(&g, Mode::Standard).unwrap());
+    let bytes = pack(&g, Mode::Compact).unwrap();
+    let (after, got) = run(&bytes);
+    assert!(after < before);
+    assert_eq!(got, want);
+    let model = nomi::graph::Model::load(&bytes).unwrap();
+    let tiles = model
+        .operations()
+        .filter(|op| matches!(op, Ok(Op::VideoDepthwise { .. })))
+        .count();
+    assert!(tiles > 1);
+}

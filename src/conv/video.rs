@@ -1,5 +1,4 @@
-//! FP32 NCTHW (batch one) kernels for a 3×3×3 video stem. Pooling uses
-//! stride two on all axes. Convolution only strides over the image axes.
+//! FP32 batch-one NCTHW kernels for the video stem and depthwise blocks.
 use crate::{Error, conv::Schedule};
 
 const POOL_TILE: usize = 64;
@@ -14,6 +13,81 @@ pub(crate) fn size(dims: &[usize]) -> Result<usize, Error> {
 
 pub(crate) fn pooled([t, h, w]: [usize; 3]) -> [usize; 3] {
     [t, h, w].map(|v| v.div_ceil(2))
+}
+
+pub(crate) struct Depthwise<'a> {
+    pub cthw: [usize; 4],
+    pub weights: &'a [f32],
+    pub bias: &'a [f32],
+    pub stride: usize,
+    pub silu: bool,
+}
+
+impl Depthwise<'_> {
+    pub fn run(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        schedule: &mut Schedule,
+    ) -> Result<(), Error> {
+        let [channels, time, height, width] = self.cthw;
+        if !matches!(self.stride, 1 | 2) {
+            return Err(Error::InvalidShape);
+        }
+        let ot = time.div_ceil(self.stride);
+        let oh = height.div_ceil(self.stride);
+        let ow = width.div_ceil(self.stride);
+        if input.len() != size(&self.cthw)?
+            || output.len() != size(&[channels, ot, oh, ow])?
+            || self.weights.len() != size(&[channels, 27])?
+            || self.bias.len() != channels
+        {
+            return Err(Error::Length);
+        }
+        let spatial = super::Conv2d::new(
+            crate::Image {
+                channels: 1,
+                height,
+                width,
+            },
+            1,
+            [3; 2],
+            [self.stride; 2],
+            [1; 2],
+            1,
+        )?;
+        let plane = height * width;
+        schedule.executor.for_each(
+            output,
+            oh * ow,
+            (oh * ow).saturating_mul(27),
+            schedule.checkpoint,
+            &|index, dst| {
+                let channel = index / ot;
+                let center = index % ot * self.stride;
+                dst.fill(self.bias[channel]);
+                for it in center.saturating_sub(1)..=center.saturating_add(1).min(time - 1) {
+                    let tap = (it + 1 - center) * 9;
+                    let first = (channel * time + it) * plane;
+                    let weights = &self.weights[channel * 27 + tap..][..9];
+                    super::accumulate_spatial_plane(
+                        spatial,
+                        weights,
+                        &input[first..][..plane],
+                        0,
+                        dst,
+                        0,
+                    );
+                }
+                if self.silu {
+                    for v in dst {
+                        *v = crate::silu(*v);
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
 }
 
 // Accumulate up to three vertical taps before writing back. The const row
@@ -302,6 +376,59 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec;
+
+    #[test]
+    fn depthwise_windows_match_ordered_ncthw_at_every_border() {
+        for [t, h, w] in [[1, 1, 1], [2, 3, 2], [3, 5, 8], [4, 8, 7]] {
+            for stride in [1, 2] {
+                let ch = 3;
+                let input: std::vec::Vec<_> = (0..ch * t * h * w)
+                    .map(|i| ((i * 13 % 73) as f32 - 36.) / 7.)
+                    .collect();
+                let weights: std::vec::Vec<_> = (0..ch * 27)
+                    .map(|i| ((i * 7 % 23) as f32 - 11.) / 9.)
+                    .collect();
+                let bias = [3., -0.125, 1.75];
+                let layer = Depthwise {
+                    cthw: [ch, t, h, w],
+                    weights: &weights,
+                    bias: &bias,
+                    stride,
+                    silu: false,
+                };
+                let [ot, oh, ow] = [t, h, w].map(|d| d.div_ceil(stride));
+                let mut got = vec![f32::NAN; ch * ot * oh * ow];
+                layer
+                    .run(
+                        &input,
+                        &mut got,
+                        &mut Schedule {
+                            executor: &crate::conv::SerialPlanes,
+                            checkpoint: &mut || {},
+                        },
+                    )
+                    .unwrap();
+                for (index, &v) in got.iter().enumerate() {
+                    let c = index / (ot * oh * ow);
+                    let center =
+                        [index / (oh * ow) % ot, index / ow % oh, index % ow].map(|i| i * stride);
+                    let mut sum = bias[c];
+                    for (tap, &weight) in weights[c * 27..][..27].iter().enumerate() {
+                        let offset = [tap / 9, tap / 3 % 3, tap % 3];
+                        let [Some(it), Some(y), Some(x)] =
+                            core::array::from_fn(|i| (center[i] + offset[i]).checked_sub(1))
+                        else {
+                            continue;
+                        };
+                        if it < t && y < h && x < w {
+                            sum += weight * input[((c * t + it) * h + y) * w + x];
+                        }
+                    }
+                    assert_eq!(v.to_bits(), sum.to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn streaming_reads_each_plane_once_and_matches_materialized_pooling() {

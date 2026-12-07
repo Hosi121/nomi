@@ -131,6 +131,42 @@ pub(super) fn planar_conv(c: &mut Compiler<'_>, n: &Node, silu: bool) -> Result<
     let pointwise = kt == 1 && kh == 1 && kw == 1 && pads == [0; 6] && strides == [1; 3];
     let kt = u32::try_from(kt)?;
     let tp = u32::try_from(pads[0])?;
+    // A multi-time depthwise window cannot be flattened to a single CHW
+    // convolution without crossing frame boundaries. Keep the NCTHW strides.
+    if kt == 3
+        && kh == 3
+        && kw == 3
+        && groups == ic
+        && oc == ic
+        && pads == [1; 6]
+        && matches!(strides.as_slice(), [1, 1, 1] | [2, 2, 2])
+        && t.div_ceil(strides[0] as u32) > 1
+    {
+        let stride = strides[0] as u32;
+        ensure!(
+            c.layout.shapes[y]
+                == [
+                    1,
+                    oc,
+                    t.div_ceil(stride),
+                    h.div_ceil(stride),
+                    width.div_ceil(stride)
+                ],
+            "video depthwise output shape"
+        );
+        let weights = c.weight(w)?;
+        let bias = bias(c, n, oc)?;
+        c.ops.push(Op::VideoDepthwise {
+            src,
+            dst,
+            cthw: [ic, t, h, width],
+            weights,
+            bias,
+            stride,
+            silu,
+        });
+        return Ok(());
+    }
     let (chw, output_time) = if pointwise {
         (
             [ic, t.checked_mul(h).context("video plane height")?, width],

@@ -51,7 +51,7 @@ fn contiguous_views(
             );
             continue;
         }
-        if !matches!(node.kind.as_str(), "Split" | "Reshape")
+        if !matches!(node.kind.as_str(), "Split" | "Reshape" | "Squeeze")
             || !node.output.iter().any(|name| enabled.contains(name))
         {
             continue;
@@ -995,17 +995,39 @@ impl Compiler<'_> {
                     }
                 }
             }
-            "Reshape" => {
-                ensure!(n.input.len() == 2);
+            "Reshape" | "Squeeze" => {
                 let a = span(x)?;
                 ensure!(a.len == dst.len);
-                let requested = self
-                    .constants
-                    .get(input(1)?)
-                    .context("constant reshape shape")?
-                    .i64s()?;
+                let dims = shape(x)?;
                 let out = shape(y)?;
-                ensure!(valid_reshape(shape(x)?, out, &requested), "invalid reshape");
+                if n.kind == "Squeeze" {
+                    ensure!((1..=2).contains(&n.input.len()));
+                    let mut kept = dims.to_vec();
+                    if let Some(name) = n.input.get(1).filter(|v| !v.is_empty()) {
+                        let t = self
+                            .constants
+                            .get(name.as_str())
+                            .context("constant squeeze axes")?;
+                        ensure!(t.dims.len() == 1, "expected squeeze axes vector");
+                        for v in t.i64s()? {
+                            let axis = normalize_axis(v, dims.len())?;
+                            ensure!(kept[axis] == 1, "squeeze needs unique singleton axes");
+                            kept[axis] = 0;
+                        }
+                        kept.retain(|&d| d != 0);
+                    } else {
+                        kept.retain(|&d| d != 1);
+                    }
+                    ensure!(kept == out, "invalid squeeze shape");
+                } else {
+                    ensure!(n.input.len() == 2);
+                    let requested = self
+                        .constants
+                        .get(input(1)?)
+                        .context("constant reshape shape")?
+                        .i64s()?;
+                    ensure!(valid_reshape(dims, out, &requested), "invalid reshape");
+                }
                 if a != dst {
                     self.ops.push(Op::CopyBlocks {
                         src: a,
@@ -1460,7 +1482,7 @@ fn plan(g: &Graph, nodes: &[(Node, bool)], mode: Mode) -> Result<Plan> {
     // the original schedule's RAM budget. Fall back to the most valuable groups.
     let mut candidates: Vec<_> = nodes
         .iter()
-        .filter(|(n, _)| matches!(n.kind.as_str(), "Reshape" | "Split"))
+        .filter(|(n, _)| matches!(n.kind.as_str(), "Reshape" | "Squeeze" | "Split"))
         .map(|(n, _)| &n.output)
         .collect();
     candidates.sort_by_key(|group| {
@@ -1571,8 +1593,8 @@ pub fn compile(
     let mut chosen = plan(&g, &nodes, mode)?;
     fit_budget(&g, &mut nodes, &mut chosen, mode)?;
     let mut branches = HashMap::new();
-    if (matches!(mode, Mode::Compact)
-        || matches!(mode, Mode::Budget(bytes) if u64::from(chosen.layout.peak) * 4 > bytes))
+    if (matches!(mode, Mode::Compact | Mode::StreamInput)
+        || matches!(mode, Mode::Budget(bytes) | Mode::StreamBudget(bytes) if u64::from(chosen.layout.peak) * 4 > bytes))
         && let Some((mut candidate, blocks)) = shuffle::candidate(&g, &nodes, &chosen.layout)
     {
         let mut alternative = plan(&g, &candidate, mode)?;
