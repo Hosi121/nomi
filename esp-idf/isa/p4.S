@@ -526,8 +526,15 @@ nomi_binary nomi_max_i8, esp.vmax.s8
     lw a4, 8(a1)
     add t3, t3, a4
     lw a4, 16(a1)
-    bne a3, a4, 5b
-    esp.movx.w.cfg t5
+    .if \ic == 3
+        beq a3, a4, 6f
+        lw a4, 20(a1)
+        add a3, a3, a4
+        j 5b
+    .else
+        bne a3, a4, 5b
+    .endif
+6:  esp.movx.w.cfg t5
     ret
     .size \name, .-\name
 .endm
@@ -555,11 +562,12 @@ nomi_copy_rows:
     .size nomi_copy_rows, .-nomi_copy_rows
 
 // Keep the tile count, pixel increments, shifts and end cursor across pixels.
-    .section .text.nomi_point_strip16, "ax", @progbits
+.macro nomi_point_kernel name, partial
+    .section .text.\name, "ax", @progbits
     .p2align 2
-    .global nomi_point_strip16
-    .type nomi_point_strip16, @function
-nomi_point_strip16:
+    .global \name
+    .type \name, @function
+\name:
     esp.movx.r.cfg t5
     andi t4, t5, -241
     ori t4, t4, 96
@@ -586,8 +594,22 @@ nomi_point_strip16:
     esp.vsmulas.s8.qacc q1, q0, 14
     esp.vsmulas.s8.qacc q2, q0, 15
     esp.srcmb.s8.q.qacc q0, q3, 1
-    nomi_fused_lut
-    esp.vst.128.ip q0, a3, 16
+    .if \partial
+        lw t4, 116(a0)
+        beqz t4, .Lpartial_linear\@
+        esp.zero.q q1
+        esp.vmax.s8 q0, q0, q1
+.Lpartial_linear\@:
+        esp.vst.l.64.ip q0, a3, 8
+        lw t4, 96(a0)
+        li a4, 8
+        beq t4, a4, .Lpartial_done\@
+        esp.vst.h.64.ip q0, a3, 8
+.Lpartial_done\@:
+    .else
+        nomi_fused_lut
+        esp.vst.128.ip q0, a3, 16
+    .endif
     beq a3, a6, 6f
     add a1, a1, t3
     mv a2, t6
@@ -595,7 +617,10 @@ nomi_point_strip16:
     j 5b
 6:  esp.movx.w.cfg t5
     ret
-    .size nomi_point_strip16, .-nomi_point_strip16
+    .size \name, .-\name
+.endm
+nomi_point_kernel nomi_point_strip16, 0
+nomi_point_kernel nomi_point_partial16, 1
 
 // Each eight-byte input load is paired with exactly eight 16-lane weights.
 // Adjacent pixels can alternate between 16-byte and 8-byte alignment.

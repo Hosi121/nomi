@@ -12,6 +12,7 @@ struct SmallStrip {
     step: usize,
     output: *mut i8,
     end: *mut i8,
+    output_gap: usize,
 }
 
 #[repr(C, align(16))]
@@ -37,6 +38,7 @@ unsafe extern "C" {
     fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
     fn nomi_point8in_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_point_partial16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth3_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -285,6 +287,30 @@ impl BlockKernel for Pie {
         if weights.as_ptr() as usize & 15 != 0 {
             return false;
         }
+        if block.channels.lut.is_none_or(Lookup::is_relu)
+            && let Some(band) = block.pointwise_band(out)
+        {
+            let cache = nomi::qgraph::RangeCache::new();
+            let sources = [band.input];
+            if let Some(mut params) = Projection::new(&block.channels, Some((&cache, &sources))) {
+                params.tiles = (band.input_channels / 16) as u32;
+                params.input_step = band.input_channels as u32;
+                params.channels = band.lanes as u32;
+                params.output_gap = (band.output_stride - band.lanes) as u32;
+                params.output_end = band.output.as_ptr_range().end;
+                // The padded filter has sixteen weights per tap. Each pixel
+                // stores only the eight or sixteen channels owned by this block.
+                unsafe {
+                    nomi_point_partial16(
+                        &params,
+                        band.input.as_ptr(),
+                        weights.as_ptr(),
+                        band.output.as_mut_ptr(),
+                    )
+                };
+                return true;
+            }
+        }
         let Some(mut params) = Projection::new(&block.channels, None) else {
             return false;
         };
@@ -293,15 +319,17 @@ impl BlockKernel for Pie {
         #[repr(align(16))]
         struct Lanes([i8; 16]);
         let mut result = Lanes([0; 16]);
-        block.visit_with_strips(
+        block.visit_with_strided_strips(
             out,
-            |region, inputs, cells| {
+            |region, inputs, stride, cells| {
+                let lanes = if inputs == 16 { 8 } else { 16 };
                 let strip = SmallStrip {
                     input: region.input.as_ptr().wrapping_add(region.offset),
                     pitch: region.pitch,
                     step: region.step,
                     output: cells.as_mut_ptr(),
                     end: cells.as_mut_ptr_range().end,
+                    output_gap: stride - lanes,
                 };
                 // Geometry covers both aligned loads in the original allocation.
                 unsafe {
@@ -314,8 +342,10 @@ impl BlockKernel for Pie {
                     kernel(&params, &strip, weights.as_ptr());
                 }
                 if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
-                    for v in cells {
-                        *v = table.apply(*v);
+                    for cell in cells.chunks_mut(stride) {
+                        for v in &mut cell[..lanes] {
+                            *v = table.apply(*v);
+                        }
                     }
                 }
                 true

@@ -58,7 +58,7 @@ pub struct SmallStrip<'a> {
 
 type PatchVisitor<'a> = dyn FnMut(&[i8], &mut [i8]) + 'a;
 pub type RgbStrip<'a> = SmallStrip<'a>;
-type SmallVisitor<'a> = dyn FnMut(SmallStrip<'_>, usize, &mut [i8]) -> bool + 'a;
+type SmallVisitor<'a> = dyn FnMut(SmallStrip<'_>, usize, usize, &mut [i8]) -> bool + 'a;
 
 // The three source rows of an interior 3x3 patch have a fixed byte width.
 // Trailing padded taps retain the zeros set when the patch was allocated.
@@ -80,7 +80,55 @@ fn gather_rows<const BYTES: usize>(
     }
 }
 
+/// A contiguous NHWC input band and the live output lanes of a padded 1×1 filter block.
+pub struct PointwiseBand<'a, 'b> {
+    pub input: &'a [i8],
+    pub output: &'b mut [i8],
+    pub input_channels: usize,
+    pub output_stride: usize,
+    pub lanes: usize,
+}
+
 impl GatheredBlock<'_> {
+    /// Offer a contiguous input band and a possibly strided output block for
+    /// pointwise filters. The last pixel ends at its final live channel.
+    pub fn pointwise_band<'a, 'b>(&'a self, out: &'b mut [i8]) -> Option<PointwiseBand<'a, 'b>> {
+        let i = self.spec.input();
+        let oc = self.spec.output().channels;
+        if self.spec.kernel != [1, 1]
+            || self.spec.padding != [0, 0]
+            || self.spec.stride != [1, 1]
+            || !i.channels.is_multiple_of(16)
+            || out.is_empty()
+            || !out.len().is_multiple_of(oc)
+        {
+            return None;
+        }
+        let lanes = (oc - self.first_channel).min(16);
+        if !oc.is_multiple_of(8) || !matches!(lanes, 8 | 16) {
+            return None;
+        }
+        let pixels = out.len() / oc;
+        let start = self.first_row * i.width * i.channels;
+        let input = self
+            .input
+            .get(start..)?
+            .get(..pixels.checked_mul(i.channels)?)?;
+        let dest = &mut out[self.first_channel..][..(pixels - 1) * oc + lanes];
+        if !(input.as_ptr() as usize).is_multiple_of(16)
+            || !(dest.as_ptr() as usize).is_multiple_of(8)
+        {
+            return None;
+        }
+        Some(PointwiseBand {
+            input,
+            output: dest,
+            input_channels: i.channels,
+            output_stride: oc,
+            lanes,
+        })
+    }
+
     /// Visit aligned, zero-padded inputs and their exact output-channel slices.
     pub fn visit_patches(&self, out: &mut [i8], visit: impl FnMut(&[i8], &mut [i8])) {
         self.visit_with_rgb(out, |_, _| false, visit);
@@ -95,9 +143,9 @@ impl GatheredBlock<'_> {
         mut rgb: impl FnMut(RgbStrip<'_>, &mut [i8]) -> bool,
         mut visit: impl FnMut(&[i8], &mut [i8]),
     ) {
-        self.visit_rows(
+        self.visit_with_strips(
             out,
-            &mut |strip, ic, cells| ic == 3 && rgb(strip, cells),
+            |strip, ic, cells| ic == 3 && rgb(strip, cells),
             &mut visit,
         );
     }
@@ -108,6 +156,23 @@ impl GatheredBlock<'_> {
         &self,
         out: &mut [i8],
         mut direct: impl FnMut(SmallStrip<'_>, usize, &mut [i8]) -> bool,
+        mut visit: impl FnMut(&[i8], &mut [i8]),
+    ) {
+        self.visit_rows(
+            out,
+            &mut |strip, ic, stride, cells| {
+                stride == (if ic == 16 { 8 } else { 16 }) && direct(strip, ic, cells)
+            },
+            &mut visit,
+        );
+    }
+
+    /// Like `visit_with_strips`, with the output pixel stride in bytes. Each
+    /// RGB strip writes sixteen channels per pixel even when the image has more.
+    pub fn visit_with_strided_strips(
+        &self,
+        out: &mut [i8],
+        mut direct: impl FnMut(SmallStrip<'_>, usize, usize, &mut [i8]) -> bool,
         mut visit: impl FnMut(&[i8], &mut [i8]),
     ) {
         self.visit_rows(out, &mut direct, &mut visit);
@@ -174,14 +239,17 @@ impl GatheredBlock<'_> {
                     } else {
                         0
                     };
-                    if matches!((i.channels, o.channels), (3 | 8, 16) | (16, 8))
+                    let lanes = end - first;
+                    if ((i.channels == 3 && o.channels.is_multiple_of(16) && lanes == 16)
+                        || matches!((i.channels, o.channels), (8, 16) | (16, 8)))
                         && self.input.as_ptr() as usize & 15 == 0
-                        && (cells.as_ptr() as usize).is_multiple_of(o.channels)
+                        && (cells.as_ptr() as usize).is_multiple_of(lanes)
                     {
                         // The final logical row is in bounds by construction.
                         // Check the rounded-down second vector separately.
                         let last = start + 2 * pitch + (inner_end - col - 1) * step;
                         let bytes = if i.channels == 16 { 48 } else { 32 };
+                        let last_output = cells.len() - o.channels + end;
                         if self.input.len() - (last & !15) >= bytes
                             && direct(
                                 SmallStrip {
@@ -191,7 +259,8 @@ impl GatheredBlock<'_> {
                                     step,
                                 },
                                 i.channels,
-                                cells,
+                                o.channels,
+                                &mut cells[first..last_output],
                             )
                         {
                             col = inner_end;
@@ -475,7 +544,8 @@ mod tests {
     fn direct_strips_match_individual_patches_and_keep_aligned_loads_inside_the_image() {
         let input =
             super::super::Aligned(core::array::from_fn::<_, { 19 * 21 * 16 }, _>(|i| i as i8));
-        for (ic, oc) in [(3, 16), (8, 16), (16, 8)] {
+        for (ic, oc, first_channel) in [(3, 16, 0), (3, 32, 0), (3, 32, 16), (8, 16, 0), (16, 8, 0)]
+        {
             for width in 3..=21 {
                 for stride in [1, 2, 3] {
                     let image = Image {
@@ -485,7 +555,7 @@ mod tests {
                     };
                     let spec = Conv2d::new(image, oc, [3, 3], [stride; 2], [1; 2], 1).unwrap();
                     let block = GatheredBlock {
-                        first_channel: 0,
+                        first_channel,
                         first_row: 0,
                         spec,
                         input: &input.0[..image.elements().unwrap()],
@@ -498,16 +568,16 @@ mod tests {
                             lut: None,
                         },
                     };
-                    let mut expected = super::super::Aligned([0i8; 19 * 21 * 16]);
+                    let mut expected = super::super::Aligned([71i8; 19 * 21 * 32]);
                     let mut actual = expected;
                     let len = spec.output().elements().unwrap();
                     let sum = |x: &[i8]| x.iter().fold(0i8, |s, &v| s.wrapping_add(v));
                     block.visit_patches(&mut expected.0[..len], |patch, out| out.fill(sum(patch)));
-                    block.visit_with_strips(
+                    block.visit_with_strided_strips(
                         &mut actual.0[..len],
-                        |run, channels, cells| {
-                            assert_eq!(channels, ic);
-                            for (pixel, out) in cells.chunks_exact_mut(oc).enumerate() {
+                        |run, channels, pitch, cells| {
+                            assert_eq!((channels, pitch), (ic, oc));
+                            for (pixel, out) in cells.chunks_mut(oc).enumerate() {
                                 let mut value = 0i8;
                                 for row in 0..3 {
                                     let offset = run.offset + pixel * run.step + row * run.pitch;
@@ -518,7 +588,7 @@ mod tests {
                                     value = value
                                         .wrapping_add(sum(&run.input[offset..offset + 3 * ic]));
                                 }
-                                out.fill(value);
+                                out[..oc.min(16)].fill(value);
                             }
                             true
                         },
@@ -527,6 +597,46 @@ mod tests {
                     assert_eq!(expected.0[..len], actual.0[..len]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pointwise_tail_stops_at_the_last_live_lane_of_a_band() {
+        let image = Image {
+            channels: 32,
+            height: 4,
+            width: 3,
+        };
+        let input = super::super::Aligned([1; 4 * 3 * 32]);
+        let spec = Conv2d::new(image, 24, [1, 1], [1, 1], [0, 0], 1).unwrap();
+        let mut dest = super::super::Aligned([77; 3 * 24]);
+        for first in [0, 16] {
+            let block = GatheredBlock {
+                spec,
+                first_channel: first,
+                first_row: 2,
+                input: &input.0,
+                padded: 32,
+                channels: ChannelBlock {
+                    weights: &[],
+                    bias: &[0; 16],
+                    shifts: &[0; 16],
+                    rounding: Rounding::HalfUp,
+                    lut: None,
+                },
+            };
+            let band = block.pointwise_band(&mut dest.0).unwrap();
+            assert_eq!(band.input.as_ptr(), input.0[2 * 3 * 32..].as_ptr());
+            assert_eq!(band.input.len(), 3 * 32);
+            assert_eq!(band.lanes, if first == 0 { 16 } else { 8 });
+            assert_eq!(band.output.len(), 2 * 24 + band.lanes);
+            for pixel in band.output.chunks_mut(band.output_stride) {
+                pixel[..band.lanes].fill(first as i8);
+            }
+        }
+        for pixel in dest.0.chunks_exact(24) {
+            assert_eq!(&pixel[..16], &[0; 16]);
+            assert_eq!(&pixel[16..], &[16; 8]);
         }
     }
 

@@ -552,8 +552,15 @@ nomi_weight_sums:
     l32i a8, a3, 8
     add a14, a14, a8
     l32i a8, a3, 16
-    bne a5, a8, 5b
-    retw
+    .if \ic == 3
+        beq a5, a8, 6f
+        l32i a8, a3, 20
+        add a5, a5, a8
+        j 5b
+    .else
+        bne a5, a8, 5b
+    .endif
+6:  retw
     .size \name, .-\name
 .endm
 nomi_small_strip nomi_rgb_strip16, 3, 16
@@ -637,11 +644,12 @@ nomi_weight_squares:
 
 // All taps within a single input row are contiguous. Carry the input cursor
 // forward from the last vector and keep the strip geometry across pixels.
-    .section .text.nomi_point_strip16, "ax", @progbits
+.macro nomi_point_kernel name, partial
+    .section .text.\name, "ax", @progbits
     .align 4
-    .global nomi_point_strip16
-    .type nomi_point_strip16, @function
-nomi_point_strip16:
+    .global \name
+    .type \name, @function
+\name:
     entry sp, 16
     nomi_prepare_lut
     l32i a11, a2, 84
@@ -658,7 +666,18 @@ nomi_point_strip16:
     nomi_strip_tiles a11
     ee.vsmulas.s8.qacc q1, q0, 14
     ee.vsmulas.s8.qacc q2, q0, 15
-    nomi_finish
+    .if \partial
+        l8ui a8, a2, 64
+        ee.srcmb.s8.qacc q0, a8, 0
+        nomi_linear_activation
+        ee.vst.l.64.ip q0, a5, 8
+        l32i a8, a2, 96
+        beqi a8, 8, .Lpartial_done\@
+        ee.vst.h.64.ip q0, a5, 8
+.Lpartial_done\@:
+    .else
+        nomi_finish
+    .endif
     beq a5, a14, 6f
     add a3, a3, a12
     mov a4, a15
@@ -666,7 +685,10 @@ nomi_point_strip16:
     add a5, a5, a8
     j 5b
 6:  retw
-    .size nomi_point_strip16, .-nomi_point_strip16
+    .size \name, .-\name
+.endm
+nomi_point_kernel nomi_point_strip16, 0
+nomi_point_kernel nomi_point_partial16, 1
 
 // Each eight-byte input load is paired with exactly eight 16-lane weights.
 // Adjacent pixels can alternate between 16-byte and 8-byte alignment.

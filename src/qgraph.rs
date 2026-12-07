@@ -13,8 +13,8 @@ pub mod transformer;
 mod transpose;
 pub mod wide;
 pub use block::{
-    ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, RangeCache,
-    RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
+    ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, PointwiseBand,
+    RangeCache, RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
 };
 pub use rows::{RowExecutor, RowWork, Serial};
 
