@@ -282,6 +282,29 @@ nomi_depth3_strip16:
     ee.vsmulas.s8.qacc.ld.incp q2, a4, q5, q0, 1
 .endm
 
+#include "strip_rows.inc"
+
+.macro nomi_spatial_pixels start, full
+\start:
+    nomi_load_bias
+    .if !\full
+        l32i a6, a2, 80
+    .endif
+    l32i a9, a2, 84
+    addi a9, a9, -1
+    nomi_strip_rows ee, a9, a6, a3, a4, a11, a12, \full
+    nomi_finish
+    l32i a8, a2, 108
+    beq a5, a8, .Lstrip_done
+    l32i a8, a2, 100
+    add a14, a14, a8
+    mov a3, a14
+    mov a4, a15
+    l32i a8, a2, 104
+    add a5, a5, a8
+    j \start
+.endm
+
 // Carry two filter vectors across every output pixel of this strip. At a
 // row boundary the last two MACs fetch the next row's first two vectors.
 // The terminal row has no successor and performs plain MACs instead.
@@ -298,37 +321,11 @@ nomi_strip16:
     mov a15, a4
     l32i a12, a2, 92
     l32i a11, a2, 88
-.Lstrip_pixel:
-    nomi_load_bias
-    l32i a6, a2, 80
-    l32i a9, a2, 84
-    addi a9, a9, -1
-    nomi_strip_first
-.Lstrip_tiles:
-    nomi_strip_tiles a9
-    addi a6, a6, -1
-    beqz a6, .Lstrip_last_row
-    add a3, a3, a11
-    add a4, a4, a12
-    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
-    ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 15
-    ee.vld.128.ip q0, a3, 16
-    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 0
-    ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 1
-    j .Lstrip_tiles
-.Lstrip_last_row:
-    ee.vsmulas.s8.qacc q1, q0, 14
-    ee.vsmulas.s8.qacc q2, q0, 15
-    nomi_finish
-    l32i a8, a2, 108
-    beq a5, a8, .Lstrip_done
-    l32i a8, a2, 100
-    add a14, a14, a8
-    mov a3, a14
-    mov a4, a15
-    l32i a8, a2, 104
-    add a5, a5, a8
-    j .Lstrip_pixel
+    bnez a12, .Lstrip_generic
+    l32i a8, a2, 80
+    beqi a8, 3, .Lstrip_three
+    nomi_spatial_pixels .Lstrip_generic, 0
+    nomi_spatial_pixels .Lstrip_three, 1
 .Lstrip_done:
     retw
     .size nomi_strip16, .-nomi_strip16

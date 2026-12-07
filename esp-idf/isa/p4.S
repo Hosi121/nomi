@@ -297,6 +297,33 @@ nomi_depth3_strip16:
     esp.vsmulas.s8.qacc.ld.incp q2, a2, q7, q0, 1
 .endm
 
+#include "strip_rows.inc"
+
+.macro nomi_spatial_pixels start, full
+\start:
+    mv t4, a0
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 0
+    .if !\full
+        lw a4, 80(a0)
+    .endif
+    nomi_strip_rows esp, a7, a4, a1, a2, t2, a6, \full
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
+    esp.vst.128.ip q0, a3, 16
+    lw t4, 108(a0)
+    beq a3, t4, .Lstrip_done
+    lw t4, 100(a0)
+    add t3, t3, t4
+    mv a1, t3
+    mv a2, t6
+    lw t4, 104(a0)
+    add a3, a3, t4
+    j \start
+.endm
+
 // Carry two filter vectors across every output pixel of this strip. At a
 // row boundary the last two MACs fetch the next row's first two vectors.
 // The terminal row has no successor and performs plain MACs instead.
@@ -319,41 +346,12 @@ nomi_strip16:
     andi t4, t5, -241
     ori t4, t4, 96
     esp.movx.w.cfg t4
-.Lstrip_pixel:
-    mv t4, a0
-    esp.ld.qacc.l.l.128.ip t4, 16
-    esp.ld.qacc.l.h.128.ip t4, 16
-    esp.ld.qacc.h.l.128.ip t4, 16
-    esp.ld.qacc.h.h.128.ip t4, 0
-    lw a4, 80(a0)
-    nomi_strip_first
-.Lstrip_tiles:
-    nomi_strip_tiles a7
-    addi a4, a4, -1
-    beqz a4, .Lstrip_last_row
-    add a1, a1, t2
-    add a2, a2, a6
-    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
-    esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 15
-    esp.vld.128.ip q0, a1, 16
-    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 0
-    esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
-    j .Lstrip_tiles
-.Lstrip_last_row:
-    esp.vsmulas.s8.qacc q1, q0, 14
-    esp.vsmulas.s8.qacc q2, q0, 15
-    esp.srcmb.s8.q.qacc q0, q3, 1
-    nomi_fused_lut
-    esp.vst.128.ip q0, a3, 16
-    lw t4, 108(a0)
-    beq a3, t4, .Lstrip_done
-    lw t4, 100(a0)
-    add t3, t3, t4
-    mv a1, t3
-    mv a2, t6
-    lw t4, 104(a0)
-    add a3, a3, t4
-    j .Lstrip_pixel
+    bnez a6, .Lstrip_generic
+    lw t4, 80(a0)
+    li t1, 3
+    beq t4, t1, .Lstrip_three
+    nomi_spatial_pixels .Lstrip_generic, 0
+    nomi_spatial_pixels .Lstrip_three, 1
 .Lstrip_done:
     esp.movx.w.cfg t5
     ret
