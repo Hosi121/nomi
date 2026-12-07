@@ -588,3 +588,63 @@ quint test verification/depthwise_tiles.qnt --backend typescript
 ```
 
 ESP-IDF での計測は直前の単体ブロックと同じ手順で、`block.nomi` と `ordered.f32` を使う。S3 はチップ指定を `esp32s3` にし、P4 のリビジョン指定を外す。メインスタックを6,144 B、ベンチマーク回数を1、エミュレータの PSRAM を8 MiBに設定した。
+
+<a id="yowo-backbone"></a>
+
+## YOWOv2-Nano の3Dバックボーン全体
+
+UCF101-24用16フレーム版の公式 PyTorch `ShuffleNetV2.forward` をそのままエクスポートした。RGB 入力 `[1,3,16,224,224]` から先頭の Conv・ReLU・MaxPool、16個の ShuffleNet ブロック、最後の Squeeze を経て `[1,464,7,7]` の特徴マップを得る。2D経路や検出ヘッドを含めた検出器全体の評価は別途必要になる。[エクスポート](yowo_stage.py) · [重量・入力のハッシュと全試行](yowo_backbone_results.json)
+
+| プラン | FP32アリーナ | 入力の渡し方 |
+|---|---:|---|
+| `compile` | 28,901,376 B | 16フレームを常駐 |
+| `compile-small` | 12,042,240 B | 入力を常駐し、先頭の畳み込みとプーリングをまとめて実行 |
+| `compile-stream` | 9,683,968 B | 必要なフレームを読み込み、中間チャネルをタイル化 |
+| `compile-stream-budget … 4214784` | 4,214,784 B | 3フレームの履歴を保持し、後段にも同じ上限を適用 |
+
+入力全体は9,633,792 Bある。上限付きプランのピークは最初のプーリングで、入力履歴の1,806,336 Bと出力の2,408,448 Bが同時に生存する。4,214,783 Bを指定するとコンパイラが見つけた候補は収まらない。Quintで、このスケジュールの同時生存量がアリーナ容量に一致することを確認した。フラッシュ上のパックは3,200,180 Bで、うち3,192,904 BがFP32重み。後段の3×3×3 depthwise 畳み込みは出力チャネルとフレーム単位で仕事を分け、各時刻に重なるタップだけを既存の空間カーネルで積和する。[メモリ配置の検査](arena_certificate.qnt) · [端の時刻とジョブ担当範囲の有限検査](video_depthwise.qnt)
+
+上限付きパックを実行できる基準 `a0f6d91` と改善版 `4095af6` に、同じパックを渡して測った。先頭の畳み込み・プーリングが変更前の2コア推論時間の約60%を占めた。隣接する4出力で入力サンプルを再利用し、入力常駐とリングバッファで空間ループを共有する。下表の変更後には、後段の1×1畳み込みの14画素処理も含む。
+
+| エミュレータ | 1コア 基準 → 改善 | 2コア 基準 → 改善 | 2コア時間の短縮 | 検証アプリ 基準 → 改善 |
+|---|---:|---:|---:|---:|
+| P4 | 9.3425 → 7.8557 s | 5.0935 → 4.3430 s | 14.7% | 261,504 → 258,720 B |
+| S3 | 28.5367 → 23.5740 s | 15.6989 → 13.1789 s | 16.1% | 250,368 → 246,912 B |
+
+S3は160 MHz・PSRAM 8 MiB、P4 rev3は400 MHz・PSRAM 32 MiB、esp-emu 1.4.0。表にはウォームアップ後、演算別計測を外した3フレームの中央値を示した。重みと入力は両機種で同一。各条件で全22,736出力を最適化前の通常配置ホスト参照とビット照合した。固定クリップで公式 PyTorch との最大絶対誤差は2.21×10⁻⁶以下。追加のホスト照合ではゼロ入力、先頭と最終フレームの対角の隅に信号を置いた入力、一様乱数の入力を使い、どれも3.97×10⁻⁶以下だった。計時には推論中の入力コールバックと RTOS の yield を含む。実機のカメラやSD読み出しの時間は含まない。
+
+再現には最終段と同じ上流ソース、チェックポイント、ツールチェーンを使う。ESP-IDF のビルドでは `CONFIG_NOMI_VIDEO=y`、`CONFIG_NOMI_DUAL_CORE=y`、`CONFIG_NOMI_PROFILE_OPS=y`、`CONFIG_NOMI_BENCHMARK_FRAMES=3` を設定する。S3のメインスタックは6,144 B。次の `backbone.nomi` と `ordered.f32` を `NOMI_YOLO_PACK` と `NOMI_YOLO_REFERENCE` に渡す。
+
+```sh
+python3 verification/yowo_stage.py "$out/shufflnetv2.py" "$out/trained.pth" "$out/full" --backbone
+"$host" compile "$out/full/block.onnx" "$out/full/regular.nomi"
+"$host" run "$out/full/regular.nomi" "$out/full/input.f32" "$out/full/ordered.f32"
+"$host" compile-stream-budget "$out/full/block.onnx" "$out/full/backbone.nomi" 4214784 --arena-report "$out/full/arena.json"
+"$host" run "$out/full/backbone.nomi" "$out/full/input.f32" "$out/full/stream.f32"
+cmp "$out/full/ordered.f32" "$out/full/stream.f32"
+python3 tools/verify_arena.py "$out/full/arena.json" --quint quint
+quint test verification/video_depthwise.qnt --backend typescript
+```
+
+<a id="fp32-yolo-projections"></a>
+
+## FP32のYOLO11nをモデル全体で測る
+
+320×320 の公開 ONNX から `compile-small` で作った同一パックを、基準 `eb12d3c` と改善版 `0946ac5` で実行した。入力はFP32の `((37*i)%251)/250`。結合元の特徴マップを直接読む1×1畳み込みと通常の1×1畳み込みを合わせると、変更前のP4・1コア推論の約36%になる。この2経路の時間だけを半分にした場合、全体の速度比は約1.22倍になる。出力の隣接14画素を入力チャネル方向にまとめて積和し、残りの画素にも同じ順序で重みを適用する。[モデルの入手手順](../docs/guide.ja.md) · [演算群別の時間、各フレーム、サイズとハッシュ](yolo_fp32_projection_results.json)
+
+| エミュレータ | 1コア 基準 → 改善 | 2コア 基準 → 改善 | 2コア時間の短縮 | 検証アプリの増加 |
+|---|---:|---:|---:|---:|
+| P4 | 10.5237 → 9.6767 s | 5.6948 → 5.3233 s | 6.5% | 736 B |
+| S3 | 31.1160 → 29.7175 s | 17.1328 → 16.4844 s | 3.8% | 704 B |
+
+検出ヘッド6個・計302,400値は、両リビジョンのS3とP4で毎回ホスト参照とビット一致した。アリーナは2,069,120 B、パックは10,468,836 B。ホストから ONNX Runtime への照合は絶対許容誤差1e-4・相対許容誤差1e-5で全要素が合格した。時間はウォームアップ後、演算別計測を外した3フレームの中央値。RTOSのyieldを含み、入力の準備、出力照合、UARTログは計時外。P4の比較で結合元を直接読む1×1畳み込みの時間には、最終部分で適用する活性化も含まれる。
+
+再現には公開エクスポートを `compile-small` でパックし、上のESP-IDF計測手順を使う。検証アプリの固定入力と同じ参照ファイルを次のように作れる。
+
+```sh
+curl -fL https://raw.githubusercontent.com/espressif/esp-dl/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models/coco_detect/models/yolo11n_320.onnx -o "$out/yolo.onnx"
+"$host" compile-small "$out/yolo.onnx" "$out/yolo.nomi"
+python3 -c 'import numpy as n,sys; ((n.arange(3*320*320)*37%251).astype("<f4")/250).tofile(sys.argv[1])' "$out/input.f32"
+"$host" run "$out/yolo.nomi" "$out/input.f32" "$out/ordered.f32"
+python3 tools/verify_yolo.py "$out/yolo.onnx" --compact --input "$out/input.f32" --binary "$host"
+```

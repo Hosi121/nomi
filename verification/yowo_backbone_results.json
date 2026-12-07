@@ -1,0 +1,229 @@
+{
+  "upstream": "see yowo_stage_results.json",
+  "generator": "verification/yowo_stage.py --backbone",
+  "environment": "esp-emu 1.4.0 (guest esp_timer), ESP-IDF 5.5.2, P4 rev3 at 400 MHz with 32 MiB PSRAM; S3 at 160 MHz with 8 MiB PSRAM. Release opt-level=3, two-core worker enabled. Clean frames alternate with per-operator profiling, after a one-core warm-up. RTOS yields included in latency. Input generation and checks outside the inference timer except during streamed input callbacks.",
+  "cthw": [3, 16, 224, 224],
+  "output_shape": [1, 464, 7, 7],
+  "checkpoint_sha256": "d78de29481c5feef22e143350d810efaa4bf097619b672794295df35d6cf4f9c",
+  "onnx_sha256": "0cf8b3ffaa27da6e8faa31e5c444f0b5e7a1e62c2613c2a9e60ac095875d53b2",
+  "input_sha256": "3febf06c90f13afdfa63be2f6c3609b8c4bd38b15fced1ada191fa94445f7fe8",
+  "pytorch_sha256": "34a03858e53f6cd84211be3455e8b02de60e9231df02a7ca5ed9c6983e64fa17",
+  "ordered_sha256": "6baa285f8c551e5ace86e793741441fe7595bf7c9dea8de9fa1ec394b21aa567",
+  "max_abs_vs_pytorch": 2.205371856689453e-06,
+  "max_abs_vs_onnxruntime": 1.9073486328125e-06,
+  "weights_bytes": 3192904,
+  "plans": {
+    "full-compile": {
+      "arena_bytes": 28901376,
+      "peak_live_bytes": 28901376,
+      "bindings": 183,
+      "pack_bytes": 3196432,
+      "pack_sha256": "ea32f99216c515ed3ddff73545f6b810c47830e471bed727f870425427449a63"
+    },
+    "full-compile-small": {
+      "arena_bytes": 12042240,
+      "peak_live_bytes": 12042240,
+      "bindings": 182,
+      "pack_bytes": 3196496,
+      "pack_sha256": "e46cc4d619a33fded44038760d12c4ac97a905c248b136525c5785fba034ce75"
+    },
+    "final-compile-stream": {
+      "arena_bytes": 9683968,
+      "peak_live_bytes": 9683968,
+      "bindings": 183,
+      "pack_bytes": 3196360,
+      "pack_sha256": "bc09c0e4b32220fbb9189d648183493b060c953e3002ada88ab0cd33fc76b233"
+    },
+    "full-min": {
+      "arena_bytes": 4214784,
+      "peak_live_bytes": 4214784,
+      "bindings": 183,
+      "pack_bytes": 3200180,
+      "pack_sha256": "50b3036ffe74df5c0fc504ccbc370ca53e1800a5ab71182772bce36eae7fed06"
+    },
+    "full-budget6291456": {
+      "arena_bytes": 5469184,
+      "peak_live_bytes": 5469184,
+      "bindings": 183,
+      "pack_bytes": 3196776,
+      "pack_sha256": "a584494f8bc73c4a9f5fd70937eeea19ae7f304071b7395bc7f65cb9a7df5ca4"
+    }
+  },
+  "runs": {
+    "p4_before": {
+      "plan": "full-min",
+      "revision": "a0f6d91480b901bd976611459bd06456ec22397b",
+      "pack_sha256": "50b3036ffe74df5c0fc504ccbc370ca53e1800a5ab71182772bce36eae7fed06",
+      "app_bytes": 261504,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 1328,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2904,
+      "1c": {
+        "clean_us": [9342493, 9342493, 9342493],
+        "active_cycles": [3501710874, 3501710874, 3501710874],
+        "profiled_us": [9342495, 9342495, 9342495],
+        "worker_jobs": 0,
+        "stem_us": [5951022, 5951022, 5951022]
+      },
+      "2c": {
+        "clean_us": [5093496, 5093496, 5093496],
+        "active_cycles": [1834811871, 1834812258, 1834812258],
+        "profiled_us": [5093498, 5093498, 5093498],
+        "worker_jobs": 562,
+        "stem_us": [3050728, 3050728, 3050728]
+      }
+    },
+    "p4_after": {
+      "plan": "full-min",
+      "revision": "4095af6df8939ba46480aa5a42059c2690747b2e",
+      "pack_sha256": "50b3036ffe74df5c0fc504ccbc370ca53e1800a5ab71182772bce36eae7fed06",
+      "app_bytes": 258720,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 1344,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2760,
+      "1c": {
+        "clean_us": [7855691, 7855691, 7855691],
+        "active_cycles": [2907339447, 2907339447, 2907339447],
+        "profiled_us": [7855694, 7855694, 7855694],
+        "worker_jobs": 0,
+        "stem_us": [4662148, 4662148, 4662148]
+      },
+      "2c": {
+        "clean_us": [4342996, 4342996, 4342996],
+        "active_cycles": [1532820234, 1532820234, 1532820234],
+        "profiled_us": [4342997, 4342997, 4342997],
+        "worker_jobs": 562,
+        "stem_us": [2414435, 2414435, 2414435]
+      }
+    },
+    "s3_before": {
+      "plan": "full-min",
+      "revision": "a0f6d91480b901bd976611459bd06456ec22397b",
+      "pack_sha256": "50b3036ffe74df5c0fc504ccbc370ca53e1800a5ab71182772bce36eae7fed06",
+      "app_bytes": 250368,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 3308,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2424,
+      "1c": {
+        "clean_us": [28536717, 28536717, 28536717],
+        "active_cycles": [4363933322, 4363933322, 4363933322],
+        "profiled_us": [28536720, 28536720, 28536720],
+        "worker_jobs": 0,
+        "stem_us": [18610000, 18610000, 18610000]
+      },
+      "2c": {
+        "clean_us": [15698878, 15698878, 15698878],
+        "active_cycles": [2413326157, 2413326115, 2413326115],
+        "profiled_us": [15698881, 15698881, 15698881],
+        "worker_jobs": 562,
+        "stem_us": [9710000, 9710000, 9710000]
+      }
+    },
+    "s3_after": {
+      "plan": "full-min",
+      "revision": "4095af6df8939ba46480aa5a42059c2690747b2e",
+      "pack_sha256": "50b3036ffe74df5c0fc504ccbc370ca53e1800a5ab71182772bce36eae7fed06",
+      "app_bytes": 246912,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 3308,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2328,
+      "1c": {
+        "clean_us": [23573980, 23573980, 23573980],
+        "active_cycles": [3617899456, 3617899456, 3617899456],
+        "profiled_us": [23573982, 23573982, 23573982],
+        "worker_jobs": 0,
+        "stem_us": [14368010, 14368010, 14368010]
+      },
+      "2c": {
+        "clean_us": [13178879, 13178879, 13178879],
+        "active_cycles": [2025127520, 2025127385, 2025127385],
+        "profiled_us": [13178881, 13178881, 13178881],
+        "worker_jobs": 562,
+        "stem_us": [7599048, 7599048, 7599048]
+      }
+    },
+    "p4_larger_arena_before": {
+      "plan": "full-compile-small",
+      "revision": "a0f6d91480b901bd976611459bd06456ec22397b",
+      "pack_sha256": "e46cc4d619a33fded44038760d12c4ac97a905c248b136525c5785fba034ce75",
+      "app_bytes": 261504,
+      "frames_checked": 5,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 512,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2904,
+      "1c": {
+        "clean_us": [9192636],
+        "active_cycles": [3442662771],
+        "profiled_us": [9192638],
+        "worker_jobs": 0,
+        "stem_us": [5802272]
+      },
+      "2c": {
+        "clean_us": [4749222],
+        "active_cycles": [1702861546],
+        "profiled_us": [4749223],
+        "worker_jobs": 538,
+        "stem_us": [2901802]
+      }
+    },
+    "s3_larger_arena_before": {
+      "plan": "full-budget6291456",
+      "revision": "a0f6d91480b901bd976611459bd06456ec22397b",
+      "pack_sha256": "a584494f8bc73c4a9f5fd70937eeea19ae7f304071b7395bc7f65cb9a7df5ca4",
+      "app_bytes": 250368,
+      "frames_checked": 5,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 3308,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2424,
+      "1c": {
+        "clean_us": [28523925],
+        "active_cycles": [4363721170],
+        "profiled_us": [28523930],
+        "worker_jobs": 0,
+        "stem_us": [18610000]
+      },
+      "2c": {
+        "clean_us": [15084685],
+        "active_cycles": [2322356536],
+        "profiled_us": [15084691],
+        "worker_jobs": 541,
+        "stem_us": [9710000]
+      }
+    }
+  },
+  "extra_host_checks": {
+    "zeros": {
+      "input_sha256": "c91315786307c0c8cf8596e7eb3fd1572520dbfdc66450cbf031cab1c4ddafbe",
+      "ordered_sha256": "27ba2e5f647de2e42eef74a8b90f086faaa7728b7d9cb16c28fdaa9c74cb1ce7",
+      "max_abs_vs_pytorch": 3.725290298461914e-06,
+      "max_abs_vs_onnxruntime": 4.5299530029296875e-06,
+      "compact_bit_differences_vs_materialized": 0
+    },
+    "first_last": {
+      "input_sha256": "9e8d7d9710880a8d9d2e32bf2f6d365722f85829ea413744c8ec3e441825d5b1",
+      "ordered_sha256": "84bb3641890cbc39c885223fcd192e30a8b6189581831b695488ead296707eda",
+      "max_abs_vs_pytorch": 3.9637088775634766e-06,
+      "max_abs_vs_onnxruntime": 4.231929779052734e-06,
+      "compact_bit_differences_vs_materialized": 0
+    },
+    "uniform17": {
+      "input_sha256": "16be9fa71d9d3c923cbd726d1bd17a0094eb2529aceca106c3926123164fa73e",
+      "ordered_sha256": "be27f329775a3648c60c7456c073e7cc78f8789338627f305f71dc78f875ee81",
+      "max_abs_vs_pytorch": 2.562999725341797e-06,
+      "max_abs_vs_onnxruntime": 2.4437904357910156e-06,
+      "compact_bit_differences_vs_materialized": 0
+    }
+  },
+  "extra_inputs": "zeros; first_last sets channels 0 and 1 of the top left 16x16 on frame 0 and channels 1 and 2 of the bottom right 16x16 on frame 15 to 1; uniform17 uses numpy.default_rng(17).random((1,3,16,224,224), dtype=float32).",
+  "tight_budget_rejection": "Error: no candidate fits 4214783 bytes; selected plan needs 4214784 bytes"
+}

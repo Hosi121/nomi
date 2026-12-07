@@ -1,0 +1,219 @@
+{
+  "source": "https://raw.githubusercontent.com/espressif/esp-dl/1fedcc4a67ce1dcedb7132526df2e089d2d6f798/models/coco_detect/models/yolo11n_320.onnx",
+  "onnx_sha256": "32373f60890c1be333e78eed4e707296dbc44b13c7291fae8f595a7cff68d1b5",
+  "compiler": "compile-small",
+  "environment": "esp-emu 1.4.0 (guest esp_timer), ESP-IDF 5.5.2, P4 rev3 at 400 MHz with 32 MiB PSRAM; S3 at 160 MHz with 8 MiB PSRAM. Release opt-level=3, two-core worker enabled. Clean frames alternate with per-operator profiling, after a one-core warm-up. RTOS yields included in latency. Input generation and checks outside the inference timer except during streamed input callbacks.",
+  "input": "FP32 ((37*i)%251)/250",
+  "input_sha256": "ac259f09839f27172ecb35e4aff8d8aea71ba3522c0c54977b8b4ac741179855",
+  "ordered_sha256": "b6a724eff492f4c469e4c4955dfe3659b8fd36b538c8a1928bfa1f95d438d666",
+  "outputs": 302400,
+  "pack_bytes": 10468836,
+  "peak_bytes": 2069120,
+  "onnxruntime_verify": "tools/verify_yolo.py --compact --input; six raw heads, atol=1e-4 and rtol=1e-5",
+  "max_abs_by_head": [
+    2.002716064453125e-05,
+    1.9073486328125e-05,
+    2.5272369384765625e-05,
+    1.621246337890625e-05,
+    1.1920928955078125e-05,
+    0.00012969970703125
+  ],
+  "runs": {
+    "control-p4": {
+      "plan": "compact",
+      "revision": "eb12d3cf191392ec99a925d71fbb2d826a6b84e8",
+      "pack_sha256": "40fb7ad61cb7a265a9f9b73eca4bc34cf163759903839bf080fa8c84a2bf7108",
+      "app_bytes": 242960,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 928,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 3416,
+      "1c": {
+        "clean_us": [10523744, 10523744, 10523744],
+        "active_cycles": [3890943807, 3890943807, 3890943807],
+        "profiled_us": [10523746, 10523746, 10523746],
+        "worker_jobs": 0,
+        "median_by_op_type_us": {
+          "Add": 6946,
+          "Attention": 26010,
+          "Conv 1x1": 1612342,
+          "Conv 3x3": 4481921,
+          "Conv 3x3 depthwise": 113312,
+          "ConvPairRows 1x1": 1141887,
+          "ConvPairRows 3x3": 522042,
+          "CopyBlocks": 172,
+          "PointwisePart": 2175717,
+          "PointwiseUpsamplePart": 414883,
+          "Pool 5x5": 28513
+        }
+      },
+      "2c": {
+        "clean_us": [5694753, 5694753, 5694753],
+        "active_cycles": [2068404765, 2068404709, 2068404709],
+        "profiled_us": [5694755, 5694755, 5694755],
+        "worker_jobs": 963,
+        "median_by_op_type_us": {
+          "Add": 6948,
+          "Attention": 26009,
+          "Conv 1x1": 808353,
+          "Conv 3x3": 2263225,
+          "Conv 3x3 depthwise": 52170,
+          "ConvPairRows 1x1": 846479,
+          "ConvPairRows 3x3": 387427,
+          "CopyBlocks": 172,
+          "PointwisePart": 1067865,
+          "PointwiseUpsamplePart": 218106,
+          "Pool 5x5": 18000
+        }
+      }
+    },
+    "final-p4": {
+      "plan": "compact",
+      "revision": "0946ac5dbae6b2a3684bdc273c042ac5f09ce292",
+      "pack_sha256": "40fb7ad61cb7a265a9f9b73eca4bc34cf163759903839bf080fa8c84a2bf7108",
+      "app_bytes": 243696,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 928,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 3416,
+      "1c": {
+        "clean_us": [9676689, 9676689, 9676689],
+        "active_cycles": [3585083623, 3585083623, 3585083623],
+        "profiled_us": [9676689, 9676689, 9676689],
+        "worker_jobs": 0,
+        "median_by_op_type_us": {
+          "Add": 6952,
+          "Attention": 35546,
+          "Conv 1x1": 1253273,
+          "Conv 3x3": 4496770,
+          "Conv 3x3 depthwise": 103471,
+          "ConvPairRows 1x1": 1132336,
+          "ConvPairRows 3x3": 522042,
+          "CopyBlocks": 172,
+          "PointwisePart": 1684241,
+          "PointwiseUpsamplePart": 423330,
+          "Pool 5x5": 18555
+        }
+      },
+      "2c": {
+        "clean_us": [5323320, 5323320, 5323320],
+        "active_cycles": [1918349485, 1918349446, 1918349446],
+        "profiled_us": [5323320, 5323320, 5323320],
+        "worker_jobs": 963,
+        "median_by_op_type_us": {
+          "Add": 15028,
+          "Attention": 26010,
+          "Conv 1x1": 649935,
+          "Conv 3x3": 2269671,
+          "Conv 3x3 depthwise": 60012,
+          "ConvPairRows 1x1": 848925,
+          "ConvPairRows 3x3": 387428,
+          "CopyBlocks": 172,
+          "PointwisePart": 839332,
+          "PointwiseUpsamplePart": 217529,
+          "Pool 5x5": 9277
+        }
+      }
+    },
+    "control-s3": {
+      "plan": "compact",
+      "revision": "eb12d3cf191392ec99a925d71fbb2d826a6b84e8",
+      "pack_sha256": "40fb7ad61cb7a265a9f9b73eca4bc34cf163759903839bf080fa8c84a2bf7108",
+      "app_bytes": 229888,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 2780,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2936,
+      "1c": {
+        "clean_us": [31116029, 31116029, 31116029],
+        "active_cycles": [4699495316, 4699495316, 4699495316],
+        "profiled_us": [31116029, 31116029, 31116029],
+        "worker_jobs": 0,
+        "median_by_op_type_us": {
+          "Add": 19527,
+          "Attention": 93329,
+          "Conv 1x1": 4565029,
+          "Conv 3x3": 13649455,
+          "Conv 3x3 depthwise": 484624,
+          "ConvPairRows 1x1": 3319508,
+          "ConvPairRows 3x3": 1682038,
+          "CopyBlocks": 420,
+          "PointwisePart": 6011456,
+          "PointwiseUpsamplePart": 1197654,
+          "Pool 5x5": 92988
+        }
+      },
+      "2c": {
+        "clean_us": [17132823, 17132823, 17132823],
+        "active_cycles": [2622262252, 2622262110, 2622262110],
+        "profiled_us": [17132818, 17132818, 17132818],
+        "worker_jobs": 963,
+        "median_by_op_type_us": {
+          "Add": 19533,
+          "Attention": 84224,
+          "Conv 1x1": 2288410,
+          "Conv 3x3": 6923226,
+          "Conv 3x3 depthwise": 231855,
+          "ConvPairRows 1x1": 2628673,
+          "ConvPairRows 3x3": 1322038,
+          "CopyBlocks": 420,
+          "PointwisePart": 2946392,
+          "PointwiseUpsamplePart": 643207,
+          "Pool 5x5": 44837
+        }
+      }
+    },
+    "final-s3": {
+      "plan": "compact",
+      "revision": "0946ac5dbae6b2a3684bdc273c042ac5f09ce292",
+      "pack_sha256": "40fb7ad61cb7a265a9f9b73eca4bc34cf163759903839bf080fa8c84a2bf7108",
+      "app_bytes": 230592,
+      "frames_checked": 13,
+      "bit_differences": 0,
+      "min_main_stack_free_bytes": 2780,
+      "worker_heap_bytes": 4748,
+      "min_worker_stack_free_bytes": 2936,
+      "1c": {
+        "clean_us": [29717531, 29717531, 29717531],
+        "active_cycles": [4488604900, 4488604900, 4488604900],
+        "profiled_us": [29717532, 29717532, 29717532],
+        "worker_jobs": 0,
+        "median_by_op_type_us": {
+          "Add": 19533,
+          "Attention": 84229,
+          "Conv 1x1": 3960432,
+          "Conv 3x3": 13658780,
+          "Conv 3x3 depthwise": 505208,
+          "ConvPairRows 1x1": 3318050,
+          "ConvPairRows 3x3": 1682038,
+          "CopyBlocks": 420,
+          "PointwisePart": 5199342,
+          "PointwiseUpsamplePart": 1196677,
+          "Pool 5x5": 92822
+        }
+      },
+      "2c": {
+        "clean_us": [16484450, 16484450, 16484450],
+        "active_cycles": [2514761763, 2514761483, 2514761483],
+        "profiled_us": [16484445, 16484445, 16484445],
+        "worker_jobs": 963,
+        "median_by_op_type_us": {
+          "Add": 19541,
+          "Attention": 93766,
+          "Conv 1x1": 1980458,
+          "Conv 3x3": 6896332,
+          "Conv 3x3 depthwise": 243048,
+          "ConvPairRows 1x1": 2628673,
+          "ConvPairRows 3x3": 1322038,
+          "CopyBlocks": 420,
+          "PointwisePart": 2602171,
+          "PointwiseUpsamplePart": 656488,
+          "Pool 5x5": 41507
+        }
+      }
+    }
+  }
+}
