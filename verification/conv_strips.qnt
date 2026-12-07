@@ -1,6 +1,24 @@
 // NHWC convolution clips each axis independently. An interior run can advance
 // the input by stride samples while keeping the filter and row count fixed.
 module conv_strips {
+  // S3 reads two four-float vectors per input channel. The first load
+  // advances by four floats and the second by the remaining plane stride.
+  pure def project8(stride, offset, width, channels) = {
+    val limit = (channels - 1) * stride + offset + width
+    0.to(width / 8 - 1).forall(tile => {
+      val base = offset + tile * 8
+      val last = range(0, 2 * channels).foldl({ addr: base, valid: true }, (s, half) => {
+        val expected = base + (half / 2) * stride + (half % 2) * 4
+        { addr: s.addr + (if (half % 2 == 0) 4 else stride - 4),
+          valid: s.valid and s.addr == expected and s.addr % 4 == 0 and s.addr + 4 <= limit }
+      })
+      last.valid and base + 8 <= offset + width
+    })
+  }
+  run project8Test = assert(Set(8,12,16,28,32,48).forall(stride =>
+    0.to(stride/4-2).forall(start => 1.to((stride-4*start)/8).forall(tiles =>
+      Set(1,2,5,58).forall(channels => project8(stride,4*start,8*tiles,channels))))))
+
   pure def ceilDiv(n, d) = (n + d - 1) / d
   pure def lo(x, stride, pad) = if (pad > x * stride) pad - x * stride else 0
   pure def hi(x, w, k, stride, pad) = if (w + pad - x * stride < k) w + pad - x * stride else k
