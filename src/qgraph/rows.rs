@@ -104,6 +104,35 @@ mod tests {
         assert_eq!(parallel, serial);
     }
     #[test]
+    fn global_average_indexes_the_full_input_from_each_channel_band() {
+        for channels in [7, 17, 32, 64] {
+            let pixels = 5;
+            let n = channels * pixels;
+            let mut arena: Vec<i8> = (0..n + channels).map(|i| (i * 37) as i8).collect();
+            let input = arena[..n].to_vec();
+            let op = Op::GlobalAverage {
+                src: span(0, n),
+                dst: span(n, channels),
+                factor: 0.5,
+            };
+            for rounding in [Rounding::HalfUp, Rounding::HalfEven] {
+                if channels % 16 == 0 {
+                    op.execute_with(&[], rounding, &mut arena, &Portable, &Threads)
+                        .unwrap();
+                } else {
+                    op.execute(&[], rounding, &mut arena).unwrap();
+                }
+                for c in 0..channels {
+                    let sum: i32 = (0..pixels)
+                        .map(|p| i32::from(input[p * channels + c]))
+                        .sum();
+                    assert_eq!(arena[n + c], rounding.to_i8(sum as f32 * 0.5));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn convolutions_keep_absolute_padding_and_local_output_offsets() {
         // Height, width, kernel, stride, padding. Exercise both temporal halos
         // and odd pointwise maps whose split lands inside an image row.

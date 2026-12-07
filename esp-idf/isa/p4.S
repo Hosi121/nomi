@@ -1,3 +1,21 @@
+    .section .text.nomi_sum16, "ax", @progbits
+    .p2align 2
+    .global nomi_sum16
+    .type nomi_sum16, @function
+nomi_sum16:
+    esp.zero.qacc
+    li t4, 1
+    esp.movi.32.q q1, t4, 0
+    esp.lp.setup 0, a3, 1f
+    esp.vld.128.xp q0, a1, a2
+1:  esp.vsmulas.s8.qacc q0, q1, 0
+    esp.st.qacc.l.l.128.ip a0, 16
+    esp.st.qacc.l.h.128.ip a0, 16
+    esp.st.qacc.h.l.128.ip a0, 16
+    esp.st.qacc.h.h.128.ip a0, 0
+    ret
+    .size nomi_sum16, .-nomi_sum16
+
     .section .text.nomi_mac16, "ax", @progbits
     .p2align 2
     .global nomi_mac16

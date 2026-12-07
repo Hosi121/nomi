@@ -7,12 +7,12 @@ use nomi::quant::Rounding;
 #[repr(C, align(16))]
 struct Half([u32; 5]);
 #[repr(C)]
-struct Packed([Half; 2]);
+pub(super) struct Packed([Half; 2]);
 const _: () = assert!(core::mem::size_of::<Packed>() == 64);
 
 impl Packed {
     #[inline]
-    fn lane(&self, lane: usize) -> i32 {
+    pub(super) fn lane(&self, lane: usize) -> i32 {
         let words = &self.0[lane / 8].0;
         let bit = lane % 8 * 20;
         let offset = bit % 32;

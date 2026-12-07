@@ -397,6 +397,11 @@ pub trait BlockKernel {
     fn add(&self, _left: &[i8], _right: &[i8], _out: &mut [i8]) -> bool {
         false
     }
+    /// Sum sixteen adjacent channels across pixels. The slice ends immediately
+    /// after the final sixteen lanes. Return false to use the scalar reduction.
+    fn sum_channels(&self, _input: &[i8], _stride: usize, _sums: &mut [i32; 16]) -> bool {
+        false
+    }
     /// Merge a row of signed maxima. Return false before writing to fall back.
     fn max_assign(&self, _out: &mut [i8], _input: &[i8]) -> bool {
         false
@@ -1107,14 +1112,37 @@ impl Op {
                 {
                     return Err(Error::InvalidShape);
                 }
-                for (c, value) in out.iter_mut().enumerate() {
-                    let sum: i64 = input[c..]
-                        .iter()
-                        .step_by(channels)
-                        .map(|&x| i64::from(x))
-                        .sum();
-                    *value = rounding.to_i8(sum as f32 * factor);
-                }
+                let pixels = input.len() / channels;
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(16, pixels),
+                    |backend, first, dst| {
+                        for (block, lanes) in dst.chunks_mut(16).enumerate() {
+                            let channel = (first + block) * 16;
+                            let span = (pixels - 1) * channels + lanes.len();
+                            let values = &input[channel..][..span];
+                            let mut sums = [0i32; 16];
+                            if lanes.len() == 16
+                                && backend.sum_channels(values, channels, &mut sums)
+                            {
+                                for (value, sum) in lanes.iter_mut().zip(sums) {
+                                    *value = rounding.to_i8(sum as f32 * factor);
+                                }
+                            } else {
+                                for (c, value) in lanes.iter_mut().enumerate() {
+                                    let sum: i64 = values[c..]
+                                        .iter()
+                                        .step_by(channels)
+                                        .map(|&x| i64::from(x))
+                                        .sum();
+                                    *value = rounding.to_i8(sum as f32 * factor);
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             PRelu {
                 src,

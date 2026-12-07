@@ -19,6 +19,7 @@ struct Aligned([u32; 16]);
 
 unsafe extern "C" {
     fn nomi_lut16(bank: *const u8, input: *const i8, out: *mut i8, blocks: usize, column: u32);
+    fn nomi_sum16(sums: *mut u32, input: *const i8, stride: usize, pixels: usize);
     fn nomi_copy_rows(
         input: *const i8,
         out: *mut i8,
@@ -125,6 +126,40 @@ impl BlockKernel for Pie {
         }
         true
     }
+    fn sum_channels(&self, input: &[i8], stride: usize, sums: &mut [i32; 16]) -> bool {
+        if stride == 0
+            || !stride.is_multiple_of(16)
+            || input.len() < 16
+            || !(input.len() - 16).is_multiple_of(stride)
+            || !(input.as_ptr() as usize).is_multiple_of(16)
+        {
+            return false;
+        }
+        let pixels = (input.len() - 16) / stride + 1;
+        // Up to 4096 signed bytes fit exactly in every S3 20-bit lane.
+        if pixels > 4096 {
+            return false;
+        }
+        #[cfg(target_arch = "xtensa")]
+        let mut raw = core::mem::MaybeUninit::<s3::Packed>::uninit();
+        #[cfg(target_arch = "riscv32")]
+        let mut raw = core::mem::MaybeUninit::<Aligned>::uninit();
+        // Every load covers one checked group of sixteen adjacent channels.
+        unsafe { nomi_sum16(raw.as_mut_ptr().cast(), input.as_ptr(), stride, pixels) };
+        let raw = unsafe { raw.assume_init_ref() };
+        for (i, s) in sums.iter_mut().enumerate() {
+            #[cfg(target_arch = "xtensa")]
+            {
+                *s = raw.lane(i);
+            }
+            #[cfg(target_arch = "riscv32")]
+            {
+                *s = raw.0[i] as i32;
+            }
+        }
+        true
+    }
+
     fn max_assign(&self, out: &mut [i8], input: &[i8]) -> bool {
         if out.len() != input.len()
             || out.len() < 16
