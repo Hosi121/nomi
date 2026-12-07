@@ -250,7 +250,11 @@ Quintの `filterPipelineTest` は1～4タイル、1～3行、1～3出力画素�
 
 ## MobileNetV2 と YOLO11n を ESP-DL とモデル全体で比較する
 
-### MobileNetV2 の最新計測（5ac365c）
+### 16入力の1×1＋ReLU と積和数削減の実験（b4d6fdd）
+
+写真・2コアで MobileNetV2 は S3 が 138.010 → **135.519 ms**、P4 が 48.466 → **47.526 ms**。112×112 の16→96層で画素ループの制御とストライド計算を減らした。検証アプリは各144 B増えた。YOLO11n は S3 が 306.689 → 307.025 ms、P4 が 98.880 → 98.889 ms。別途、実際の中間活性でゼロスキップと整数 Winograd の2種類の配置を比較した。[形状別の採否・再現手順](mac_trials/README.md) · [入力別の計測値](mac_trials/results.json)
+
+### MobileNetV2 の計測（5ac365c）
 
 学習済み MobileNetV2 S8 の全層を、Nomi の変更前 `ecd937e`、変更後 `5ac365c`、公式 ESP-DL 3.3.16 で実行した。各機種で同じモデル・同じ入力を両ランタイムに渡し、全1,000出力をバイト単位で確認した。下表は2コアでのゲスト時間（ms）。Nomi は入力ごとに通常計測3回の中央値、ESP-DL は固定パターンと写真が各3回の中央値、残りの合成入力が各1回。ESP-IDF 5.5.2・ESP-EMU 1.4.0、S3 は160 MHz・8 MiB PSRAM、P4 rev3 は400 MHz・32 MiB PSRAM。[全サンプル・ハッシュ・演算別プロファイル](mobilenetv2_kernel_results.json)
 

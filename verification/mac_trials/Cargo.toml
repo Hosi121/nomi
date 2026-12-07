@@ -1,0 +1,16 @@
+[package]
+name = "nomi-mac-trials"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "bench.rs"
+crate-type = ["staticlib"]
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"
