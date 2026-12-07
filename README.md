@@ -67,6 +67,7 @@ Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3
 | --- | --- | --- |
 | YOLO11n, INT8 | S3 and P4 rev3, 320×320. Resident, tiled and streamed input plans, one or two cores | ESP-DL, all six raw heads |
 | YOWOv2-Nano, FP32 video stem | 16 frames at 224×224. Fused convolution, ReLU and pooling on S3 and P4, one or two cores. Three-frame input history and output fit in 4,214,784 B | [Trained stem, PyTorch and emulator results](verification/README.md#yowo-video-stem) |
+| YOWOv2-Nano, final FP32 ShuffleNet block | P4 emulator, 464 channels at 1×7×7. Two-core latency fell from 35.89 to 25.61 ms at the same 181,888 B activation peak | [Trained block, operator timings and reproduction](verification/README.md#yowo-shuffle) |
 | YOLO11n-seg, INT8 | 640×640 on S3 and P4 rev3, one or two cores, 4,710,400 B arena | [ESP-DL, all ten raw outputs](verification/README.md#yolo11n-seg) |
 | YOLO11n, FP32 | Row-fed 320×320 and 640×640 on both chips. Budgeted 704×704 on S3 | Ordered scalar Rust and ONNX Runtime |
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |

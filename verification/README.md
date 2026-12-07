@@ -487,4 +487,57 @@ idf.py -C examples/esp-idf -B "$out/p4" -D IDF_TARGET=esp32p4 \
 python3 tools/check_qemu.py "$out/p4" --chip esp32p4 --psram-mib 32 --esp-emu esp-emu --marker 'nomi: YOLO PASS'
 ```
 
-この検証が扱うのは学習済みの先頭ブロックまで。後続の 3D depthwise 畳み込み、チャネルシャッフル、2D 経路との合流を含めた行動検出精度と実機での速度は未測定。
+この計測は学習済みの先頭ブロックを扱う。3D 経路の最終段は[後段ブロックの計測](#yowo-shuffle)に掲載した。
+
+<a id="yowo-shuffle"></a>
+
+## YOWOv2-Nano の最終 ShuffleNet ブロック
+
+16フレームの YOWOv2-Nano で、3D バックボーンの最終ブロック `features.15` を単体で計測した。入力・出力は FP32 の `[1,464,1,7,7]`。半分の232チャネルを素通しし、残りに点別畳み込み、depthwise 畳み込み、点別畳み込みを施す。両分岐を結合してからチャネルを交互に並べる。時間軸が1なので、コンパイラは3×3×3重みのうち入力と重なる中央の3×3だけをパックする。[上流実装](https://github.com/yjh0410/YOWOv2/blob/9e8d23c11ad26ef5e6cfc01e3f4f1112dee634bf/models/backbone/backbone_3d/cnn_3d/shufflnetv2.py) · [入力・FP32参照の生成](yowo_shuffle.py)
+
+P4 rev3、400 MHz、PSRAM 32 MiB、esp-emu 1.4.0、ESP-IDF 5.5.2。全体時間は1回のウォームアップ後、演算別計時を外した3回の中央値。演算別の時間は同じコア数で交互に実行した別の3回の中央値。基準と変更後でパック、重み、入力、照合用の出力は同一。下の数値はエミュレータのゲスト時刻で、実機のレイテンシーと検出器全体の精度は未測定。[全サンプル・各演算・リビジョン・ハッシュ](yowo_shuffle_results.json)
+
+| 測定項目 | 基準 | 7画素ずつ累積 |
+| --- | ---: | ---: |
+| ブロック全体、1コア | 70.924 ms | 50.352 ms |
+| ブロック全体、2コア | 35.893 ms | 25.610 ms |
+| 1つ目の点別畳み込み、2コア | 17.106 ms | 11.959 ms |
+| 2つ目の点別畳み込み、2コア | 17.107 ms | 11.964 ms |
+| Depthwise 畳み込み、2コア | 0.841 ms | 0.841 ms |
+| 活性値のピーク | 181,888 B | 181,888 B |
+| プロファイル対応の検証アプリ | 242,384 B | 242,576 B |
+
+基準の2コアでは点別畳み込みが全体の95.3%を占めた。4入力チャネルごとに部分和を出力へ書くと、232入力では1画素を58回書き戻す。新しい Rust カーネルは隣接7画素を入力チャネルの順にレジスタで累積し、各画素に1回書き戻す。ブロック全体の短縮は28.6%。追加の中間バッファや融合命令は使わない。異なるチャネル数でも同じ7×7の経路を通る。空間ストライドを可変にした試作は同じ2コアで26.569 msだった。今回は RISC-V の49要素の面に適用を限定した。
+
+アリーナは12個の束縛からなり、結合結果とシャッフル出力が同時に生存する箇所で各90,944 Bを使う。Quint で配置の安全性と、このプランのピークがアリーナ容量と一致することを検証した。アリーナ以外に、モデルはフラッシュ上に441,988 B、ワーカーは内部ヒープに4,748 B、計測バッファは PSRAM に44 Bを占める。メイン・ワーカースタックの最小空きはそれぞれ1,264 B・3,592 Bだった。
+
+学習済み UCF24 重みを使い、ブロック入力に固定パターンを与える。公式 PyTorch ブロックと照合用スクリプトの22,736出力はビット一致した。BatchNorm を畳み込んだ Nomi と公式 PyTorch の最大絶対誤差は `1.91e-6`。エミュレータでは両リビジョンの各13回で Nomi ホスト参照に対するビット差が0だった。改善版 P4 を PyTorch の参照ファイルに直接照合した13回も、全出力が絶対許容誤差 1e-4、相対許容誤差 1e-5 に収まった。追加のホスト照合では、同じパターンの16フレーム映像を公式バックボーンの前段に通し、その特徴量をこのブロックに与えた。公式出力との最大絶対誤差は `5.67e-7` 以下だった。
+
+### 再現手順
+
+基準は `b20359c`、改善版は `08a7cb1`。各リビジョンのチェックアウトで次を実行する。`out` は作業ツリー外の書き込み可能な絶対パスとする。ESP-IDF 5.5.2、対応する Rust ターゲット、esp-emu 1.4.0 の環境を使用する。
+
+```sh
+out=$(mktemp -d)
+curl -fL https://github.com/yjh0410/YOWOv2/releases/download/yowo_v2_weight/yowo_v2_nano_ucf24.pth -o "$out/trained.pth"
+python3 verification/yowo_shuffle.py "$out/trained.pth" "$out"
+cargo build --locked --release -p nomi-host --target-dir "$out/cargo"
+host="$out/cargo/release/nomi-host"
+"$host" compile-small "$out/block.onnx" "$out/block.nomi" --arena-report "$out/arena.json"
+"$host" run "$out/block.nomi" "$out/input.f32" "$out/ordered.f32"
+python3 -c 'import numpy as n,sys; a,b=(n.fromfile(f,"<f4") for f in sys.argv[1:]); n.testing.assert_allclose(a,b,rtol=1e-5,atol=1e-4)' "$out/ordered.f32" "$out/pytorch.f32"
+python3 tools/verify_arena.py "$out/arena.json" --quint quint
+
+cp examples/esp-idf/sdkconfig.yolo32 "$out/defaults"
+cat >> "$out/defaults" <<'CONFIG'
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_NOMI_DUAL_CORE=y
+CONFIG_NOMI_PROFILE_OPS=y
+CONFIG_NOMI_BENCHMARK_FRAMES=3
+CONFIG
+idf.py -C examples/esp-idf -B "$out/p4" -D IDF_TARGET=esp32p4 \
+  -D SDKCONFIG="$out/p4/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/defaults" \
+  -D NOMI_YOLO_PACK="$out/block.nomi" -D NOMI_YOLO_REFERENCE="$out/ordered.f32" build merge-bin
+python3 tools/check_qemu.py "$out/p4" --chip esp32p4 --psram-mib 32 --esp-emu esp-emu --marker 'nomi: YOLO PASS'
+python3 tools/profile_int8.py "$out/block.nomi" "$out/p4/verification.log" "$out/trace.json" --binary "$host" --cores 2
+```
