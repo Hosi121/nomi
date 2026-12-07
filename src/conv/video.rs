@@ -108,7 +108,22 @@ fn add_patch<const ROWS: usize>(out: &mut [f32], x0: usize, rows: [&[f32]; ROWS]
     let last = (w / 2).saturating_sub(x0).min(out.len());
     if first < last {
         let mut col = 2 * (x0 + first) - 1;
-        for dst in &mut out[first..last] {
+        // Consecutive stride-two outputs share one input sample per row.
+        let (blocks, tail) = out[first..last].as_chunks_mut::<4>();
+        for block in blocks {
+            let mut sums = *block;
+            for (row, k) in rows.iter().zip(kernel) {
+                let patch = &row[col..col + 9];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    *sum += patch[2 * i] * k[0];
+                    *sum += patch[2 * i + 1] * k[1];
+                    *sum += patch[2 * i + 2] * k[2];
+                }
+            }
+            *block = sums;
+            col += 8;
+        }
+        for dst in tail {
             let mut sum = *dst;
             for (row, k) in rows.iter().zip(kernel) {
                 let patch = &row[col..col + 3];
@@ -132,22 +147,24 @@ fn add_patch<const ROWS: usize>(out: &mut [f32], x0: usize, rows: [&[f32]; ROWS]
 struct Filter<'a> {
     input: &'a [f32],
     thw: [usize; 3],
+    channel_stride: usize,
+    ring: bool,
     weights: &'a [f32],
     bias: f32,
 }
 
 impl Filter<'_> {
-    fn row<const RING: bool>(&self, time: usize, y: usize, x0: usize, out: &mut [f32]) {
+    fn row(&self, time: usize, y: usize, x0: usize, out: &mut [f32]) {
         let [t, h, w] = self.thw;
         out.fill(self.bias);
         let center = y * 2;
         for (channel, taps) in self
             .input
-            .chunks_exact((if RING { t.min(3) } else { t }) * h * w)
+            .chunks_exact(self.channel_stride)
             .zip(self.weights.chunks_exact(27))
         {
             for f in time.saturating_sub(1)..(time + 2).min(t) {
-                let slot = if RING { f % 3 } else { f };
+                let slot = if self.ring { f % 3 } else { f };
                 let frame = &channel[slot * h * w..(slot + 1) * h * w];
                 let lo = center.saturating_sub(1);
                 let hi = (center + 2).min(h);
@@ -170,7 +187,7 @@ impl Filter<'_> {
             }
         }
     }
-    fn pool_frame<const RING: bool>(&self, time: usize, out: &mut [f32]) {
+    fn pool_frame(&self, time: usize, out: &mut [f32]) {
         let [t, h, w] = self.thw;
         let (ch, cw) = (h.div_ceil(2), w.div_ceil(2));
         let [pt, ph, pw] = pooled([t, ch, cw]);
@@ -181,7 +198,7 @@ impl Filter<'_> {
             let mut left = f32::NEG_INFINITY;
             for x0 in (0..pw).step_by(POOL_TILE) {
                 let used = (cw - 2 * x0).min(tile.len());
-                self.row::<RING>(time, y, 2 * x0, &mut tile[..used]);
+                self.row(time, y, 2 * x0, &mut tile[..used]);
                 let columns = used.div_ceil(2);
                 for i in 0..columns {
                     let center = tile[2 * i];
@@ -236,7 +253,7 @@ impl Stem<'_> {
         Ok(())
     }
 
-    fn frame<const RING: bool>(
+    fn frame(
         &self,
         time: usize,
         input: &[f32],
@@ -247,6 +264,10 @@ impl Stem<'_> {
         let [c, t, h, w] = self.cthw;
         let (ch, cw) = (h.div_ceil(2), w.div_ceil(2));
         let volume = output.len() / self.bias.len();
+        // The reader stores at most three frames per channel. Share the
+        // spatial loop with resident input and vary only its frame address.
+        let channel_stride = input.len() / c;
+        let ring = channel_stride < t * h * w;
         let cost = (ch * cw).saturating_mul(c * 27);
         schedule
             .executor
@@ -254,15 +275,17 @@ impl Stem<'_> {
                 let filter = Filter {
                     input,
                     thw: [t, h, w],
+                    channel_stride,
+                    ring,
                     weights: &self.weights[oc * c * 27..(oc + 1) * c * 27],
                     bias: self.bias[oc],
                 };
                 if pool {
-                    filter.pool_frame::<RING>(time, out);
+                    filter.pool_frame(time, out);
                 } else {
                     let plane = &mut out[time * ch * cw..(time + 1) * ch * cw];
                     for (y, row) in plane.chunks_exact_mut(cw).enumerate() {
-                        filter.row::<RING>(time, y, 0, row);
+                        filter.row(time, y, 0, row);
                         if self.relu {
                             for v in row {
                                 *v = v.max(0.);
@@ -294,7 +317,7 @@ impl Stem<'_> {
             self.init_pool(output);
         }
         for time in 0..self.cthw[1] {
-            self.frame::<false>(time, input, output, pool, schedule);
+            self.frame(time, input, output, pool, schedule);
         }
         Ok(())
     }
@@ -325,7 +348,7 @@ impl Stem<'_> {
                 }
                 next += 1;
             }
-            self.frame::<true>(time, ring, output, true, schedule);
+            self.frame(time, ring, output, true, schedule);
         }
         Ok(())
     }
