@@ -16,6 +16,8 @@ On the ESP32-P4 rev3 emulator, Nomi runs the published INT8 YOLO11n 320 detector
 
 ## Benchmark
 
+### YOLO11n image detection
+
 To profile an ESP-IDF application, `esp-profile` samples program counters against its ELF and ranks hot functions. Its wall-time report also accepts named spans from other programs. On YOLO11n 320, the profiler identified dense 3×3 convolution as the largest cost. The kernels now retain two 16-byte filter vectors across neighboring pixels and fetch the next row’s weights during the current row’s final multiply-adds. Two-core inference fell from 313.6 to 308.6 ms on S3 and from 100.3 to 98.4 ms on P4 in ESP-EMU. Dense 3×3 convolutions still account for 42.0% and 47.1% of total time. [Standalone profiler](tools/esp-profile) · [Operator timings](verification/README.md#yolo-operator-profile) · [Kernel comparison](verification/README.md#conv-filter-reuse)
 
 YOLO11n INT8, 320×320. Each chip runs its corresponding Espressif export with its own quantization scales and rounding. The input is the same letterboxed bus photograph. Both programs run under ESP-EMU 1.4.0 and ESP-IDF 5.5.2. The tables use Nomi at `8d5bae7` and report median guest milliseconds for three inferences per core mode, with input preparation, output comparison and NMS outside the timer.
@@ -38,6 +40,17 @@ For applications with a tighter RAM budget, the compiler can tile the first two 
 The streamed times include copying input bands from flash. The resident plans receive the image before the timer starts. ESP-DL reports 1,024,000 B of variable tensor storage for this model. [Reproduce the streamed comparison](verification/README.md#int8-stream)
 
 The full-plan model files are 2.66 MB on both targets. With the default release profile, the dual-core verifier apps for this benchmark are 232,928 B on S3 and 241,744 B on P4, including ESP-IDF and the comparison code. Weights live in a separate partition. [Linked app sizes, pack hashes and timings](verification/conv_filter_results.json)
+
+### YOWOv2-Nano video inference
+
+The trained FP32 3D backbone takes 16 RGB frames at 224×224. When the clip advances by one frame, Nomi can reuse features from the first convolution wherever its three input frames are identical in both clips. It recomputes the clip boundaries to preserve zero padding. Across four consecutive clips, all 22,736 output values per clip matched the host reference bit for bit.
+
+| Two-core emulator | Earlier full run | Current full run | One-frame shift | Cached frames | Arena + cache + RGB input |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ESP32-S3, 8 MiB PSRAM | 13.15 s | 12.35 s | **10.04 s** | 5 | 7.75 MiB |
+| ESP32-P4 rev3, 32 MiB PSRAM | 4.19 s | 3.94 s | **2.08 s** | 13 | 10.05 MiB |
+
+Times are medians for three clips after warm-up in ESP-EMU 1.4.0. The earlier full run used Nomi at `7692ccb`. The memory column includes the inference arena, feature cache and 16-frame RGB888 input ring. At 30 camera frames per second, even the P4 would receive about 62 new frames during one cached inference. An application that always takes the latest 16 frames would therefore process disjoint clips, for which the full-run time applies. Camera capture and the detection head still need separate measurements on hardware. [Reproduce the benchmark](verification/README.md#yowo-windows) · [Timings and memory by cache size](verification/yowo_windows_results.json)
 
 ## Try it on your computer
 
@@ -66,7 +79,7 @@ Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3
 | Workload | Verified configuration | Reference |
 | --- | --- | --- |
 | YOLO11n, INT8 | S3 and P4 rev3, 320×320. Resident, tiled and streamed input plans, one or two cores | ESP-DL, all six raw heads |
-| YOWOv2-Nano, complete FP32 3D backbone | All 16 ShuffleNet blocks on S3 and P4. Streaming a 16-frame 224×224 clip cuts the arena from 28,901,376 to 4,214,784 B. On the P4 emulator, a one-frame shift takes 2.08 s with a 3,913,728 B feature cache, versus 3.94 s for full recomputation | [Trained backbone](verification/README.md#yowo-backbone) · [Overlapping clips, memory and output checks](verification/README.md#yowo-windows) |
+| YOWOv2-Nano, complete FP32 3D backbone | All 16 ShuffleNet blocks on S3 and P4. Streaming a 16-frame 224×224 clip cuts the arena from 28,901,376 to 4,214,784 B | [Trained backbone](verification/README.md#yowo-backbone) · [Overlapping video benchmark](#yowov2-nano-video-inference) |
 | YOLO11n-seg, INT8 | 640×640 on S3 and P4 rev3, one or two cores, 4,710,400 B arena | [ESP-DL, all ten raw outputs](verification/README.md#yolo11n-seg) |
 | YOLO11n, FP32 | Row-fed 320×320 and 640×640 on both chips. Budgeted 704×704 on S3 | [Ordered FP32, ONNX Runtime and projection timings](verification/README.md#fp32-yolo-projections) |
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |
