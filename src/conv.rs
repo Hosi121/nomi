@@ -286,9 +286,13 @@ fn add_pointwise_strip<const PLANE: usize, const WIDTH: usize>(
 
 // Project adjacent pixels together with an arbitrary input-plane stride.
 // A short final strip reads the same channels in the same order.
-#[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
-fn add_pointwise_strided<const WIDTH: usize>(out: &mut [f32], weights: &[f32], source: &[f32]) {
-    let plane = out.len();
+fn add_pointwise_strided<const WIDTH: usize>(
+    out: &mut [f32],
+    weights: &[f32],
+    source: &[f32],
+    plane: usize,
+) {
+    let length = out.len();
     let (tiles, tail) = out.as_chunks_mut::<WIDTH>();
     for (i, tile) in tiles.iter_mut().enumerate() {
         let mut sum = *tile;
@@ -301,9 +305,10 @@ fn add_pointwise_strided<const WIDTH: usize>(out: &mut [f32], weights: &[f32], s
         *tile = sum;
     }
     if !tail.is_empty() {
-        let first = plane - tail.len();
-        for (&w, x) in weights.iter().zip(source.chunks_exact(plane)) {
-            for (o, &v) in tail.iter_mut().zip(&x[first..]) {
+        let first = length - tail.len();
+        let strips = source[first..].windows(tail.len()).step_by(plane);
+        for (&w, x) in weights.iter().zip(strips) {
+            for (o, &v) in tail.iter_mut().zip(x) {
                 *o += w * v;
             }
         }
@@ -324,7 +329,7 @@ pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
     {
         const WIDTH: usize = 14;
         if out.len() >= WIDTH && weights.len() >= 8 {
-            return add_pointwise_strided::<WIDTH>(out, weights, source);
+            return add_pointwise_strided::<WIDTH>(out, weights, source, out.len());
         }
     }
     let n = out.len();
@@ -454,13 +459,34 @@ impl<'a> Layer<'a, Fp32<'a>> {
         let oc = s.output.channels / s.groups;
         let [kh, kw] = s.kernel;
         let cost = op.saturating_mul(ic * kh * kw);
+        let pointwise = s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0];
+        // A channel-tiled plan can project just one channel across a large
+        // image. Each core can reduce distinct pixels using the full input stride.
+        if pointwise && s.output.channels == 1 {
+            schedule
+                .executor
+                .for_ranges(output, cost, schedule.checkpoint, &|offset, out| {
+                    out.fill(self.math.bias[0]);
+                    if out.len() == ip {
+                        add_pointwise(out, self.weights, input);
+                    } else {
+                        add_pointwise_strided::<14>(out, self.weights, &input[offset..], ip);
+                    }
+                    if self.math.use_silu {
+                        for v in out {
+                            *v = silu(*v);
+                        }
+                    }
+                });
+            return Ok(());
+        }
         schedule
             .executor
             .for_each(output, op, cost, schedule.checkpoint, &|channel, out| {
                 out.fill(self.math.bias[channel]);
                 let filters = &self.weights[channel * ic * kh * kw..][..ic * kh * kw];
                 let group = &input[(channel / oc) * ic * ip..][..ic * ip];
-                if s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0] {
+                if pointwise {
                     add_pointwise(out, filters, group);
                 } else {
                     for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip))
@@ -994,6 +1020,82 @@ mod tests {
 
     use self::std::vec::Vec;
     use super::add_pointwise;
+
+    #[test]
+    fn one_output_pointwise_ranges_read_the_full_input_plane_stride() {
+        use super::{Conv2d, Layer, PlaneExecutor, PlaneJob, Schedule};
+        use crate::Image;
+        struct ReverseHalves;
+        impl PlaneExecutor for ReverseHalves {
+            fn for_each(
+                &self,
+                _: &mut [f32],
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut(),
+                _: &PlaneJob<'_>,
+            ) {
+                panic!("single-channel projection should schedule pixel ranges");
+            }
+            fn for_ranges(
+                &self,
+                out: &mut [f32],
+                _: usize,
+                tick: &mut dyn FnMut(),
+                job: &PlaneJob<'_>,
+            ) {
+                tick();
+                let mid = out.len() / 2;
+                let (left, right) = out.split_at_mut(mid);
+                job(mid, right);
+                if mid > 0 {
+                    job(0, left);
+                }
+            }
+        }
+        for width in [1, 13, 14, 29, 56, 57] {
+            let channels = 17;
+            let shape = Conv2d::new(
+                Image {
+                    channels,
+                    height: 3,
+                    width,
+                },
+                1,
+                [1; 2],
+                [1; 2],
+                [0; 2],
+                1,
+            )
+            .unwrap();
+            let x: Vec<_> = (0..3 * width * channels)
+                .map(|i| (i as f32 % 29. - 15.) / 11.)
+                .collect();
+            let w: Vec<_> = (0..channels).map(|i| (i as f32 % 7. - 3.) / 5.).collect();
+            for silu in [false, true] {
+                let layer = Layer::fp32(shape, &w, &[-1.25], silu).unwrap();
+                let mut expected = std::vec![0.; 3*width];
+                let mut actual = expected.clone();
+                layer.run(&x, &mut expected).unwrap();
+                layer
+                    .run_with(
+                        &x,
+                        &mut actual,
+                        &mut Schedule {
+                            executor: &ReverseHalves,
+                            checkpoint: &mut || {},
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+    }
 
     #[test]
     fn pointwise_adds_to_existing_pixels_in_channel_order() {
