@@ -43,14 +43,16 @@ The full-plan model files are 2.66 MB on both targets. With the default release 
 
 ### YOWOv2-Nano video inference
 
-The trained FP32 3D backbone takes 16 RGB frames at 224×224. When the clip advances by one frame, Nomi can reuse features from the first convolution wherever its three input frames are identical in both clips. It recomputes the clip boundaries to preserve zero padding. Across four consecutive clips, all 22,736 output values per clip matched the host reference bit for bit.
+The trained 3D backbone takes 16 RGB frames at 224×224. A one-frame shift can reuse features from the first convolution. A live camera at 30 fps advances by more than 16 frames during inference on either target, so the **full clip** column applies to an application that always picks the latest frames.
 
-| Two-core emulator | Earlier full run | Current full run | One-frame shift | Cached frames | Arena + cache + RGB input |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ESP32-S3, 8 MiB PSRAM | 13.15 s | 12.35 s | **10.04 s** | 5 | 7.75 MiB |
-| ESP32-P4 rev3, 32 MiB PSRAM | 4.19 s | 3.94 s | **2.08 s** | 13 | 10.05 MiB |
+| Two-core emulator | Full clip, default FP32 | One-frame shift | Full clip, pointwise FMA | One-frame shift, FMA | Cached frames | Arena + cache + RGB ring |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ESP32-S3, 8 MiB PSRAM | 10.35 s | 8.24 s | **9.40 s** | **7.22 s** | 5 | 7.75 MiB |
+| ESP32-P4 rev3, 32 MiB PSRAM | 3.66 s | 2.03 s | **3.24 s** | **1.61 s** | 13 | 10.05 MiB |
 
-Times are medians for three clips after warm-up in ESP-EMU 1.4.0. The earlier full run used Nomi at `7692ccb`. The memory column includes the inference arena, feature cache and 16-frame RGB888 input ring. At 30 camera frames per second, even the P4 would receive about 62 new frames during one cached inference. An application that always takes the latest 16 frames would therefore process disjoint clips, for which the full-run time applies. Camera capture and the detection head still need separate measurements on hardware. [Reproduce the benchmark](verification/README.md#yowo-windows) · [Timings and memory by cache size](verification/yowo_windows_results.json)
+The default keeps the original FP32 results. At `eaeda7c` a full clip took 12.35 s on S3 and 3.94 s on P4. The experimental `CONFIG_NOMI_POINTWISE_FMA` setting rounds each multiply-add once in unit-stride, unpadded FP32 1×1 projections. Both modes read the same model file. To generate a matching host reference for FMA, build with `cargo build --release -p nomi-host --features pointwise-fma`.
+
+These are ESP-EMU 1.4.0 guest-time medians for three clips after warm-up. Both chips matched their mode’s host reference for all 22,736 outputs on each of four clips. Camera capture, the 2D backbone, the detection head and physical-board timing remain unmeasured. [Reproduce the comparison](verification/README.md#fp32-pointwise-fma) · [Timings, numerical differences and firmware sizes](verification/fp32_pointwise_results.json)
 
 ## Try it on your computer
 

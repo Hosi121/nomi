@@ -4,7 +4,8 @@ config NOMI_PIE
     depends on IDF_TARGET_ESP32S3 || (IDF_TARGET_ESP32P4 && !ESP32P4_SELECTS_REV_LESS_V3)
     default y
     help
-        Accelerates INT8 channel blocks and aligned FP32 pointwise projections on S3.
+        Accelerates INT8 channel blocks on both targets. On S3 it also
+        accelerates aligned FP32 pointwise projections.
         Other shapes and alignments use the portable kernels.
 config NOMI_POINTWISE_FMA
     bool "Experimental fused FP32 planar pointwise accumulation"
