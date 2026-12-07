@@ -95,9 +95,10 @@ impl Depthwise<'_> {
 fn add_patch<const ROWS: usize>(out: &mut [f32], x0: usize, rows: [&[f32]; ROWS], weights: &[f32]) {
     let w = rows[0].len();
     let (kernel, _) = weights.as_chunks::<3>();
-    let kernel: &[[f32; 3]; ROWS] = kernel.try_into().unwrap();
+    // Copy the taps before the pixel loop so each block can reuse the same registers.
+    let kernel = *<&[[f32; 3]; ROWS]>::try_from(kernel).unwrap();
     if x0 == 0 {
-        for (row, k) in rows.iter().zip(kernel) {
+        for (row, k) in rows.iter().zip(&kernel) {
             out[0] += row[0] * k[1];
             if w > 1 {
                 out[0] += row[1] * k[2];
@@ -112,7 +113,7 @@ fn add_patch<const ROWS: usize>(out: &mut [f32], x0: usize, rows: [&[f32]; ROWS]
         let (blocks, tail) = out[first..last].as_chunks_mut::<4>();
         for block in blocks {
             let mut sums = *block;
-            for (row, k) in rows.iter().zip(kernel) {
+            for (row, k) in rows.iter().zip(&kernel) {
                 let patch = &row[col..col + 9];
                 for (i, sum) in sums.iter_mut().enumerate() {
                     *sum += patch[2 * i] * k[0];
@@ -125,7 +126,7 @@ fn add_patch<const ROWS: usize>(out: &mut [f32], x0: usize, rows: [&[f32]; ROWS]
         }
         for dst in tail {
             let mut sum = *dst;
-            for (row, k) in rows.iter().zip(kernel) {
+            for (row, k) in rows.iter().zip(&kernel) {
                 let patch = &row[col..col + 3];
                 sum += patch[0] * k[0];
                 sum += patch[1] * k[1];
@@ -137,7 +138,7 @@ fn add_patch<const ROWS: usize>(out: &mut [f32], x0: usize, rows: [&[f32]; ROWS]
     }
     if w > 1 && w % 2 == 1 && x0 + out.len() == w.div_ceil(2) {
         let dst = out.last_mut().unwrap();
-        for (row, k) in rows.iter().zip(kernel) {
+        for (row, k) in rows.iter().zip(&kernel) {
             *dst += row[w - 2] * k[0];
             *dst += row[w - 1] * k[1];
         }
