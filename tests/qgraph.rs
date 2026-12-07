@@ -5,6 +5,26 @@ fn span(start: u32, len: u32) -> Span {
 }
 
 #[test]
+fn parameter_free_relu_covers_all_signed_inputs() {
+    let mut arena = [0i8; 512];
+    for (i, value) in arena[..256].iter_mut().enumerate() {
+        *value = i as i8;
+    }
+    for rounding in [Rounding::HalfUp, Rounding::HalfEven] {
+        arena[256..].fill(-1);
+        let relu = Op::Lut {
+            src: span(0, 256),
+            dst: span(256, 256),
+            table: nomi::qgraph::Lookup::RELU,
+        };
+        relu.execute(&[], rounding, &mut arena).unwrap();
+        for (&x, &actual) in arena[..256].iter().zip(&arena[256..]) {
+            assert_eq!(actual, x.max(0));
+        }
+    }
+}
+
+#[test]
 fn activation_banks_check_all_columns_and_reject_a_partial_last_word() {
     let mut bank = [0u8; 1024];
     for (i, word) in bank.chunks_exact_mut(4).enumerate() {

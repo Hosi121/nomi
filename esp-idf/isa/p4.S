@@ -102,9 +102,15 @@ nomi_requant16:
 
 .macro nomi_fused_lut
     lw t4, 112(a0)
-    beqz t4, .Llinear\@
+    beqz t4, .Lnobank\@
     lw a5, 116(a0)
     jal t0, .Lnomi_lookup_bytes
+    j .Llinear\@
+.Lnobank\@:
+    lw t4, 116(a0)
+    beqz t4, .Llinear\@
+    esp.zero.q q1
+    esp.vmax.s8 q0, q0, q1
 .Llinear\@:
 .endm
 

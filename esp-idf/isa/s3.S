@@ -124,6 +124,15 @@ nomi_lut16:
 1:  retw
     .size nomi_lut16, .-nomi_lut16
 
+// A null table with column 4 requests ReLU on the rounded signed bytes.
+.macro nomi_linear_activation
+    l32i a8, a2, 116
+    beqz a8, .Lunclamped\@
+    ee.zero.q q1
+    ee.vmax.s8 q0, q0, q1
+.Lunclamped\@:
+.endm
+
 .macro nomi_finish
     l8ui a8, a2, 64
     ee.srcmb.s8.qacc q0, a8, 0
@@ -132,6 +141,7 @@ nomi_lut16:
     nomi_lookup
     j .Lfinished\@
 .Llinear\@:
+    nomi_linear_activation
     ee.vst.128.ip q0, a5, 16
 .Lfinished\@:
 .endm
@@ -469,6 +479,7 @@ nomi_weight_sums:
         mov a0, a13
         j .Lhalfend\@
 .Lhalflinear\@:
+        nomi_linear_activation
         ee.movi.32.a q0, a7, 0
         s32i a7, a5, 0
         ee.movi.32.a q0, a7, 1

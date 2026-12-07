@@ -313,13 +313,22 @@ pub struct Lookup<'a>(LookupLayout<'a>);
 
 #[derive(Clone, Copy)]
 enum LookupLayout<'a> {
+    Relu,
     Compact(&'a [u8; 256]),
     Interleaved { bank: &'a [u8; 1024], column: u8 },
 }
 
 impl<'a> Lookup<'a> {
+    /// A parameter-free rectifier in a quantized model's lookup descriptor.
+    pub const RELU: Span = Span { start: 0, len: 0 };
+
+    pub fn is_relu(self) -> bool {
+        matches!(self.0, LookupLayout::Relu)
+    }
+
     fn load(data: &'a [u8], span: Span) -> Result<Self, Error> {
         match span.len {
+            0 if span == Self::RELU => Ok(Self(LookupLayout::Relu)),
             256 => Ok(Self(LookupLayout::Compact(
                 span.read(data)?.try_into().map_err(|_| Error::Length)?,
             ))),
@@ -356,6 +365,7 @@ impl<'a> Lookup<'a> {
     #[inline]
     pub fn apply(self, x: i8) -> i8 {
         match self.0 {
+            LookupLayout::Relu => x.max(0),
             LookupLayout::Compact(table) => table[usize::from(x as u8 ^ 128)] as i8,
             LookupLayout::Interleaved { bank, column } => {
                 bank[4 * usize::from(x as u8) + usize::from(column)] as i8

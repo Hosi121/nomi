@@ -222,7 +222,7 @@ impl BlockKernel for Pie {
                     );
                 }
             }
-            if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
+            if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
                 for cell in dest.chunks_mut(strip.output_pixel_stride) {
                     for v in &mut cell[..16] {
                         *v = table.apply(*v);
@@ -265,7 +265,7 @@ impl BlockKernel for Pie {
                     };
                     kernel(&params, &strip, weights.as_ptr());
                 }
-                if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
+                if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
                     for v in cells {
                         *v = table.apply(*v);
                     }
@@ -283,7 +283,7 @@ impl BlockKernel for Pie {
                         result.0.as_mut_ptr(),
                     );
                 }
-                if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
+                if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
                     for (v, &lane) in cell.iter_mut().zip(&result.0) {
                         *v = table.apply(lane);
                     }
@@ -312,7 +312,7 @@ impl BlockKernel for Pie {
         params.output_gap = (oc - 16) as u32;
         // Keep the legacy scalar activation close to its producer. A fused
         // projection can follow the segment cursors across this entire band.
-        let chunk = if block.channels.lut.is_some() && params.lookup.is_null() {
+        let chunk = if block.channels.lut.is_some() && params.needs_software_lut() {
             oc.saturating_mul(32)
         } else {
             out.len().max(1)
@@ -331,7 +331,7 @@ impl BlockKernel for Pie {
                     cells.as_mut_ptr(),
                 );
             }
-            if let Some(table) = block.channels.lut.filter(|_| params.lookup.is_null()) {
+            if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
                 for cell in cells.chunks_mut(oc) {
                     for v in &mut cell[..16] {
                         *v = table.apply(*v);
@@ -399,7 +399,7 @@ impl BlockKernel for Pie {
                         cells.as_mut_ptr(),
                     )
                 };
-                if let Some(table) = block.channels.lut.filter(|_| fine.lookup.is_null()) {
+                if let Some(table) = block.channels.lut.filter(|_| fine.needs_software_lut()) {
                     for cell in cells.chunks_mut(oc) {
                         for v in &mut cell[..16] {
                             *v = table.apply(*v);
@@ -624,11 +624,23 @@ impl Projection {
         Some(Self::with_bias(block, bias))
     }
 
+    const RELU: u32 = 4;
+
+    fn needs_software_lut(&self) -> bool {
+        self.lookup.is_null() && self.column != Self::RELU
+    }
+
     fn with_bias(block: &nomi::qgraph::ChannelBlock<'_>, bias: [u32; 16]) -> Self {
-        let (lookup, column) = block
-            .lut
-            .and_then(native_lookup)
-            .unwrap_or((core::ptr::null(), 0));
+        // Columns 0..3 select a byte in a P4 table. A null pointer with
+        // column 4 requests signed vector max with zero on either ISA.
+        let (lookup, column) = if block.lut.is_some_and(Lookup::is_relu) {
+            (core::ptr::null(), Self::RELU)
+        } else {
+            block
+                .lut
+                .and_then(native_lookup)
+                .unwrap_or((core::ptr::null(), 0))
+        };
         Self {
             bias,
             shifts: *block.shifts,

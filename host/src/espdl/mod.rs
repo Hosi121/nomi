@@ -189,6 +189,13 @@ impl Compiler<'_> {
     }
     fn store_table(&mut self, bytes: &[u8]) -> Result<Span> {
         let table: &[u8; 256] = bytes.try_into().context("INT8 lookup table length")?;
+        if table
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == i.saturating_sub(128) as u8)
+        {
+            return Ok(nomi::qgraph::Lookup::RELU);
+        }
         if let Some(&span) = self.tables.get(table) {
             return Ok(span);
         }
