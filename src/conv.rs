@@ -76,6 +76,10 @@ impl Conv2d {
         self
     }
 
+    fn is_pointwise(self) -> bool {
+        self.kernel == [1, 1] && self.stride == [1, 1] && self.padding == [0, 0]
+    }
+
     pub fn input(self) -> Image {
         self.input
     }
@@ -93,6 +97,10 @@ pub trait Arithmetic {
     fn channels(&self) -> usize;
     fn initial(&self, channel: usize) -> Self::Sum;
     fn mac(sum: &mut Self::Sum, a: Self::Value, b: Self::Value);
+    /// Accumulate a unit-stride, unpadded 1×1 projection.
+    fn pointwise_mac(sum: &mut Self::Sum, input: Self::Value, weight: Self::Value) {
+        Self::mac(sum, input, weight);
+    }
     fn finish(&self, channel: usize, sum: Self::Sum) -> Self::Value;
 }
 
@@ -115,6 +123,10 @@ impl Arithmetic for Fp32<'_> {
     #[inline(always)]
     fn mac(sum: &mut f32, a: f32, b: f32) {
         *sum += a * b;
+    }
+    #[inline(always)]
+    fn pointwise_mac(sum: &mut f32, input: f32, weight: f32) {
+        *sum = pointwise_mac(*sum, weight, input);
     }
     #[inline(always)]
     fn finish(&self, _: usize, sum: f32) -> f32 {
@@ -260,6 +272,30 @@ fn add_plane3<const STEP: usize>(
     }
 }
 
+#[inline(always)]
+pub(crate) fn pointwise_mac(sum: f32, weight: f32, input: f32) -> f32 {
+    #[cfg(not(feature = "pointwise-fma"))]
+    {
+        sum + weight * input
+    }
+
+    #[cfg(all(
+        feature = "pointwise-fma",
+        any(target_arch = "xtensa", target_arch = "riscv32")
+    ))]
+    {
+        nomi_esp_kernels::mul_add(weight, input, sum)
+    }
+
+    #[cfg(all(
+        feature = "pointwise-fma",
+        not(any(target_arch = "xtensa", target_arch = "riscv32"))
+    ))]
+    {
+        libm::fmaf(weight, input, sum)
+    }
+}
+
 // Keep a short spatial strip in FP registers across the full channel reduction.
 // The plane stride and strip length are constants in the ESP inner loop.
 #[cfg(any(target_arch = "riscv32", target_arch = "xtensa", test))]
@@ -277,7 +313,7 @@ fn add_pointwise_strip<const PLANE: usize, const WIDTH: usize>(
         for (&weight, plane) in weights.iter().zip(planes) {
             let input = &plane.as_chunks::<WIDTH>().0[y];
             for x in 0..WIDTH {
-                sum[x] += weight * input[x];
+                sum[x] = pointwise_mac(sum[x], weight, input[x]);
             }
         }
         *row = sum;
@@ -299,7 +335,7 @@ fn add_pointwise_strided<const WIDTH: usize>(
         let strips = source[i * WIDTH..].windows(WIDTH).step_by(plane);
         for (&w, x) in weights.iter().zip(strips) {
             for k in 0..WIDTH {
-                sum[k] += w * x[k];
+                sum[k] = pointwise_mac(sum[k], w, x[k]);
             }
         }
         *tile = sum;
@@ -309,7 +345,7 @@ fn add_pointwise_strided<const WIDTH: usize>(
         let strips = source[first..].windows(tail.len()).step_by(plane);
         for (&w, x) in weights.iter().zip(strips) {
             for (o, &v) in tail.iter_mut().zip(x) {
-                *o += w * v;
+                *o = pointwise_mac(*o, w, v);
             }
         }
     }
@@ -322,7 +358,7 @@ pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
 
 fn add_pointwise_range(out: &mut [f32], weights: &[f32], source: &[f32], stride: usize) {
     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
-    if nomi_esp32s3::project(out, weights, source, stride) {
+    if nomi_esp_kernels::project(out, weights, source, stride) {
         return;
     }
     if out.len() != stride {
@@ -359,12 +395,15 @@ fn add_pointwise_range(out: &mut [f32], weights: &[f32], source: &[f32], stride:
             planes.next().unwrap(),
         );
         for i in 0..n {
-            out[i] = (((out[i] + a * x[i]) + b * y[i]) + c * z[i]) + d * t[i];
+            let sum = pointwise_mac(out[i], a, x[i]);
+            let sum = pointwise_mac(sum, b, y[i]);
+            let sum = pointwise_mac(sum, c, z[i]);
+            out[i] = pointwise_mac(sum, d, t[i]);
         }
     }
     for (&w, plane) in tail.iter().zip(planes) {
         for (o, &v) in out.iter_mut().zip(plane) {
-            *o += w * v;
+            *o = pointwise_mac(*o, w, v);
         }
     }
 }
@@ -474,7 +513,7 @@ impl<'a> Layer<'a, Fp32<'a>> {
         let oc = s.output.channels / s.groups;
         let [kh, kw] = s.kernel;
         let cost = op.saturating_mul(ic * kh * kw);
-        let pointwise = s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0];
+        let pointwise = s.is_pointwise();
         // A channel-tiled plan can project just one channel across a large
         // image. Each core can reduce distinct pixels using the full input stride.
         if pointwise && s.output.channels == 1 {
@@ -590,10 +629,10 @@ impl<'a> Layer<'a, Fp32<'a>> {
         let taps = s.kernel[0] * s.kernel[1];
         let start = (output_channel * (s.input.channels / s.groups) + input_within_group) * taps;
         let filter = &self.weights[start..start + taps];
-        if s.kernel == [1, 1] && s.stride == [1, 1] && s.padding == [0, 0] {
+        if s.is_pointwise() {
             let start = (output_y - input_y) * s.input.width;
             for (o, &v) in out.iter_mut().zip(&values[start..]) {
-                *o += filter[0] * v;
+                *o = pointwise_mac(*o, filter[0], v);
             }
         } else {
             accumulate_spatial_plane(s, filter, values, input_y, out, output_y);
@@ -712,7 +751,11 @@ impl<'a, A: Arithmetic> Layer<'a, A> {
                             let pixels = &input[base..base + (kx1 - kx0)];
                             let coeffs = &filter[ky * kw + kx0..ky * kw + kx1];
                             for (&a, &b) in pixels.iter().zip(coeffs) {
-                                A::mac(&mut sum, a, b);
+                                if cfg!(feature = "pointwise-fma") && s.is_pointwise() {
+                                    A::pointwise_mac(&mut sum, a, b);
+                                } else {
+                                    A::mac(&mut sum, a, b);
+                                }
                             }
                         }
                     }
@@ -768,7 +811,7 @@ pub fn run_pointwise_pair<A: Arithmetic, B: Arithmetic<Value = A::Value>>(
             for (pos, value) in channel[y * middle.width..][..strip].iter_mut().enumerate() {
                 let mut sum = next.math.initial(oc);
                 for (i, &w) in weights.iter().enumerate() {
-                    B::mac(&mut sum, tile[offset + i * strip + pos], w);
+                    B::pointwise_mac(&mut sum, tile[offset + i * strip + pos], w);
                 }
                 *value = next.math.finish(oc, sum);
             }
@@ -1124,7 +1167,15 @@ mod tests {
                 let mut expected = output.clone();
                 for (p, sum) in expected.iter_mut().enumerate() {
                     for (c, w) in weights.iter().enumerate() {
-                        *sum += w * input[c * plane + p];
+                        let sample = input[c * plane + p];
+                        #[cfg(feature = "pointwise-fma")]
+                        {
+                            *sum = w.mul_add(sample, *sum);
+                        }
+                        #[cfg(not(feature = "pointwise-fma"))]
+                        {
+                            *sum += w * sample;
+                        }
                     }
                 }
                 add_pointwise(&mut output, &weights, &input);
@@ -1132,6 +1183,26 @@ mod tests {
                     assert_eq!(actual.to_bits(), want.to_bits());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pointwise_cancellation_exposes_the_selected_rounding() {
+        let x = 1.0 + f32::EPSILON;
+        let w = 1.0 - f32::EPSILON;
+        let expected = if cfg!(feature = "pointwise-fma") {
+            -(f32::EPSILON * f32::EPSILON)
+        } else {
+            0.0
+        };
+        for width in [8, 14, 49] {
+            let mut dst = [-1.; 49];
+            add_pointwise(&mut dst[..width], &[w], &[x; 49][..width]);
+            assert!(
+                dst[..width]
+                    .iter()
+                    .all(|v| v.to_bits() == expected.to_bits())
+            );
         }
     }
 }

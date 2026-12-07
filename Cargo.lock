@@ -141,13 +141,13 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "libm",
- "nomi-esp32s3",
+ "nomi-esp-kernels",
  "postcard",
  "serde",
 ]
 
 [[package]]
-name = "nomi-esp32s3"
+name = "nomi-esp-kernels"
 version = "0.1.0"
 
 [[package]]

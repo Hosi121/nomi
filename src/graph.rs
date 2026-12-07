@@ -556,9 +556,8 @@ impl Op {
                                 {
                                     for row in twice.chunks_exact_mut(2 * width) {
                                         for (pair, &v) in row.chunks_exact_mut(2).zip(src_row) {
-                                            let product = w * v;
-                                            pair[0] += product;
-                                            pair[1] += product;
+                                            pair[0] = crate::conv::pointwise_mac(pair[0], w, v);
+                                            pair[1] = crate::conv::pointwise_mac(pair[1], w, v);
                                         }
                                     }
                                 }

@@ -6,6 +6,12 @@ config NOMI_PIE
     help
         Accelerates INT8 channel blocks and aligned FP32 pointwise projections on S3.
         Other shapes and alignments use the portable kernels.
+config NOMI_POINTWISE_FMA
+    bool "Experimental fused FP32 planar pointwise accumulation"
+    default n
+    help
+        Round each multiply-add once in planar pointwise kernels. Generate a
+        reference from the same pack with nomi-host's pointwise-fma feature.
 config NOMI_DUAL_CORE
     bool "Enable a persistent second core for inference"
     depends on !FREERTOS_UNICORE

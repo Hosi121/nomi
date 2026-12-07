@@ -13,6 +13,7 @@ doctest = false
 esp-pie = ["nomi/esp32s3-fp"]
 video = ["nomi/video"]
 esp-dual-core = []
+pointwise-fma = ["nomi/pointwise-fma"]
 espdl-transformer = ["nomi/espdl-transformer"]
 
 [dependencies]

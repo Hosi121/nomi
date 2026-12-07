@@ -7,10 +7,11 @@ description = "Allocation-free inference kernels for ESP32-S3 and ESP32-P4"
 [features]
 espdl-transformer = []
 video = []
-esp32s3-fp = ["dep:nomi-esp32s3"]
+esp32s3-fp = ["dep:nomi-esp-kernels"]
+pointwise-fma = ["dep:nomi-esp-kernels", "nomi-esp-kernels/fma"]
 
-[target.'cfg(target_arch = "xtensa")'.dependencies]
-nomi-esp32s3 = { path = "kernels/esp32s3", optional = true }
+[target.'cfg(any(target_arch = "xtensa", target_arch = "riscv32"))'.dependencies]
+nomi-esp-kernels = { path = "kernels/esp", optional = true }
 
 [dependencies]
 bytemuck = { version = "1.25.2", default-features = false }
