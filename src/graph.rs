@@ -336,6 +336,11 @@ impl Op {
             #[cfg(feature = "video")]
             InputVideoPool { .. } => return Err(Error::ReadFailed),
             InputConvPairRows { .. } => return Err(Error::ReadFailed),
+            Relu { src, dst } if src == dst => {
+                for value in arena.get_mut(dst.range()?).ok_or(Error::Length)? {
+                    *value = value.max(0.);
+                }
+            }
             Relu { src, dst } => {
                 let (inputs, out) = separate(arena, dst)?;
                 let input = inputs.get(src)?;

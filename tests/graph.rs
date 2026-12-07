@@ -56,6 +56,33 @@ fn aliasing_and_overflowing_dimensions_are_rejected() {
 }
 
 #[test]
+fn relu_can_donate_a_complete_span_and_rejects_partial_overlap() {
+    let src = span(0, 5);
+    let mut arena = [-4., -0., 0., 2., f32::NAN, 0., 0., 0., 0., 0.];
+    Op::Relu {
+        src,
+        dst: span(5, 5),
+    }
+    .execute(&[], &mut arena)
+    .unwrap();
+    Op::Relu { src, dst: src }.execute(&[], &mut arena).unwrap();
+    assert!(
+        arena[..5]
+            .iter()
+            .zip(&arena[5..])
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert_eq!(
+        Op::Relu {
+            src,
+            dst: span(2, 5)
+        }
+        .execute(&[], &mut arena),
+        Err(Error::InvalidModel)
+    );
+}
+
+#[test]
 fn segmented_pointwise_accumulates_in_channel_order() {
     let mut arena = [2., 3., 4., 5., 6., 7., 0., 0., 0., 0.];
     let weights = [2., -1., 3., 4., 5., -6., 1., -2.];

@@ -56,6 +56,11 @@ fn tiled_filters_and_partial_tail_preserve_channel_order() {
     assert_eq!(expected, got);
     let model = nomi::graph::Model::load(&compact).unwrap();
     assert!(model.operations().count() > graph.nodes.len());
+    assert!(
+        model
+            .operations()
+            .any(|op| matches!(op, Ok(Op::Relu { src, dst }) if src == dst))
+    );
     let tight = pack(&graph, Mode::Budget((peak as u64 - 1) * 4)).unwrap();
     let (smaller, got) = run(&tight);
     assert!(smaller < peak);

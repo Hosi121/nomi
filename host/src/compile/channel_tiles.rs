@@ -127,12 +127,16 @@ pub(super) fn select(
     let mut prev = 0;
     for i in starts {
         trial.extend_from_slice(&nodes[prev..i]);
-        let (p, r, d) = (&nodes[i], &nodes[i + 1].0, &nodes[i + 2]);
+        let (p, d) = (&nodes[i], &nodes[i + 2]);
+        // Each tile consumes the only copy of the projection. Apply ReLU to
+        // that private buffer before passing it to the depthwise convolution.
+        let mut depthwise = d.clone();
+        depthwise.0.input[0].clone_from(&p.0.output[0]);
         chains.insert(
             d.0.output[0].clone(),
             Chain {
                 pointwise: p.clone(),
-                depthwise: d.clone(),
+                depthwise,
             },
         );
         trial.push((
@@ -140,11 +144,7 @@ pub(super) fn select(
                 kind: KIND.into(),
                 name: p.0.name.clone(),
                 input: vec![p.0.input[0].clone()],
-                output: vec![
-                    d.0.output[0].clone(),
-                    p.0.output[0].clone(),
-                    r.output[0].clone(),
-                ],
+                output: vec![d.0.output[0].clone(), p.0.output[0].clone()],
                 attrs: vec![onnx::Attr {
                     name: "channels_per_tile".into(),
                     ..Default::default()
@@ -274,30 +274,25 @@ impl Chain {
         let input = c.layout.spans[&n.input[0]];
         let output = c.layout.spans[&n.output[0]];
         let buf = c.layout.spans[&n.output[1]];
-        let activated = c.layout.spans[&n.output[2]];
         let channels = c.layout.shapes[&n.output[1]][1];
         let width = u32::try_from(n.attrs[0].int)?;
-        ensure!(width > 0 && buf.len == activated.len && buf.len.is_multiple_of(width));
+        ensure!(width > 0 && buf.len.is_multiple_of(width));
         let plane = buf.len / width;
         for first in (0..channels).step_by(width as usize) {
             let count = width.min(channels - first);
-            let pre = Span {
+            let scratch = Span {
                 start: buf.start,
                 len: plane * count,
             };
-            let post = Span {
-                start: activated.start,
-                len: pre.len,
-            };
             c.ops
-                .push(tile(&producer, input, pre, first, count, false)?);
+                .push(tile(&producer, input, scratch, first, count, false)?);
             c.ops.push(Op::Relu {
-                src: pre,
-                dst: post,
+                src: scratch,
+                dst: scratch,
             });
             c.ops.push(tile(
                 &consumer,
-                post,
+                scratch,
                 channel_range(output, channels, first, count)?,
                 first,
                 count,
