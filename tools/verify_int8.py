@@ -4,6 +4,8 @@ from hashlib import sha256
 from pathlib import Path
 import subprocess
 
+from int8_inputs import input_bytes
+
 # Goldens from ESP-DL 1fedcc4a, computed independently on its target emulator.
 GOLD = {
     "s3": ("69a2125826430a46dca7edeb9193324da12758be7bcfa34d862ce31f34152986",
@@ -25,23 +27,6 @@ EXTRA = {
         "a0df71cba37d8f37b889112b9ac79b034e44f09c3fbe820c9388d65bf7ba5a12",
     ),
 }
-
-
-def input_bytes(pattern, size):
-    if pattern == 0:
-        return bytes(i * 37 % 65 for i in range(size))
-    if pattern == 2:
-        return bytes(127 if i // 33 % 2 else 128 for i in range(size))
-    if pattern == 3:
-        return bytes(size)
-    state = 0x6d2b79f5
-    out = bytearray(size)
-    for i in range(size):
-        state ^= (state << 13) & 0xffffffff
-        state ^= state >> 17
-        state ^= (state << 5) & 0xffffffff
-        out[i] = ((state >> 24) - 128) & 255
-    return out
 
 
 parser = argparse.ArgumentParser(description=__doc__)
