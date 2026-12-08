@@ -11,7 +11,10 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("hf_dir", type=Path)
 p.add_argument("pack", type=Path)
 p.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
-p.add_argument("--prompt", default="The capital of France is")
+prompt_input = p.add_mutually_exclusive_group()
+prompt_input.add_argument("--prompt", default="The capital of France is")
+prompt_input.add_argument("--prompt-file", type=Path,
+                          help="Use the exact UTF-8 prompt bytes from the firmware's PROMPT.TXT")
 p.add_argument("--quant", choices=["w4","w8"], help="Apply matching symmetric weight blocks to the PyTorch reference")
 p.add_argument("--kv", choices=["f32","bf16"], default="f32")
 p.add_argument("--prefill-batch", type=int, default=1)
@@ -31,7 +34,8 @@ if args.kv == "bf16":
     from quant_reference import use_bf16_kv
     use_bf16_kv()
 binary = [args.binary, "--kv", args.kv]
-ids = tokenizer.encode(args.prompt)
+text = args.prompt_file.read_bytes().decode("utf-8") if args.prompt_file else args.prompt
+ids = tokenizer.encode(text)
 csv = ",".join(map(str, ids))
 if args.emit_prompt:
     np.asarray(ids,dtype="<u4").tofile(args.emit_prompt)
