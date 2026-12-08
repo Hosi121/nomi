@@ -84,7 +84,18 @@
         "differing_bits": 0,
         "max_score_abs": 7.4505806e-07
       },
-      "devices": {}
+      "devices": {
+        "esp32p4": {
+          "elapsed_us": 196171253,
+          "peak_rust_heap": 11120320,
+          "parallel_jobs": 25276,
+          "model_read": 136433872,
+          "input_read": 43308,
+          "output_written": 16236,
+          "firmware_sha256": "6c55b9494779536c710dafb1bda64200d8e9bf0e149568995c51cd9cbd057bde",
+          "uart_sha256": "e5095216e420c00fca3ceebaaf481794cbf3a393694c00f6b99b19536cf25eb3"
+        }
+      }
     }
   },
   "saved_image": {
