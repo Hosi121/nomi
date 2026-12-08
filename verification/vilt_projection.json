@@ -1,6 +1,6 @@
 {
   "model": "ViLT-B/32 VQAv2, source and two answers are documented in vilt_batch.json.",
-  "baseline": "Reference Dec 8 profile in vilt_batch.json. The vilt-core ablation enables the updated general projection kernel at 48+ positions before applying adapter changes. vilt-stride lowers the P4 threshold to 24, fits four rows per worker on P4, and aligns CHW activations and the combined token pitch on S3. release-rc additionally frees the consumed attention projection before allocating the feedforward activation and builds the ESP-IDF C side at -Os.",
+  "baseline": "Reference Dec 8 profile in vilt_batch.json. The vilt-core ablation enables the updated general projection kernel at 48+ positions before applying adapter changes. vilt-stride lowers the P4 threshold to 24, fits four rows per worker on P4, and aligns CHW activations and the combined token pitch on S3. release-rc additionally frees the consumed attention projection before allocating the feedforward activation and builds the ESP-IDF C side at -Os. The final release uses the same ViLT model and reports the detected geometry to the chosen pointwise kernel.",
   "environment": "One fresh two-core ESP-EMU boot per request; Rust release and ESP-IDF 5.5.2; timed guest microseconds. S3 160 MHz / 8 MiB external RAM and P4 rev3 400 MHz / 32 MiB.",
   "host_forced_eight_token_stride": {
     "both": {
@@ -103,10 +103,44 @@
           "output_written": 25072,
           "parallel_jobs": 9487
         }
+      },
+      "shipping": {
+        "both": {
+          "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
+          "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
+          "firmware_sha256": "590abee61ea4018b170d3a2d6defe3b2f113f0bcadce38fe83836861327ef4eb",
+          "elapsed_us": 84696649,
+          "peak_rust_heap": 1400888,
+          "model_read": 376556808,
+          "output_written": 25072,
+          "parallel_jobs": 9487
+        }
+      },
+      "release": {
+        "both": {
+          "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
+          "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
+          "firmware_sha256": "3940705e84ca0042673cb2abab1d9eda2cf27c50e6a65e0fc51fa0efcf6c049f",
+          "elapsed_us": 84716351,
+          "peak_rust_heap": 1400888,
+          "model_read": 376556808,
+          "output_written": 25072,
+          "parallel_jobs": 9487
+        }
       }
     },
     "esp32p4": {
       "vilt-core": {
+        "two": {
+          "input_sha256": "da68115eb5bf79f91566e5d07d29039fb196b94baa1133b7a28151d1c158832e",
+          "output_sha256": "37eff351429298dad06aa527ba6f673c76f1ccd200634bad9bfe469b7728f2ac",
+          "firmware_sha256": "e16f8eb88d2f6db9051e25d3d6cb061ddc0b1e0b6ae7c6340f83225416e2065b",
+          "elapsed_us": 52142364,
+          "peak_rust_heap": 1019940,
+          "model_read": 376513788,
+          "output_written": 12528,
+          "parallel_jobs": 5323
+        },
         "both": {
           "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
           "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
@@ -119,6 +153,16 @@
         }
       },
       "vilt-stride": {
+        "two": {
+          "input_sha256": "da68115eb5bf79f91566e5d07d29039fb196b94baa1133b7a28151d1c158832e",
+          "output_sha256": "37eff351429298dad06aa527ba6f673c76f1ccd200634bad9bfe469b7728f2ac",
+          "firmware_sha256": "3484f5653011b94b3b6e5acae84474ab5a35729eb4d97d82b72bea396cdfdbdb",
+          "elapsed_us": 46645300,
+          "peak_rust_heap": 1056804,
+          "model_read": 376513788,
+          "output_written": 12528,
+          "parallel_jobs": 5628
+        },
         "both": {
           "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
           "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
@@ -136,6 +180,30 @@
           "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
           "firmware_sha256": "bb47c9898dd570ee2bbd67cdac247a3d4f3329c3d019b63cab950daa069a4b14",
           "elapsed_us": 53883879,
+          "peak_rust_heap": 1299464,
+          "model_read": 376556808,
+          "output_written": 25072,
+          "parallel_jobs": 5736
+        }
+      },
+      "shipping": {
+        "both": {
+          "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
+          "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
+          "firmware_sha256": "7a90ce25d8d8a16d9142ebeb367b34321870fe3f51f5bea20d1ac417c7e128f9",
+          "elapsed_us": 53884698,
+          "peak_rust_heap": 1299464,
+          "model_read": 376556808,
+          "output_written": 25072,
+          "parallel_jobs": 5736
+        }
+      },
+      "release": {
+        "both": {
+          "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
+          "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
+          "firmware_sha256": "e123ee57e34067f56c9ccbaba9aa6c6a421b2d9aee00da102d338e9bb142a86a",
+          "elapsed_us": 53884640,
           "peak_rust_heap": 1299464,
           "model_read": 376556808,
           "output_written": 25072,

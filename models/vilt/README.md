@@ -15,4 +15,4 @@ cargo run --release --manifest-path models/runner/Cargo.toml --features vilt -- 
 python3 models/vilt/compare.py "$d/reference.bin" "$d/output.bin"
 ```
 
-The answers are **cats** and **outdoors**. Both ESP emulators matched the 6,258 single-question logit bits. The revised projection layout took 84.411 s on two S3 cores and 57.166 s on two P4 cores, down from 135.111 and 63.883 s. [Projection comparison](../../verification/vilt_projection.json) · [Batch vs. separate calls](../../verification/vilt_batch.json) · [SD firmware](../../examples/model-sd/README.md)
+The answers are **cats** and **outdoors**. All 6,258 FP32 logits matched the single-question runs bit for bit on both emulators. With two cores the release took 84.72 s on S3 and 53.88 s on P4, down from 135.11 and 63.88 s. [Projection comparison](../../verification/vilt_projection.json) · [Batch vs. separate calls](../../verification/vilt_batch.json) · [SD firmware](../../examples/model-sd/README.md)
