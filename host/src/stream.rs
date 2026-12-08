@@ -455,11 +455,23 @@ impl ReadAt for &mut Reader {
     }
 }
 
+pub enum LogitsOutput<'a> {
+    Prompt(&'a str),
+    Generation(Option<&'a str>),
+}
+
+fn write_logits(writer: &mut impl Write, logits: &[f32]) -> io::Result<()> {
+    for &value in logits {
+        writer.write_all(&value.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 pub fn run(
     kv: KvPrecision,
     path: &str,
     csv: &str,
-    output: Option<&str>,
+    output: LogitsOutput<'_>,
     tokens: usize,
     batch: usize,
 ) -> Result<()> {
@@ -487,14 +499,22 @@ pub fn text(
     ensure!(!ids.is_empty(), "prompt must have at least one token");
     let mut stdout = io::stdout().lock();
     stdout.write_all(prompt.as_bytes())?;
-    run_ids(kv, path, &ids, None, tokens, batch, |id| {
-        if id == t.eos() {
-            return Ok(false);
-        }
-        stdout.write_all(t.piece(id).map_err(error)?)?;
-        stdout.flush()?;
-        Ok(true)
-    })?;
+    run_ids(
+        kv,
+        path,
+        &ids,
+        LogitsOutput::Generation(None),
+        tokens,
+        batch,
+        |id| {
+            if id == t.eos() {
+                return Ok(false);
+            }
+            stdout.write_all(t.piece(id).map_err(error)?)?;
+            stdout.flush()?;
+            Ok(true)
+        },
+    )?;
     writeln!(stdout)?;
     Ok(())
 }
@@ -503,7 +523,7 @@ fn run_ids(
     kv: KvPrecision,
     path: &str,
     ids: &[u32],
-    output: Option<&str>,
+    output: LogitsOutput<'_>,
     tokens: usize,
     batch: usize,
     mut emit: impl FnMut(u32) -> Result<bool>,
@@ -530,31 +550,44 @@ fn run_ids(
         vec![]
     };
     let mut s = Decoder::with_kv(m, capacity, &mut arena, kv).map_err(error)?;
-    if let Some(output) = output {
-        let mut f = BufWriter::new(File::create(output)?);
-        for &id in ids {
-            for &v in s.step(id).map_err(error)? {
-                f.write_all(&v.to_le_bytes())?;
+    match output {
+        LogitsOutput::Prompt(output) => {
+            let mut f = BufWriter::new(File::create(output)?);
+            for &id in ids {
+                write_logits(&mut f, s.step(id).map_err(error)?)?;
             }
+            f.flush()?;
         }
-        f.flush()?;
-    } else {
-        ensure!(tokens > 0, "expected a positive token count");
-        let mut logits = s
-            .prefill_batched(ids, actual_batch, &mut scratch)
-            .map_err(error)?;
-        for i in 0..tokens {
-            let mut best = 0;
-            for j in 1..logits.len() {
-                if logits[j] > logits[best] {
-                    best = j;
+        LogitsOutput::Generation(output) => {
+            ensure!(tokens > 0, "expected a positive token count");
+            let mut writer = if let Some(path) = output.map(Path::new) {
+                ensure!(!path.try_exists()?, "logits output already exists");
+                Some(BufWriter::new(NamedTempFile::new_in(parent(path))?))
+            } else {
+                None
+            };
+            let mut logits = s
+                .prefill_batched(ids, actual_batch, &mut scratch)
+                .map_err(error)?;
+            for i in 0..tokens {
+                let mut best = 0;
+                for j in 1..logits.len() {
+                    if logits[j] > logits[best] {
+                        best = j;
+                    }
+                }
+                if let Some(f) = &mut writer {
+                    write_logits(f, logits)?;
+                }
+                if !emit(best as u32)? {
+                    break;
+                }
+                if i + 1 < tokens {
+                    logits = s.step(best as u32).map_err(error)?;
                 }
             }
-            if !emit(best as u32)? {
-                break;
-            }
-            if i + 1 < tokens {
-                logits = s.step(best as u32).map_err(error)?;
+            if let (Some(f), Some(path)) = (writer, output) {
+                f.into_inner()?.persist_noclobber(path)?;
             }
         }
     }

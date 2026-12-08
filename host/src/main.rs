@@ -12,6 +12,7 @@ mod tokenizer;
 use nomi::graph::Model;
 use prost::Message;
 use std::{env, fs, time::Instant};
+use stream::LogitsOutput;
 
 fn report_path<'a>(
     options: &'a [String],
@@ -170,13 +171,26 @@ fn main() -> Result<()> {
             stream::score(kv, path, ids, window.parse()?, start.parse()?, end.parse()?)?
         }
         [cmd, path, ids, dest] if cmd == "stream-logits" => {
-            stream::run(kv, path, ids, Some(dest), 0, 1)?
+            stream::run(kv, path, ids, LogitsOutput::Prompt(dest), 0, 1)?
         }
-        [cmd, path, ids, count] if cmd == "stream-generate" => {
-            stream::run(kv, path, ids, None, count.parse()?, 1)?
-        }
-        [cmd, path, ids, count, batch] if cmd == "stream-generate" => {
-            stream::run(kv, path, ids, None, count.parse()?, batch.parse()?)?
+        [cmd, path, ids, count, options @ ..] if cmd == "stream-generate" => {
+            let (batch, dest) = match options {
+                [] => (1, None),
+                [batch] => (batch.parse()?, None),
+                [flag, file] if flag == "--logits-out" => (1, Some(file.as_str())),
+                [batch, flag, file] if flag == "--logits-out" => {
+                    (batch.parse()?, Some(file.as_str()))
+                }
+                _ => bail!("expected [PREFILL_BATCH] [--logits-out NEW_FILE]"),
+            };
+            stream::run(
+                kv,
+                path,
+                ids,
+                LogitsOutput::Generation(dest),
+                count.parse()?,
+                batch,
+            )?
         }
         [cmd, path, tok, prompt, count, batch] if cmd == "stream-text" => {
             stream::text(kv, path, tok, prompt, count.parse()?, batch.parse()?)?
@@ -226,7 +240,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small|-stream] s3|p4 MODEL.espdl MODEL.q8 | run-quant MODEL.q8 INPUT.bin OUTPUT.bin | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host inspect MODEL [--ops|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small|-stream] s3|p4 MODEL.espdl MODEL.q8 | run-quant MODEL.q8 INPUT.bin OUTPUT.bin | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] [--logits-out NEW_FILE] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())
