@@ -172,6 +172,19 @@ module conv_strips {
     })
   ))))
 
+  // The first P4 reduction group uses the last one to four lanes of the
+  // unrolled loop. An end pointer addresses each weight exactly in order.
+  run p4ReductionPrefixTest = assert(1.to(96).forall(k => {
+    val first = (k-1)%4+1
+    val groups = (k+3)/4
+    val addresses = range(0,groups).foldl([], (allWeights,g) => {
+      val end = first+4*g
+      val lane0 = if (g == 0) 4-first else 0
+      range(lane0,4).foldl(allWeights,(xs,i) => xs.append(end-4+i))
+    })
+    addresses == range(0,k)
+  }))
+
   // A 24-byte row starts at offset zero or eight in its first aligned vector.
   // Its last eight inputs all belong to the second vector after rotation.
   run narrowRowsTest = assert(Set(0,8).forall(offset =>

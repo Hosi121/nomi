@@ -141,6 +141,260 @@
         "merged_firmware_sha256": "0dfc22d6d8b4afd8594d9480b2c6da178aa27000d3d4866c31e0189220529c35",
         "output_bit_differences": 0,
         "values_checked_per_frame": 302400
+      },
+      "p4_selected": {
+        "core_mode_samples_us": {
+          "1": [
+            8809577,
+            8807155,
+            8807155
+          ],
+          "2": [
+            4779652,
+            4779652,
+            4779652
+          ]
+        },
+        "application_bytes": 247136,
+        "merged_firmware_sha256": "b811f0b4f97415e37fcc04b33a8836a56c2793d4578127143838b9791e013fa9",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400
+      },
+      "p4_dense_planes": {
+        "core_mode_samples_us": {
+          "1": [
+            9249568,
+            9247146,
+            9247146
+          ],
+          "2": [
+            4960411,
+            4960411,
+            4960411
+          ]
+        },
+        "application_bytes": 246848,
+        "merged_firmware_sha256": "6a2c2870355aaaf710684bc1185d5eef2127398ba33fd80b0809827a4b55d057",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400
+      },
+      "p4_segmented_planes": {
+        "core_mode_samples_us": {
+          "1": [
+            8809577,
+            8807155,
+            8807155
+          ],
+          "2": [
+            4779652,
+            4779652,
+            4779652
+          ]
+        },
+        "application_bytes": 247136,
+        "merged_firmware_sha256": "0677edd40c5ad37b2d7b5b18ed7f65f07928e0c8dd571ceae33e31b97d9abc13",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400
+      },
+      "s3_original": {
+        "core_mode_samples_us": {
+          "1": [
+            26736913,
+            26737204,
+            26737204
+          ],
+          "2": [
+            14534617,
+            14534617,
+            14534617
+          ]
+        },
+        "application_bytes": 231600,
+        "merged_firmware_sha256": "bc165e37e8edfa5c768262676fec96d64f3919a8099dbdc88bbab04c688f7362",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400
+      }
+    }
+  },
+  "p4_reduction_groups": {
+    "control": "Same two-core SAM probe and production P4 register projection for every build. Each kernel time covers three ordered reductions. One, two and four denote consecutive input channels per loop. Prefix shares the final reduction lanes with the first partial group. Output files compared to the ordered reference or independent host fmaf as appropriate.",
+    "builds": {
+      "p4-k1-ordered": {
+        "application_bytes": 397008,
+        "firmware_sha256": "6a53dc0e0c49a2c23b288c5ed46c4f5d8f592a4dd588c4413df1572a0dda8e40"
+      },
+      "p4-k2-ordered": {
+        "application_bytes": 397504,
+        "firmware_sha256": "5f373852bfeaaae48040f24f5bab036178d54fb3f3fdc938be67af3cfa0c905e"
+      },
+      "p4-k4-ordered": {
+        "application_bytes": 397968,
+        "firmware_sha256": "21b6c0597cfd79ae79b7270a99d2a0cf11bfb0a17b60a9374bc08b98b26eb9ad"
+      },
+      "p4-kprefix-ordered": {
+        "application_bytes": 397744,
+        "firmware_sha256": "4bf1aa0cf908a8e16b8cb2b196e91cd804341d442d463b7030c9c52bc4cff1b2"
+      },
+      "p4-k1-fused": {
+        "application_bytes": 396736,
+        "firmware_sha256": "80d9d6d63bb41aa9afe2c65fcd2505005dd87e34243762a8e82a7a443366da52"
+      },
+      "p4-k2-fused": {
+        "application_bytes": 397040,
+        "firmware_sha256": "9407342101d434f1124ecf21d683f41ae5b74f387a51eaa391017bcd2b6a8073"
+      },
+      "p4-k4-fused": {
+        "application_bytes": 397328,
+        "firmware_sha256": "bc0508435adfa7a4d5b0eb926122e72359afb5b94e85620ed6c2b91a9fddf145"
+      },
+      "p4-kprefix-fused": {
+        "application_bytes": 397200,
+        "firmware_sha256": "0deded5cf31820b586e4669f22bcc848772b63f5bc22e27c84843e43ce82eefd"
+      }
+    },
+    "cases": {
+      "16-256-49": {
+        "ordered": {
+          "output_sha256": "baf9ef15a5cb3dbb4ce16466b15f03beb0f8ed63dd73ec3c5ae4a9e824784a0d",
+          "1_us": 2449,
+          "2_us": 2355,
+          "4_us": 2310,
+          "prefix_us": 2309
+        },
+        "fused": {
+          "output_sha256": "3f44e2c945500eb3989bb022998898268339981172fc81a338ff11cca726f8b0",
+          "1_us": 1692,
+          "2_us": 1598,
+          "4_us": 1554,
+          "prefix_us": 1554
+        }
+      },
+      "16-768-24": {
+        "ordered": {
+          "output_sha256": "89a8b59e26f6e651ddb5053410843e24d448837a2ad134ec1294ef2eb8e87ed8",
+          "1_us": 3035,
+          "2_us": 2897,
+          "4_us": 2828,
+          "prefix_us": 2819
+        },
+        "fused": {
+          "output_sha256": "51c18211fa31faf12380c04b82f187fec5268467399716d2e9a14b89c26b91fc",
+          "1_us": 1929,
+          "2_us": 1791,
+          "4_us": 1713,
+          "prefix_us": 1722
+        }
+      },
+      "64-256-256": {
+        "ordered": {
+          "output_sha256": "34c5df375a8f58c055d8314dc3ed30d87a23c380322b1493b2537ad8ba4df4aa",
+          "1_us": 45318,
+          "2_us": 43395,
+          "4_us": 42425,
+          "prefix_us": 42420
+        },
+        "fused": {
+          "output_sha256": "2a33d4f8af0a522fdb1c1d9bb80c37ba4fba6d4745f29b9a02487b824054ba4f",
+          "1_us": 29569,
+          "2_us": 27647,
+          "4_us": 26675,
+          "prefix_us": 26671
+        }
+      },
+      "8-255-64": {
+        "ordered": {
+          "output_sha256": "0ff454fd5b20b01e2d8d89aacf94f7a05fba334257731777ab70459758799bdd",
+          "1_us": 1669,
+          "2_us": 1611,
+          "4_us": 1584,
+          "prefix_us": 1583
+        },
+        "fused": {
+          "output_sha256": "a467f5cb68245a8e7ac8b60e9e33ba7bcfa2159cecc164125fbba5904d14cc58",
+          "1_us": 1178,
+          "2_us": 1121,
+          "4_us": 1093,
+          "prefix_us": 1093
+        }
+      },
+      "8-253-31": {
+        "ordered": {
+          "output_sha256": "1097fc9eef4867d3266cc84de0479cc57980db93b087cf62aef5f905bd02d3da",
+          "prefix_us": 809
+        },
+        "fused": {
+          "output_sha256": "a37e1a240c685a8756c393d04b260afc358e9639c557c7afcfdaf5f1f0e39f71",
+          "prefix_us": 576
+        }
+      },
+      "8-254-31": {
+        "ordered": {
+          "output_sha256": "50430612bedcc572656a01fbeaef2a391c7b18002ad8b585ad6ef90c563953e4",
+          "prefix_us": 819
+        },
+        "fused": {
+          "output_sha256": "d215a187400f00acd25dd82d0b15f5ca2edb200daf39b09779184ece9cc155e9",
+          "prefix_us": 577
+        }
+      },
+      "8-257-31": {
+        "ordered": {
+          "output_sha256": "66e8c14587e9a334aab516099075573ca1cefd6b646474ea5d4878f28246913c",
+          "prefix_us": 828
+        },
+        "fused": {
+          "output_sha256": "1f972a20d9ad22d79895adf5b2d0666610e522f7d9a0cfd9f41b8c0b8a97fb1b",
+          "prefix_us": 584
+        }
+      }
+    }
+  },
+  "p4_resident_joined_fastsam": {
+    "environment": "ESP32-P4 rev3, same profiled FastSAM-only firmware and trained weights, two workers. Both variants use the original four-output, six-position register kernel with one reduction channel per loop. The candidate passes two input tensors to that kernel in original concatenation order on resident joined projections.",
+    "runs": {
+      "parts-baseline": {
+        "application_bytes": 395008,
+        "firmware_sha256": "a0a96a1d954517cd0c0abb3507e1ae2910b149c0d9968b2ed2b96205f0886ac3",
+        "inputs": {
+          "sam320": {
+            "input_sha256": "75be5ed01380e378a6b57e3260b1200bb5910914cb28098524e55d2615caf2a3",
+            "output_sha256": "640b03d8c016e450bdebecf8a3b373a07aebd9a6350bfcc78f9b8c1619ca2719",
+            "elapsed_us": 26517809,
+            "model_read": 23629476,
+            "output_written": 204800,
+            "peak_rust_heap": 8060764
+          },
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 4782963,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "peak_rust_heap": 393052
+          }
+        }
+      },
+      "parts-candidate": {
+        "application_bytes": 395184,
+        "firmware_sha256": "98075e65de9934d0dcc9ccdf398ef2a85fa0b98df5ef333994b395252a235ea2",
+        "inputs": {
+          "sam320": {
+            "input_sha256": "75be5ed01380e378a6b57e3260b1200bb5910914cb28098524e55d2615caf2a3",
+            "output_sha256": "640b03d8c016e450bdebecf8a3b373a07aebd9a6350bfcc78f9b8c1619ca2719",
+            "elapsed_us": 25865461,
+            "model_read": 23629476,
+            "output_written": 204800,
+            "peak_rust_heap": 8060764
+          },
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 4771858,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "peak_rust_heap": 393052
+          }
+        }
       }
     }
   }

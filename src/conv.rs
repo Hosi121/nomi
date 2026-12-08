@@ -403,7 +403,7 @@ pub fn accumulate_pointwise(
         use_silu: false,
     })
     .run(
-        input,
+        &[input],
         output,
         positions,
         &mut Schedule {
@@ -610,6 +610,24 @@ impl<'a> Layer<'a, Fp32<'a>> {
         {
             return Err(Error::Length);
         }
+        #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+        if (p4::Projection {
+            weights: self.weights,
+            row_stride: s.input.channels,
+            bias: Some(self.math.bias),
+            use_silu: self.math.use_silu,
+        })
+        .run(
+            &[left, right],
+            output,
+            plane,
+            &mut Schedule {
+                executor,
+                checkpoint: &mut || {},
+            },
+        ) {
+            return Ok(());
+        }
         let split = left.len() / plane;
         let project = |channel: usize, offset: usize, out: &mut [f32]| {
             let row = &self.weights[channel * s.input.channels..][..s.input.channels];
@@ -703,7 +721,7 @@ impl<'a> Layer<'a, Fp32<'a>> {
                 bias: Some(self.math.bias),
                 use_silu: self.math.use_silu,
             })
-            .run(input, output, op, schedule)
+            .run(&[input], output, op, schedule)
         {
             return Ok(());
         }

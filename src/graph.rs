@@ -544,7 +544,7 @@ impl Op {
                         bias: (first == 0).then_some(bias),
                         use_silu: end == channels && silu,
                     })
-                    .run(source, out, plane, schedule)
+                    .run(&[source], out, plane, schedule)
                 {
                     return Ok(());
                 }

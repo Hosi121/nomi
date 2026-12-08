@@ -46,6 +46,20 @@
     mac \r3, f27
 .endm
 
+.macro reduce at
+    flw f24, \at(t1)
+    flw f25, \at(t2)
+    flw f26, \at(t3)
+    flw f27, \at(t4)
+    pixel 0,  f0, f6,  f12, f18
+    pixel 4,  f1, f7,  f13, f19
+    pixel 8,  f2, f8,  f14, f20
+    pixel 12, f3, f9,  f15, f21
+    pixel 16, f4, f10, f16, f22
+    pixel 20, f5, f11, f17, f23
+    add t0, t0, a4
+.endm
+
 .macro saved op
     \op fs0, 0(sp)
     \op fs1, 4(sp)
@@ -65,6 +79,9 @@ nomi_fp32_project4x6:
     addi sp, sp, -48
     saved fsw
     mv t6, a6
+    andi a7, a3, 3
+    addi a3, a3, 3
+    srli a3, a3, 2
 1:
     planes flw
     mv t0, a1
@@ -73,24 +90,34 @@ nomi_fp32_project4x6:
     add t3, t2, t6
     add t4, t3, t6
     mv t5, a3
-2:
-    flw f24, 0(t1)
-    flw f25, 0(t2)
-    flw f26, 0(t3)
-    flw f27, 0(t4)
-    pixel 0,  f0, f6,  f12, f18
-    pixel 4,  f1, f7,  f13, f19
-    pixel 8,  f2, f8,  f14, f20
-    pixel 12, f3, f9,  f15, f21
-    pixel 16, f4, f10, f16, f22
-    pixel 20, f5, f11, f17, f23
-    addi t1, t1, 4
-    addi t2, t2, 4
-    addi t3, t3, 4
-    addi t4, t4, 4
-    add t0, t0, a4
+    // Start the first (possibly short) group at the matching reduction.
+    // Weight pointers name the end of that group; input planes are always
+    // consumed from the beginning. Full groups then reuse the same body.
+    beqz a7, .Lfour
+    slli a6, a7, 2
+    add t1, t1, a6
+    add t2, t2, a6
+    add t3, t3, a6
+    add t4, t4, a6
+    li a6, 1
+    beq a7, a6, .Lone
+    li a6, 2
+    beq a7, a6, .Ltwo
+    j .Lthree
+.Lfour:
+    addi t1, t1, 16
+    addi t2, t2, 16
+    addi t3, t3, 16
+    addi t4, t4, 16
+    reduce -16
+.Lthree:
+    reduce -12
+.Ltwo:
+    reduce -8
+.Lone:
+    reduce -4
     addi t5, t5, -1
-    bnez t5, 2b
+    bnez t5, .Lfour
     planes fsw
     addi a0, a0, 24
     addi a1, a1, 24
@@ -104,5 +131,6 @@ nomi_fp32_project4x6:
 .purgem planes
 .purgem mac
 .purgem pixel
+.purgem reduce
 .purgem saved
 .option pop
