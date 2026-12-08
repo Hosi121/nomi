@@ -1,4 +1,6 @@
 //! Direct grouped convolution and row-tiled composition. Weights use OIHW order.
+#[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+pub(crate) mod p4;
 mod planes;
 #[cfg(feature = "video")]
 pub(crate) mod video;
@@ -393,6 +395,24 @@ pub fn accumulate_pointwise(
     {
         return Err(Error::Length);
     }
+    #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+    if (p4::Projection {
+        weights,
+        row_stride: channels,
+        bias: None,
+        use_silu: false,
+    })
+    .run(
+        input,
+        output,
+        positions,
+        &mut Schedule {
+            executor,
+            checkpoint: &mut || {},
+        },
+    ) {
+        return Ok(());
+    }
     executor.for_each(output, positions, input.len(), &mut || {}, &|row, dst| {
         add_pointwise(dst, &weights[row * channels..][..channels], input);
     });
@@ -401,10 +421,25 @@ pub fn accumulate_pointwise(
 
 fn add_pointwise_range(out: &mut [f32], weights: &[f32], source: &[f32], stride: usize) {
     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
-    if nomi_esp_kernels::project::<{ cfg!(feature = "pointwise-fma") }>(
-        out, weights, source, stride,
-    ) {
-        return;
+    if stride.is_multiple_of(4) && out.len() >= 8 {
+        let begin = out.as_ptr().align_offset(16);
+        let end = begin + (out.len() - begin) / 8 * 8;
+        if end > begin
+            && nomi_esp_kernels::project::<{ POINTWISE_FMA }>(
+                &mut out[begin..end],
+                weights,
+                &source[begin..],
+                stride,
+            )
+        {
+            if begin > 0 {
+                add_pointwise_strided::<14>(&mut out[..begin], weights, source, stride);
+            }
+            if end < out.len() {
+                add_pointwise_strided::<14>(&mut out[end..], weights, &source[end..], stride);
+            }
+            return;
+        }
     }
     if out.len() != stride {
         return add_pointwise_strided::<14>(out, weights, source, stride);
@@ -659,6 +694,19 @@ impl<'a> Layer<'a, Fp32<'a>> {
         let [kh, kw] = s.kernel;
         let cost = op.saturating_mul(ic * kh * kw);
         let pointwise = s.is_pointwise();
+        #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+        if pointwise
+            && s.groups == 1
+            && (p4::Projection {
+                weights: self.weights,
+                row_stride: ic,
+                bias: Some(self.math.bias),
+                use_silu: self.math.use_silu,
+            })
+            .run(input, output, op, schedule)
+        {
+            return Ok(());
+        }
         // A channel-tiled plan can project just one channel across a large
         // image. Each core can reduce distinct pixels using the full input stride.
         if pointwise && s.output.channels == 1 {

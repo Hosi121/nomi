@@ -5,6 +5,61 @@
     feature(asm_experimental_arch)
 )]
 
+#[cfg(all(feature = "p4", target_arch = "riscv32"))]
+core::arch::global_asm!(include_str!("project_p4.S"), fused = const cfg!(feature = "fma") as u8);
+
+/// Accumulate the full six-position strips of four adjacent CHW output rows.
+/// Returns the number of positions written in each plane.
+#[cfg(all(feature = "p4", target_arch = "riscv32"))]
+pub fn project_four(
+    out: &mut [f32],
+    src: &[f32],
+    weights: &[f32],
+    positions: usize,
+    row_stride: usize,
+) -> usize {
+    if positions < 6 || !src.len().is_multiple_of(positions) {
+        return 0;
+    }
+    let channels = src.len() / positions;
+    if channels == 0
+        || row_stride < channels
+        || positions.checked_mul(4) != Some(out.len())
+        || weights
+            .len()
+            .checked_sub(channels)
+            .is_none_or(|remaining| row_stride > remaining / 3)
+    {
+        return 0;
+    }
+    unsafe extern "C" {
+        fn nomi_fp32_project4x6(
+            out: *mut f32,
+            src: *const f32,
+            weights: *const f32,
+            channels: usize,
+            stride_bytes: usize,
+            strips: usize,
+            row_stride_bytes: usize,
+        );
+    }
+    let strips = positions / 6;
+    // Each strip reads six floats per input plane and accumulates into the
+    // corresponding six floats of all four output planes. Slices do not alias.
+    unsafe {
+        nomi_fp32_project4x6(
+            out.as_mut_ptr(),
+            src.as_ptr(),
+            weights.as_ptr(),
+            channels,
+            positions * 4,
+            strips,
+            row_stride * 4,
+        );
+    }
+    strips * 6
+}
+
 /// Accumulate one CHW projection in channel order. The caller selects the
 /// rounding policy and may pass a subrange when two cores share a plane.
 #[cfg(target_arch = "xtensa")]

@@ -1,6 +1,34 @@
 // NHWC convolution clips each axis independently. An interior run can advance
 // the input by stride samples while keeping the filter and row count fixed.
 module conv_strips {
+  // Each (channel, position) is owned either by a full P4 register tile,
+  // the short right edge of a group, or one of the remaining output rows.
+  run p4ProjectionTest = assert(Set(4,7,8,9,17,20).forall(rows =>
+    Set(6,47,48,49,64).forall(n => Set(1,2).forall(workers => {
+      val wave = 4 * workers
+      val grouped = rows / wave * wave
+      val full = n / 6 * 6
+      val ownership = 0.to(rows-1).forall(row => 0.to(n-1).forall(x => {
+        val tile = row < grouped and x < full
+        val edge = row < grouped and full <= x
+        val rest = grouped <= row
+        val address = if (tile)
+          (4 * (row/4) + row%4) * n + 6 * (x/6) + x%6
+          else row * n + x
+        all { tile or edge or rest, not(tile and edge), not(tile and rest),
+          not(edge and rest), address == row*n + x }
+      }))
+      ownership and grouped <= rows and full <= n and (grouped/4)%workers == 0
+    }))))
+
+  run splitWeightRowTest = assert(Set(1,2,5).forall(left => Set(1,3,7).forall(right =>
+    0.to(3).forall(row => {
+      val stride = left + right
+      val leftCols = range(row*stride,row*stride + left)
+      val rightCols = range(left + row*stride, left + row*stride + right)
+      leftCols.concat(rightCols) == range(row*stride, (row+1)*stride)
+    }))))
+
   // The row-band API reads the smallest contiguous interval that contains
   // every real input tap for overlapping or adjacent vertical receptive fields.
   pure def clipBand(x, limit) = if (x < 0) 0 else if (x > limit) limit else x

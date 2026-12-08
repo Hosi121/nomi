@@ -536,6 +536,18 @@ impl Op {
                 if end > channels {
                     return Err(Error::InvalidShape);
                 }
+                #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+                if width.is_none()
+                    && (crate::conv::p4::Projection {
+                        weights: &weights[first..],
+                        row_stride: channels,
+                        bias: (first == 0).then_some(bias),
+                        use_silu: end == channels && silu,
+                    })
+                    .run(source, out, plane, schedule)
+                {
+                    return Ok(());
+                }
                 let cost = plane.saturating_mul(end - first);
                 schedule
                     .executor

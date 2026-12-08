@@ -765,6 +765,42 @@ nomi_point8in_strip16:
 6:  retw
     .size nomi_point8in_strip16, .-nomi_point8in_strip16
 
+// Reduce one input channel into eight spatial outputs in channel order.
+    .macro nomi_fp32_channel weight, fused
+    ee.ldf.128.ip f11, f10, f9, f8, a8, 16
+    .if \fused
+    madd.s f0, \weight, f8
+    madd.s f1, \weight, f9
+    madd.s f2, \weight, f10
+    madd.s f3, \weight, f11
+    .else
+    mul.s f8, \weight, f8
+    mul.s f9, \weight, f9
+    mul.s f10, \weight, f10
+    mul.s f11, \weight, f11
+    add.s f0, f0, f8
+    add.s f1, f1, f9
+    add.s f2, f2, f10
+    add.s f3, f3, f11
+    .endif
+    ee.ldf.128.xp f11, f10, f9, f8, a8, a6
+    .if \fused
+    madd.s f4, \weight, f8
+    madd.s f5, \weight, f9
+    madd.s f6, \weight, f10
+    madd.s f7, \weight, f11
+    .else
+    mul.s f8, \weight, f8
+    mul.s f9, \weight, f9
+    mul.s f10, \weight, f10
+    mul.s f11, \weight, f11
+    add.s f4, f4, f8
+    add.s f5, f5, f9
+    add.s f6, f6, f10
+    add.s f7, f7, f11
+    .endif
+    .endm
+
 // Add an ordered CHW projection to eight independent pixels at a time.
 // a2 = output, a3 = source, a4 = weights, a5 = channels,
 // a6 = input plane stride in bytes, a7 = eight-pixel strips.
@@ -775,6 +811,15 @@ nomi_point8in_strip16:
     .type \name, @function
 \name:
     entry sp, 16
+    // A row may start at a four-byte boundary or end inside a group.
+    // Keep its residual channels on the ordinary scalar weight-load path.
+    movi a11, 0
+    mov a12, a5
+    extui a13, a4, 0, 4
+    bnez a13, .Lproject_ready\@
+    srli a11, a5, 2
+    extui a12, a5, 0, 2
+.Lproject_ready\@:
     addi a6, a6, -16
 .Lproject_strip\@:
     mov a8, a3
@@ -782,41 +827,16 @@ nomi_point8in_strip16:
     mov a10, a2
     ee.ldf.128.ip f3, f2, f1, f0, a10, 16
     ee.ldf.128.ip f7, f6, f5, f4, a10, 0
-    loopnez a5, .Lproject_store\@
+    loopnez a11, .Lproject_tail\@
+    ee.ldf.128.ip f15, f14, f13, f12, a9, 16
+    .irp weight,f12,f13,f14,f15
+        nomi_fp32_channel \weight, \fused
+    .endr
+.Lproject_tail\@:
+    loopnez a12, .Lproject_store\@
     lsi f12, a9, 0
     addi a9, a9, 4
-    ee.ldf.128.ip f11, f10, f9, f8, a8, 16
-    .if \fused
-    madd.s f0, f12, f8
-    madd.s f1, f12, f9
-    madd.s f2, f12, f10
-    madd.s f3, f12, f11
-    .else
-    mul.s f8, f12, f8
-    mul.s f9, f12, f9
-    mul.s f10, f12, f10
-    mul.s f11, f12, f11
-    add.s f0, f0, f8
-    add.s f1, f1, f9
-    add.s f2, f2, f10
-    add.s f3, f3, f11
-    .endif
-    ee.ldf.128.xp f11, f10, f9, f8, a8, a6
-    .if \fused
-    madd.s f4, f12, f8
-    madd.s f5, f12, f9
-    madd.s f6, f12, f10
-    madd.s f7, f12, f11
-    .else
-    mul.s f8, f12, f8
-    mul.s f9, f12, f9
-    mul.s f10, f12, f10
-    mul.s f11, f12, f11
-    add.s f4, f4, f8
-    add.s f5, f5, f9
-    add.s f6, f6, f10
-    add.s f7, f7, f11
-    .endif
+    nomi_fp32_channel f12, \fused
 .Lproject_store\@:
     ee.stf.128.ip f3, f2, f1, f0, a2, 16
     ee.stf.128.ip f7, f6, f5, f4, a2, 16

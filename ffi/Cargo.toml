@@ -11,6 +11,7 @@ doctest = false
 
 [features]
 esp-pie = ["nomi/esp32s3-fp"]
+esp32p4-fp = ["nomi/esp32p4-fp"]
 video = ["nomi/video"]
 esp-dual-core = ["dep:nomi-esp-dispatch"]
 pointwise-fma = ["nomi/pointwise-fma"]

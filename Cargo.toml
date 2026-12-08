@@ -8,6 +8,7 @@ description = "Allocation-free inference kernels for ESP32-S3 and ESP32-P4"
 espdl-transformer = []
 video = []
 esp32s3-fp = ["dep:nomi-esp-kernels"]
+esp32p4-fp = ["nomi-esp-kernels/p4"]
 pointwise-fma = ["dep:nomi-esp-kernels", "nomi-esp-kernels/fma"]
 
 [target.'cfg(any(target_arch = "xtensa", target_arch = "riscv32"))'.dependencies]

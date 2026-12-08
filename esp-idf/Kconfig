@@ -7,6 +7,13 @@ config NOMI_PIE
         Accelerates INT8 channel blocks on both targets. On S3 it also
         accelerates aligned FP32 pointwise projections.
         Other shapes and alignments use the portable kernels.
+config NOMI_P4_FP
+    bool "Use four-output FP32 projection tiles"
+    depends on IDF_TARGET_ESP32P4
+    default y
+    help
+        Reuse each input across four output channels in dense planar 1x1
+        convolutions. This uses the P4 scalar FPU.
 config NOMI_POINTWISE_FMA
     bool "Experimental fused FP32 planar pointwise accumulation"
     default n

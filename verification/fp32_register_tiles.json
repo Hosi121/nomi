@@ -1,0 +1,147 @@
+{
+  "environment": "ESP-EMU 1.5.0 guest clock; ESP-IDF 5.5.2; S3 160 MHz/8 MiB external RAM, P4 rev3 400 MHz/32 MiB. Release opt-level 3 with two workers. Register-tile probes time three accumulations in one fresh boot, excluding card I/O. Full YOLO checks run three single-core frames and then three dual-core frames. They restore the input before each frame.",
+  "probe": "FP32 CHW input ((37*i+431)%251)/250 - 0.5, initial accumulator 0.25. Weights are expanded BF16 samples from the first SigLIP MLP down-projection of the SmolVLM NSMOL002 archive (first 64 rows of its first 256-channel band). Synthetic shapes reshape that contiguous bank in row-major order. Each output adds input channels in ascending order, three times. Output is checked byte for byte against a host reduction. Fused controls use C fmaf.",
+  "p4": {
+    "layout": "rows x input channels x positions. Four independent output channels share each input across six neighboring positions. Scalar fallback covers the right edge and handles unmatched output groups.",
+    "cases": {
+      "16-256-49": {
+        "output_sha256": "baf9ef15a5cb3dbb4ce16466b15f03beb0f8ed63dd73ec3c5ae4a9e824784a0d",
+        "old_us": 2727,
+        "four_rows_us": 2230
+      },
+      "16-768-24": {
+        "output_sha256": "89a8b59e26f6e651ddb5053410843e24d448837a2ad134ec1294ef2eb8e87ed8",
+        "old_us": 6905,
+        "four_rows_us": 3025
+      },
+      "16-768-32": {
+        "output_sha256": "5d58e86db499a49a6ba762983ea91d9937df544eb556196c0a607cd0c1fb9755",
+        "old_us": 7049,
+        "four_rows_us": 4978
+      },
+      "16-768-33": {
+        "output_sha256": "38c503cb8eb3893393d371b4df33a1c59dca5c91ed2a70d1cd6a3bd814f6e625",
+        "old_us": 7415,
+        "four_rows_us": 5577
+      },
+      "32-256-1024": {
+        "output_sha256": "5ada573634d31aae3c40d77e8a9e079493e6e22f1715eb43e24f092e5ce36c91",
+        "old_us": 115982,
+        "four_rows_us": 86919
+      },
+      "4-256-16": {
+        "output_sha256": "47c14f6699e1ff610f5d35369988a026cc4b29b34fd3c87a2098020e1a55655c",
+        "old_us": 661,
+        "four_rows_us": 654
+      },
+      "64-256-256": {
+        "output_sha256": "34c5df375a8f58c055d8314dc3ed30d87a23c380322b1493b2537ad8ba4df4aa",
+        "old_us": 59795,
+        "four_rows_us": 45419
+      },
+      "8-32-16": {
+        "output_sha256": "6299d3ecfd94a17695adf4617d545d161127105fe71ba05d227d5aaa854eead4",
+        "old_us": 178,
+        "four_rows_us": 171
+      },
+      "8-32-24": {
+        "output_sha256": "95856a26b15c04e906bcae395186bacd1ff89bb3403a510f74415ab47455136f",
+        "old_us": 301,
+        "four_rows_us": 132
+      }
+    }
+  },
+  "s3": {
+    "layout": "Eight spatial positions per kernel. Four aligned weights are loaded at once. Each row can end with 1\u20133 scalar weight loads. Unaligned weights use scalar loads throughout. The edge control also runs full eight-pixel strips inside any aligned subset of an output band.",
+    "cases": {
+      "12-31-32": {
+        "output_sha256": "b48f0aa4953f2ab395f04bae6ec2bebd5cdf237087e61c757348bf073c18306a",
+        "scalar_weight_loads_us": 588,
+        "four_weight_load_us": 581
+      },
+      "16-256-196": {
+        "output_sha256": "c05af908744d2d33919e9ff9dce2cd1a2d4b215aa49521979f24e2ad8c8e96c9",
+        "four_weight_load_us": 32417,
+        "aligned_strips_us": 18885
+      },
+      "16-256-36": {
+        "output_sha256": "d4982ed1956ca1c06c0eae842bde8a9ea99283dc72089d475fe94959a5d25d6b",
+        "four_weight_load_us": 7998,
+        "aligned_strips_us": 4801
+      },
+      "16-256-49": {
+        "output_sha256": "baf9ef15a5cb3dbb4ce16466b15f03beb0f8ed63dd73ec3c5ae4a9e824784a0d",
+        "four_weight_load_us": 8172,
+        "aligned_strips_us": 8172
+      },
+      "32-256-1024": {
+        "output_sha256": "5ada573634d31aae3c40d77e8a9e079493e6e22f1715eb43e24f092e5ce36c91",
+        "scalar_weight_loads_us": 197576,
+        "four_weight_load_us": 180495
+      },
+      "64-256-256": {
+        "output_sha256": "34c5df375a8f58c055d8314dc3ed30d87a23c380322b1493b2537ad8ba4df4aa",
+        "scalar_weight_loads_us": 98833,
+        "four_weight_load_us": 90266,
+        "aligned_strips_us": 90299,
+        "fused_output_sha256": "2a33d4f8af0a522fdb1c1d9bb80c37ba4fba6d4745f29b9a02487b824054ba4f",
+        "fused_four_weight_load_us": 50933
+      },
+      "8-255-64": {
+        "output_sha256": "0ff454fd5b20b01e2d8d89aacf94f7a05fba334257731777ab70459758799bdd",
+        "scalar_weight_loads_us": 3147,
+        "four_weight_load_us": 3075,
+        "fused_output_sha256": "a467f5cb68245a8e7ac8b60e9e33ba7bcfa2159cecc164125fbba5904d14cc58",
+        "fused_four_weight_load_us": 1853
+      },
+      "8-256-64": {
+        "output_sha256": "e78da82caf29af78fac3fe933fc6932ef29099c8d254e4e04c2f954bff038185",
+        "scalar_weight_loads_us": 3160,
+        "four_weight_load_us": 3162,
+        "fused_output_sha256": "6a42a519c6ddf448b21f25e20d692a90d2d0e7eff67ea802a9ebf4da25e1fbf6",
+        "fused_four_weight_load_us": 1934
+      },
+      "9-33-48": {
+        "output_sha256": "c6e613146f9a1a291ed2bb0d84f5cd9bfad7aa587d42b698b2ce4cd15f44fe98",
+        "scalar_weight_loads_us": 696,
+        "four_weight_load_us": 680
+      }
+    }
+  },
+  "firmware_sha256": {
+    "s3-loop-base_esp32s3": "af3b059fec89487b105eade8225ba600990b4f00f658db12d759afbabb1060ad",
+    "s3-loop-four_esp32s3": "104ecdfeb84196408b4618947097e9ff0e9c93d3717b3251241e81aaaf231186",
+    "s3-edges_esp32s3": "0e58979d422e1c6a8cb77816a0f68a7d9bf73a2e809731381ca6633a81879b3c",
+    "project-probe_esp32p4": "fe96977c515783471d7e992f655d7e8262908f5a70826201ebc1674df9aa84a3",
+    "s3-fused_esp32s3": "4584e16bec55faabe9b57079d20d6fe49cb977846118f57bd7f5af73b003ef8f"
+  },
+  "yolo11n_320": {
+    "onnx_sha256": "32373f60890c1be333e78eed4e707296dbc44b13c7291fae8f595a7cff68d1b5",
+    "pack_sha256": "13ff66740fad45d9dd7797516dd22e7f30e2214f3e73f9949cd3894fc7b49af9",
+    "pack_bytes": 10469416,
+    "input_sha256": "ac259f09839f27172ecb35e4aff8d8aea71ba3522c0c54977b8b4ac741179855",
+    "ordered_output_sha256": "b6a724eff492f4c469e4c4955dfe3659b8fd36b538c8a1928bfa1f95d438d666",
+    "onnxruntime": "values=302400 max_abs=0.00012969970703125 rtol=1e-5 atol=1e-4",
+    "frames_per_core_mode": 3,
+    "runs": {
+      "p4_portable": {
+        "core_mode_samples_us": {
+          "1": [
+            9512548,
+            9510126,
+            9510126
+          ],
+          "2": [
+            5109659,
+            5109659,
+            5109659
+          ]
+        },
+        "application_bytes": 244688,
+        "merged_firmware_sha256": "0dfc22d6d8b4afd8594d9480b2c6da178aa27000d3d4866c31e0189220529c35",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400
+      }
+    }
+  }
+}
