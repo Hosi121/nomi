@@ -12,6 +12,8 @@ use nomi_model_io::{Error, ModelIo};
 
 mod disk;
 mod mask;
+mod splits;
+mod stem;
 mod strips;
 
 const CONV: u32 = 1;
@@ -113,17 +115,17 @@ fn input(io: &mut impl ModelIo) -> Result<Input, Error> {
 impl Input {
     fn resident_image(&self, io: &mut impl ModelIo) -> Result<Tensor, Error> {
         let mut t = Tensor::new(3, self.side)?;
-        let mut row = filled(self.side * 3, 0u8)?;
+        let rows = 8.min(self.side);
+        let mut reader = stem::RgbRows::new();
+        let mut band = filled(3 * rows * self.side, 0.)?;
         let plane = self.side * self.side;
-        for y in 0..self.side {
-            io.read(1, self.rgb_at + (y * row.len()) as u64, &mut row)?;
-            for (c, dest) in t.values.chunks_exact_mut(plane).enumerate() {
-                for (out, pixel) in dest[y * self.side..][..self.side]
-                    .iter_mut()
-                    .zip(row.chunks_exact(3))
-                {
-                    *out = f32::from(pixel[c]) / 255.;
-                }
+        for y in (0..self.side).step_by(rows) {
+            let range = y..(y + rows).min(self.side);
+            let n = range.len() * self.side;
+            let pixels = &mut band[..3 * n];
+            reader.read(io, self, range, pixels)?;
+            for (src, dst) in pixels.chunks_exact(n).zip(t.values.chunks_exact_mut(plane)) {
+                dst[y * self.side..][..n].copy_from_slice(src);
             }
         }
         Ok(t)
@@ -388,7 +390,9 @@ pub use disk::inspect_storage;
 /// Runs the image network once. Writes one row-major binary mask per point,
 /// in input order, at the network input resolution.
 pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
+    io.phase(c"model_plan");
     let mut graph = graph(io)?;
+    io.phase(c"image");
     let request = input(io)?;
     // In the source FPN a three-branch concatenation keeps at least 48 bytes
     // per input pixel live. Skip the resident attempt when it cannot fit.
@@ -429,11 +433,12 @@ fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result
         let a = tensor(&bank, a)?;
         if let Some(chain) = strips::chain(
             &plan[index..],
-            uses,
             index + 1,
-            a,
+            a.image(),
             weights.io.external_ram_bytes(),
+            uses.get(index + 1..index + 4) == Some(&[1; 3]),
         ) {
+            weights.io.phase(c"prototype_head");
             let out = weights.shuffle_chain(a, chain)?;
             let source = op[1] as usize;
             uses[source] -= 1;
@@ -444,6 +449,7 @@ fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result
             index += 4;
             continue;
         }
+        weights.io.phase(op_phase(op));
         let value = match code {
             CONV => weights.convolution(a, op)?,
             ADD | CAT => binary(code, a, tensor(&bank, b)?)?,
@@ -479,5 +485,14 @@ fn operands(op: &Record) -> &[u32] {
         &op[1..3]
     } else {
         &op[1..2]
+    }
+}
+
+fn op_phase(op: Record) -> &'static core::ffi::CStr {
+    match (op[0], op[4]) {
+        (CONV, 1) => c"conv_1x1",
+        (CONV, _) => c"conv_3x3",
+        (POOL, _) => c"pool",
+        _ => c"tensor_moves",
     }
 }

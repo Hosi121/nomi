@@ -3,11 +3,11 @@ use super::{
     ADD, CAT, CONV, Error, HALF, HEADER, Image, ModelIo, NEAREST, POOL, Record, SHUFFLE,
     TENSOR_LIMIT, Tensor, Vec, WeightReader, filled, mask, operands, strips::Bank,
 };
-use core::ops::Range;
+use core::{cmp::Reverse, ops::Range};
 use nomi::conv::Conv2d;
 use nomi_model_io::bands::RowFile;
 
-const ROWS: usize = 8;
+pub(super) const ROWS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -76,6 +76,42 @@ fn shape(op: Record, maps: &[Slot]) -> Result<Image, Error> {
     Ok(image)
 }
 
+// Like the host arena planner, try placing large live intervals first. Keep
+// the chronological placement when it has the smaller high-water mark.
+fn compact(maps: &mut [Slot]) -> Result<(), Error> {
+    let mut order = filled(maps.len(), 0usize)?;
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
+    let size = |i: usize| maps[i].end - maps[i].disk.base;
+    order.sort_unstable_by_key(|&i| (Reverse(size(i)), i));
+    let mut starts = filled(maps.len(), 0u64)?;
+    let mut peak = 0;
+    for (placed, &i) in order.iter().enumerate() {
+        let bytes = size(i);
+        if bytes == 0 {
+            break;
+        }
+        let mut base = 0;
+        while let Some(end) = order[..placed].iter().find_map(|&j| {
+            let end = starts[j] + size(j);
+            let overlapping_lives = i <= maps[j].last_use && j <= maps[i].last_use;
+            (overlapping_lives && starts[j] < base + bytes && base < end).then_some(end)
+        }) {
+            base = end;
+        }
+        starts[i] = base;
+        peak = peak.max(base + bytes);
+    }
+    if maps.iter().any(|slot| slot.end > peak) {
+        for (slot, base) in maps.iter_mut().zip(starts) {
+            slot.end = base + (slot.end - slot.disk.base);
+            slot.disk.base = base;
+        }
+    }
+    Ok(())
+}
+
 fn layout(input: Image, plan: &[Record], outputs: &[u32; 10]) -> Result<Vec<Slot>, Error> {
     let mut last = filled(plan.len() + 1, 0usize)?;
     for (index, op) in plan.iter().enumerate() {
@@ -89,13 +125,36 @@ fn layout(input: Image, plan: &[Record], outputs: &[u32; 10]) -> Result<Vec<Slot
     let mut maps: Vec<Slot> = Vec::new();
     maps.try_reserve_exact(last.len())
         .map_err(|_| Error::Memory)?;
-    for (index, last_use) in last.into_iter().enumerate() {
+    let mut fused_until = if super::stem::eligible(plan, &last) {
+        2
+    } else {
+        0
+    };
+    for (index, &last_use) in last.iter().enumerate() {
         let image = if index == 0 {
             input
         } else {
             shape(plan[index - 1], &maps)?
         };
-        let bytes = image.elements().map_err(|_| Error::Shape)? as u64 * 4;
+        if index > fused_until {
+            let op = plan[index - 1];
+            let src = &mut maps[op[1] as usize];
+            let private = last
+                .get(index..index + 3)
+                .is_some_and(|uses| uses.iter().enumerate().all(|(i, &at)| at == index + i + 1));
+            if super::strips::chain(&plan[index - 1..], index, src.disk.image, 0, private).is_some()
+            {
+                fused_until = index + 3;
+                // The final band is written while later input bands are still
+                // being read. The full input and output ranges must coexist.
+                src.last_use = src.last_use.max(fused_until);
+            }
+        }
+        let bytes = if index < fused_until {
+            0
+        } else {
+            image.elements().map_err(|_| Error::Shape)? as u64 * 4
+        };
         let mut base = 0;
         // Every overlap forces the start past that live tensor. An output may
         // reuse an input slot only after the whole consuming operation returns.
@@ -119,11 +178,13 @@ fn layout(input: Image, plan: &[Record], outputs: &[u32; 10]) -> Result<Vec<Slot
             last_use: last_use.max(index),
         });
     }
+    compact(&mut maps)?;
     Ok(maps)
 }
 
-/// Visit the exact byte ranges used by the SD plan. The callback receives the
-/// inclusive first/last operation and the half-open file range for each tensor.
+/// Visit the byte ranges reserved by the SD plan. The callback receives the
+/// inclusive first/last operation and half-open file range. Fused intermediates
+/// have an empty file range.
 pub fn inspect_storage(
     io: &mut impl ModelIo,
     side: usize,
@@ -132,7 +193,8 @@ pub fn inspect_storage(
     if !super::valid_side(side) {
         return Err(Error::Shape);
     }
-    let graph = super::graph(io)?;
+    let mut graph = super::graph(io)?;
+    super::splits::fold(&mut graph.ops, &mut graph.outputs)?;
     let maps = layout(
         Image {
             channels: 3,
@@ -148,7 +210,7 @@ pub fn inspect_storage(
     Ok(())
 }
 
-fn resized<T: Default + Copy>(v: &mut Vec<T>, n: usize) -> Result<&mut [T], Error> {
+pub(super) fn resized<T: Default + Copy>(v: &mut Vec<T>, n: usize) -> Result<&mut [T], Error> {
     if n > v.len() {
         v.try_reserve_exact(n - v.len())
             .map_err(|_| Error::Memory)?;
@@ -332,12 +394,14 @@ impl<I: ModelIo> WeightReader<'_, I> {
 
 pub(super) fn run(
     io: &mut impl ModelIo,
-    plan: Vec<Record>,
+    mut plan: Vec<Record>,
     input: super::Input,
-    outputs: [u32; 10],
+    mut outputs: [u32; 10],
     native: bool,
 ) -> Result<(), Error> {
     let side = input.side;
+    let start = (HEADER + plan.len() * size_of::<Record>()) as u64;
+    super::splits::fold(&mut plan, &mut outputs)?;
     let maps = layout(
         Image {
             channels: 3,
@@ -347,8 +411,11 @@ pub(super) fn run(
         &plan,
         &outputs,
     )?;
-    store_input(io, &input, maps[0].disk)?;
-    let start = (HEADER + plan.len() * size_of::<Record>()) as u64;
+    io.phase(c"image");
+    let camera_stem = maps[0].end == 0;
+    if !camera_stem {
+        store_input(io, &input, maps[0].disk)?;
+    }
     let end = io.len(0)?;
     let mut weights = WeightReader {
         io,
@@ -357,10 +424,43 @@ pub(super) fn run(
         native,
         tile: Vec::new(),
     };
-    for (index, op) in plan.into_iter().enumerate() {
-        weights.disk_op(op, &maps, maps[index + 1].disk)?;
+    let mut index = 0;
+    if camera_stem {
+        weights.io.phase(c"camera_stem");
+        weights.camera_stem(&input, &plan, maps[2].disk)?;
+        index = 2;
+    }
+    while index < plan.len() {
+        let first = index + 1;
+        let op = plan[index];
+        let source = maps[op[1] as usize].disk;
+        if maps[first].end == maps[first].disk.base {
+            let ops = plan[index..index + 4]
+                .try_into()
+                .map_err(|_| Error::Format)?;
+            weights.io.phase(c"prototype_head");
+            let out = maps[first + 3].disk;
+            let mut input_staging = Vec::new();
+            let mut output_staging = Vec::new();
+            weights.shuffle_bands(
+                source.image,
+                ops,
+                &mut |io, rows, band| {
+                    source.read(io, rows, band, resized(&mut input_staging, band.len())?)
+                },
+                &mut |io, rows, band| {
+                    out.write(io, rows, band, resized(&mut output_staging, band.len())?)
+                },
+            )?;
+            index += 4;
+        } else {
+            weights.io.phase(super::op_phase(op));
+            weights.disk_op(op, &maps, maps[first].disk)?;
+            index += 1;
+        }
     }
     drop(weights);
+    io.phase(c"read_heads");
     let mut heads = Vec::new();
     heads
         .try_reserve_exact(maps.len())
@@ -377,4 +477,32 @@ pub(super) fn run(
         side,
         &input.points,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_subpixel_head_keeps_source_until_final_store() {
+        let input = Image {
+            channels: 3,
+            height: 32,
+            width: 32,
+        };
+        let ops = [
+            [CONV, 0, 0, 8, 1, 1, 0, 0],
+            [SHUFFLE, 1, 0, 0, 0, 0, 0, 0],
+            [CONV, 2, 0, 2, 3, 1, 0, 0],
+            [CONV, 3, 0, 1, 1, 1, 0, 0],
+        ];
+        let slots = layout(input, &ops, &[4; 10]).unwrap();
+        assert_eq!(slots[0].last_use, 4);
+        assert!(slots[0].end <= slots[4].disk.base || slots[4].end <= slots[0].disk.base);
+        assert!(slots[1..4].iter().all(|s| s.end == s.disk.base));
+        let mut outputs = [4; 10];
+        outputs[1] = 2;
+        let shared = layout(input, &ops, &outputs).unwrap();
+        assert!(shared.iter().all(|s| s.end > s.disk.base));
+    }
 }

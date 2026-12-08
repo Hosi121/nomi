@@ -145,7 +145,7 @@ Each inference read the entire pack. The checkpoint format cuts model storage an
 
 At 320×320 the two prompts on the bus photo select masks of 3,435 and 4,024 pixels. Both emulators reproduced all 204,800 PyTorch output bytes. The P4 resident plan used 8,060,764 bytes of peak live Rust heap and took 38.967 s on two cores. The same plan failed an allocation on the 8 MiB S3. Its prototype head now evaluates the pointwise expansion, pixel shuffle, spatial convolution and final projection in full-width bands. The S3 completed in 107.120 s with a peak of 5,602,140 bytes. Both read the 23,629,476-byte pack once.
 
-For larger activations the runtime can keep live tensors on SD. A full-width band occupies a contiguous region of the scratch file. Each convolution loads its weights once and fetches the input rows needed for its output band. Scratch ranges are reused after the last consumer. The 640×640 plan assigns 130 tensor lifetimes to 35,225,600 bytes of scratch, with 31,948,800 bytes live at its busiest step. The native runner with the S3 placement policy matched all 819,200 reference bytes for points (120, 340) and (320, 220).
+For larger activations the runtime can keep live tensors on SD. A full-width band occupies a contiguous region of the scratch file. Each convolution loads its weights once and fetches the input rows needed for its output band. Scratch ranges are reused after the last consumer. The 640×640 plan combines the two RGB stem convolutions and the four-operation prototype chain in row bands. It reads each source row once, keeps five intermediates off SD and tries both chronological and largest-first placement. The planner also replaces a join of both ordered channel halves with the original convolution output. It preserves separately used halves and exported outputs. This eliminates 16 of the original 130 tensor records. The remaining 114 fit in 22,118,400 bytes of scratch. This equals the maximum volume of simultaneously live tensors for this execution order. The native runner with the S3 placement policy matched all 819,200 reference bytes for points (120, 340) and (320, 220).
 
 To reproduce the larger fixture using the pack and photograph above, run these commands from the repository root.
 
@@ -162,3 +162,16 @@ python3 tools/verify_arena.py target/sam-640/plan.json
 ```
 
 The final command checks the actual allocation bounds and live-range overlaps with Quint. For a board run, use the same pack and input and select two cores with `tools/run_model_sd.py --cores 2`.
+
+On the native 8 MiB placement path, the complete 640×640 inference read the original 1,228,832-byte input and the 23,629,476-byte model once in each case. Scratch transfers below come from the file callbacks during the inference.
+
+| 640×640 SD plan | Scratch capacity | Scratch read | Scratch written |
+| --- | ---: | ---: | ---: |
+| Full intermediate tensors | 35,225,600 B | 367,109,440 B | 281,275,200 B |
+| Banded prototype chain | 24,576,000 B | 326,231,360 B | 241,953,600 B |
+| Banded camera stem and prototype chain | 22,118,400 B | 307,131,200 B | 223,931,200 B |
+| Elide redundant splits and joins | 22,118,400 B | 267,809,600 B | 194,440,000 B |
+
+For sparse prompts the mask selector evaluates the four neighboring prototype samples needed for the interpolated click. It expands a proposal inside its crop only after a click hits. At 320×320 the bus example with three clicks produced 3,435, 4,024 and zero foreground pixels, matching all 307,200 PyTorch bytes on both chips. The prompt stage fell from 1.293 to 0.187 guest seconds on S3 and from 0.433 to 0.068 on P4. Whole-model times fell from 108.173 to 107.067 s and from 39.307 to 38.942 s respectively. Convolution still accounts for most of each run. [Timings, traffic and output digests](../../verification/sd_spatial_models.json)
+
+The P4 emulator also completed inference at 640×640 on the two bus prompts in 146.695 guest seconds using 22,190,940 bytes of peak live Rust heap. All 819,200 output bytes matched PyTorch. This measurement uses the resident graph with a banded prototype head.

@@ -1460,6 +1460,56 @@
       "input_sha256": "7017709069f818826ff426dbb84c38b82094b471ba37088315b35ae23b2d6fbb",
       "output_sha256": "936c15ed6d85985ff81fd638be7b4a6963d72e48ff7ffb6fe2056b5130804a69",
       "reference_sha256": "936c15ed6d85985ff81fd638be7b4a6963d72e48ff7ffb6fe2056b5130804a69",
+      "band": {
+        "esp32p4": {
+          "elapsed_us": 146694782,
+          "peak_rust_heap": 22190940,
+          "model_read": 23629476,
+          "input_read": 1228832,
+          "output_written": 819200,
+          "parallel_jobs": 6546,
+          "files": [
+            {
+              "file": 0,
+              "read_bytes": 23629476,
+              "write_bytes": 0,
+              "read_us": 1888018,
+              "write_us": 0,
+              "seeks": 1,
+              "calls": 932
+            },
+            {
+              "file": 1,
+              "read_bytes": 1228832,
+              "write_bytes": 0,
+              "read_us": 107606,
+              "write_us": 0,
+              "seeks": 1,
+              "calls": 4
+            },
+            {
+              "file": 2,
+              "read_bytes": 0,
+              "write_bytes": 819200,
+              "read_us": 0,
+              "write_us": 50233,
+              "seeks": 1,
+              "calls": 2
+            }
+          ],
+          "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 146694703,
+              "read_us": 1995624,
+              "write_us": 50233
+            }
+          },
+          "boot_elf_sha256_prefix": "e461b92c1",
+          "uart_sha256": "0bcec5e0c203604c3e68c3a57557ab38d98b1b6bb8f9c7d6315610fc09454a73",
+          "firmware_sha256": "9ed3fb93d9e0cb32f61037c51043636688c692cb95f3c28bbd108776e0a56cbf"
+        }
+      },
       "measured_host_sd_plans": {
         "full_graph": {
           "scratch_read_bytes": 367109440,
@@ -1490,6 +1540,16 @@
           "model_read": 23629476,
           "certificate_sha256": "b9e0f31b9654f892bec34e7d270796cc725561d4cf85d2f5ad6057401fe5e602",
           "reserved_tensors": 125
+        },
+        "elide_rejoined_halves": {
+          "scratch_read_bytes": 267809600,
+          "scratch_write_bytes": 194440000,
+          "scratch_bytes": 22118400,
+          "max_live_bytes": 22118400,
+          "input_read": 1228832,
+          "model_read": 23629476,
+          "certificate_sha256": "45a4f67e94e3fd1de23856157894040dfe08cbb8d910daf051141e7894b12ea7",
+          "reserved_tensors": 109
         }
       }
     },
@@ -1518,6 +1578,76 @@
         "atol": 0.0001,
         "rtol": 0.0001,
         "passed": true
+      },
+      "dual": {
+        "esp32s3": {
+          "elapsed_us": 169084657,
+          "peak_rust_heap": 4864352,
+          "model_read": 100381900,
+          "input_read": 338712,
+          "output_written": 451584,
+          "parallel_jobs": 8235,
+          "files": [
+            {
+              "file": 0,
+              "read_bytes": 100381900,
+              "write_bytes": 0,
+              "read_us": 16776877,
+              "write_us": 0
+            },
+            {
+              "file": 1,
+              "read_bytes": 338712,
+              "write_bytes": 0,
+              "read_us": 54995,
+              "write_us": 0
+            },
+            {
+              "file": 2,
+              "read_bytes": 0,
+              "write_bytes": 451584,
+              "read_us": 0,
+              "write_us": 597378
+            }
+          ],
+          "boot_elf_sha256_prefix": "527b6a1b0",
+          "uart_sha256": "ac8b97907a4194d565c4e90c5b55cfb0f589bec6d10e171c0c0f57e350bce9e6",
+          "firmware_sha256": "dc5d8ea87ce352560ed84c5f00959f48d2abf05d5163783a402e7c576a1d3962"
+        },
+        "esp32p4": {
+          "elapsed_us": 61150582,
+          "peak_rust_heap": 4864352,
+          "model_read": 100381900,
+          "input_read": 338712,
+          "output_written": 451584,
+          "parallel_jobs": 8235,
+          "files": [
+            {
+              "file": 0,
+              "read_bytes": 100381900,
+              "write_bytes": 0,
+              "read_us": 8933851,
+              "write_us": 0
+            },
+            {
+              "file": 1,
+              "read_bytes": 338712,
+              "write_bytes": 0,
+              "read_us": 27165,
+              "write_us": 0
+            },
+            {
+              "file": 2,
+              "read_bytes": 0,
+              "write_bytes": 451584,
+              "read_us": 0,
+              "write_us": 49947
+            }
+          ],
+          "boot_elf_sha256_prefix": "3aebc17d7",
+          "uart_sha256": "2e3f5d5b73a7f5afccba8128a4a7871fe3ab4bb3c6d3448a17fa5f53d9f4fd8b",
+          "firmware_sha256": "504f30de220e3a2d77b7af80d1ac1f0dcc7a463c07f62f01e22bc9003f7d0be0"
+        }
       }
     },
     "depth-518": {

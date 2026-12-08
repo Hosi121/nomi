@@ -1,5 +1,6 @@
 //! FastSAM-s uses the YOLOv8 distributional box head and 32 mask prototypes.
 use super::{Error, ModelIo, Tensor, Vec, filled, tensor};
+use core::ops::Range;
 
 #[derive(Clone, Copy)]
 struct Detection {
@@ -24,9 +25,6 @@ fn distance(logits: &Tensor, anchor: usize, axis: usize) -> f32 {
 
 fn proposals(bank: &[Option<Tensor>], heads: &[u32], side: usize) -> Result<Vec<Detection>, Error> {
     let mut candidates = Vec::new();
-    candidates
-        .try_reserve_exact((side / 8).pow(2) * 2)
-        .map_err(|_| Error::Memory)?;
     for (index, ids) in heads.chunks_exact(3).enumerate() {
         let boxes = tensor(bank, ids[0])?;
         let class = tensor(bank, ids[1])?;
@@ -51,6 +49,7 @@ fn proposals(bank: &[Option<Tensor>], heads: &[u32], side: usize) -> Result<Vec<
             let y = (anchor / n) as f32 + 0.5;
             let [l, t, r, b] = core::array::from_fn(|axis| distance(boxes, anchor, axis));
             let xyxy = [x - l, y - t, x + r, y + b].map(|v| v * stride as f32);
+            candidates.try_reserve(1).map_err(|_| Error::Memory)?;
             candidates.push(Detection {
                 xyxy,
                 score,
@@ -70,34 +69,71 @@ fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     intersection / (area(a) + area(b) - intersection)
 }
 
-fn materialize(proto: &Tensor, coeff: &Tensor, det: Detection, out: &mut [f32]) {
-    let n = proto.side;
-    let [left, top, right, bottom] = det.xyxy.map(|v| v * 0.25);
-    out.fill(0.);
-    for (channel, src) in proto.values.chunks_exact(n * n).enumerate() {
-        let value = coeff.values[channel * coeff.side * coeff.side + det.anchor];
-        for (dst, &p) in out.iter_mut().zip(src) {
-            *dst += value * p;
+struct PrototypeMask<'a> {
+    proto: &'a Tensor,
+    coeff: [f32; 32],
+    xs: Range<usize>,
+    ys: Range<usize>,
+}
+
+impl<'a> PrototypeMask<'a> {
+    fn new(proto: &'a Tensor, coeff: &Tensor, det: Detection) -> Self {
+        let [left, top, right, bottom] = det.xyxy.map(|v| v * 0.25);
+        let range = |lo: f32, hi: f32| {
+            let start = (libm::ceilf(lo) as usize).min(proto.side);
+            // An unordered upper bound never rejects a pixel (x >= NaN is false).
+            let end = if hi.is_nan() {
+                proto.side
+            } else {
+                (libm::ceilf(hi) as usize).min(proto.side)
+            };
+            start..end.max(start)
+        };
+        Self {
+            proto,
+            coeff: core::array::from_fn(|c| coeff.values[c * coeff.side * coeff.side + det.anchor]),
+            xs: range(left, right),
+            ys: range(top, bottom),
         }
     }
-    for (index, pixel) in out.iter_mut().enumerate() {
-        let x = (index % n) as f32;
-        let y = (index / n) as f32;
-        if x < left || y < top || x >= right || y >= bottom {
-            *pixel = 0.;
+
+    fn sample(&self, x: usize, y: usize) -> f32 {
+        if !self.xs.contains(&x) || !self.ys.contains(&y) {
+            return 0.;
+        }
+        let n = self.proto.side;
+        let at = y * n + x;
+        let mut sum = 0.;
+        for (plane, &weight) in self.proto.values.chunks_exact(n * n).zip(&self.coeff) {
+            sum += weight * plane[at];
+        }
+        sum
+    }
+
+    fn materialize(&self, out: &mut [f32]) {
+        let n = self.proto.side;
+        out.fill(0.);
+        for (plane, &weight) in self.proto.values.chunks_exact(n * n).zip(&self.coeff) {
+            for y in self.ys.clone() {
+                let start = y * n + self.xs.start;
+                let span = start..start + self.xs.len();
+                for (dst, &p) in out[span.clone()].iter_mut().zip(&plane[span]) {
+                    *dst += weight * p;
+                }
+            }
         }
     }
 }
 
 // Bilinear half-pixel sampling, align_corners=false with fourfold upsampling.
-fn inside(values: &[f32], n: usize, x: usize, y: usize) -> bool {
+fn inside(n: usize, x: usize, y: usize, sample: impl Fn(usize, usize) -> f32) -> bool {
     let position = |i: usize| ((i as f32 + 0.5) * 0.25 - 0.5).clamp(0., (n - 1) as f32);
     let (cx, cy) = (position(x), position(y));
     let (x0, y0) = (cx as usize, cy as usize);
     let (x1, y1) = ((x0 + 1).min(n - 1), (y0 + 1).min(n - 1));
     let (dx, dy) = (cx - x0 as f32, cy - y0 as f32);
-    let row0 = (1. - dx) * values[y0 * n + x0] + dx * values[y0 * n + x1];
-    let row1 = (1. - dx) * values[y1 * n + x0] + dx * values[y1 * n + x1];
+    let row0 = (1. - dx) * sample(x0, y0) + dx * sample(x1, y0);
+    let row1 = (1. - dx) * sample(x0, y1) + dx * sample(x1, y1);
     (1. - dy) * row0 + dy * row1 > 0.
 }
 
@@ -112,7 +148,9 @@ pub(super) fn write(
     if proto.channels != 32 || proto.side != side / 4 {
         return Err(Error::Shape);
     }
+    io.phase(c"proposals");
     let candidates = proposals(bank, heads, side)?;
+    io.phase(c"point_masks");
     let mut kept: Vec<Detection> = Vec::new();
     kept.try_reserve_exact(candidates.len().min(300))
         .map_err(|_| Error::Memory)?;
@@ -125,15 +163,37 @@ pub(super) fn write(
         if kept.iter().any(|old| iou(old.xyxy, det.xyxy) > 0.7) {
             continue;
         }
-        materialize(proto, tensor(bank, det.coeff_id)?, det, &mut logits);
+        let candidate = PrototypeMask::new(proto, tensor(bank, det.coeff_id)?, det);
+        // A point needs only four prototype values. A dense set of prompts
+        // can amortize a complete projection even before the first match.
+        let eager = remaining > logits.len() / 4;
+        if eager {
+            candidate.materialize(&mut logits);
+        }
         let mut rendered = false;
         for (i, &[x, y]) in points.iter().enumerate() {
-            if matched[i] || !inside(&logits, proto.side, x as usize, y as usize) {
+            if matched[i] {
+                continue;
+            }
+            let (x, y) = (x as usize, y as usize);
+            let hit = if rendered {
+                mask[y * side + x] != 0
+            } else if eager {
+                inside(proto.side, x, y, |ix, iy| logits[iy * proto.side + ix])
+            } else {
+                inside(proto.side, x, y, |ix, iy| candidate.sample(ix, iy))
+            };
+            if !hit {
                 continue;
             }
             if !rendered {
+                if !eager {
+                    candidate.materialize(&mut logits);
+                }
                 for (j, pixel) in mask.iter_mut().enumerate() {
-                    *pixel = inside(&logits, proto.side, j % side, j / side) as u8;
+                    *pixel = inside(proto.side, j % side, j / side, |x, y| {
+                        logits[y * proto.side + x]
+                    }) as u8;
                 }
                 rendered = true;
             }
@@ -156,4 +216,58 @@ pub(super) fn write(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_probes_preserve_dense_channel_and_crop_order() {
+        let mut proto = Tensor::new(32, 5).unwrap();
+        let mut coeff = Tensor::new(32, 2).unwrap();
+        for (i, x) in proto.values.iter_mut().enumerate() {
+            *x = ((i * 71 % 43) as f32 - 22.) / 13.;
+        }
+        for (i, x) in coeff.values.iter_mut().enumerate() {
+            *x = ((i * 29 % 17) as f32 - 8.) / 7.;
+        }
+        for box_xy in [
+            [-3., -5., 26., 21.],
+            [0.25, 3.9, 12.0, 16.01],
+            [2., 3., 1., -1.],
+            [24., 24., 28., 28.],
+        ] {
+            let det = Detection {
+                xyxy: box_xy,
+                score: 1.,
+                coeff_id: 0,
+                anchor: 3,
+            };
+            let mask = PrototypeMask::new(&proto, &coeff, det);
+            let mut dense = [0.; 25];
+            mask.materialize(&mut dense);
+            let [left, top, right, bottom] = box_xy.map(|v| v * 0.25);
+            for (i, &v) in dense.iter().enumerate() {
+                let (x, y) = (i % 5, i / 5);
+                let mut reference = 0.0_f32;
+                if x as f32 >= left && y as f32 >= top && (x as f32) < right && (y as f32) < bottom
+                {
+                    for c in 0..32 {
+                        reference += coeff.values[c * 4 + 3] * proto.values[c * 25 + i];
+                    }
+                }
+                assert_eq!(reference.to_bits(), v.to_bits());
+                assert_eq!(reference.to_bits(), mask.sample(x, y).to_bits());
+            }
+            for y in 0..20 {
+                for x in 0..20 {
+                    assert_eq!(
+                        inside(5, x, y, |x, y| mask.sample(x, y)),
+                        inside(5, x, y, |x, y| dense[y * 5 + x])
+                    );
+                }
+            }
+        }
+    }
 }
