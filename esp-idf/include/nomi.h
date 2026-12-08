@@ -109,6 +109,9 @@ typedef struct {
     void *user;
     int32_t (*read_at)(void *user, uint64_t offset, uint8_t *dest, size_t bytes);
 } nomi_lm_source_t;
+// tail contains the last tail_bytes of this file. dest must not overlap it.
+int32_t nomi_lm_read_cached_tail(const nomi_lm_source_t *source, const uint8_t *tail,
+                                 size_t tail_bytes, uint64_t offset, uint8_t *dest, size_t bytes);
 typedef struct {
     float *arena;
     size_t arena_floats;

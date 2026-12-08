@@ -297,6 +297,33 @@ pub trait ReadAt {
     fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error>;
 }
 
+/// Read a checkpoint whose last `tail.len()` bytes are already resident.
+/// Only the portion before the resident range is requested from storage.
+pub fn read_cached_tail(
+    reader: &mut impl ReadAt,
+    file_bytes: u64,
+    tail: &[u8],
+    offset: u64,
+    dest: &mut [u8],
+) -> Result<(), Error> {
+    let start = file_bytes
+        .checked_sub(tail.len() as u64)
+        .ok_or(Error::Length)?;
+    if offset > file_bytes || dest.len() as u64 > file_bytes - offset {
+        return Err(Error::Length);
+    }
+    let from_file = start.saturating_sub(offset).min(dest.len() as u64) as usize;
+    let (stored, resident) = dest.split_at_mut(from_file);
+    if !stored.is_empty() {
+        reader.read_at(offset, stored)?;
+    }
+    if !resident.is_empty() {
+        let at = offset.saturating_sub(start) as usize;
+        resident.copy_from_slice(&tail[at..at + resident.len()]);
+    }
+    Ok(())
+}
+
 enum Storage<'a, R> {
     Stream { reader: R, buffer: &'a mut [u8] },
     Mapped(&'a [u8]),

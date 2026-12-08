@@ -206,6 +206,43 @@ impl ReadAt for &LmSource {
     }
 }
 
+/// # Safety
+/// The source and the cached last bytes of its file must remain readable
+/// throughout this call. The destination must be writable and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_lm_read_cached_tail(
+    source: *const LmSource,
+    tail: *const u8,
+    tail_bytes: usize,
+    offset: u64,
+    dest: *mut u8,
+    len: usize,
+) -> i32 {
+    if source.is_null()
+        || !source.is_aligned()
+        || tail_bytes > isize::MAX as usize
+        || len > isize::MAX as usize
+        || (tail_bytes != 0 && tail.is_null())
+        || (len != 0 && dest.is_null())
+    {
+        return -1;
+    }
+    let mut source = unsafe { &*source };
+    let tail = if tail_bytes == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(tail, tail_bytes) }
+    };
+    let dest = if len == 0 {
+        &mut []
+    } else {
+        unsafe { slice::from_raw_parts_mut(dest, len) }
+    };
+    let size = source.file_bytes;
+    nomi::stream::read_cached_tail(&mut source, size, tail, offset, dest)
+        .map_or_else(status, |()| 0)
+}
+
 unsafe fn generate(
     w: impl Weights,
     b: &LmBuffers,

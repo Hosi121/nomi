@@ -21,12 +21,25 @@ static const uint32_t default_ids[] = {504, 3575, 282, 4649, 314}; // The capita
 static const uint32_t expected[] = {7042, 30, 7042, 314, 260}; // Paris. Paris is the
 #define COUNT(a) (sizeof(a)/sizeof((a)[0]))
 
-struct sd_reader { struct model_file storage; uint64_t total, reads, next_yield; };
+struct read_stats {
+    uint64_t bytes, calls;
+    int64_t read_us, yield_us;
+};
+struct sd_reader {
+    struct model_file storage;
+    struct read_stats stats;
+    uint64_t served, next_yield;
+#if CONFIG_NOMI_SD_WEIGHT_CACHE_MIB
+    nomi_lm_source_t backing;
+    uint8_t *tail;
+    size_t tail_bytes;
+#endif
+};
 struct result {
     struct sd_reader *model;
-    uint64_t previous_bytes, previous_reads;
+    struct read_stats previous;
     int64_t step_start;
-    size_t step, mismatches, checked, text_bytes;
+    size_t step, mismatches, checked, bit_differences, text_bytes;
     FILE *reference;
     bool has_ids;
     uint32_t expected_ids[CONFIG_NOMI_GENERATE_TOKENS];
@@ -44,14 +57,34 @@ struct prompt {
 static struct prompt prompt;
 static struct result result;
 
+static int32_t read_storage(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) {
+    struct sd_reader *s = ctx;
+    int64_t start = esp_timer_get_time();
+    if (!model_file_read(&s->storage, offset, dest, bytes)) return -1;
+    s->stats.read_us += esp_timer_get_time() - start;
+    s->stats.bytes += bytes;
+    ++s->stats.calls;
+    return 0;
+}
+
 static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) {
     struct sd_reader *s = ctx;
-    if (!model_file_read(&s->storage, offset, dest, bytes)) return -1;
-    s->total += bytes;
-    ++s->reads;
-    if (s->total >= s->next_yield) {
+    int32_t rc;
+#if CONFIG_NOMI_SD_WEIGHT_CACHE_MIB
+    if (s->tail_bytes) {
+        rc = nomi_lm_read_cached_tail(&s->backing, s->tail, s->tail_bytes, offset, dest, bytes);
+    } else
+#endif
+    {
+        rc = read_storage(ctx, offset, dest, bytes);
+    }
+    if (rc) return rc;
+    s->served += bytes;
+    if (s->served >= s->next_yield) {
+        int64_t start = esp_timer_get_time();
         vTaskDelay(1);
-        s->next_yield = s->total + 1024*1024;
+        s->stats.yield_us += esp_timer_get_time() - start;
+        s->next_yield = s->served + 1024*1024;
     }
     return 0;
 }
@@ -114,11 +147,15 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
 
 static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab) {
     struct result *r = ctx;
-    ESP_LOGI("nomi", "step=%u token=%" PRIu32 " model_bytes=%" PRIu64 " reads=%" PRIu64 " elapsed_us=%" PRId64,
-             (unsigned)r->step, token, r->model->total-r->previous_bytes, r->model->reads-r->previous_reads,
-             esp_timer_get_time()-r->step_start);
-    r->previous_bytes = r->model->total;
-    r->previous_reads = r->model->reads;
+    int64_t elapsed = esp_timer_get_time() - r->step_start;
+    struct read_stats now = r->model->stats;
+    int64_t read_us = now.read_us - r->previous.read_us;
+    int64_t yield_us = now.yield_us - r->previous.yield_us;
+    ESP_LOGI("nomi", "step=%u token=%" PRIu32 " model_bytes=%" PRIu64 " reads=%" PRIu64
+             " elapsed_us=%" PRId64 " read_us=%" PRId64 " yield_us=%" PRId64 " other_us=%" PRId64,
+             (unsigned)r->step, token, now.bytes - r->previous.bytes, now.calls - r->previous.calls,
+             elapsed, read_us, yield_us, elapsed - read_us - yield_us);
+    r->previous = now;
     bool have_default = r->default_prompt && !r->has_ids && r->step<COUNT(expected);
     uint32_t target = have_default ? expected[r->step] : 0;
     ++r->step;
@@ -131,6 +168,7 @@ static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab
                 if (sample[i] > best) { best=sample[i]; target=offset+i; }
                 float err = fabsf(values[offset+i]-sample[i]);
                 if (!(err <= 1e-3f + 5e-5f*fabsf(sample[i]))) ++r->mismatches;
+                if (memcmp(&values[offset+i], &sample[i], sizeof(float))) ++r->bit_differences;
                 r->max_error = fmaxf(r->max_error, err);
             }
             offset += n;
@@ -162,6 +200,7 @@ void app_main(void) {
         ESP_LOGE("nomi", "SD mount failed (%s)", esp_err_to_name(rc));
         return;
     }
+    int64_t request_start = esp_timer_get_time();
     struct sd_reader source = {0};
     struct sd_reader tok = {0};
     nomi_lm_source_t vocab = {0};
@@ -205,12 +244,33 @@ void app_main(void) {
     nomi_lm_source_t file = { .file_bytes=info.file_bytes, .user=&source, .read_at=read_at };
     nomi_generation_t request = { .prompt=prompt.ids, .prompt_tokens=prompt.count,
         .new_tokens=CONFIG_NOMI_GENERATE_TOKENS, .user=&result, .emit=emit };
-    ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u", info.file_bytes,
-             (unsigned)(b.arena_floats*sizeof(float)),(unsigned)b.io_bytes,(unsigned)(scratch_floats*sizeof(float)));
+    ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u setup_us=%" PRId64,
+             info.file_bytes, (unsigned)(b.arena_floats*sizeof(float)), (unsigned)b.io_bytes,
+             (unsigned)(scratch_floats*sizeof(float)), esp_timer_get_time() - request_start);
     result.model = &source;
-    result.previous_bytes = source.total;
-    result.previous_reads = source.reads;
+    result.previous = source.stats;
     result.step_start = esp_timer_get_time();
+#if CONFIG_NOMI_SD_WEIGHT_CACHE_MIB
+    size_t capacity = CONFIG_NOMI_SD_WEIGHT_CACHE_MIB * 1024u * 1024u;
+    if (info.file_bytes < capacity) capacity = (size_t)info.file_bytes;
+    source.tail = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (source.tail) {
+        uint64_t start = info.file_bytes - capacity;
+        for (size_t at = 0; at < capacity;) {
+            size_t n = capacity - at;
+            if (n > b.io_bytes) n = b.io_bytes;
+            if (read_at(&source, start + at, b.io, n)) {
+                ESP_LOGE("nomi", "weight cache read failed");
+                goto done;
+            }
+            memcpy(source.tail + at, b.io, n);
+            at += n;
+        }
+        source.backing = (nomi_lm_source_t){ .file_bytes=info.file_bytes, .user=&source, .read_at=read_storage };
+        source.tail_bytes = capacity;
+    }
+    ESP_LOGI("nomi", "resident weight bytes=%u", (unsigned)source.tail_bytes);
+#endif
     int err = nomi_lm_generate_with_kv(&file,&b,&request,batch.tokens>1 ? &batch : NULL,kv);
     if (result.tokenizer) {
         fputs("Generated: ",stdout);
@@ -218,10 +278,19 @@ void app_main(void) {
         putchar('\n');
     }
     if (result.reference && fgetc(result.reference)!=EOF) ++result.mismatches;
-    ESP_LOGI("nomi", "LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f status=%d",
+    ESP_LOGI("nomi", "heap since boot: psram_total=%u psram_min_free=%u internal_total=%u internal_min_free=%u",
+             (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    ESP_LOGI("nomi", "LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f status=%d bit_differences=%u",
              err || result.step!=CONFIG_NOMI_GENERATE_TOKENS || result.mismatches ? "FAIL" : "PASS",
-             (unsigned)result.step,(unsigned)result.checked,(unsigned)result.mismatches,result.max_error,err);
+             (unsigned)result.step,(unsigned)result.checked,(unsigned)result.mismatches,result.max_error,
+             err,(unsigned)result.bit_differences);
 done:
+#if CONFIG_NOMI_SD_WEIGHT_CACHE_MIB
+    free(source.tail);
+#endif
     free(batch.scratch);
     free(b.arena);
     free(b.io);

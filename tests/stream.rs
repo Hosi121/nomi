@@ -2,9 +2,51 @@ mod common;
 use nomi::{
     Error,
     llm::{Config, Decoder, Llama, Tensor},
-    stream::{Header, Layout, Precision, ReadAt, StreamWeights, layer_tensors},
+    stream::{Header, Layout, Precision, ReadAt, StreamWeights, layer_tensors, read_cached_tail},
 };
 use std::cell::Cell;
+
+#[test]
+fn resident_tail_reads_only_the_missing_prefix_at_64_bit_offsets() {
+    struct Backing(Vec<(u64, usize)>);
+    impl ReadAt for Backing {
+        fn read_at(&mut self, off: u64, dst: &mut [u8]) -> Result<(), Error> {
+            self.0.push((off, dst.len()));
+            for (i, value) in dst.iter_mut().enumerate() {
+                *value = (off + i as u64) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    let start = 1u64 << 32;
+    let size = start + 4;
+    let tail = [0, 1, 2, 3];
+    let mut reader = Backing(Vec::new());
+    let mut buf = [0; 4];
+    for (off, expected) in [
+        (start - 4, [252, 253, 254, 255]),
+        (start - 2, [254, 255, 0, 1]),
+        (start, tail),
+    ] {
+        read_cached_tail(&mut reader, size, &tail, off, &mut buf).unwrap();
+        assert_eq!(buf, expected);
+    }
+    read_cached_tail(&mut reader, size, &tail, start + 1, &mut buf[..2]).unwrap();
+    assert_eq!(buf[..2], [1, 2]);
+    read_cached_tail(&mut reader, size, &tail, size, &mut []).unwrap();
+    assert!(read_cached_tail(&mut reader, size, &tail, u64::MAX, &mut buf).is_err());
+    assert!(read_cached_tail(&mut reader, size, &tail, size - 1, &mut buf).is_err());
+    assert!(read_cached_tail(&mut reader, 3, &tail, 0, &mut buf).is_err());
+    assert_eq!(reader.0, [(start - 4, 4), (start - 2, 2)]);
+
+    let mut missing: &[u8] = &[];
+    read_cached_tail(&mut missing, 4, &tail, 0, &mut buf).unwrap();
+    assert_eq!(buf, tail);
+    assert!(read_cached_tail(&mut missing, 5, &tail, 0, &mut buf).is_err());
+    read_cached_tail(&mut &tail[..], 4, &[], 0, &mut buf).unwrap();
+    assert_eq!(buf, tail);
+}
 
 struct Source<'a> {
     raw: &'a [u8],

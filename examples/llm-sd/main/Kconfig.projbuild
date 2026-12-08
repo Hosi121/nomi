@@ -15,4 +15,12 @@ config NOMI_KV_BF16
     default n
     help
         Halves the KV cache. Reference logits must use the same KV precision.
+config NOMI_SD_WEIGHT_CACHE_MIB
+    int "PSRAM budget for resident SD weights (MiB)"
+    range 0 32
+    default 0
+    help
+        Read the last part of the checkpoint once at generation start.
+        Each subsequent token reuses these bytes in PSRAM. Zero disables
+        the cache. If the allocation fails, generation streams from SD.
 endmenu
