@@ -1,6 +1,15 @@
 use super::{Error, Map, ModelIo, Result, Vec, zeros};
 use core::ops::Range;
 
+pub(super) fn axes<T>(length: usize, at: impl Fn(usize) -> T) -> Result<Vec<T>> {
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(length)
+        .map_err(|_| Error::Memory)?;
+    positions.extend((0..length).map(at));
+    Ok(positions)
+}
+
 pub(super) struct Axis {
     pub lo: usize,
     pub hi: usize,
@@ -43,17 +52,9 @@ impl Bilinear {
     }
 
     pub fn dimensions(sh: usize, sw: usize, h: usize, w: usize) -> Result<Self> {
-        let axis = |input, length| -> Result<Vec<Axis>> {
-            let mut positions = Vec::new();
-            positions
-                .try_reserve_exact(length)
-                .map_err(|_| Error::Memory)?;
-            positions.extend((0..length).map(|i| Axis::new(input, length, i, true)));
-            Ok(positions)
-        };
         Ok(Self {
-            rows: axis(sh, h)?,
-            columns: axis(sw, w)?,
+            rows: axes(h, |i| Axis::new(sh, h, i, true))?,
+            columns: axes(w, |i| Axis::new(sw, w, i, true))?,
         })
     }
 
@@ -116,22 +117,56 @@ pub(super) fn cubic_axis(input: usize, output: usize, i: usize) -> ([usize; 4], 
 
 pub(super) fn resize_depth(io: &mut impl ModelIo, source: &Map, h: usize, w: usize) -> Result<()> {
     let (sh, sw) = (source.image.height, source.image.width);
-    let mut row: alloc::vec::Vec<u8> = zeros(w * 4)?;
+    let columns = axes(w, |x| cubic_axis(sw, w, x))?;
+    let mut horizontal = zeros(4 * w)?;
+    let mut cached = [usize::MAX; 4];
+    // Sector-aligned output chunks also work when a camera scanline ends in
+    // the middle of a sector. Only the last transfer can be short.
+    let mut output: Vec<f32> = zeros((w * h).min(4096))?;
+    let mut used = 0;
+    let mut offset = 0u64;
     for y in 0..h {
         let (ys, wy) = cubic_axis(sh, h, y);
-        for (x, dst) in row.chunks_exact_mut(4).enumerate() {
-            let (xs, wx) = cubic_axis(sw, w, x);
-            let mut value = 0.0;
-            for (iy, yw) in ys.into_iter().zip(wy) {
-                let mut horizontal = 0.0;
-                for (ix, xw) in xs.into_iter().zip(wx) {
-                    horizontal += xw * source.data[iy * sw + ix];
-                }
-                value += yw * horizontal;
+        // Four adjacent rows have distinct slots. Clamping at an edge can
+        // repeat a row; the vertical sum still includes all four coefficients.
+        for iy in ys {
+            let slot = iy % 4;
+            if cached[slot] == iy {
+                continue;
             }
-            dst.copy_from_slice(&value.to_le_bytes());
+            let source_row = &source.data[iy * sw..][..sw];
+            for (value, &(xs, wx)) in horizontal[slot * w..][..w].iter_mut().zip(&columns) {
+                let mut sum = 0.0;
+                for (ix, weight) in xs.into_iter().zip(wx) {
+                    sum += weight * source_row[ix];
+                }
+                *value = sum;
+            }
+            cached[slot] = iy;
         }
-        io.write(2, (y * w * 4) as u64, &row)?;
+        let rows = ys.map(|iy| &horizontal[(iy % 4) * w..][..w]);
+        let mut x = 0;
+        while x < w {
+            let count = (w - x).min(output.len() - used);
+            for (i, dst) in (x..x + count).zip(&mut output[used..used + count]) {
+                let mut value = 0.0;
+                for (row, weight) in rows.iter().zip(wy) {
+                    value += weight * row[i];
+                }
+                *dst = f32::from_bits(value.to_bits().to_le());
+            }
+            x += count;
+            used += count;
+            if used == output.len() {
+                let bytes = bytemuck::cast_slice(&output);
+                io.write(2, offset, bytes)?;
+                offset += bytes.len() as u64;
+                used = 0;
+            }
+        }
+    }
+    if used != 0 {
+        io.write(2, offset, bytemuck::cast_slice(&output[..used]))?;
     }
     Ok(())
 }

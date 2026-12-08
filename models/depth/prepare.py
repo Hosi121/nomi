@@ -7,6 +7,7 @@ import pathlib
 import struct
 import tempfile
 import urllib.request
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -15,12 +16,41 @@ from PIL import Image
 from safetensors import safe_open
 from transformers import DepthAnythingForDepthEstimation
 
-REPO = "depth-anything/Depth-Anything-V2-Small-hf"
-REV = "5426e4f0f36572d16453bbda7a8389317b1bef99"
-PACK_SHA256 = "fb3da3c4fcf49940a0e86a740a991556b91075421078453c39516183f54eaa9c"
-CHECKSUMS = {
-    "model.safetensors": "3152477ce0d8d6978d76b995120de97cb5b928701fd0f817769f59e249a16b70",
-    "config.json": "c56698d3643dde1f83ea2212759e6b31a22b8f827246a36dd007ee8a22b3ff75",
+
+class Variant(NamedTuple):
+    repo: str
+    revision: str
+    weights: str
+    config: str
+    pack: str
+    meters: int | None
+
+
+VARIANTS = {
+    "relative": Variant(
+        "depth-anything/Depth-Anything-V2-Small-hf",
+        "5426e4f0f36572d16453bbda7a8389317b1bef99",
+        "3152477ce0d8d6978d76b995120de97cb5b928701fd0f817769f59e249a16b70",
+        "c56698d3643dde1f83ea2212759e6b31a22b8f827246a36dd007ee8a22b3ff75",
+        "fb3da3c4fcf49940a0e86a740a991556b91075421078453c39516183f54eaa9c",
+        None,
+    ),
+    "indoor": Variant(
+        "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
+        "8078d68a9c75a972131914f6afd0c1723be0da7f",
+        "e990eb82fbf11b05b7813261196a2b841bdcf5a05f64396724a8987fa90504a3",
+        "0b1d9fc591693d16b864249a9cfcf5264c8c00be999c1643fa1c64dc105d55f8",
+        "c945bf6c1689a1a30af2b1ba90e7b3ca7e668d1a3f9d2d73036904b17a0f433c",
+        20,
+    ),
+    "outdoor": Variant(
+        "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf",
+        "fd2c22027eaf20374204f14099b8341e1925ad39",
+        "ad065c77a7421ca55159a1f0db9433397a607690f2d76bb8a6fc54b1be7a3124",
+        "3417ccb9df6fafe7e03c46583db7185d15e8ad4f5bbbdd28295bb06cfb132b48",
+        "8b047b4158df6645871709e1a4cbcaf1def027d331be486fc1953a2ee2bb3384",
+        80,
+    ),
 }
 
 
@@ -29,25 +59,31 @@ def digest(path):
         return hashlib.file_digest(data, "sha256").hexdigest()
 
 
-def checkpoint(directory):
+def checkpoint(directory, variant):
     directory.mkdir(parents=True, exist_ok=True)
-    for name, sha in CHECKSUMS.items():
+    for name, sha in (
+        ("config.json", variant.config),
+        ("model.safetensors", variant.weights),
+    ):
         path = directory / name
         if path.is_file() and digest(path) == sha:
             continue
         with tempfile.TemporaryDirectory(dir=directory) as temp:
             tmp = pathlib.Path(temp) / name
             urllib.request.urlretrieve(
-                f"https://huggingface.co/{REPO}/resolve/{REV}/{name}", tmp
+                f"https://huggingface.co/{variant.repo}/resolve/{variant.revision}/{name}",
+                tmp,
             )
             if digest(tmp) != sha:
                 raise ValueError(f"checkpoint checksum mismatch for {name}")
             os.replace(tmp, path)
 
 
-def convert(path, checkpoint_path):
+def convert(path, checkpoint_path, meters):
     with safe_open(checkpoint_path, framework="np") as state, path.open("wb") as output:
-        output.write(b"NDPTH001")
+        output.write(
+            b"NDPTH001" if meters is None else struct.pack("<8sf", b"NDPTH002", meters)
+        )
 
         def tensor(name):
             state.get_tensor(name).astype("<f4", copy=False).tofile(output)
@@ -123,9 +159,8 @@ def reference(out, checkpoint_dir, image_path, source_size, net_size):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--dir", type=pathlib.Path, default=pathlib.Path("target/depth")
-    )
+    parser.add_argument("--dir", type=pathlib.Path)
+    parser.add_argument("--variant", choices=VARIANTS, default="relative")
     parser.add_argument(
         "--image",
         type=pathlib.Path,
@@ -143,23 +178,35 @@ def main():
         help="share the verified checkpoint and model.bin with fixtures in another directory",
     )
     args = parser.parse_args()
+    variant = VARIANTS[args.variant]
+    if args.dir is None:
+        args.dir = pathlib.Path(
+            "target/depth"
+            if args.variant == "relative"
+            else f"target/depth-{args.variant}"
+        )
     w, h = args.net_size
     if any(x < 14 or x > 518 or x % 14 for x in (w, h)):
         parser.error(
             "network dimensions must be multiples of 14 up to the nominal 518 pixels"
         )
-    if min(args.source_size) <= 0 or max(args.source_size) > 512:
-        parser.error("source dimensions must be in 1..512")
+    if min(args.source_size) <= 0 or max(args.source_size) > 4096:
+        parser.error("source dimensions must be in 1..4096")
     args.dir.mkdir(parents=True, exist_ok=True)
     model_dir = (args.model_dir or args.dir).resolve()
     checkpoint_dir = model_dir / "hf"
-    checkpoint(checkpoint_dir)
     pack = model_dir / "model.bin"
-    if not pack.exists() or digest(pack) != PACK_SHA256:
+    existing = digest(pack) if pack.exists() else None
+    if any(existing == v.pack and v != variant for v in VARIANTS.values()):
+        parser.error(
+            f"{pack} contains another supported checkpoint; select a separate model directory"
+        )
+    checkpoint(checkpoint_dir, variant)
+    if existing != variant.pack:
         with tempfile.TemporaryDirectory(dir=model_dir) as temp:
             tmp = pathlib.Path(temp) / "model.bin"
-            convert(tmp, checkpoint_dir / "model.safetensors")
-            if digest(tmp) != PACK_SHA256:
+            convert(tmp, checkpoint_dir / "model.safetensors", variant.meters)
+            if digest(tmp) != variant.pack:
                 raise ValueError("converted FP32 pack checksum mismatch")
             os.replace(tmp, pack)
     link = args.dir / "model.bin"
@@ -176,7 +223,9 @@ def main():
         tuple(args.source_size),
         tuple(args.net_size),
     )
-    print(f"{REPO}@{REV}  {args.dir / 'model.bin'}  {digest(args.dir / 'model.bin')}")
+    print(
+        f"{variant.repo}@{variant.revision}  {args.dir / 'model.bin'}  {digest(args.dir / 'model.bin')}"
+    )
 
 
 if __name__ == "__main__":

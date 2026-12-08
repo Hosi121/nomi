@@ -394,7 +394,7 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
     if [nw, nh]
         .iter()
         .any(|x| !(PATCH..=MAX_AXIS_PATCHES * PATCH).contains(x) || x % PATCH != 0)
-        || [sw, sh].iter().any(|x| !(1..=512).contains(x))
+        || [sw, sh].iter().any(|x| !(1..=4096).contains(x))
     {
         return Err(Error::Shape);
     }
@@ -402,21 +402,39 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
     if io.len(1)? != 24 + bytes as u64 {
         return Err(Error::Format);
     }
-    let mut rgb = zeros(bytes)?;
-    io.read(1, 24, &mut rgb)?;
+    // Bilinear input sampling needs at most two adjacent source scanlines.
+    // Keep their physical row IDs so overlapping requests fetch each row once.
+    let pitch = sw * 3;
+    let mut rgb = zeros(2 * pitch)?;
+    let mut cached = [usize::MAX; 2];
     let mut x = Map::new(3, nh, nw)?;
+    let columns = resize::axes(nw, |j| Axis::new(sw, nw, j, false))?;
     let mean = [0.485, 0.456, 0.406];
     let std = [0.229, 0.224, 0.225];
     for y in 0..nh {
         let ay = Axis::new(sh, nh, y, false);
-        for j in 0..nw {
-            let ax = Axis::new(sw, nw, j, false);
+        for row in [ay.lo, ay.hi] {
+            let slot = row % 2;
+            if cached[slot] != row {
+                io.read(
+                    1,
+                    (24 + row * pitch) as u64,
+                    &mut rgb[slot * pitch..][..pitch],
+                )?;
+                cached[slot] = row;
+            }
+        }
+        let top = &rgb[ay.lo % 2 * pitch..][..pitch];
+        let bottom = &rgb[ay.hi % 2 * pitch..][..pitch];
+        for (j, ax) in columns.iter().enumerate() {
             for c in 0..3 {
-                let p = |i, j| rgb[(i * sw + j) * 3 + c] as f32 / 255.0;
-                let v = ay.mix(
-                    ax.mix(p(ay.lo, ax.lo), p(ay.lo, ax.hi)),
-                    ax.mix(p(ay.hi, ax.lo), p(ay.hi, ax.hi)),
-                );
+                let sample = |row: &[u8]| {
+                    ax.mix(
+                        f32::from(row[ax.lo * 3 + c]) / 255.0,
+                        f32::from(row[ax.hi * 3 + c]) / 255.0,
+                    )
+                };
+                let v = ay.mix(sample(top), sample(bottom));
                 x.data[(c * nh + y) * nw + j] = (v - mean[c]) / std[c];
             }
         }
@@ -425,19 +443,37 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
 }
 
 /// Read file 0 (FP32 model) and file 1 (RGB8 image). Write file 2 as a
-/// little-endian FP32 relative depth map at the source image's own resolution.
+/// little-endian FP32 relative or metric depth at the source image's resolution.
 pub fn run(io: &mut impl ModelIo) -> Result<()> {
     let (x, h, w) = input(io)?;
     let mut magic = [0; 8];
     io.read(0, 0, &mut magic)?;
-    if &magic != b"NDPTH001" {
-        return Err(Error::Format);
-    }
+    let (pos, max_depth) = match &magic {
+        b"NDPTH001" => (8, None),
+        b"NDPTH002" => {
+            let mut raw = [0; 4];
+            io.read(0, 8, &mut raw)?;
+            let limit = f32::from_le_bytes(raw);
+            if !limit.is_finite() || limit <= 0. {
+                return Err(Error::Format);
+            }
+            (12, Some(limit))
+        }
+        _ => return Err(Error::Format),
+    };
     let end = io.len(0)?;
-    let mut model = Model { io, pos: 8, end };
-    let depth = model.depth(x)?;
+    let mut model = Model { io, pos, end };
+    let mut depth = model.depth(x)?;
     if model.pos != end {
         return Err(Error::Format);
+    }
+    match max_depth {
+        Some(limit) => {
+            for value in &mut depth.data {
+                *value = nomi::sigmoid(*value) * limit;
+            }
+        }
+        None => depth.relu(),
     }
     io.phase(c"output");
     resize_depth(io, &depth, h, w)

@@ -248,7 +248,6 @@ impl<I: ModelIo> Model<'_, I> {
             depth.data[rows.start * shape.width..rows.end * shape.width]
                 .copy_from_slice(&result.data);
         }
-        depth.relu();
         Ok(depth)
     }
 

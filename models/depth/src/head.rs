@@ -149,7 +149,6 @@ impl<I: ModelIo> Model<'_, I> {
                 .run_scheduled(band, dst, self.io.planes())
                 .map_err(|_| Error::Shape)?;
         }
-        depth.relu();
         Ok(depth)
     }
 }

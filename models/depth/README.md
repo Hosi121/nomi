@@ -16,12 +16,12 @@ The conversion script verifies both upstream file digests and creates the model,
 
 | File | Contents |
 | --- | --- |
-| `model.bin` | `NDPTH001`, followed by little-endian FP32 parameters in evaluation order. The two non-overlapping transposed convolutions use projection weights ordered by output channel and subpixel. |
+| `model.bin` | `NDPTH001`, followed by little-endian FP32 parameters in evaluation order. Metric packs use `NDPTH002` and one additional FP32 depth range in meters. The two non-overlapping transposed convolutions use projection weights ordered by output channel and subpixel. |
 | `input.bin` | `NDRGB001`, four little-endian u32 values (source width, source height, network width, network height), then interleaved RGB8 source pixels. |
-| `reference.bin` | PyTorch relative depth computed with the original Transformers checkpoint and resized to the source dimensions. |
-| `output.bin` | Rust relative depth in row-major, little-endian float32, one value per source pixel. |
+| `reference.bin` | PyTorch depth computed with the original Transformers checkpoint and resized to the source dimensions. |
+| `output.bin` | Row-major little-endian float32, one value per source pixel. The relative checkpoint produces relative depth. The indoor and outdoor checkpoints produce meters. |
 
-Use `--image PATH --source-size W H --net-size W H` with the conversion script for a different image. Each network dimension must be a multiple of 14 between 14 and the nominal 518 pixels. The runtime prepares the aligned bilinear coordinates once and keeps only row bands for the last two resizes and convolutions. Large grids can stream attention heads, token-local feed-forward tiles and DPT feature maps through scratch files when the external RAM estimate calls for it. Source dimensions are between 1 and 512 pixels each. Both runtimes use bilinear input resizing with half-pixel coordinates and bicubic output resizing with the same coordinate convention. Reference comparisons use maximum per-pixel tolerance `1e-4 + 1e-4 × abs(reference)`. Pass a separately retrieved output to `compare.py` with `--output FILE`.
+Use `--image PATH --source-size W H --net-size W H` with the conversion script for a different image. Each network dimension must be a multiple of 14 between 14 and the nominal 518 pixels. The runtime prepares the aligned bilinear coordinates once and keeps only row bands for the last two resizes and convolutions. Large grids can stream attention heads, token-local feed-forward tiles and DPT feature maps through scratch files when the external RAM estimate calls for it. Source dimensions are between 1 and 4,096 pixels each. The RGB input reader caches the two rows needed for bilinear sampling. The final bicubic resize reuses four horizontal rows and writes the result in blocks of up to 16 KiB. Both runtimes use bilinear input resizing with half-pixel coordinates and bicubic output resizing with the same coordinate convention. Reference comparisons use maximum per-pixel tolerance `1e-4 + 1e-4 × abs(reference)`. Pass a separately retrieved output to `compare.py` with `--output FILE`.
 
 To prepare the 70-patch fixture with the same photograph and existing checkpoint, run the following commands. Both fixture directories share one `model.bin`.
 
@@ -55,3 +55,32 @@ python3 models/depth/prepare.py --dir target/depth-518 --model-dir target/depth 
 cargo run --release --manifest-path models/runner/Cargo.toml --features depth -- --psram-mib 8 target/depth-518
 python3 models/depth/compare.py target/depth-518
 ```
+
+## Metric depth
+
+Select `--variant indoor` for the model trained for indoor scenes with a 20 m depth range, or `--variant outdoor` for the model trained for outdoor scenes with an 80 m depth range. Each pack stores 98,847,440 bytes of original FP32 parameters and metadata. The metric head applies its learned prediction, sigmoid and meter scale before the common output resize. [Indoor checkpoint](https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf/tree/8078d68a9c75a972131914f6afd0c1723be0da7f) · [Outdoor checkpoint](https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf/tree/fd2c22027eaf20374204f14099b8341e1925ad39)
+
+| Checkpoint and photograph | Network → source (width × height) | Max absolute difference vs Transformers | S3 / P4 guest seconds, 2 cores |
+| --- | --- | ---: | ---: |
+| Indoor, coffee cup | 140×98 → 300×200 | 0.00003970 m | 48.379 / 22.302 |
+| Outdoor, bus | 98×140 → 324×432 | 0.00013161 m | 48.729 / 22.264 |
+
+Both targets matched the native implementation exactly at every source pixel. The error column compares two implementations of each pretrained checkpoint. To reproduce the first row, run the following commands from the repository root.
+
+```sh
+python3 -c 'from skimage import data; from PIL import Image; Image.fromarray(data.coffee()).save("target/coffee.png")'
+python3 models/depth/prepare.py --variant indoor --image target/coffee.png --source-size 300 200 --net-size 140 98
+cargo run --release --manifest-path models/runner/Cargo.toml --features depth -- target/depth-indoor
+python3 models/depth/compare.py target/depth-indoor
+```
+
+## Camera-sized RGB input
+
+The relative checkpoint ran on the original 810×1080 bus photograph with a 112×140 network input. All 874,800 depth values matched the host exactly on both chips. Maximum absolute difference from Transformers was 0.00000763. Reading only sampled RGB rows reduced input traffic from 2,624,424 to 680,424 bytes and peak live Rust heap from 2,812,560 to 1,471,648 bytes. The baseline used the same network with its original source-size guard lifted.
+
+| Two-core guest measurement | S3 before → after | P4 before → after |
+| --- | ---: | ---: |
+| Bicubic interpolation and output write | 20.533 → 0.518 s | 0.828 → 0.267 s |
+| Complete inference including SD I/O | 84.019 → 56.612 s | 26.222 → 25.521 s |
+
+The S3 end-to-end comparison also includes the model-file read change in the SD runner. The core count, image, model and outputs are identical. [Individual phase timings, byte counts and hashes](../../verification/sd_spatial_models.json) · [Row-cache bounds in Quint](../../verification/resize_rows.qnt)
