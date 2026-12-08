@@ -279,6 +279,8 @@ python3 tools/yolo_reference.py target/yolo640.onnx target/yolo640-reference.f32
 
 Qwen 用の辞書は `pack-tokenizer` で作れる。15万語彙を扱う BPE と NFC 正規化をデバイス側で実行する。辞書は 3,451,743 バイト、Unicode の表は辞書に格納する。Hugging Face tokenizers 0.22.2 と、Unicode 17 の正規化テストに含まれる文字列・WikiText・日本語・制御文字を合わせて 105,539 件、全 612,301 トークン ID および全 151,665 語彙のデコードが一致した。ホストの `stream-text` は EOS で止まり、SD サンプルは `PROMPT.TXT` から直接入力できる。
 
+P4 rev3 エミュレータでは、この辞書と W4 モデルを SD に置き、日本語の質問を UTF-8 から35トークンに変換して生成した。終了記号までの返答は「日本の首都は、東京です。」。検証用ファームはその後も指定した12ステップまで進め、全1,823,232 logits を量子化した PyTorch モデルと照合する。[カードの準備と計測値](../verification/README.md#llm-sd-profile)
+
 SD 推論の UART ログでは、`step=0` がプロンプトを処理して最初のトークンを返すまで、`step=1` 以降が各トークンの生成時間。`read_us` はモデルファイルの読み取り、`yield_us` は読み取りの合間にタスクを休ませた時間、`other_us` は残りの処理で、3つの合計が `elapsed_us` になる。`setup_us` は SD マウント後の辞書・プロンプト処理と推論バッファの準備にかかった時間。参照 logits の照合と生成済みテキストの出力は各ステップの外で行う。
 
 `CONFIG_NOMI_PREFILL_BATCH` は 1～128 で、実際のプロンプト長までの入力をまとめて処理する。`CONFIG_NOMI_SD_WEIGHT_CACHE_MIB` はモデル重みを常駐させる PSRAM の上限（MiB）で、既定は 0。正の値を設定すると、arena と prefill の作業領域を確保した後、チェックポイントの末尾を一度読み込む。その初期読み込みも `step=0` に含む。連続領域を確保できなければ `resident weight bytes=0` と表示して SD から生成を続ける。キャッシュは元の重みのバイト列を保持し、各ステップの `model_bytes` と `reads` はモデルファイルに実際に要求した量と回数を示す。[計測結果と再現手順](../verification/README.md#llm-sd-profile)

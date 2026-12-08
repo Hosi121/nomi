@@ -1,5 +1,6 @@
 {
-  "source": "064d79c",
+  "firmware_source": "064d79c",
+  "host_verifier_source": "bf9e662",
   "emulator": "ESP-EMU 1.4.0",
   "sdk": "ESP-IDF 5.5.2",
   "toolchains": {
@@ -29,6 +30,26 @@
       "prefill_batch": 5,
       "reference": "Host step logits, checked against independently quantized PyTorch. Maximum absolute difference across the five generation rows 0.000041007996.",
       "logits_sha256": "61ef08fe063a63d0573098ba38294dd61ef787a82d6f16f29276a4f25589684b"
+    },
+    "qwen_w4": {
+      "checkpoint": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775",
+      "sha256": "a044e362bfa548641988574ab1d26ce584ed28a4efb9516db5d4163651448f9d",
+      "prompt": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n日本の首都はどこですか？<|im_end|>\n<|im_start|>assistant\n",
+      "tokenizer_sha256": "86139a1467ff30a8aaf88c6fbba960ef734a407d3b9bb2c53d18544040936a5f",
+      "prompt_tokens": 35,
+      "prefill_batch": 35,
+      "reference": "Independently quantized PyTorch, fixed twelve greedy tokens including those after EOS at step 8.",
+      "logits_sha256": "d108c108f1d949ee22081e69d1e09ac9144fb2818ddd20f8bb084f2b9ac9b67f",
+      "uncached_target_output_check": {
+        "tokens": 12,
+        "logits": 1823232,
+        "mismatches": 0,
+        "max_abs": 8.65e-05,
+        "status": 0
+      },
+      "text_through_eos": "日本の首都は、東京です。",
+      "host_prompt_logits_checked": 5317760,
+      "host_prompt_max_abs_vs_pytorch": 0.0004673004
     }
   },
   "p4_app_bytes_before_at_42d1803": 367408,
@@ -219,6 +240,48 @@
             "psram_min_free": 15999780,
             "internal_total": 631703,
             "internal_min_free": 566095
+          }
+        }
+      ]
+    },
+    "p4_qwen_w4_16m": {
+      "app_bytes": 369072,
+      "runs": [
+        {
+          "start": {
+            "model": 278139456,
+            "arena": 1791928,
+            "io": 8192,
+            "prefill": 1872640,
+            "setup_us": 333222
+          },
+          "steps": [
+            [131888, 283640616, 35694, 301812444, 37634876, 1640840, 262536728],
+            [106114, 261362680, 32081, 36595373, 25387724, 1390410, 9817239],
+            [15322, 261362680, 32081, 36562829, 25387575, 1356748, 9818506],
+            [5373, 261362680, 32081, 36536840, 25385603, 1331229, 9820008],
+            [102356, 261362680, 32081, 36585433, 25385166, 1379252, 9821015],
+            [46553, 261362680, 32081, 36571680, 25387396, 1361982, 9822302],
+            [37541, 261362680, 32081, 36536937, 25386403, 1326808, 9823726],
+            [1773, 261362680, 32081, 36584322, 25386080, 1373699, 9824543],
+            [151645, 261362680, 32081, 36571764, 25385381, 1360607, 9825776],
+            [198, 261362680, 32081, 36536919, 25388556, 1321515, 9826848],
+            [151643, 261362680, 32081, 36594303, 25385245, 1381167, 9827891],
+            [33975, 261362680, 32081, 36571673, 25388344, 1353496, 9829833]
+          ],
+          "check": {
+            "tokens": 12,
+            "logits": 1823232,
+            "mismatches": 0,
+            "max_abs": 8.65e-05,
+            "status": 0,
+            "bit_differences": 1799602
+          },
+          "heap": {
+            "psram_total": 33554432,
+            "psram_min_free": 13046564,
+            "internal_total": 631687,
+            "internal_min_free": 565859
           }
         }
       ]

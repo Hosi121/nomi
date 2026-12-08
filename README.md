@@ -92,9 +92,11 @@ Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3
 | YOLO11n-seg, INT8 | 640×640 on S3 and P4 rev3, one or two cores, 4,710,400 B arena | [ESP-DL, all ten raw outputs](verification/README.md#yolo11n-seg) |
 | YOLO11n, FP32 | Row-fed 320×320 and 640×640 on both chips. Budgeted 704×704 on S3 | [Ordered FP32, ONNX Runtime and projection timings](verification/README.md#fp32-yolo-projections) |
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |
-| SmolLM2-135M | S3 and P4, BF16 weights streamed from SD | PyTorch, 245,760 logits |
-| Qwen2.5-0.5B-Instruct | Host, BF16 and W4, Japanese chat prompt | PyTorch, 12 greedy tokens per format |
+| SmolLM2-135M | S3 and P4, BF16 or W8 weights streamed from SD | PyTorch reference. W8 firmware matches host logits bit for bit on both chips |
+| Qwen2.5-0.5B-Instruct | Host BF16 and W4. P4 rev3 emulator, W4 from SD, Japanese chat prompt tokenized on-device | All 12 P4 greedy tokens matched the host and quantized PyTorch. All 1,823,232 P4 logits passed the PyTorch tolerance |
 
 The ONNX importer covers the fixed-shape FP32 operators used by the detector. The ESP-DL importer preserves the signed 8-bit and 16-bit tensor types in supported exports. On the P4 emulator, the TinyStories W4 example took 1.71 s on one core and 0.88 s on two for a five-token prompt, four generated tokens and verification of all 128,000 logits. For SD-backed models, reading the weights for each token can dominate latency. [Model recipes, accuracy and storage requirements](docs/guide.ja.md) · [Reference results](verification/kernel_results.json)
 
 SmolLM2-135M W8 reads 143.0 MB of weights per generated token. On a 32 MiB P4 emulator, keeping 16 MiB of the checkpoint in PSRAM reduced the file reads to 126.2 MB and the median time after the first token from **16.29 s to 14.85 s**. On an 8 MiB S3 emulator, a 4 MiB cache reduced that time from **33.64 s to 32.96 s**. The SD example defaults to zero cache and reports time spent reading, yielding and running the rest of each step. [Per-token measurements and reproduction](verification/README.md#llm-sd-profile)
+
+On the P4 emulator, Qwen2.5-0.5B-Instruct W4 answered “日本の首都はどこですか？” with “日本の首都は、東京です。” With 16 MiB of resident weights, the 35-token chat prompt took **301.81 s** to produce the first token. The next 11 tokens took a median **36.57 s** each, including **25.39 s** reading weights from SD. [Qwen measurements](verification/llm_sd_profile.json)
