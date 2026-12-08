@@ -294,6 +294,12 @@ impl Layout {
 
 /// Fill the complete destination from a byte address. A short read is an error.
 pub trait ReadAt {
+    /// Opt in to complete BF16 row tiles using an aligned read buffer. All I/O
+    /// stays on the caller. A worker receives only already expanded FP32 rows.
+    fn projection_executor(&self) -> Option<&dyn PlaneExecutor> {
+        None
+    }
+
     fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error>;
 }
 
@@ -497,7 +503,78 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
             });
         Ok(true)
     }
+    fn scheduled_bf16_rows(
+        &mut self,
+        r: Region,
+        x: &[f32],
+        out: &mut [f32],
+        batch: usize,
+    ) -> Result<bool, Error> {
+        let Storage::Stream { reader, buffer } = &mut self.storage else {
+            return Ok(false);
+        };
+        if reader.projection_executor().is_none() {
+            return Ok(false);
+        }
+        let Ok(words) = bytemuck::try_cast_slice_mut::<u8, f32>(buffer) else {
+            return Ok(false);
+        };
+        // Keep packed and expanded rows in disjoint parts of the reader's
+        // buffer. Odd row lengths require rounding the packed storage up.
+        let words_per_row = r
+            .cols
+            .checked_add(r.cols.div_ceil(2))
+            .ok_or(Error::SizeOverflow)?;
+        let capacity = (words.len() / words_per_row).min(r.rows);
+        if capacity == 0 {
+            return Ok(false);
+        }
+        for first in (0..r.rows).step_by(capacity) {
+            let count = (r.rows - first).min(capacity);
+            let elements = count * r.cols;
+            let (packed, rest) = words.split_at_mut(elements.div_ceil(2));
+            let raw = &mut bytemuck::cast_slice_mut(packed)[..2 * elements];
+            let offset = add(r.offset, mul(2 * r.cols as u64, first as u64)?)?;
+            reader.read_at(offset, raw)?;
+            let weights = &mut rest[..elements];
+            for (value, &bits) in weights.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *value = bf16(bits);
+            }
+            let executor = reader.projection_executor().unwrap_or(&SerialPlanes);
+            let dot = |w: &[f32], a: &[f32]| w.iter().zip(a).fold(0.0, |s, (&w, &v)| s + w * v);
+            if batch == 1 {
+                executor.for_each(
+                    &mut out[first..first + count],
+                    1,
+                    r.cols,
+                    &mut || {},
+                    &|row, y| {
+                        y[0] = dot(&weights[row * r.cols..(row + 1) * r.cols], x);
+                    },
+                );
+            } else {
+                // The decoder stores outputs token-major. Each worker can
+                // therefore own complete token rows even for a partial tile.
+                executor.for_each(out, r.rows, elements, &mut || {}, &|token, y| {
+                    let a = &x[token * r.cols..(token + 1) * r.cols];
+                    for (dst, w) in y[first..first + count]
+                        .iter_mut()
+                        .zip(weights.chunks_exact(r.cols))
+                    {
+                        *dst = dot(w, a);
+                    }
+                });
+            }
+        }
+        Ok(true)
+    }
+
     fn project_region(&mut self, r: Region, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        if self.layout.header.precision == Precision::Bf16
+            && self.scheduled_bf16_rows(r, x, out, 1)?
+        {
+            return Ok(());
+        }
         match self.layout.header.precision {
             Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
             Precision::Bf16 => self.matrix(r, x, out, bf16),
@@ -738,6 +815,9 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
             return Err(Error::Length);
         }
         let dtype = self.layout.header.precision;
+        if dtype == Precision::Bf16 && self.scheduled_bf16_rows(r, x, out, batch)? {
+            return self.add_bias(t, out);
+        }
         let (values_per_unit, unit) = dtype.block();
         let quant = values_per_unit > 1;
         let nbytes = r.rows as u64 * dtype.row_bytes(r.cols)?;

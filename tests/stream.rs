@@ -383,3 +383,85 @@ fn decode_traffic_matches_reader_for_each_packing_and_embedding_layout() {
         }
     }
 }
+
+#[test]
+fn streamed_bf16_row_tiles_preserve_partial_logits_and_batched_projections() {
+    use nomi::{conv::PlaneExecutor, llm::Weights};
+
+    struct ParallelFile<'a>(&'a [u8]);
+    impl ReadAt for ParallelFile<'_> {
+        fn projection_executor(&self) -> Option<&dyn PlaneExecutor> {
+            Some(&common::TwoThreads)
+        }
+        fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
+            self.0.read_at(offset, dst)
+        }
+    }
+
+    let h = Header {
+        config: Config {
+            dim: 6,
+            hidden: 9,
+            layers: 1,
+            heads: 3,
+            kv_heads: 1,
+            vocab: 7,
+            max_context: 8,
+        },
+        precision: Precision::Bf16,
+        tied: true,
+        qkv_bias: true,
+        split_rope: false,
+        theta: 10000.,
+        epsilon: 1e-5,
+    };
+    let layout = Layout::new(h).unwrap();
+    let mut data = h.encode().unwrap().to_vec();
+    data.resize(layout.size() as usize, 0);
+    for tensor in [Tensor::Down(0), Tensor::Query(0), Tensor::Classifier] {
+        let r = layout.region(tensor).unwrap();
+        for i in 0..r.rows * r.cols {
+            let off = r.offset as usize + 2 * i;
+            let value = ((i * 13 % 23) as f32 - 11.) / 7.;
+            data[off..off + 2].copy_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        if let Some(bias) = layout.bias_region(tensor).unwrap() {
+            for i in 0..bias.cols {
+                let off = bias.offset as usize + 4 * i;
+                data[off..off + 4].copy_from_slice(&(i as f32 + 0.25).to_le_bytes());
+            }
+        }
+    }
+    let mut scratch = [0u8; 31];
+    let mut serial = StreamWeights::open(data.as_slice(), data.len() as u64, &mut scratch).unwrap();
+    // The first two geometries force the ordinary byte-stream fallback.
+    for (start, end) in [(1, 65), (0, 12), (0, 72), (0, 128)] {
+        let mut words = [0.0f32; 32];
+        let raw = &mut bytemuck::cast_slice_mut(&mut words)[start..end];
+        let mut parallel =
+            StreamWeights::open(ParallelFile(&data), data.len() as u64, raw).unwrap();
+        for tensor in [Tensor::Down(0), Tensor::Query(0), Tensor::Classifier] {
+            let r = layout.region(tensor).unwrap();
+            for batch in [1, 2, 5] {
+                let input: Vec<_> = (0..r.cols * batch)
+                    .map(|i| ((17 * i % 31) as f32 - 15.) / 9.)
+                    .collect();
+                let mut expected = vec![f32::NAN; r.rows * batch];
+                let mut actual = expected.clone();
+                serial
+                    .project_many(tensor, &input, &mut expected, batch)
+                    .unwrap();
+                parallel
+                    .project_many(tensor, &input, &mut actual, batch)
+                    .unwrap();
+                assert_eq!(actual, expected);
+                if batch == 1 && tensor == Tensor::Classifier {
+                    parallel
+                        .classifier_rows(&input, 2, &mut actual[..3])
+                        .unwrap();
+                    assert_eq!(actual[..3], expected[2..5]);
+                }
+            }
+        }
+    }
+}

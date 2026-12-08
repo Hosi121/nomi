@@ -183,3 +183,51 @@ fn greedy_verification_keeps_the_first_id_on_ties_across_logit_tiles() {
         }
     );
 }
+
+#[test]
+fn visual_rows_replace_token_embeddings_across_tiles_and_preserve_retry() {
+    use nomi::llm::Tensor;
+    let raw = fixture(false);
+    let m = Llama::load_v0(bytemuck::cast_slice(&raw)).unwrap();
+    let config = m.config();
+    let embedding = m.tensor(Tensor::Embedding).unwrap();
+    let row = |id: usize| &embedding[id * config.dim..(id + 1) * config.dim];
+    let mut a = vec![0.; config.arena_elements(7).unwrap()];
+    let mut b = a.clone();
+    let mut session = m.session(7, &mut a).unwrap();
+    let mut baseline = m.session(7, &mut b).unwrap();
+    session.step(2).unwrap();
+    baseline.step(2).unwrap();
+    let mut work = vec![0.; config.batch_elements(2).unwrap()];
+    let tokens = [1, 0, 0, 2];
+    assert_eq!(
+        session.visit_logits_with_embeddings(
+            &tokens,
+            2,
+            &mut work,
+            |pos| (pos == 3).then_some(&[0.0][..]),
+            |_, _| Ok(())
+        ),
+        Err(Error::Length)
+    );
+    assert_eq!(session.position(), 1);
+    let mut out = Vec::new();
+    session
+        .visit_logits_with_embeddings(
+            &tokens,
+            2,
+            &mut work,
+            |pos| match pos {
+                2 => Some(row(4)),
+                3 => Some(row(3)),
+                _ => None,
+            },
+            |_, part| {
+                out.extend_from_slice(part);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(out, baseline.prefill(&[1, 4, 3, 2]).unwrap());
+    assert_eq!(session.step(3).unwrap(), baseline.step(3).unwrap());
+}

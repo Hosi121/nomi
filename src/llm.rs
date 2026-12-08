@@ -579,6 +579,21 @@ impl<'s, W: Weights> Decoder<'s, W> {
         scratch: &mut [f32],
         visit: impl FnMut(usize, &[f32]) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.visit_logits_with_embeddings(tokens, batch, scratch, |_| None, visit)
+    }
+
+    /// Prefill with optional external embedding rows (e.g. projected image patches).
+    /// `embedding` receives the absolute context position. Returning `None` uses
+    /// that token's ordinary vocabulary embedding. A supplied row must have
+    /// exactly `config.dim` elements. Errors restore the original KV cursor.
+    pub fn visit_logits_with_embeddings<'e>(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        scratch: &mut [f32],
+        embedding: impl Fn(usize) -> Option<&'e [f32]>,
+        visit: impl FnMut(usize, &[f32]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if batch == 0 {
             return Err(Error::InvalidShape);
         }
@@ -592,13 +607,23 @@ impl<'s, W: Weights> Decoder<'s, W> {
         let result = (|| {
             for tile in tokens.chunks(batch) {
                 if tile.len() == 1 {
-                    self.history
-                        .block(&mut self.model, &mut self.work, tile, self.position)?;
+                    self.history.block(
+                        &mut self.model,
+                        &mut self.work,
+                        tile,
+                        self.position,
+                        &embedding,
+                    )?;
                 } else {
                     let scratch = &mut *batching.as_mut().ok_or(Error::InvalidShape)?.1;
                     let (mut work, _) = Work::take(c, tile.len(), scratch)?;
-                    self.history
-                        .block(&mut self.model, &mut work, tile, self.position)?;
+                    self.history.block(
+                        &mut self.model,
+                        &mut work,
+                        tile,
+                        self.position,
+                        &embedding,
+                    )?;
                     self.work
                         .x
                         .copy_from_slice(&work.x[(tile.len() - 1) * c.dim..]);
@@ -645,7 +670,7 @@ impl<'s, W: Weights> Decoder<'s, W> {
         let c = self.model.config();
         let mut verify = |work: &mut Work<'_>| {
             self.history
-                .block(&mut self.model, work, tokens, self.position)?;
+                .block(&mut self.model, work, tokens, self.position, &|_| None)?;
             verify_successors(&mut self.model, work, self.logits, tokens)
         };
         let prefix = if tokens.len() == 1 {
@@ -707,12 +732,13 @@ fn visit_classifier(
 }
 
 impl History<'_> {
-    fn block(
+    fn block<'e>(
         &mut self,
         model: &mut impl Weights,
         w: &mut Work<'_>,
         tokens: &[u32],
         start: usize,
+        embedding: &impl Fn(usize) -> Option<&'e [f32]>,
     ) -> Result<(), Error> {
         let c = model.config();
         let (kv, head, batch) = (c.kv(), c.head(), tokens.len());
@@ -725,7 +751,14 @@ impl History<'_> {
             )
             .enumerate()
         {
-            model.embedding(token as usize, x)?;
+            if let Some(row) = embedding(start + j) {
+                if row.len() != c.dim {
+                    return Err(Error::Length);
+                }
+                x.copy_from_slice(row);
+            } else {
+                model.embedding(token as usize, x)?;
+            }
             for (i, cs) in trig.chunks_exact_mut(2).enumerate() {
                 let angle = (start + j) as f32
                     / libm::powf(model.rope_theta(), (2 * i) as f32 / head as f32);
