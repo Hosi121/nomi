@@ -575,6 +575,29 @@
               "language.decode": 134368566,
               "tokenizer.output": 946
             }
+          },
+          {
+            "fixture": "encode256",
+            "archive": "bands",
+            "firmware_sha256": "b71cf1b2e1abf8bba8d0776d15502167daee8473139d3e895e14d0d2e1c57562",
+            "elapsed_us": 134205562,
+            "peak_rust_heap": 2785280,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 27264,
+            "io_us": 15062277,
+            "phase_us": {
+              "input": 76972,
+              "vision.embed": 907918,
+              "vision.norm": 220260,
+              "vision.qkv": 29836329,
+              "vision.attention": 8067163,
+              "vision.attn_out": 9974270,
+              "vision.ffn": 82339825,
+              "vision.connector": 2780057,
+              "cache.write": 2689
+            }
           }
         ]
       }
@@ -679,6 +702,25 @@
               "vision.connector": 2780115,
               "cache.write": 2691
             }
+          }
+        ]
+      }
+    },
+    "candidate-release": {
+      "configuration": "Projected attention borrows unused head output or the consumed input; full release build with all model families.",
+      "profiled": false,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "caption512",
+            "archive": "bands",
+            "firmware_sha256": "7e686afa9fef16fbf551b76838e7573352699986acd4ce95e81300e7584e7944",
+            "elapsed_us": 1409607694,
+            "peak_rust_heap": 7504244,
+            "model_read": 2077031205,
+            "input_read": 786788,
+            "output_written": 121,
+            "parallel_jobs": 109867
           }
         ]
       }
