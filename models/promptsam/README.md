@@ -48,7 +48,7 @@ To run the Small checkpoint with the same photograph and queries, extend the spa
 
 ```sh
 git -C "$src" sparse-checkout add --no-cone '/weights/efficient_sam_vits.pt.zip'
-unzip -p "$src/weights/efficient_sam_vits.pt.zip" '*efficient_sam_vits.pt' > target/efficient_sam_vits.pt
+unzip -p "$src/weights/efficient_sam_vits.pt.zip" 'efficient_sam_vits.pt' > target/efficient_sam_vits.pt
 python3 models/promptsam/prepare.py "$src" target/efficient_sam_vits.pt \
   "$src/figs/examples/dogs.jpg" target/promptsam-small-256
 cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- target/promptsam-small-256
