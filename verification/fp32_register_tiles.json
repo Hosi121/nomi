@@ -142,6 +142,43 @@
         "output_bit_differences": 0,
         "values_checked_per_frame": 302400
       },
+      "p4_four_channel_groups": {
+        "core_mode_samples_us": {
+          "1": [
+            8686415,
+            8683994,
+            8683994
+          ],
+          "2": [
+            4709004,
+            4709004,
+            4709004
+          ]
+        },
+        "application_bytes": 247872,
+        "merged_firmware_sha256": "ad3bb50418bc884d0de2af90ffb16cfc961d360e783922dc93e70333e72e9202",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400
+      },
+      "p4_four_channel_groups_fused": {
+        "core_mode_samples_us": {
+          "1": [
+            7863802,
+            7861380,
+            7861380
+          ],
+          "2": [
+            4289411,
+            4289411,
+            4289411
+          ]
+        },
+        "application_bytes": 247136,
+        "merged_firmware_sha256": "b9deb139a2a99c8e8f1d605f8b77f907c541cf98946d4d768a41e38e21f2c126",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400,
+        "fused_output_sha256": "1bf360bdd2b1201c4f55cb055bb23c97764b9422a4893a4577e22e09133dd99f"
+      },
       "p4_selected": {
         "core_mode_samples_us": {
           "1": [
@@ -160,6 +197,25 @@
         "output_bit_differences": 0,
         "values_checked_per_frame": 302400
       },
+      "p4_selected_fused": {
+        "core_mode_samples_us": {
+          "1": [
+            8000456,
+            7998034,
+            7998034
+          ],
+          "2": [
+            4354119,
+            4354119,
+            4354119
+          ]
+        },
+        "application_bytes": 246688,
+        "merged_firmware_sha256": "a5d52748861885399ba8c6c249cd73be539f0bfb407190f9199b289f4a9b3406",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400,
+        "fused_output_sha256": "1bf360bdd2b1201c4f55cb055bb23c97764b9422a4893a4577e22e09133dd99f"
+      },
       "p4_dense_planes": {
         "core_mode_samples_us": {
           "1": [
@@ -177,6 +233,25 @@
         "merged_firmware_sha256": "6a2c2870355aaaf710684bc1185d5eef2127398ba33fd80b0809827a4b55d057",
         "output_bit_differences": 0,
         "values_checked_per_frame": 302400
+      },
+      "p4_dense_fused": {
+        "core_mode_samples_us": {
+          "1": [
+            8430375,
+            8427953,
+            8427953
+          ],
+          "2": [
+            4574117,
+            4574117,
+            4574117
+          ]
+        },
+        "application_bytes": 246400,
+        "merged_firmware_sha256": "f478059af81d14daad8698a31f5d9e99afba0459603d413bf8d9f4eae81ef7f3",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400,
+        "fused_output_sha256": "1bf360bdd2b1201c4f55cb055bb23c97764b9422a4893a4577e22e09133dd99f"
       },
       "p4_segmented_planes": {
         "core_mode_samples_us": {
@@ -213,6 +288,141 @@
         "merged_firmware_sha256": "bc165e37e8edfa5c768262676fec96d64f3919a8099dbdc88bbab04c688f7362",
         "output_bit_differences": 0,
         "values_checked_per_frame": 302400
+      },
+      "s3_four_weights_and_edges": {
+        "core_mode_samples_us": {
+          "1": [
+            25765369,
+            25765661,
+            25765661
+          ],
+          "2": [
+            14078070,
+            14078070,
+            14078070
+          ]
+        },
+        "application_bytes": 232096,
+        "merged_firmware_sha256": "ef15341aaf133b0afc38aeb146e7c3fd537db76507a0767e9a00d1751b064375",
+        "output_bit_differences": 0,
+        "values_checked_per_frame": 302400
+      }
+    },
+    "profile": {
+      "environment": "One fresh ESP-EMU 1.5.0 run per chip, nominal clocks, default separately rounded operations, resident 320-side graph. One warmup and one clean/profiled frame per core mode. All five frames checked every FP32 bit. Categories sum nonoverlapping intervals on the calling core through worker joins. ConvPair includes both consecutive convolutions.",
+      "chips": {
+        "esp32s3": {
+          "1": {
+            "control_us": 25765661,
+            "profiled_us": 25765662,
+            "operators": 159,
+            "category_us": {
+              "Conv 3x3": 13307074,
+              "ConvPair": 4956273,
+              "PointwisePart": 3969921,
+              "Conv 1x1": 2791400,
+              "Conv 3x3 depthwise": 465015,
+              "MatMul": 129269,
+              "Pool": 83029,
+              "Softmax": 22796,
+              "Add": 19525,
+              "CopyBlocks": 11364,
+              "Upsample2x": 7435,
+              "TransposeLast": 1680,
+              "Scale": 880
+            },
+            "largest_operators_us": {
+              "7 ConvPair": 3304235,
+              "17 Conv": 1762089,
+              "136 Conv": 1760135,
+              "135 Conv": 1755887,
+              "0 ConvPair": 1652038
+            }
+          },
+          "2": {
+            "control_us": 14078070,
+            "profiled_us": 14093381,
+            "operators": 159,
+            "category_us": {
+              "Conv 3x3": 6606855,
+              "ConvPair": 3786412,
+              "PointwisePart": 1941243,
+              "Conv 1x1": 1369636,
+              "Conv 3x3 depthwise": 221834,
+              "MatMul": 62186,
+              "Pool": 41511,
+              "Softmax": 22796,
+              "Add": 19534,
+              "CopyBlocks": 11362,
+              "Upsample2x": 7446,
+              "TransposeLast": 1680,
+              "Scale": 885
+            },
+            "largest_operators_us": {
+              "7 ConvPair": 2464374,
+              "0 ConvPair": 1322038,
+              "17 Conv": 884658,
+              "136 Conv": 880000,
+              "135 Conv": 874071
+            }
+          }
+        },
+        "esp32p4": {
+          "1": {
+            "control_us": 8683997,
+            "profiled_us": 8683999,
+            "operators": 159,
+            "category_us": {
+              "Conv 3x3": 4488626,
+              "ConvPair": 1604944,
+              "PointwisePart": 1435617,
+              "Conv 1x1": 963879,
+              "Conv 3x3 depthwise": 103269,
+              "MatMul": 49142,
+              "Pool": 18555,
+              "Add": 6947,
+              "Softmax": 4664,
+              "CopyBlocks": 4650,
+              "Upsample2x": 2732,
+              "TransposeLast": 671,
+              "Scale": 302
+            },
+            "largest_operators_us": {
+              "7 ConvPair": 1112611,
+              "17 Conv": 643662,
+              "136 Conv": 542364,
+              "135 Conv": 541348,
+              "0 ConvPair": 492333
+            }
+          },
+          "2": {
+            "control_us": 4709005,
+            "profiled_us": 4709005,
+            "operators": 159,
+            "category_us": {
+              "Conv 3x3": 2220572,
+              "ConvPair": 1176871,
+              "PointwisePart": 733584,
+              "Conv 1x1": 477071,
+              "Conv 3x3 depthwise": 52063,
+              "MatMul": 19607,
+              "Pool": 9277,
+              "Add": 6943,
+              "Softmax": 4664,
+              "CopyBlocks": 4649,
+              "Upsample2x": 2730,
+              "TransposeLast": 671,
+              "Scale": 302
+            },
+            "largest_operators_us": {
+              "7 ConvPair": 804538,
+              "0 ConvPair": 372333,
+              "17 Conv": 321923,
+              "135 Conv": 274598,
+              "136 Conv": 268506
+            }
+          }
+        }
       }
     }
   },

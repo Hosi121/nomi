@@ -71,12 +71,34 @@
         }
       },
       "vilt-stride": {
+        "two": {
+          "input_sha256": "da68115eb5bf79f91566e5d07d29039fb196b94baa1133b7a28151d1c158832e",
+          "output_sha256": "37eff351429298dad06aa527ba6f673c76f1ccd200634bad9bfe469b7728f2ac",
+          "firmware_sha256": "d94b8d1c50f5479015701e3df196ae61ba6c9e13a9230cb60c937ab4635a671b",
+          "elapsed_us": 63211005,
+          "peak_rust_heap": 1007688,
+          "model_read": 376513788,
+          "output_written": 12528,
+          "parallel_jobs": 5924
+        },
         "both": {
           "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
           "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
           "firmware_sha256": "d94b8d1c50f5479015701e3df196ae61ba6c9e13a9230cb60c937ab4635a671b",
           "elapsed_us": 84411348,
           "peak_rust_heap": 1622084,
+          "model_read": 376556808,
+          "output_written": 25072,
+          "parallel_jobs": 9487
+        }
+      },
+      "release-rc": {
+        "both": {
+          "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
+          "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
+          "firmware_sha256": "5e439da672751f6f2a95e2b1f8c1f0aae8b4aa7215f07c6ae33bffb337516322",
+          "elapsed_us": 84696649,
+          "peak_rust_heap": 1400888,
           "model_read": 376556808,
           "output_written": 25072,
           "parallel_jobs": 9487
@@ -103,6 +125,18 @@
           "firmware_sha256": "3484f5653011b94b3b6e5acae84474ab5a35729eb4d97d82b72bea396cdfdbdb",
           "elapsed_us": 57165634,
           "peak_rust_heap": 1499144,
+          "model_read": 376556808,
+          "output_written": 25072,
+          "parallel_jobs": 5736
+        }
+      },
+      "release-rc": {
+        "both": {
+          "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
+          "output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
+          "firmware_sha256": "bb47c9898dd570ee2bbd67cdac247a3d4f3329c3d019b63cab950daa069a4b14",
+          "elapsed_us": 53883879,
+          "peak_rust_heap": 1299464,
           "model_read": 376556808,
           "output_written": 25072,
           "parallel_jobs": 5736
