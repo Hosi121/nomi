@@ -211,7 +211,7 @@ fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
         let x = [1.; 34];
         let mut out = [0.; 3];
         w.project(Tensor::Classifier, &x, &mut out).unwrap();
-        let input = (0..34 * 3)
+        let input = (0..34 * 9)
             .map(|i| ((i * 11 % 13) as f32 - 5.) / 7.)
             .collect::<Vec<_>>();
         let mut mapped = StreamWeights::mapped_scheduled(&raw, common::TwoThreads).unwrap();
@@ -226,13 +226,18 @@ fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
             mapped.classifier_rows(a, 1, &mut parallel[..2]).unwrap();
             assert_eq!(parallel[..2], serial[1..]);
         }
-        let mut tiled = [0.; 9];
-        w.project_many(Tensor::Classifier, &input, &mut tiled, 3)
-            .unwrap();
-        for (a, b) in input.chunks_exact(34).zip(tiled.chunks_exact(3)) {
-            let mut single = [0.; 3];
-            w.project(Tensor::Classifier, a, &mut single).unwrap();
-            assert_eq!(single, b);
+        for batch in [2, 3, 4, 5, 8, 9] {
+            let mut tiled = vec![0.; 3 * batch];
+            w.project_many(Tensor::Classifier, &input[..34 * batch], &mut tiled, batch)
+                .unwrap();
+            for (a, b) in input.chunks_exact(34).zip(tiled.chunks_exact(3)) {
+                let mut single = [0.; 3];
+                w.project(Tensor::Classifier, a, &mut single).unwrap();
+                assert_eq!(
+                    single.map(f32::to_bits),
+                    <[f32; 3]>::try_from(b).unwrap().map(f32::to_bits)
+                );
+            }
         }
         for (i, &v) in out.iter().enumerate() {
             let mut decoded = [0.; 34];

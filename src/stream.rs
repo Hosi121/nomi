@@ -633,6 +633,41 @@ fn bf16(b: [u8; 2]) -> f32 {
     f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
 }
 
+// Keep four independent token sums in registers. The weights are already
+// unpacked for this block, so each load serves four ordered dot products.
+fn add_quantized_block(
+    weights: &[f32; 32],
+    scale: f32,
+    x: &[f32],
+    out: &mut [f32],
+    region: Region,
+    row: usize,
+    col: usize,
+) {
+    let mut inputs = x.chunks_exact(region.cols).map(|input| {
+        input[col..]
+            .first_chunk::<32>()
+            .expect("full quantized block")
+    });
+    let mut outputs = out.chunks_exact_mut(region.rows);
+    while inputs.len() >= 4 {
+        let tile: [&[f32; 32]; 4] = core::array::from_fn(|_| inputs.next().unwrap());
+        let mut sums = [0.; 4];
+        for (i, &weight) in weights.iter().enumerate() {
+            for j in 0..4 {
+                sums[j] += tile[j][i] * weight;
+            }
+        }
+        for sum in sums {
+            outputs.next().unwrap()[row] += sum * scale;
+        }
+    }
+    for (input, output) in inputs.zip(outputs) {
+        let sum = input.iter().zip(weights).fold(0., |s, (&a, &w)| s + a * w);
+        output[row] += sum * scale;
+    }
+}
+
 impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
     fn config(&self) -> Config {
         self.layout.header.config
@@ -734,15 +769,19 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
                         1.
                     }
                 };
-                for (a, y) in x.chunks_exact(r.cols).zip(out.chunks_exact_mut(r.rows)) {
-                    let mut sum = if quant { 0. } else { y[row] };
-                    for (&w, &a) in w[..n].iter().zip(&a[col..col + n]) {
-                        sum += w * a;
-                    }
-                    if quant {
-                        y[row] += sum * scale;
-                    } else {
-                        y[row] = sum;
+                if quant && n == 32 {
+                    add_quantized_block(&w, scale, x, out, r, row, col);
+                } else {
+                    for (a, y) in x.chunks_exact(r.cols).zip(out.chunks_exact_mut(r.rows)) {
+                        let mut sum = if quant { 0. } else { y[row] };
+                        for (&w, &a) in w[..n].iter().zip(&a[col..col + n]) {
+                            sum += w * a;
+                        }
+                        if quant {
+                            y[row] += sum * scale;
+                        } else {
+                            y[row] = sum;
+                        }
                     }
                 }
                 col += n;
