@@ -1,111 +1,91 @@
 {
-  "scope": "ESP-IDF 5.5.2 unprofiled default build, release Rust, one depth-only image and one image with all six family adapters. The merged flash binary includes bootloader and partition table. Every request was compared byte-for-byte with the native output in ESP-EMU 1.5.0. Weights are deployed separately on SD.",
-  "build": "examples/model-sd; set IDF_TARGET, pass -D NOMI_MODELS=depth or -D NOMI_MODELS=sam,depth,whisper,vilt,promptsam,smolvlm, leave NOMI_MODEL_IO_PROFILE off; idf.py build merge-bin.",
+  "source_revision": "8c3a15dd375ccd5970910503582d27b4bd4622c0",
+  "scope": "ESP-IDF 5.5.2, Rust release, timing instrumentation off. Depth-only and six-family SD firmware. A merged image contains the bootloader and partition table. Weights stay on SD. Each listed request used a fresh two-core ESP-EMU 1.5.0 boot, S3 at 160 MHz / 8 MiB PSRAM, P4 rev3 at 400 MHz / 32 MiB. The output file matched the native reference byte for byte.",
+  "build": "examples/model-sd. Set IDF_TARGET, choose NOMI_MODELS=depth or sam,depth,whisper,vilt,promptsam,smolvlm, leave NOMI_MODEL_IO_PROFILE off; idf.py build merge-bin.",
   "targets": {
     "esp32s3": {
       "depth": {
-        "application_bytes": 361872,
-        "merged_flash_bytes": 427408,
-        "application_sha256": "ac8318a8f42b923990720930694a45f9319113b8dc66b966a139c2ad77575c15",
-        "merged_flash_sha256": "435d67a2dc596b031651ec9c4cb5034138821cbb6f30c480cee08a17f770b179",
+        "application_bytes": 349200,
+        "merged_flash_bytes": 414736,
+        "application_sha256": "4529a1cece386a1ef9dd59ae47d299f7f899c1607b441055848938b868903b3d",
+        "merged_flash_sha256": "9a688ec471cac1d41934a1f5cf49d81cb5eea905499a9bf7ae135acef6405732",
         "verified_requests": {
           "depth_relative_42x28": {
-            "elapsed_us": 13896747,
-            "peak_rust_heap": 315328,
+            "elapsed_us": 13989724,
+            "peak_rust_heap": 335180,
+            "model_read": 97199308,
             "output_written": 10584,
             "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
-            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f"
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "model_sha256": "fb3da3c4fcf49940a0e86a740a991556b91075421078453c39516183f54eaa9c"
           }
-        }
+        },
+        "source_manifest_sha256": "48a98cb0ebd226d93d1848800c77a6a9e4bdab2a47d890c05cae8c8c1b733069"
       },
       "all": {
-        "application_bytes": 606912,
-        "merged_flash_bytes": 672448,
-        "application_sha256": "52761290154a876593e2c04ef13b67f2de3cef26886925268a70dfcf74feae8d",
-        "merged_flash_sha256": "cee07ece30e36c64f9d123f12fbf44b05c6070b4041b928222bb75921b763709",
+        "application_bytes": 598864,
+        "merged_flash_bytes": 664400,
+        "application_sha256": "7717497b9558ad7964b1d326b2f6d5c58e3e0983a2e427bd4d939c09dafe74a8",
+        "merged_flash_sha256": "3940705e84ca0042673cb2abab1d9eda2cf27c50e6a65e0fc51fa0efcf6c049f",
         "verified_requests": {
+          "depth_relative_42x28": {
+            "elapsed_us": 13984401,
+            "peak_rust_heap": 335180,
+            "model_read": 97199308,
+            "output_written": 10584,
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "model_sha256": "fb3da3c4fcf49940a0e86a740a991556b91075421078453c39516183f54eaa9c"
+          },
           "fastsam_64_two_clicks": {
-            "elapsed_us": 10402030,
+            "elapsed_us": 10165384,
             "peak_rust_heap": 393052,
+            "model_read": 23629476,
             "output_written": 8192,
             "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
-            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
-          },
-          "efficient_sam_small_256_cached_three_prompts": {
-            "elapsed_us": 10858871,
-            "peak_rust_heap": 1552492,
-            "output_written": 16236,
-            "input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
-            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
-          },
-          "efficient_sam_small_256_rgb_three_prompts": {
-            "elapsed_us": 83143871,
-            "peak_rust_heap": 2474212,
-            "output_written": 16236,
-            "input_sha256": "a4225054a1ddc13d2938b2b3199e973658b98f31d1dab09e9fbde47c317a3d39",
-            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
-          },
-          "vilt_192_question": {
-            "elapsed_us": 79085763,
-            "peak_rust_heap": 1013792,
-            "output_written": 12524,
-            "input_sha256": "92cce36dbd20ad4e05d715e106b014e73604f1e488f62c2f1e96e812cb7ebf45",
-            "output_sha256": "ec8a69ce4beb9dcb5dae6415d6ca6bbb7b78cd394f5fd7a46bf52d48218820bf"
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "model_sha256": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7"
           }
-        }
+        },
+        "source_manifest_sha256": "48a98cb0ebd226d93d1848800c77a6a9e4bdab2a47d890c05cae8c8c1b733069"
       }
     },
     "esp32p4": {
       "depth": {
-        "application_bytes": 384720,
-        "merged_flash_bytes": 450256,
-        "application_sha256": "a3191b0f6eb3f57c835cf2837af16f1f3c5c6c3216f726434878d9e079bf288d",
-        "merged_flash_sha256": "371bc1f39051eefa09a03e912e59af34431f4e3bcea8f5e629459b129ccc4d80",
+        "application_bytes": 367616,
+        "merged_flash_bytes": 433152,
+        "application_sha256": "e7ae14a14f175b0d3311adbc672c2acf50f7baf3a57e9f3e84f12d9c8f50cb48",
+        "merged_flash_sha256": "be7308e2db0747bc57eb18edf1e0f18dfe720630b8c84c71eb289f3979376a22",
         "verified_requests": {
           "depth_relative_42x28": {
-            "elapsed_us": 10333316,
-            "peak_rust_heap": 315328,
+            "elapsed_us": 9800979,
+            "peak_rust_heap": 315344,
+            "model_read": 97199308,
             "output_written": 10584,
             "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
-            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f"
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "model_sha256": "fb3da3c4fcf49940a0e86a740a991556b91075421078453c39516183f54eaa9c"
           }
-        }
+        },
+        "source_manifest_sha256": "48a98cb0ebd226d93d1848800c77a6a9e4bdab2a47d890c05cae8c8c1b733069"
       },
       "all": {
-        "application_bytes": 602288,
-        "merged_flash_bytes": 667824,
-        "application_sha256": "9d111c927731a0821abe641e8afe032ea55c6594e7cdd3d3de13bc8859d2cb79",
-        "merged_flash_sha256": "3f2f4f9135440b3d0618b0a88c583fa99d40fbf11af4aec08c5f05605d636c46",
+        "application_bytes": 585696,
+        "merged_flash_bytes": 651232,
+        "application_sha256": "a042807dd23da72fee5a101d5b4f95e223e3a4fedfd3cf7e9bbba17296437bbe",
+        "merged_flash_sha256": "e123ee57e34067f56c9ccbaba9aa6c6a421b2d9aee00da102d338e9bb142a86a",
         "verified_requests": {
           "fastsam_64_two_clicks": {
-            "elapsed_us": 4847134,
+            "elapsed_us": 4642420,
             "peak_rust_heap": 393052,
+            "model_read": 23629476,
             "output_written": 8192,
             "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
-            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
-          },
-          "efficient_sam_small_256_cached_three_prompts": {
-            "elapsed_us": 7220244,
-            "peak_rust_heap": 1552384,
-            "output_written": 16236,
-            "input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
-            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
-          },
-          "efficient_sam_small_256_rgb_three_prompts": {
-            "elapsed_us": 47934270,
-            "peak_rust_heap": 2474176,
-            "output_written": 16236,
-            "input_sha256": "a4225054a1ddc13d2938b2b3199e973658b98f31d1dab09e9fbde47c317a3d39",
-            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
-          },
-          "vilt_192_question": {
-            "elapsed_us": 51232238,
-            "peak_rust_heap": 1013792,
-            "output_written": 12524,
-            "input_sha256": "92cce36dbd20ad4e05d715e106b014e73604f1e488f62c2f1e96e812cb7ebf45",
-            "output_sha256": "ec8a69ce4beb9dcb5dae6415d6ca6bbb7b78cd394f5fd7a46bf52d48218820bf"
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "model_sha256": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7"
           }
-        }
+        },
+        "source_manifest_sha256": "48a98cb0ebd226d93d1848800c77a6a9e4bdab2a47d890c05cae8c8c1b733069"
       }
     }
   }
