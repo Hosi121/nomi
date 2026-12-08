@@ -94,6 +94,17 @@
           "output_written": 16236,
           "firmware_sha256": "6c55b9494779536c710dafb1bda64200d8e9bf0e149568995c51cd9cbd057bde",
           "uart_sha256": "e5095216e420c00fca3ceebaaf481794cbf3a393694c00f6b99b19536cf25eb3"
+        },
+        "esp32s3": {
+          "elapsed_us": 597153869,
+          "peak_rust_heap": 5921472,
+          "parallel_jobs": 26260,
+          "model_read": 193186000,
+          "input_read": 43308,
+          "output_written": 16236,
+          "firmware_sha256": "43525e66c2b995b52f4b3af02a03854c796f35d7a1bc2cf4876910988e16aa9d",
+          "uart_sha256": "da4fb16cf4a87f09c8b5ded644ae6085972888827528ad3df34cd7d8c163175e",
+          "placement": "head-by-head Q/K/V plus token strips on 8 MiB S3"
         }
       }
     }
@@ -259,6 +270,18 @@
         "output_written": 16236,
         "firmware_sha256": "3f2f4f9135440b3d0618b0a88c583fa99d40fbf11af4aec08c5f05605d636c46",
         "uart_sha256": "3b046419486090b5c66900f67eda8bc81e0e0a1c577c1d21e7724f19f6b8936a"
+      }
+    },
+    "512_8_MiB_placement": {
+      "esp32s3": {
+        "elapsed_us": 597153869,
+        "peak_rust_heap": 5921472,
+        "parallel_jobs": 26260,
+        "model_read": 193186000,
+        "input_read": 43308,
+        "output_written": 16236,
+        "firmware_sha256": "43525e66c2b995b52f4b3af02a03854c796f35d7a1bc2cf4876910988e16aa9d",
+        "uart_sha256": "da4fb16cf4a87f09c8b5ded644ae6085972888827528ad3df34cd7d8c163175e"
       }
     }
   },
