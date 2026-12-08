@@ -434,9 +434,9 @@ fn streamed_bf16_row_tiles_preserve_partial_logits_and_batched_projections() {
     }
     let mut scratch = [0u8; 31];
     let mut serial = StreamWeights::open(data.as_slice(), data.len() as u64, &mut scratch).unwrap();
-    // The first two geometries force the ordinary byte-stream fallback.
-    for (start, end) in [(1, 65), (0, 12), (0, 72), (0, 128)] {
-        let mut words = [0.0f32; 32];
+    // Cover unaligned packed decode, partial rows, and four-row prompt tiles with tails.
+    for (start, end) in [(1, 65), (0, 12), (0, 72), (0, 128), (0, 256)] {
+        let mut words = [0.0f32; 64];
         let raw = &mut bytemuck::cast_slice_mut(&mut words)[start..end];
         let mut parallel =
             StreamWeights::open(ParallelFile(&data), data.len() as u64, raw).unwrap();

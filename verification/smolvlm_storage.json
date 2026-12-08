@@ -364,6 +364,37 @@
         ]
       }
     },
+    "align-profile": {
+      "configuration": "Original vision and language operations with explicitly aligned activation storage.",
+      "profiled": true,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "encode256",
+            "archive": "rows",
+            "firmware_sha256": "b1574771f200c8d00d60c8a2e0dc25734f7a902e6c6e06016a2306cd5ab283eb",
+            "elapsed_us": 272830568,
+            "peak_rust_heap": 5618724,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 19959,
+            "io_us": 17087927,
+            "phase_us": {
+              "input": 136274,
+              "vision.embed": 1813654,
+              "vision.norm": 673966,
+              "vision.qkv": 58121367,
+              "vision.attention": 25421748,
+              "vision.attn_out": 19510003,
+              "vision.ffn": 164427730,
+              "vision.connector": 2720558,
+              "cache.write": 5113
+            }
+          }
+        ]
+      }
+    },
     "packed-profile": {
       "configuration": "256-hidden-channel packed projection and balanced workers with the original language matrix loops and tiled four-query attention.",
       "profiled": true,
@@ -436,6 +467,58 @@
               "tokenizer.output": 892
             }
           }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "color_from_cache",
+            "archive": "rows",
+            "firmware_sha256": "8d80acfc49ef58a371b3a02f031ebdf29efa40c057e69201c1967b159e5d995a",
+            "elapsed_us": 166280405,
+            "peak_rust_heap": 3117000,
+            "model_read": 1617302168,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 10686,
+            "io_us": 129333512,
+            "phase_us": {
+              "input": 57106,
+              "cache.read": 4027,
+              "language.prefill": 48261959,
+              "language.decode": 117956287,
+              "tokenizer.output": 947
+            }
+          }
+        ]
+      }
+    },
+    "attention-profile": {
+      "configuration": "Adds projected attention to the packed vision path, with separate query scratch.",
+      "profiled": true,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "encode256",
+            "archive": "bands",
+            "firmware_sha256": "7d555681e8f0e4657be916f3f3c99731759139d248ebf57cbfc87f208f8699ec",
+            "elapsed_us": 224827447,
+            "peak_rust_heap": 2785316,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 33024,
+            "io_us": 17116957,
+            "phase_us": {
+              "input": 136300,
+              "vision.embed": 1533087,
+              "vision.norm": 659836,
+              "vision.qkv": 48128322,
+              "vision.attention": 15726762,
+              "vision.attn_out": 16146440,
+              "vision.ffn": 139772531,
+              "vision.connector": 2718902,
+              "cache.write": 5112
+            }
+          }
         ]
       }
     },
@@ -461,6 +544,77 @@
               "language.prefill": 99004873,
               "language.decode": 160401859,
               "tokenizer.output": 13921
+            }
+          },
+          {
+            "fixture": "color_from_cache",
+            "archive": "bands",
+            "firmware_sha256": "88d42bd2ab86c9438c9a0113ee03a8493b633421006def8b944bb55b926bd67b",
+            "elapsed_us": 246220412,
+            "peak_rust_heap": 3117000,
+            "model_read": 1617302168,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 10686,
+            "io_us": 145598732,
+            "phase_us": {
+              "input": 96884,
+              "cache.read": 8018,
+              "language.prefill": 96752435,
+              "language.decode": 149362020,
+              "tokenizer.output": 900
+            }
+          }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "color_from_cache",
+            "archive": "compact_bands",
+            "firmware_sha256": "c67f30c06c09c1ef563ff2148b63107d4fe79ad5136a9108883202315fcd4718",
+            "elapsed_us": 152732348,
+            "peak_rust_heap": 3134028,
+            "model_read": 1230733288,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 10686,
+            "io_us": 98739878,
+            "phase_us": {
+              "input": 44634,
+              "cache.read": 4038,
+              "language.prefill": 46050829,
+              "language.decode": 106620593,
+              "tokenizer.output": 12175
+            }
+          }
+        ]
+      }
+    },
+    "tiles-profile": {
+      "configuration": "Same projected vision, language and compact reader as word-profile, with four-output by six-position register tiles enabled on P4.",
+      "profiled": true,
+      "chips": {
+        "esp32p4": [
+          {
+            "fixture": "encode256",
+            "archive": "bands",
+            "firmware_sha256": "d576de32ea3050733d098fd03f7191ce726353f31b0fbc6788f59db06898d687",
+            "elapsed_us": 111060137,
+            "peak_rust_heap": 2785280,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 21211,
+            "io_us": 15062504,
+            "phase_us": {
+              "input": 76976,
+              "vision.embed": 767855,
+              "vision.norm": 220070,
+              "vision.qkv": 25127209,
+              "vision.attention": 6586842,
+              "vision.attn_out": 8295413,
+              "vision.ffn": 67202767,
+              "vision.connector": 2780236,
+              "cache.write": 2691
             }
           }
         ]

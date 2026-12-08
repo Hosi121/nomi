@@ -294,8 +294,8 @@ impl Layout {
 
 /// Fill the complete destination from a byte address. A short read is an error.
 pub trait ReadAt {
-    /// Opt in to complete BF16 row tiles using an aligned read buffer. All I/O
-    /// stays on the caller. A worker receives only already expanded FP32 rows.
+    /// Opt in to BF16 projection over complete rows. The caller reads each
+    /// tile. Workers access only memory and finish before the next read.
     fn projection_executor(&self) -> Option<&dyn PlaneExecutor> {
         None
     }
@@ -516,6 +516,29 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         if reader.projection_executor().is_none() {
             return Ok(false);
         }
+        if batch == 1 {
+            // A decode row is consumed once. Let each worker expand its own BF16
+            // values while accumulating, so the entire read buffer holds weights.
+            let row_bytes = r.cols.checked_mul(2).ok_or(Error::SizeOverflow)?;
+            let capacity = buffer.len() / row_bytes;
+            if capacity == 0 {
+                return Ok(false);
+            }
+            for (tile, dst) in out.chunks_mut(capacity).enumerate() {
+                let raw = &mut buffer[..dst.len() * row_bytes];
+                let offset = add(r.offset, mul((tile * capacity) as u64, row_bytes as u64)?)?;
+                reader.read_at(offset, raw)?;
+                let rows = raw.as_chunks::<2>().0;
+                reader
+                    .projection_executor()
+                    .unwrap_or(&SerialPlanes)
+                    .for_each(dst, 1, r.cols, &mut || {}, &|row, y| {
+                        let w = &rows[row * r.cols..][..r.cols];
+                        y[0] = w.iter().zip(x).fold(0., |s, (&b, &v)| s + bf16(b) * v);
+                    });
+            }
+            return Ok(true);
+        }
         let Ok(words) = bytemuck::try_cast_slice_mut::<u8, f32>(buffer) else {
             return Ok(false);
         };
@@ -541,30 +564,33 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
                 *value = bf16(bits);
             }
             let executor = reader.projection_executor().unwrap_or(&SerialPlanes);
-            let dot = |w: &[f32], a: &[f32]| w.iter().zip(a).fold(0.0, |s, (&w, &v)| s + w * v);
-            if batch == 1 {
-                executor.for_each(
-                    &mut out[first..first + count],
-                    1,
-                    r.cols,
-                    &mut || {},
-                    &|row, y| {
-                        y[0] = dot(&weights[row * r.cols..(row + 1) * r.cols], x);
-                    },
-                );
-            } else {
-                // The decoder stores outputs token-major. Each worker can
-                // therefore own complete token rows even for a partial tile.
-                executor.for_each(out, r.rows, elements, &mut || {}, &|token, y| {
-                    let a = &x[token * r.cols..(token + 1) * r.cols];
-                    for (dst, w) in y[first..first + count]
-                        .iter_mut()
-                        .zip(weights.chunks_exact(r.cols))
-                    {
-                        *dst = dot(w, a);
+            // Each worker owns a token. Four neighboring output rows share the
+            // same input loads while retaining four independent, ordered sums.
+            executor.for_each(out, r.rows, elements, &mut || {}, &|token, y| {
+                let a = &x[token * r.cols..(token + 1) * r.cols];
+                let mut rows = weights.chunks_exact(r.cols);
+                let (groups, tail) = y[first..first + count].as_chunks_mut::<4>();
+                for result in groups {
+                    let (w0, w1, w2, w3) = (
+                        rows.next().unwrap(),
+                        rows.next().unwrap(),
+                        rows.next().unwrap(),
+                        rows.next().unwrap(),
+                    );
+                    let mut sums = [0.; 4];
+                    for i in 0..a.len() {
+                        let v = a[i];
+                        sums[0] += w0[i] * v;
+                        sums[1] += w1[i] * v;
+                        sums[2] += w2[i] * v;
+                        sums[3] += w3[i] * v;
                     }
-                });
-            }
+                    *result = sums;
+                }
+                for (dst, w) in tail.iter_mut().zip(rows) {
+                    *dst = w.iter().zip(a).fold(0., |s, (&w, &v)| s + w * v);
+                }
+            });
         }
         Ok(true)
     }
