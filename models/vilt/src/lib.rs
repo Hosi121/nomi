@@ -5,7 +5,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use nomi::{Image, attention, conv};
-use nomi_model_io::{Error, ModelIo};
+use nomi_model_io::{Error, FeatureValues, ModelIo};
 
 const D: usize = 768;
 const LABELS: usize = 3129;
@@ -128,12 +128,24 @@ impl<I: ModelIo> Model<'_, I> {
         Ok(v)
     }
 
-    fn linear(&mut self, x: &[f32], n: usize, out: usize) -> Result<Vec<f32>> {
+    fn linear(&mut self, x: &[f32], n: usize, out: usize) -> Result<FeatureValues> {
         let dim = x.len() / n;
         let bias = self.floats(out)?;
-        let block = (16_384 / dim).clamp(1, out);
+        let workers = if self.io.planes().parallelism(out, dim * n) > 1 {
+            2
+        } else {
+            1
+        };
+        // Each P4 worker accumulates four projection rows in registers. For a
+        // 3,072-wide MLP this needs eight rows (96 KiB) to occupy both cores.
+        let group = if cfg!(target_arch = "riscv32") && n >= 24 && dim >= 32 {
+            4 * workers
+        } else {
+            workers
+        };
+        let block = ((16_384 / dim / group).max(1) * group).min(out);
         let mut weights: Vec<f32> = zeros(block * dim)?;
-        let mut y = zeros(out * n)?;
+        let mut y = FeatureValues::zeros(out * n)?;
         for start in (0..out).step_by(block) {
             let rows = block.min(out - start);
             let w = &mut weights[..rows * dim];
@@ -161,11 +173,11 @@ impl<I: ModelIo> Model<'_, I> {
         Ok(y)
     }
 
-    fn norm(&mut self, x: &[f32], n: usize, eps: f32) -> Result<Vec<f32>> {
+    fn norm(&mut self, x: &[f32], n: usize, eps: f32) -> Result<FeatureValues> {
         let dim = x.len() / n;
         let bias = self.floats(dim)?;
         let weight = self.floats(dim)?;
-        let mut dst = zeros(x.len())?;
+        let mut dst = FeatureValues::zeros(x.len())?;
         for i in 0..n {
             let mean = x[i..].iter().step_by(n).sum::<f32>() / dim as f32;
             let var = x[i..]
@@ -182,7 +194,7 @@ impl<I: ModelIo> Model<'_, I> {
         Ok(dst)
     }
 
-    fn embeddings(&mut self, input: &Input) -> Result<Vec<f32>> {
+    fn embeddings(&mut self, input: &Input) -> Result<FeatureValues> {
         let n = input.ids.len();
         let words = self.take(TEXT_VOCAB * D)?;
         let positions = self.take(MAX_TEXT * D)?;
@@ -218,7 +230,7 @@ impl<I: ModelIo> Model<'_, I> {
         let grid = self.floats(145 * D)?;
         let (w, h) = (input.width / PATCH, input.height / PATCH);
         let p = w * h;
-        let mut patches = zeros(3 * PATCH * PATCH * p)?;
+        let mut patches = FeatureValues::zeros(3 * PATCH * PATCH * p)?;
         for y in 0..input.height {
             for x in 0..input.width {
                 let patch = (y / PATCH) * w + x / PATCH;
@@ -232,7 +244,14 @@ impl<I: ModelIo> Model<'_, I> {
         let visual = self.linear(&patches, p, D)?;
         drop(patches);
         let tokens = n + (1 + p) * input.text_lengths.len();
-        let mut embedded = zeros(D * tokens)?;
+        // Padding is shared by the whole batch, once at the end of each CHW
+        // plane. Softmax still receives only the keys of its own question.
+        let stride = if cfg!(target_arch = "xtensa") {
+            tokens.next_multiple_of(8)
+        } else {
+            tokens
+        };
+        let mut embedded = FeatureValues::zeros(D * stride)?;
         // The trained 12x12 table uses bilinear interpolation with align_corners.
         let axis = |i, extent: usize| {
             let coord = if extent == 1 {
@@ -258,7 +277,7 @@ impl<I: ModelIo> Model<'_, I> {
                         (visual[c * p + j] + (a * (1. - dy) + b * dy)) + modality[D + c];
                 }
             }
-            let row = &mut embedded[c * tokens..(c + 1) * tokens];
+            let row = &mut embedded[c * stride..][..tokens];
             let mut pos = 0;
             let mut src = c * n;
             for &length in &input.text_lengths {
@@ -276,13 +295,18 @@ impl<I: ModelIo> Model<'_, I> {
         Ok(embedded)
     }
 
-    fn layer(&mut self, mut x: Vec<f32>, lengths: &[usize], last: bool) -> Result<Vec<f32>> {
+    fn layer(
+        &mut self,
+        mut x: FeatureValues,
+        lengths: &[usize],
+        last: bool,
+    ) -> Result<FeatureValues> {
         self.io.phase(c"projection");
         let n = x.len() / D;
         let norm = self.norm(&x, n, 1e-12)?;
         // Only the text CLS query reaches the final answer head in the last layer.
         let rows = if last { lengths.len() } else { n };
-        let mut first = zeros(if last { rows * D } else { 0 })?;
+        let mut first = FeatureValues::zeros(if last { rows * D } else { 0 })?;
         if last {
             for c in 0..D {
                 let mut src = c * n;
@@ -298,9 +322,9 @@ impl<I: ModelIo> Model<'_, I> {
         let k = self.linear(&norm, n, D)?;
         let v = self.linear(&norm, n, D)?;
         drop(norm);
-        let mut attention_out = zeros(rows * D)?;
+        let mut attention_out = FeatureValues::zeros(rows * D)?;
         self.io.phase(c"attention");
-        if lengths.len() == 1 {
+        if lengths == [n] {
             let shape = attention::Shape {
                 heads: 12,
                 depth: 64,
@@ -333,16 +357,17 @@ impl<I: ModelIo> Model<'_, I> {
         self.io.phase(c"projection");
         let project = self.linear(&attention_out, rows, D)?;
         drop(attention_out);
-        for (a, b) in x.iter_mut().zip(project) {
+        for (a, b) in x.iter_mut().zip(project.iter()) {
             *a += b;
         }
+        drop(project);
         self.io.phase(c"feed_forward");
         let norm = self.norm(&x, rows, 1e-12)?;
         let mut hidden = self.linear(&norm, rows, 4 * D)?;
         drop(norm);
         gelu(&mut hidden);
         let project = self.linear(&hidden, rows, D)?;
-        for (a, b) in x.iter_mut().zip(project) {
+        for (a, b) in x.iter_mut().zip(project.iter()) {
             *a += b;
         }
         Ok(x)
@@ -359,8 +384,8 @@ fn batch_attention(
     last: bool,
     out: &mut [f32],
 ) -> Result<()> {
-    let n = lengths.iter().sum::<usize>();
-    let rows = if last { lengths.len() } else { n };
+    let n = k.len() / D;
+    let rows = out.len() / D;
     let largest = *lengths.iter().max().ok_or(Error::Shape)?;
     let max_q = if last { 1 } else { largest };
     let mut qs = zeros(64 * max_q)?;
@@ -444,7 +469,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     m.io.phase(c"classifier");
     let cls = m.norm(&x, count, 1e-12)?;
     let mut pool = m.linear(&cls, count, D)?;
-    for v in &mut pool {
+    for v in pool.iter_mut() {
         *v = libm::tanhf(*v);
     }
     let head = m.linear(&pool, count, 2 * D)?;

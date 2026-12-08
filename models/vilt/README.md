@@ -94,6 +94,17 @@ the P4 batch, saving 61.988 s and 32.956 s respectively versus both separate
 calls. The individual questions used 1,013,792 B and 1,019,940 B of peak
 Rust heap on each target.
 
+### Projection layout for both cores
+
+On ESP32-S3 each CHW plane can pad the end of the whole batch to an eight-position boundary. The two questions still have 32 and 33 real tokens, and neither sees padding or the other question in attention. ESP32-P4 streams groups of four projection rows per worker so that the 3,072-channel feed-forward projection can use the register kernel with both cores.
+
+| ESP-EMU target | Two questions with earlier projection layout | Updated layout |
+| --- | ---: | ---: |
+| ESP32-S3 | 135.111 s | 84.411 s |
+| ESP32-P4 | 63.883 s | 57.166 s |
+
+These single two-core runs used the same model file, inputs and output reference. The earlier layout already used the updated general projection kernels at 48 positions. The updated P4 layout also enables the register kernel at 24 positions. All 6,258 logit bit patterns, labels and answer strings matched. Native checks forcing the eight-position stride included reversed and repeated questions, both single inputs and the maximum ten-question batch. Releasing the consumed attention projection before the feed-forward layer brought the maximum batch back to 5,975,120 bytes of native peak heap. [Request hashes, timing and allocation records](../../verification/vilt_projection.json)
+
 To reproduce the device comparison, prepare `one` and `two` directories by
 running the same command with each question individually. Link the same
 `model.bin` into each directory. With the two firmware builds available,
@@ -109,5 +120,5 @@ done
 ```
 
 A bounded Quint check covers image/text span ownership, per-head gather indices
-and in-place final CLS compaction for 336 small shapes. Run it with
+and in-place final CLS compaction for 336 small shapes at each of the compact and eight-position strides. Run it with
 `quint test verification/vilt_batch.qnt --backend typescript`.

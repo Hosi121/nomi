@@ -27,6 +27,11 @@ pub struct FeatureValues {
 }
 
 impl FeatureValues {
+    /// Discard trailing values while retaining the aligned allocation.
+    pub fn truncate(&mut self, len: usize) {
+        self.buffer.truncate(self.first.saturating_add(len));
+    }
+
     pub fn zeros(len: usize) -> Result<Self, Error> {
         let extra = if cfg!(target_arch = "xtensa") { 3 } else { 0 };
         let capacity = len.checked_add(extra).ok_or(Error::Shape)?;
