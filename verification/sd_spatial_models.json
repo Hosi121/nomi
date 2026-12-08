@@ -39,26 +39,68 @@
             {
               "file": 0,
               "read_bytes": 99017932,
+              "write_bytes": 0,
               "read_us": 16312850,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1827
             },
             {
               "file": 1,
               "read_bytes": 2624424,
+              "write_bytes": 0,
               "read_us": 423187,
+              "write_us": 0,
               "seeks": 1,
               "calls": 2
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 3499200,
+              "read_us": 0,
               "write_us": 18842035,
               "seeks": 1,
               "calls": 1080
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 524467,
+              "read_us": 435399,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1645694,
+              "read_us": 520104,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 14483022,
+              "read_us": 4683435,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 1364606,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 29834782,
+              "read_us": 9347692,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 15633353,
+              "read_us": 1749407,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 20532776,
@@ -81,26 +123,68 @@
             {
               "file": 0,
               "read_bytes": 99017932,
+              "write_bytes": 0,
               "read_us": 8679287,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1827
             },
             {
               "file": 1,
               "read_bytes": 2624424,
+              "write_bytes": 0,
               "read_us": 209236,
+              "write_us": 0,
               "seeks": 1,
               "calls": 2
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 3499200,
+              "read_us": 0,
               "write_us": 227905,
               "seeks": 1,
               "calls": 1080
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 226195,
+              "read_us": 216616,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 698041,
+              "read_us": 279792,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 5923562,
+              "read_us": 2490612,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 440339,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 12062999,
+              "read_us": 4971183,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 6042786,
+              "read_us": 930320,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 828269,
@@ -125,26 +209,68 @@
             {
               "file": 0,
               "read_bytes": 99017932,
+              "write_bytes": 0,
               "read_us": 16311474,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1827
             },
             {
               "file": 1,
               "read_bytes": 680424,
+              "write_bytes": 0,
               "read_us": 134076,
+              "write_us": 0,
               "seeks": 141,
               "calls": 281
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 3499200,
+              "read_us": 0,
               "write_us": 20349603,
               "seeks": 1,
               "calls": 1080
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 219816,
+              "read_us": 146296,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1645664,
+              "read_us": 520107,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 14482436,
+              "read_us": 4682792,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 1364641,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 29834020,
+              "read_us": 9346998,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 15633421,
+              "read_us": 1749357,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 20533707,
@@ -167,26 +293,68 @@
             {
               "file": 0,
               "read_bytes": 99017932,
+              "write_bytes": 0,
               "read_us": 8679267,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1827
             },
             {
               "file": 1,
               "read_bytes": 680424,
+              "write_bytes": 0,
               "read_us": 73546,
+              "write_us": 0,
               "seeks": 141,
               "calls": 281
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 3499200,
+              "read_us": 0,
               "write_us": 227907,
               "seeks": 1,
               "calls": 1080
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 86360,
+              "read_us": 80926,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 698054,
+              "read_us": 279799,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 5923545,
+              "read_us": 2490589,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 440365,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 12063040,
+              "read_us": 4971187,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 6042729,
+              "read_us": 930312,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 290304,
@@ -211,26 +379,68 @@
             {
               "file": 0,
               "read_bytes": 99017932,
+              "write_bytes": 0,
               "read_us": 9226132,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1827
             },
             {
               "file": 1,
               "read_bytes": 680424,
+              "write_bytes": 0,
               "read_us": 134143,
+              "write_us": 0,
               "seeks": 141,
               "calls": 281
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 3499200,
+              "read_us": 0,
               "write_us": 334042,
               "seeks": 1,
               "calls": 214
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 219883,
+              "read_us": 146351,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1428866,
+              "read_us": 303322,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 12476491,
+              "read_us": 2676967,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 1364669,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 25734813,
+              "read_us": 5248326,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 14869345,
+              "read_us": 985309,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 518149,
@@ -253,26 +463,68 @@
             {
               "file": 0,
               "read_bytes": 99017932,
+              "write_bytes": 0,
               "read_us": 8679269,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1827
             },
             {
               "file": 1,
               "read_bytes": 680424,
+              "write_bytes": 0,
               "read_us": 73543,
+              "write_us": 0,
               "seeks": 141,
               "calls": 281
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 3499200,
+              "read_us": 0,
               "write_us": 202878,
               "seeks": 1,
               "calls": 214
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 86369,
+              "read_us": 80923,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 698048,
+              "read_us": 279788,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 5923583,
+              "read_us": 2490628,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 440370,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 12063004,
+              "read_us": 4971164,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 6042710,
+              "read_us": 930309,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 267229,
@@ -325,26 +577,68 @@
             {
               "file": 0,
               "read_bytes": 98335952,
+              "write_bytes": 0,
               "read_us": 9422414,
+              "write_us": 0,
               "seeks": 9,
               "calls": 1816
             },
             {
               "file": 1,
               "read_bytes": 176424,
+              "write_bytes": 0,
               "read_us": 31000,
+              "write_us": 0,
               "seeks": 5,
               "calls": 197
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 240000,
+              "read_us": 0,
               "write_us": 287517,
               "seeks": 1,
               "calls": 200
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 119470,
+              "read_us": 55148,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1199278,
+              "read_us": 247673,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 10169291,
+              "read_us": 2815283,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 1032246,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 22603074,
+              "read_us": 5334212,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 12949693,
+              "read_us": 1001098,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 306031,
@@ -367,26 +661,68 @@
             {
               "file": 0,
               "read_bytes": 98335952,
+              "write_bytes": 0,
               "read_us": 8628783,
+              "write_us": 0,
               "seeks": 9,
               "calls": 1816
             },
             {
               "file": 1,
               "read_bytes": 176424,
+              "write_bytes": 0,
               "read_us": 15153,
+              "write_us": 0,
               "seeks": 5,
               "calls": 197
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 240000,
+              "read_us": 0,
               "write_us": 33087,
               "seeks": 1,
               "calls": 200
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 34519,
+              "read_us": 29774,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 577122,
+              "read_us": 220413,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 5057271,
+              "read_us": 2491151,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 334269,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 10922812,
+              "read_us": 4972112,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 5335827,
+              "read_us": 930486,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 39626,
@@ -438,26 +774,68 @@
             {
               "file": 0,
               "read_bytes": 99017936,
+              "write_bytes": 0,
               "read_us": 9471509,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1828
             },
             {
               "file": 1,
               "read_bytes": 272184,
+              "write_bytes": 0,
               "read_us": 68437,
+              "write_us": 0,
               "seeks": 141,
               "calls": 281
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 559872,
+              "read_us": 0,
               "write_us": 896858,
               "seeks": 1,
               "calls": 432
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 156999,
+              "read_us": 92585,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1321749,
+              "read_us": 302124,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 10169101,
+              "read_us": 2815100,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 1032470,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 22653037,
+              "read_us": 5328872,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 12462008,
+              "read_us": 1001265,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 933778,
@@ -480,26 +858,68 @@
             {
               "file": 0,
               "read_bytes": 99017936,
+              "write_bytes": 0,
               "read_us": 8688237,
+              "write_us": 0,
               "seeks": 4,
               "calls": 1828
             },
             {
               "file": 1,
               "read_bytes": 272184,
+              "write_bytes": 0,
               "read_us": 33740,
+              "write_us": 0,
               "seeks": 141,
               "calls": 281
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 559872,
+              "read_us": 0,
               "write_us": 56503,
               "seeks": 1,
               "calls": 432
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 53157,
+              "read_us": 48364,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 655848,
+              "read_us": 279859,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 5057367,
+              "read_us": 2491177,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 334321,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 10935091,
+              "read_us": 4972101,
+              "write_us": 0
+            },
+            "depth_head": {
+              "visits": 1,
+              "elapsed_us": 5159053,
+              "read_us": 930476,
+              "write_us": 0
+            },
             "output": {
               "visits": 1,
               "elapsed_us": 69412,
@@ -531,26 +951,50 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 3824265,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 307240,
+              "write_bytes": 0,
               "read_us": 52267,
+              "write_us": 0,
               "seeks": 1,
               "calls": 323
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 307200,
+              "read_us": 0,
               "write_us": 35078,
               "seeks": 1,
               "calls": 3
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 1,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 6706,
+              "read_us": 6653,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 1,
+              "elapsed_us": 144462,
+              "read_us": 52267,
+              "write_us": 0
+            },
             "conv_3x3": {
               "visits": 46,
               "elapsed_us": 70664216,
@@ -563,10 +1007,28 @@
               "read_us": 955124,
               "write_us": 0
             },
+            "tensor_moves": {
+              "visits": 49,
+              "elapsed_us": 227724,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 157797,
+              "read_us": 0,
+              "write_us": 0
+            },
             "prototype_head": {
               "visits": 1,
               "elapsed_us": 21498524,
               "read_us": 70654,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 27800,
+              "read_us": 0,
               "write_us": 0
             },
             "point_masks": {
@@ -591,26 +1053,50 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 1888020,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 307240,
+              "write_bytes": 0,
               "read_us": 27999,
+              "write_us": 0,
               "seeks": 1,
               "calls": 323
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 307200,
+              "read_us": 0,
               "write_us": 21177,
               "seeks": 1,
               "calls": 3
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 1,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 3950,
+              "read_us": 3930,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 1,
+              "elapsed_us": 34936,
+              "read_us": 27999,
+              "write_us": 0
+            },
             "conv_3x3": {
               "visits": 47,
               "elapsed_us": 33101437,
@@ -621,6 +1107,24 @@
               "visits": 29,
               "elapsed_us": 5562063,
               "read_us": 482610,
+              "write_us": 0
+            },
+            "tensor_moves": {
+              "visits": 50,
+              "elapsed_us": 130776,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 33843,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 7092,
+              "read_us": 0,
               "write_us": 0
             },
             "point_masks": {
@@ -647,26 +1151,50 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 3824762,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 307240,
+              "write_bytes": 0,
               "read_us": 52253,
+              "write_us": 0,
               "seeks": 1,
               "calls": 323
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 307200,
+              "read_us": 0,
               "write_us": 35094,
               "seeks": 1,
               "calls": 3
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 1,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 6706,
+              "read_us": 6653,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 1,
+              "elapsed_us": 144446,
+              "read_us": 52253,
+              "write_us": 0
+            },
             "conv_3x3": {
               "visits": 46,
               "elapsed_us": 70664658,
@@ -679,10 +1207,28 @@
               "read_us": 955131,
               "write_us": 0
             },
+            "tensor_moves": {
+              "visits": 49,
+              "elapsed_us": 227722,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 157797,
+              "read_us": 0,
+              "write_us": 0
+            },
             "prototype_head": {
               "visits": 1,
               "elapsed_us": 21498625,
               "read_us": 70713,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 27995,
+              "read_us": 0,
               "write_us": 0
             },
             "point_masks": {
@@ -707,26 +1253,50 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 1888037,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 307240,
+              "write_bytes": 0,
               "read_us": 28002,
+              "write_us": 0,
               "seeks": 1,
               "calls": 323
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 307200,
+              "read_us": 0,
               "write_us": 21181,
               "seeks": 1,
               "calls": 3
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 2,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 3950,
+              "read_us": 3930,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 1,
+              "elapsed_us": 34936,
+              "read_us": 28002,
+              "write_us": 0
+            },
             "conv_3x3": {
               "visits": 47,
               "elapsed_us": 33101448,
@@ -737,6 +1307,24 @@
               "visits": 29,
               "elapsed_us": 5562067,
               "read_us": 482598,
+              "write_us": 0
+            },
+            "tensor_moves": {
+              "visits": 50,
+              "elapsed_us": 130784,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 33843,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 7169,
+              "read_us": 0,
               "write_us": 0
             },
             "point_masks": {
@@ -770,26 +1358,39 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 1887943,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 307232,
+              "write_bytes": 0,
               "read_us": 27001,
+              "write_us": 0,
               "seeks": 1,
               "calls": 4
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 204800,
+              "read_us": 0,
               "write_us": 15401,
               "seeks": 1,
               "calls": 2
             }
           ],
-          "stages": {},
+          "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 38966996,
+              "read_us": 1914944,
+              "write_us": 15401
+            }
+          },
           "boot_elf_sha256_prefix": "d8a3e92e9",
           "uart_sha256": "e62566c88a1c32ebcca2196de79c057e625e3057d6b7f31b8b6875e22c9bda65",
           "firmware_sha256": "70248074bd9d7358529e88ed7816103194fc3fec8b389add680b662222a9842a"
@@ -807,26 +1408,39 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 3824440,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 307232,
+              "write_bytes": 0,
               "read_us": 49871,
+              "write_us": 0,
               "seeks": 1,
               "calls": 4
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 204800,
+              "read_us": 0,
               "write_us": 25600,
               "seeks": 1,
               "calls": 2
             }
           ],
-          "stages": {},
+          "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 107119442,
+              "read_us": 3874311,
+              "write_us": 25600
+            }
+          },
           "boot_elf_sha256_prefix": "ff5eeb349",
           "uart_sha256": "fa17017ea8a934511298f55868fe7c95c5669fdc4c1f589aa7231f1891d9fa54",
           "firmware_sha256": "6b9ef6a6cd3ad69dfe440f6d0ec591ecfed025801b359462af65ccfe521ea0af"
@@ -851,20 +1465,26 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 2261542,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 602144,
+              "write_bytes": 0,
               "read_us": 98035,
+              "write_us": 0,
               "seeks": 1,
               "calls": 59
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 401408,
+              "read_us": 0,
               "write_us": 36880,
               "seeks": 1,
               "calls": 2
@@ -880,6 +1500,24 @@
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 1,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 6427,
+              "read_us": 6377,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 2,
+              "elapsed_us": 497183,
+              "read_us": 98035,
+              "write_us": 230455
+            },
             "conv_3x3": {
               "visits": 47,
               "elapsed_us": 180483059,
@@ -891,6 +1529,30 @@
               "elapsed_us": 38286901,
               "read_us": 7860712,
               "write_us": 2809928
+            },
+            "tensor_moves": {
+              "visits": 50,
+              "elapsed_us": 19771054,
+              "read_us": 12495465,
+              "write_us": 6184433
+            },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 532612,
+              "read_us": 129759,
+              "write_us": 57311
+            },
+            "read_heads": {
+              "visits": 1,
+              "elapsed_us": 558653,
+              "read_us": 522712,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 40780,
+              "read_us": 0,
+              "write_us": 0
             },
             "point_masks": {
               "visits": 1,
@@ -916,20 +1578,26 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 2255092,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 602144,
+              "write_bytes": 0,
               "read_us": 98021,
+              "write_us": 0,
               "seeks": 1,
               "calls": 59
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 401408,
+              "read_us": 0,
               "write_us": 36865,
               "seeks": 1,
               "calls": 2
@@ -945,6 +1613,24 @@
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 2,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 6430,
+              "read_us": 6379,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 2,
+              "elapsed_us": 497039,
+              "read_us": 98021,
+              "write_us": 230308
+            },
             "conv_3x3": {
               "visits": 46,
               "elapsed_us": 141705161,
@@ -957,11 +1643,35 @@
               "read_us": 6505574,
               "write_us": 2048593
             },
+            "tensor_moves": {
+              "visits": 49,
+              "elapsed_us": 17962386,
+              "read_us": 11421280,
+              "write_us": 5565059
+            },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 532731,
+              "read_us": 129766,
+              "write_us": 57412
+            },
             "prototype_head": {
               "visits": 1,
               "elapsed_us": 42586300,
               "read_us": 444457,
               "write_us": 175310
+            },
+            "read_heads": {
+              "visits": 1,
+              "elapsed_us": 558668,
+              "read_us": 522769,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 40779,
+              "read_us": 0,
+              "write_us": 0
             },
             "point_masks": {
               "visits": 1,
@@ -985,26 +1695,50 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 1888000,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 602144,
+              "write_bytes": 0,
               "read_us": 54250,
+              "write_us": 0,
               "seeks": 1,
               "calls": 451
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 401408,
+              "read_us": 0,
               "write_us": 26439,
               "seeks": 1,
               "calls": 2
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 1,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 3950,
+              "read_us": 3930,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 1,
+              "elapsed_us": 67547,
+              "read_us": 54250,
+              "write_us": 0
+            },
             "conv_3x3": {
               "visits": 47,
               "elapsed_us": 62489834,
@@ -1015,6 +1749,24 @@
               "visits": 29,
               "elapsed_us": 9618270,
               "read_us": 482564,
+              "write_us": 0
+            },
+            "tensor_moves": {
+              "visits": 50,
+              "elapsed_us": 255563,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 69648,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 10418,
+              "read_us": 0,
               "write_us": 0
             },
             "point_masks": {
@@ -1041,20 +1793,26 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 2252347,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 602144,
+              "write_bytes": 0,
               "read_us": 97694,
+              "write_us": 0,
               "seeks": 1,
               "calls": 17
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 401408,
+              "read_us": 0,
               "write_us": 37517,
               "seeks": 1,
               "calls": 2
@@ -1070,6 +1828,24 @@
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 2,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 6419,
+              "read_us": 6368,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 2,
+              "elapsed_us": 4728,
+              "read_us": 410,
+              "write_us": 0
+            },
             "camera_stem": {
               "visits": 1,
               "elapsed_us": 5174792,
@@ -1082,17 +1858,41 @@
               "read_us": 6484375,
               "write_us": 2072905
             },
+            "tensor_moves": {
+              "visits": 20,
+              "elapsed_us": 6123508,
+              "read_us": 3993921,
+              "write_us": 1747372
+            },
             "conv_3x3": {
               "visits": 44,
               "elapsed_us": 94837229,
               "read_us": 8144815,
               "write_us": 2353091
             },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 527086,
+              "read_us": 125873,
+              "write_us": 55653
+            },
             "prototype_head": {
               "visits": 1,
               "elapsed_us": 27153155,
               "read_us": 451047,
               "write_us": 153685
+            },
+            "read_heads": {
+              "visits": 1,
+              "elapsed_us": 558370,
+              "read_us": 522438,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 40684,
+              "read_us": 0,
+              "write_us": 0
             },
             "point_masks": {
               "visits": 1,
@@ -1104,6 +1904,19 @@
           "boot_elf_sha256_prefix": "a7960f1c5",
           "uart_sha256": "6020f8dddfd6d6c4d10ffd82ea4206cfff85ab807bea010a44cae41b3c7b340e",
           "firmware_sha256": "1d0baf50f870f1292acc24b45700eef0411ceff38e83faeaa33d0c5e85bcc367"
+        }
+      },
+      "shipping": {
+        "esp32s3": {
+          "elapsed_us": 167812958,
+          "peak_rust_heap": 5879444,
+          "model_read": 23629476,
+          "input_read": 602144,
+          "output_written": 401408,
+          "parallel_jobs": 8822,
+          "boot_elf_sha256_prefix": "1e18c12ae",
+          "uart_sha256": "797c51124942d298bc97fa585b043f7301c9953d483a256e257d76a7478649c3",
+          "firmware_sha256": "5d4ca28bc936a06a42a60e5cc021ed65459ec7818f8d59809a864b89608a9029"
         }
       }
     },
@@ -1125,26 +1938,39 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 1888018,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 1228832,
+              "write_bytes": 0,
               "read_us": 107606,
+              "write_us": 0,
               "seeks": 1,
               "calls": 4
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 819200,
+              "read_us": 0,
               "write_us": 50233,
               "seeks": 1,
               "calls": 2
             }
           ],
-          "stages": {},
+          "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 146694703,
+              "read_us": 1995624,
+              "write_us": 50233
+            }
+          },
           "boot_elf_sha256_prefix": "e461b92c1",
           "uart_sha256": "0bcec5e0c203604c3e68c3a57557ab38d98b1b6bb8f9c7d6315610fc09454a73",
           "firmware_sha256": "9ed3fb93d9e0cb32f61037c51043636688c692cb95f3c28bbd108776e0a56cbf"
@@ -1162,20 +1988,26 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 2250217,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 1228832,
+              "write_bytes": 0,
               "read_us": 198913,
+              "write_us": 0,
               "seeks": 1,
               "calls": 23
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 819200,
+              "read_us": 0,
               "write_us": 75697,
               "seeks": 1,
               "calls": 2
@@ -1191,6 +2023,24 @@
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 1,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 6430,
+              "read_us": 6380,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 2,
+              "elapsed_us": 2063,
+              "read_us": 543,
+              "write_us": 0
+            },
             "camera_stem": {
               "visits": 1,
               "elapsed_us": 14544843,
@@ -1203,17 +2053,41 @@
               "read_us": 12739099,
               "write_us": 4228015
             },
+            "tensor_moves": {
+              "visits": 49,
+              "elapsed_us": 36951363,
+              "read_us": 23556664,
+              "write_us": 11554038
+            },
             "conv_3x3": {
               "visits": 44,
               "elapsed_us": 264892056,
               "read_us": 15151323,
               "write_us": 4824972
             },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 1148137,
+              "read_us": 291114,
+              "write_us": 118848
+            },
             "prototype_head": {
               "visits": 1,
               "elapsed_us": 87154519,
               "read_us": 876482,
               "write_us": 321296
+            },
+            "read_heads": {
+              "visits": 1,
+              "elapsed_us": 1133699,
+              "read_us": 1063378,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 52876,
+              "read_us": 0,
+              "write_us": 0
             },
             "point_masks": {
               "visits": 1,
@@ -1239,20 +2113,26 @@
             {
               "file": 0,
               "read_bytes": 23629476,
+              "write_bytes": 0,
               "read_us": 2260118,
+              "write_us": 0,
               "seeks": 1,
               "calls": 932
             },
             {
               "file": 1,
               "read_bytes": 1228832,
+              "write_bytes": 0,
               "read_us": 198940,
+              "write_us": 0,
               "seeks": 1,
               "calls": 23
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 819200,
+              "read_us": 0,
               "write_us": 76051,
               "seeks": 1,
               "calls": 2
@@ -1268,6 +2148,24 @@
             }
           ],
           "stages": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 1,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "model_plan": {
+              "visits": 1,
+              "elapsed_us": 6419,
+              "read_us": 6367,
+              "write_us": 0
+            },
+            "image": {
+              "visits": 2,
+              "elapsed_us": 3927,
+              "read_us": 543,
+              "write_us": 0
+            },
             "camera_stem": {
               "visits": 1,
               "elapsed_us": 10826461,
@@ -1280,17 +2178,41 @@
               "read_us": 12679324,
               "write_us": 4300326
             },
+            "tensor_moves": {
+              "visits": 20,
+              "elapsed_us": 12506838,
+              "read_us": 8144160,
+              "write_us": 3634401
+            },
             "conv_3x3": {
               "visits": 44,
               "elapsed_us": 185136787,
               "read_us": 15155102,
               "write_us": 4953099
             },
+            "pool": {
+              "visits": 3,
+              "elapsed_us": 1136709,
+              "read_us": 280781,
+              "write_us": 117747
+            },
             "prototype_head": {
               "visits": 1,
               "elapsed_us": 54937912,
               "read_us": 867684,
               "write_us": 310922
+            },
+            "read_heads": {
+              "visits": 1,
+              "elapsed_us": 1142700,
+              "read_us": 1072325,
+              "write_us": 0
+            },
+            "proposals": {
+              "visits": 1,
+              "elapsed_us": 52675,
+              "read_us": 0,
+              "write_us": 0
             },
             "point_masks": {
               "visits": 1,
@@ -1395,16 +2317,22 @@
             {
               "file": 0,
               "read_bytes": 100381900,
-              "read_us": 16776877
+              "write_bytes": 0,
+              "read_us": 16776877,
+              "write_us": 0
             },
             {
               "file": 1,
               "read_bytes": 338712,
-              "read_us": 54995
+              "write_bytes": 0,
+              "read_us": 54995,
+              "write_us": 0
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 451584,
+              "read_us": 0,
               "write_us": 597378
             }
           ],
@@ -1423,16 +2351,22 @@
             {
               "file": 0,
               "read_bytes": 100381900,
-              "read_us": 8933851
+              "write_bytes": 0,
+              "read_us": 8933851,
+              "write_us": 0
             },
             {
               "file": 1,
               "read_bytes": 338712,
-              "read_us": 27165
+              "write_bytes": 0,
+              "read_us": 27165,
+              "write_us": 0
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 451584,
+              "read_us": 0,
               "write_us": 49947
             }
           ],
@@ -1480,20 +2414,26 @@
             {
               "file": 0,
               "read_bytes": 275356876,
+              "write_bytes": 0,
               "read_us": 45439361,
+              "write_us": 0,
               "seeks": 497,
               "calls": 4976
             },
             {
               "file": 1,
               "read_bytes": 786456,
+              "write_bytes": 0,
               "read_us": 127335,
+              "write_us": 0,
               "seeks": 1,
               "calls": 2
             },
             {
               "file": 2,
+              "read_bytes": 0,
               "write_bytes": 1048576,
+              "read_us": 0,
               "write_us": 7168797,
               "seeks": 1,
               "calls": 512
@@ -1538,6 +2478,46 @@
           "boot_elf_sha256_prefix": "9c332efda",
           "uart_sha256": "266a3cc3389699b9195b3987fb95a6098976e3d93703cec574cd88f5fc28d594",
           "firmware_sha256": "305544dbcdbb4872e34fe5a0c5acf43f2097f3d8340437fc39bc6eb2cc77fcba"
+        },
+        "esp32p4": {
+          "elapsed_us": 465713568,
+          "peak_rust_heap": 25717520,
+          "model_read": 105155788,
+          "input_read": 786456,
+          "output_written": 1048576,
+          "parallel_jobs": 24361,
+          "files": [
+            {
+              "file": 0,
+              "read_bytes": 105155788,
+              "write_bytes": 0,
+              "read_us": 9230568,
+              "write_us": 0,
+              "seeks": 41,
+              "calls": 1935
+            },
+            {
+              "file": 1,
+              "read_bytes": 786456,
+              "write_bytes": 0,
+              "read_us": 62895,
+              "write_us": 0,
+              "seeks": 1,
+              "calls": 2
+            },
+            {
+              "file": 2,
+              "read_bytes": 0,
+              "write_bytes": 1048576,
+              "read_us": 0,
+              "write_us": 78570,
+              "seeks": 1,
+              "calls": 512
+            }
+          ],
+          "boot_elf_sha256_prefix": "e7f53e4fa",
+          "uart_sha256": "f812e3093befb6b1773a176c588326b0aee23a55f1c3f25fe30363402eb51b06",
+          "firmware_sha256": "6b45f3454ff5f69a2b6eb2b00ea869b558fa87f3a508baca815100df7d6d3d91"
         }
       }
     }

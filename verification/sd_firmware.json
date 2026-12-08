@@ -1,0 +1,84 @@
+{
+  "scope": "ESP-IDF 5.5.2 unprofiled default build, release Rust, one depth-only image and one image with all six family adapters. The merged flash binary includes bootloader and partition table. Every request was compared byte-for-byte with the native output in ESP-EMU 1.5.0. Weights are deployed separately on SD.",
+  "build": "examples/model-sd; set IDF_TARGET, pass -D NOMI_MODELS=depth or -D NOMI_MODELS=sam,depth,whisper,vilt,promptsam,smolvlm, leave NOMI_MODEL_IO_PROFILE off; idf.py build merge-bin.",
+  "targets": {
+    "esp32s3": {
+      "depth": {
+        "application_bytes": 361872,
+        "merged_flash_bytes": 427408,
+        "application_sha256": "ac8318a8f42b923990720930694a45f9319113b8dc66b966a139c2ad77575c15",
+        "merged_flash_sha256": "435d67a2dc596b031651ec9c4cb5034138821cbb6f30c480cee08a17f770b179",
+        "verified_requests": {
+          "depth_relative_42x28": {
+            "elapsed_us": 13896747,
+            "peak_rust_heap": 315328,
+            "output_written": 10584,
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f"
+          }
+        }
+      },
+      "all": {
+        "application_bytes": 606912,
+        "merged_flash_bytes": 672448,
+        "application_sha256": "52761290154a876593e2c04ef13b67f2de3cef26886925268a70dfcf74feae8d",
+        "merged_flash_sha256": "cee07ece30e36c64f9d123f12fbf44b05c6070b4041b928222bb75921b763709",
+        "verified_requests": {
+          "fastsam_64_two_clicks": {
+            "elapsed_us": 10402030,
+            "peak_rust_heap": 393052,
+            "output_written": 8192,
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "efficient_sam_small_256_cached_three_prompts": {
+            "elapsed_us": 10858871,
+            "peak_rust_heap": 1552492,
+            "output_written": 16236,
+            "input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
+            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
+          }
+        }
+      }
+    },
+    "esp32p4": {
+      "depth": {
+        "application_bytes": 384720,
+        "merged_flash_bytes": 450256,
+        "application_sha256": "a3191b0f6eb3f57c835cf2837af16f1f3c5c6c3216f726434878d9e079bf288d",
+        "merged_flash_sha256": "371bc1f39051eefa09a03e912e59af34431f4e3bcea8f5e629459b129ccc4d80",
+        "verified_requests": {
+          "depth_relative_42x28": {
+            "elapsed_us": 10333316,
+            "peak_rust_heap": 315328,
+            "output_written": 10584,
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f"
+          }
+        }
+      },
+      "all": {
+        "application_bytes": 602288,
+        "merged_flash_bytes": 667824,
+        "application_sha256": "9d111c927731a0821abe641e8afe032ea55c6594e7cdd3d3de13bc8859d2cb79",
+        "merged_flash_sha256": "3f2f4f9135440b3d0618b0a88c583fa99d40fbf11af4aec08c5f05605d636c46",
+        "verified_requests": {
+          "fastsam_64_two_clicks": {
+            "elapsed_us": 4847134,
+            "peak_rust_heap": 393052,
+            "output_written": 8192,
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "efficient_sam_small_256_cached_three_prompts": {
+            "elapsed_us": 7220244,
+            "peak_rust_heap": 1552384,
+            "output_written": 16236,
+            "input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
+            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
+          }
+        }
+      }
+    }
+  }
+}
