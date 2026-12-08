@@ -607,5 +607,166 @@
         }
       }
     }
+  },
+  "fp32_spatial_tiles": {
+    "environment": "Same 320x320 YOLO11n verification firmware and input as yolo11n_320.profile. Only the register tile width of add_plane3 (dense 3x3 CHW interior, both strides) varies. Each clean frame has a paired profiled frame and all 302,400 raw model outputs equal the baseline bits. ConvPair contains two convolutions.",
+    "decision": "Use six interior positions per tile. It shortened clean single- and dual-core frames on both chips. Eight used more code and was slower on P4 and on a single S3 core, while edging out six on the dual-core S3 frame.",
+    "quint": "conv_strips.qnt spatialTileTest checks strides 1 and 2 for widths 3 through 96, including partial tiles.",
+    "chips": {
+      "esp32p4": {
+        "4": {
+          "application_bytes": 249072,
+          "firmware_sha256": "20b5a388fbd97667cb7049eba21a034577cfc0a197c315adf328084d16ed14a8",
+          "frames": {
+            "1": {
+              "control_us": 8683997,
+              "profiled_us": 8683999,
+              "conv_3x3_dense_us": 4488626,
+              "conv_pair_us": 1604944
+            },
+            "2": {
+              "control_us": 4709005,
+              "profiled_us": 4709005,
+              "conv_3x3_dense_us": 2220572,
+              "conv_pair_us": 1176871
+            }
+          }
+        },
+        "6": {
+          "application_bytes": 249584,
+          "firmware_sha256": "7091a11dc1fb3ddb635742b2f5e2b391c114065f3a0c487c68219219d14bb4b1",
+          "frames": {
+            "1": {
+              "control_us": 8628296,
+              "profiled_us": 8628297,
+              "conv_3x3_dense_us": 4461728,
+              "conv_pair_us": 1580909
+            },
+            "2": {
+              "control_us": 4687725,
+              "profiled_us": 4687726,
+              "conv_3x3_dense_us": 2222189,
+              "conv_pair_us": 1180652
+            }
+          }
+        },
+        "8": {
+          "application_bytes": 249952,
+          "firmware_sha256": "dfdd2f6dd802ff20df73a2c323390a53e34ec8e5fd9ddc1951463a87eb209ddd",
+          "frames": {
+            "1": {
+              "control_us": 8638940,
+              "profiled_us": 8638941,
+              "conv_3x3_dense_us": 4447629,
+              "conv_pair_us": 1611779
+            },
+            "2": {
+              "control_us": 4691881,
+              "profiled_us": 4691882,
+              "conv_3x3_dense_us": 2213216,
+              "conv_pair_us": 1177679
+            }
+          }
+        }
+      },
+      "esp32s3": {
+        "4": {
+          "application_bytes": 232800,
+          "firmware_sha256": "ef222d3f119c619358b9373c5c47d589b29c72e9ffa0205208e2dbc5e0232953",
+          "frames": {
+            "1": {
+              "control_us": 25765661,
+              "profiled_us": 25765662,
+              "conv_3x3_dense_us": 13307074,
+              "conv_pair_us": 4956273
+            },
+            "2": {
+              "control_us": 14078070,
+              "profiled_us": 14093381,
+              "conv_3x3_dense_us": 6606855,
+              "conv_pair_us": 3786412
+            }
+          }
+        },
+        "6": {
+          "application_bytes": 233168,
+          "firmware_sha256": "33c7a10b94fe53a4d7163e82b42f34ef0e098ada0252f14f89dc5bbf17bda919",
+          "frames": {
+            "1": {
+              "control_us": 25154708,
+              "profiled_us": 25154709,
+              "conv_3x3_dense_us": 12723044,
+              "conv_pair_us": 4932099
+            },
+            "2": {
+              "control_us": 13735610,
+              "profiled_us": 13735613,
+              "conv_3x3_dense_us": 6329174,
+              "conv_pair_us": 3720982
+            }
+          }
+        },
+        "8": {
+          "application_bytes": 233408,
+          "firmware_sha256": "98e2f479d1e17eed133e80221ab4939c20517b515ff325ae462fe158e145a9e4",
+          "frames": {
+            "1": {
+              "control_us": 25249573,
+              "profiled_us": 25249575,
+              "conv_3x3_dense_us": 12787583,
+              "conv_pair_us": 4961454
+            },
+            "2": {
+              "control_us": 13705857,
+              "profiled_us": 13705859,
+              "conv_3x3_dense_us": 6309191,
+              "conv_pair_us": 3740343
+            }
+          }
+        }
+      }
+    },
+    "fastsam_64_two_clicks": {
+      "esp32s3": {
+        "hashes": {
+          "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+          "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+          "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+        },
+        "model_read": 23629476,
+        "output_bytes": 8192,
+        "peak_rust_heap": 393052,
+        "tiles": {
+          "4": {
+            "elapsed_us": 10205737,
+            "firmware_sha256": "590abee61ea4018b170d3a2d6defe3b2f113f0bcadce38fe83836861327ef4eb"
+          },
+          "6": {
+            "elapsed_us": 10165384,
+            "firmware_sha256": "68144549f4b49792b5254ddb786ddaf289e7aba05f79060579cf7c2e61be9e95"
+          }
+        }
+      },
+      "esp32p4": {
+        "hashes": {
+          "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+          "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+          "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+        },
+        "model_read": 23629476,
+        "output_bytes": 8192,
+        "peak_rust_heap": 393052,
+        "tiles": {
+          "4": {
+            "elapsed_us": 4647860,
+            "firmware_sha256": "7a90ce25d8d8a16d9142ebeb367b34321870fe3f51f5bea20d1ac417c7e128f9"
+          },
+          "6": {
+            "elapsed_us": 4642420,
+            "firmware_sha256": "34003493f9556f582a964352b79d30252f66dc24f6cacf052c653cb9b898cb5f"
+          }
+        }
+      }
+    }
   }
 }

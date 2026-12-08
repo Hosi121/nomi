@@ -80,6 +80,22 @@ module conv_strips {
     0.to(stride/4-2).forall(start => 1.to((stride-4*start)/8).forall(tiles =>
       Set(1,2,5,58).forall(channels => project8(stride,4*start,8*tiles,channels))))))
 
+  // A padded 3x3 interior tile starts after the clipped left pixel. Follow
+  // its input cursor and compare all three horizontal taps to scalar indexing.
+  run spatialTileTest = assert(3.to(96).forall(width => Set(1,2).forall(step => {
+    val end = (width-2)/step + 1
+    val tiles = (end-1)/6
+    val cursor = range(0,tiles).foldl({ src: step-1, dst: 1, ok: true }, (s, _) => {
+      val stop = s.src + 5*step + 3
+      { src: s.src + 6*step, dst: s.dst+6,
+        ok: s.ok and stop <= width and 0.to(5).forall(i => 0.to(2).forall(k =>
+          s.src+i*step+k == (s.dst+i)*step+k-1)) }
+    })
+    cursor.ok and cursor.dst <= end and end-cursor.dst < 6 and
+      cursor.dst.to(end-1).forall(x => cursor.src+(x-cursor.dst)*step+2 < width) and
+      end <= (width-1)/step+1
+  })))
+
   // One 8-byte INT8 load feeds eight MACs into sixteen output lanes.
   // Each pixel restarts the filter cursor, including at an 8-byte offset.
   run halfVectorTest = assert(Set(8,24,40,56).forall(channels =>

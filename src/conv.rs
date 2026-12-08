@@ -222,6 +222,7 @@ fn add_plane3<const STEP: usize>(
     out: &mut [f32],
     output_y: usize,
 ) {
+    const PIXELS: usize = 6;
     let width = s.input.width;
     let end_x = ((width - 2) / STEP + 1).min(s.output.width);
     let coeffs = filter.as_chunks::<3>().0;
@@ -246,9 +247,9 @@ fn add_plane3<const STEP: usize>(
             let [wa, wb, wc] = coeffs[0];
             let [wd, we, wf] = coeffs[1];
             let [wg, wh, wi] = coeffs[2];
-            let (tiles, tail) = bulk[1..].as_chunks_mut::<4>();
+            let (tiles, tail) = bulk[1..].as_chunks_mut::<PIXELS>();
             for tile in tiles {
-                let stop = start + 3 * STEP + 3;
+                let stop = start + (PIXELS - 1) * STEP + 3;
                 let xa = &r[0][start..stop];
                 let xb = &r[1][start..stop];
                 let xc = &r[2][start..stop];
@@ -266,7 +267,7 @@ fn add_plane3<const STEP: usize>(
                     sum += wi * xc[j + 2];
                     *o = sum;
                 }
-                start += 4 * STEP;
+                start += PIXELS * STEP;
             }
             for o in tail {
                 for ky in 0..3 {
