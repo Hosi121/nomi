@@ -8,6 +8,9 @@ pub use planes::{PlaneExecutor, PlaneJob, SerialPlanes};
 use crate::{Error, Image, quant::Requant, silu};
 use core::ops::Range;
 
+/// Whether each FP32 pointwise product is fused with its accumulation.
+pub const POINTWISE_FMA: bool = cfg!(feature = "pointwise-fma");
+
 #[derive(Clone, Copy, Debug)]
 pub struct Conv2d {
     input: Image,
@@ -368,6 +371,32 @@ fn add_pointwise_strided<const WIDTH: usize>(
 // The caller supplies one contiguous input plane per weight, in channel order.
 pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
     add_pointwise_range(out, weights, source, out.len());
+}
+
+/// Add a block of input channels to existing CHW output planes. Weights are
+/// packed as [output, input]. Seed each plane with its bias before the first
+/// block and submit blocks in channel order to reproduce a full projection.
+pub fn accumulate_pointwise(
+    input: &[f32],
+    weights: &[f32],
+    output: &mut [f32],
+    positions: usize,
+    executor: &dyn PlaneExecutor,
+) -> Result<(), Error> {
+    if positions == 0 || input.is_empty() || output.is_empty() {
+        return Err(Error::InvalidShape);
+    }
+    let channels = input.len() / positions;
+    if !input.len().is_multiple_of(positions)
+        || !output.len().is_multiple_of(positions)
+        || channels.checked_mul(output.len() / positions) != Some(weights.len())
+    {
+        return Err(Error::Length);
+    }
+    executor.for_each(output, positions, input.len(), &mut || {}, &|row, dst| {
+        add_pointwise(dst, &weights[row * channels..][..channels], input);
+    });
+    Ok(())
 }
 
 fn add_pointwise_range(out: &mut [f32], weights: &[f32], source: &[f32], stride: usize) {
@@ -1190,6 +1219,69 @@ mod tests {
 
     use self::std::vec::Vec;
     use super::add_pointwise;
+
+    #[test]
+    fn hidden_blocks_match_a_full_projection_including_bias() {
+        use super::{Conv2d, Image, Layer, SerialPlanes, accumulate_pointwise};
+        for width in [1, 7, 16, 49] {
+            let image = Image {
+                channels: 11,
+                height: 1,
+                width,
+            };
+            let shape = Conv2d::new(image, 3, [1; 2], [1; 2], [0; 2], 1).unwrap();
+            let weights: Vec<_> = (0..33).map(|i| (i as f32 - 12.) / 11.).collect();
+            let input: Vec<_> = (0..image.channels * width)
+                .map(|i| ((i * 17 % 29) as f32 - 14.) / 9.)
+                .collect();
+            let bias = [-3.1, 0.6, 9.];
+            let mut full = std::vec![0.; 3 * width];
+            Layer::fp32(shape, &weights, &bias, false)
+                .unwrap()
+                .run(&input, &mut full)
+                .unwrap();
+            for block in [1, 3, 7, 11] {
+                let mut out: Vec<_> = bias
+                    .iter()
+                    .flat_map(|&b| core::iter::repeat_n(b, width))
+                    .collect();
+                for first in (0..image.channels).step_by(block) {
+                    let end = (first + block).min(image.channels);
+                    let packed: Vec<_> = weights
+                        .chunks_exact(image.channels)
+                        .flat_map(|row| row[first..end].iter().copied())
+                        .collect();
+                    accumulate_pointwise(
+                        &input[first * width..end * width],
+                        &packed,
+                        &mut out,
+                        width,
+                        &SerialPlanes,
+                    )
+                    .unwrap();
+                }
+                assert!(
+                    out.iter()
+                        .zip(&full)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+        let mut unchanged = [0.3; 4];
+        for (positions, weights) in [(0, 4), (3, 4), (2, 3)] {
+            assert!(
+                accumulate_pointwise(
+                    &[1.; 4],
+                    &[2.; 4][..weights],
+                    &mut unchanged,
+                    positions,
+                    &SerialPlanes
+                )
+                .is_err()
+            );
+            assert_eq!(unchanged, [0.3; 4]);
+        }
+    }
 
     #[test]
     fn joined_pointwise_matches_materialized_channels_and_rejects_partial_planes() {

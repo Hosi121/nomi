@@ -1,6 +1,9 @@
 //! Random access to model, input, output and optional scratch files on an SD card.
 #![cfg_attr(not(feature = "std"), no_std)]
 
+extern crate alloc;
+use alloc::vec::Vec;
+
 pub mod bands;
 pub mod binary16;
 
@@ -13,6 +16,46 @@ pub enum Error {
     Format,
     Shape,
     Memory,
+}
+
+/// CHW activation storage aligned for the S3 four-float loads. At most three
+/// unused prefix or suffix elements are reserved on Xtensa.
+#[derive(Default)]
+pub struct FeatureValues {
+    buffer: Vec<f32>,
+    first: usize,
+}
+
+impl FeatureValues {
+    pub fn zeros(len: usize) -> Result<Self, Error> {
+        let extra = if cfg!(target_arch = "xtensa") { 3 } else { 0 };
+        let capacity = len.checked_add(extra).ok_or(Error::Shape)?;
+        let mut buffer: Vec<f32> = Vec::new();
+        buffer
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::Memory)?;
+        buffer.resize(capacity, 0.);
+        let first = if extra == 0 || len == 0 {
+            0
+        } else {
+            buffer.as_ptr().align_offset(16)
+        };
+        buffer.truncate(first + len);
+        Ok(Self { buffer, first })
+    }
+}
+
+impl core::ops::Deref for FeatureValues {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.buffer[self.first..]
+    }
+}
+
+impl core::ops::DerefMut for FeatureValues {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.buffer[self.first..]
+    }
 }
 
 pub trait ModelIo {

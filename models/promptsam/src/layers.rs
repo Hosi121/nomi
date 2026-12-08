@@ -6,39 +6,7 @@ use nomi::{
     conv::{Conv2d, Layer},
 };
 
-// The S3 pointwise kernel loads aligned groups of four FP registers. Advance
-// within the owning allocation so its alignment does not depend on heap layout.
-pub struct FeatureValues {
-    buffer: Vec<f32>,
-    first: usize,
-}
-
-impl FeatureValues {
-    fn zeros(len: usize) -> Result<Self> {
-        let extra = if cfg!(target_arch = "xtensa") { 3 } else { 0 };
-        let mut buffer = filled(len.checked_add(extra).ok_or(Error::Shape)?, 0.)?;
-        let first = if extra == 0 {
-            0
-        } else {
-            buffer.as_ptr().align_offset(16)
-        };
-        buffer.truncate(first + len);
-        Ok(Self { buffer, first })
-    }
-}
-
-impl core::ops::Deref for FeatureValues {
-    type Target = [f32];
-    fn deref(&self) -> &[f32] {
-        &self.buffer[self.first..]
-    }
-}
-
-impl core::ops::DerefMut for FeatureValues {
-    fn deref_mut(&mut self) -> &mut [f32] {
-        &mut self.buffer[self.first..]
-    }
-}
+use nomi_model_io::FeatureValues;
 
 pub struct Features {
     pub channels: usize,

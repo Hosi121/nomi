@@ -1,5 +1,9 @@
 //! Exact unmasked FP32 attention for channel-major vision tensors.
 //! Each matrix multiply follows the original reduction order.
+mod projected;
+
+pub use projected::ProjectedHead;
+
 use crate::{Error, conv::PlaneExecutor};
 
 pub const QUERY_TILE: usize = 4;

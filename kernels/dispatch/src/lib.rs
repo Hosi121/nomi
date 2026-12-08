@@ -133,7 +133,10 @@ impl nomi::conv::PlaneExecutor for DeviceRows {
             return;
         }
         // Keep checkpoints on the caller and bound its time between them.
-        let wave = (1048576 / cost.max(1)).max(2).min(planes);
+        let limit = (1048576 / cost.max(1)).max(2);
+        // Split every full wave evenly. With an odd wave one worker would
+        // wait for an extra plane at every join, even when more work follows.
+        let wave = if planes <= limit { planes } else { limit & !1 };
         for (i, band) in out.chunks_mut(wave * plane).enumerate() {
             checkpoint();
             let count = band.len() / plane;
