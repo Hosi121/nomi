@@ -455,7 +455,8 @@ impl ReadAt for &mut Reader {
     }
 }
 
-pub enum LogitsOutput<'a> {
+pub enum RunMode<'a> {
+    PromptLookup { draft: usize, eos: Option<u32> },
     Prompt(&'a str),
     Generation(Option<&'a str>),
 }
@@ -467,21 +468,53 @@ fn write_logits(writer: &mut impl Write, logits: &[f32]) -> io::Result<()> {
     Ok(())
 }
 
+fn greedy(logits: &[f32]) -> u32 {
+    let mut best = 0;
+    for j in 1..logits.len() {
+        if logits[j] > logits[best] {
+            best = j;
+        }
+    }
+    best as u32
+}
+
+// Prefer the longest suffix (up to three tokens), then its most recent occurrence.
+// Only copy successors already in the committed history.
+fn lookup_suffix(history: &[u32], limit: usize) -> &[u32] {
+    if limit > 0 {
+        for n in (1..=3.min(history.len().saturating_sub(1))).rev() {
+            let suffix = &history[history.len() - n..];
+            if let Some(pos) = history[..history.len() - 1]
+                .windows(n)
+                .rposition(|w| w == suffix)
+            {
+                let rest = &history[pos + n..];
+                return &rest[..limit.min(rest.len())];
+            }
+        }
+    }
+    &[]
+}
+
 pub fn run(
     kv: KvPrecision,
     path: &str,
     csv: &str,
-    output: LogitsOutput<'_>,
+    mut output: RunMode<'_>,
     tokens: usize,
     batch: usize,
+    eos: Option<u32>,
 ) -> Result<()> {
+    if let RunMode::PromptLookup { eos: stop, .. } = &mut output {
+        *stop = eos;
+    }
     let ids = csv
         .split(',')
         .map(str::parse::<u32>)
         .collect::<Result<Vec<_>, _>>()?;
     run_ids(kv, path, &ids, output, tokens, batch, |id| {
         println!("{id}");
-        Ok(true)
+        Ok(Some(id) != eos)
     })
 }
 
@@ -492,29 +525,25 @@ pub fn text(
     prompt: &str,
     tokens: usize,
     batch: usize,
+    mut mode: RunMode<'_>,
 ) -> Result<()> {
     let bytes = fs::read(tokenizer)?;
     let t = nomi::tokenizer::Encoder::load(&bytes).map_err(error)?;
+    if let RunMode::PromptLookup { eos, .. } = &mut mode {
+        *eos = Some(t.eos());
+    }
     let ids = crate::tokenizer::ids(&t, prompt)?;
     ensure!(!ids.is_empty(), "prompt must have at least one token");
     let mut stdout = io::stdout().lock();
     stdout.write_all(prompt.as_bytes())?;
-    run_ids(
-        kv,
-        path,
-        &ids,
-        LogitsOutput::Generation(None),
-        tokens,
-        batch,
-        |id| {
-            if id == t.eos() {
-                return Ok(false);
-            }
-            stdout.write_all(t.piece(id).map_err(error)?)?;
-            stdout.flush()?;
-            Ok(true)
-        },
-    )?;
+    run_ids(kv, path, &ids, mode, tokens, batch, |id| {
+        if id == t.eos() {
+            return Ok(false);
+        }
+        stdout.write_all(t.piece(id).map_err(error)?)?;
+        stdout.flush()?;
+        Ok(true)
+    })?;
     writeln!(stdout)?;
     Ok(())
 }
@@ -523,7 +552,7 @@ fn run_ids(
     kv: KvPrecision,
     path: &str,
     ids: &[u32],
-    output: LogitsOutput<'_>,
+    output: RunMode<'_>,
     tokens: usize,
     batch: usize,
     mut emit: impl FnMut(u32) -> Result<bool>,
@@ -544,21 +573,88 @@ fn run_ids(
     let mut arena = vec![0.; c.arena_elements_with_kv(capacity, kv).map_err(error)?];
     ensure!(batch > 0, "expected a positive prefill tile");
     let actual_batch = batch.min(ids.len());
-    let mut scratch = if actual_batch > 1 {
-        vec![0.; c.batch_elements(actual_batch).map_err(error)?]
-    } else {
-        vec![]
+    // The prompt and draft tiles never coexist. Reserve the larger of the two.
+    let draft_tile = match output {
+        RunMode::PromptLookup { draft, .. } => {
+            draft.saturating_add(1).min(tokens.saturating_sub(1))
+        }
+        _ => 0,
     };
+    let tile_words = |n| {
+        if n > 1 {
+            c.batch_elements(n).map_err(error)
+        } else {
+            Ok(0)
+        }
+    };
+    let verify_words = tile_words(draft_tile)?;
+    // During decode the unused end of the prefill buffer holds committed IDs and guesses.
+    // Each u32 token occupies the same four bytes as a scratch float.
+    let lookup_words = if draft_tile > 0 {
+        capacity
+            .checked_add(1)
+            .and_then(|n| n.checked_add(draft_tile))
+            .context("lookup history size")?
+    } else {
+        0
+    };
+    let words = tile_words(actual_batch)?.max(
+        verify_words
+            .checked_add(lookup_words)
+            .context("lookup workspace")?,
+    );
+    let mut scratch = vec![0.; words];
     let mut s = Decoder::with_kv(m, capacity, &mut arena, kv).map_err(error)?;
     match output {
-        LogitsOutput::Prompt(output) => {
+        RunMode::Prompt(output) => {
             let mut f = BufWriter::new(File::create(output)?);
             for &id in ids {
                 write_logits(&mut f, s.step(id).map_err(error)?)?;
             }
             f.flush()?;
         }
-        LogitsOutput::Generation(output) => {
+        RunMode::PromptLookup { eos, .. } => {
+            ensure!(tokens > 0, "expected a positive token count");
+            let logits = s
+                .prefill_batched(ids, actual_batch, &mut scratch)
+                .map_err(error)?;
+            let first = greedy(logits);
+            if emit(first)? && tokens > 1 {
+                let (verify, storage) = scratch.split_at_mut(verify_words);
+                let ids_buffer: &mut [u32] = bytemuck::cast_slice_mut(&mut storage[..lookup_words]);
+                let (history, tile) = ids_buffer.split_at_mut(capacity + 1);
+                history[..ids.len()].copy_from_slice(ids);
+                history[ids.len()] = first;
+                let mut len = ids.len() + 1;
+                let (mut rounds, mut proposed, mut accepted) = (0, 0, 0);
+                'generate: while len < history.len() {
+                    let remaining = history.len() - len;
+                    let guesses = lookup_suffix(&history[..len], draft_tile.min(remaining) - 1);
+                    // Report a verified EOS as the successor. It never needs its own KV row.
+                    let len_to_eos = eos.and_then(|id| guesses.iter().position(|&g| g == id));
+                    let guesses = &guesses[..len_to_eos.unwrap_or(guesses.len())];
+                    let tile = &mut tile[..1 + guesses.len()];
+                    tile[0] = history[len - 1];
+                    tile[1..].copy_from_slice(guesses);
+                    let prefix = s.verify_greedy(tile, verify).map_err(error)?;
+                    rounds += 1;
+                    proposed += tile.len() - 1;
+                    accepted += prefix.consumed - 1;
+                    for &id in tile[1..prefix.consumed].iter().chain([&prefix.next]) {
+                        if !emit(id)? {
+                            break 'generate;
+                        }
+                        history[len] = id;
+                        len += 1;
+                    }
+                }
+                eprintln!(
+                    "lookup rounds={rounds} proposed={proposed} accepted={accepted} history_and_draft_bytes={}",
+                    lookup_words * size_of::<u32>()
+                );
+            }
+        }
+        RunMode::Generation(output) => {
             ensure!(tokens > 0, "expected a positive token count");
             let mut writer = if let Some(path) = output.map(Path::new) {
                 ensure!(!path.try_exists()?, "logits output already exists");
@@ -570,20 +666,15 @@ fn run_ids(
                 .prefill_batched(ids, actual_batch, &mut scratch)
                 .map_err(error)?;
             for i in 0..tokens {
-                let mut best = 0;
-                for j in 1..logits.len() {
-                    if logits[j] > logits[best] {
-                        best = j;
-                    }
-                }
+                let best = greedy(logits);
                 if let Some(f) = &mut writer {
                     write_logits(f, logits)?;
                 }
-                if !emit(best as u32)? {
+                if !emit(best)? {
                     break;
                 }
                 if i + 1 < tokens {
-                    logits = s.step(best as u32).map_err(error)?;
+                    logits = s.step(best).map_err(error)?;
                 }
             }
             if let (Some(f), Some(path)) = (writer, output) {
@@ -670,4 +761,20 @@ pub fn score(
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::lookup_suffix;
+
+    #[test]
+    fn draft_uses_the_longest_match_then_the_most_recent_continuation() {
+        assert!(lookup_suffix(&[], 3).is_empty());
+        assert!(lookup_suffix(&[1, 2, 3], 3).is_empty());
+        let ids = [1, 2, 3, 7, 8, 2, 3, 9, 1, 2, 3];
+        assert_eq!(lookup_suffix(&ids, 2), [7, 8]);
+        assert_eq!(lookup_suffix(&[2, 3, 7, 2, 3, 9, 2, 3], 1), [9]);
+        assert!(lookup_suffix(&ids, 0).is_empty());
+        assert_eq!(lookup_suffix(&[5, 5, 5, 5], 3), [5]);
+    }
 }

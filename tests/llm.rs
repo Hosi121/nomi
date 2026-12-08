@@ -105,3 +105,81 @@ fn partial_vocabulary_keeps_every_logit_and_retries_callback_failures() {
         assert_eq!(v, full.step(3).unwrap());
     }
 }
+
+#[test]
+fn greedy_verification_commits_only_the_matching_causal_prefix() {
+    use nomi::llm::{Decoder, KvPrecision, VerifiedPrefix};
+    let words = fixture(false);
+    let model = Llama::load_v0(bytemuck::cast_slice(&words)).unwrap();
+    let config = model.config();
+    let greedy = |v: &[f32]| (1..v.len()).fold(0, |i, j| if v[j] > v[i] { j } else { i }) as u32;
+    for precision in [KvPrecision::F32, KvPrecision::Bf16] {
+        let mut arena = vec![0.; config.arena_elements_with_kv(8, precision).unwrap()];
+        let mut reference = Decoder::with_kv(&model, 8, &mut arena, precision).unwrap();
+        let prompt = [1, 3];
+        let mut ids = vec![greedy(reference.prefill(&prompt).unwrap())];
+        for i in 0..5 {
+            ids.push(greedy(reference.step(ids[i]).unwrap()));
+        }
+        for rows in [1, 2, config.vocab] {
+            for accepted in 0..=3 {
+                let mut buf = vec![f32::NAN; config.workspace(8, precision, rows).unwrap()];
+                let mut session =
+                    Decoder::with_logit_rows(&model, 8, &mut buf, precision, rows).unwrap();
+                let mut work = vec![f32::NAN; config.batch_elements(4).unwrap()];
+                session
+                    .visit_logits(&prompt, 2, &mut work, |_, _| Ok(()))
+                    .unwrap();
+                let mut proposal = ids[..4].to_vec();
+                if accepted < 3 {
+                    proposal[1 + accepted] = (proposal[1 + accepted] + 1) % config.vocab as u32;
+                }
+                let consumed = 1 + accepted;
+                assert!(session.verify_greedy(&proposal, &mut []).is_err());
+                assert_eq!(
+                    session.verify_greedy(&[u32::MAX], &mut []),
+                    Err(Error::InvalidShape)
+                );
+                assert_eq!(session.position(), prompt.len());
+                assert_eq!(
+                    session.verify_greedy(&proposal, &mut work).unwrap(),
+                    VerifiedPrefix {
+                        consumed,
+                        next: ids[consumed]
+                    }
+                );
+                assert_eq!(session.position(), prompt.len() + consumed);
+                for pair in ids[consumed..].windows(2) {
+                    assert_eq!(
+                        session.verify_greedy(&pair[..1], &mut []).unwrap().next,
+                        pair[1]
+                    );
+                }
+                assert_eq!(
+                    session.verify_greedy(&proposal, &mut work),
+                    Err(Error::ContextFull)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn greedy_verification_keeps_the_first_id_on_ties_across_logit_tiles() {
+    use nomi::llm::{Decoder, KvPrecision, VerifiedPrefix};
+    let mut words = fixture(false);
+    words[7..].fill(0);
+    let model = Llama::load_v0(bytemuck::cast_slice(&words)).unwrap();
+    let c = model.config();
+    let mut buf = vec![0.; c.workspace(4, KvPrecision::F32, 2).unwrap()];
+    let mut session = Decoder::with_logit_rows(&model, 4, &mut buf, KvPrecision::F32, 2).unwrap();
+    let mut work = vec![0.; c.batch_elements(4).unwrap()];
+    let prefix = session.verify_greedy(&[3, 0, 4, 1], &mut work).unwrap();
+    assert_eq!(
+        prefix,
+        VerifiedPrefix {
+            consumed: 2,
+            next: 0
+        }
+    );
+}

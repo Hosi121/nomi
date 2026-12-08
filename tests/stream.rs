@@ -156,6 +156,33 @@ fn nonaligned_reads_match_mapped_decoder_and_io_failure_can_be_retried() {
             );
             assert_eq!(a.step(3).unwrap(), b.step(3).unwrap());
         }
+        b.reset();
+        // Fail each individual read in turn, including reads of the second
+        // classifier after the first guess has matched. None may commit KV.
+        let greedy = |scores: &[f32]| {
+            (1..scores.len()).fold(0, |best, j| if scores[j] > scores[best] { j } else { best })
+                as u32
+        };
+        let mut correct = vec![2];
+        for i in 0..3 {
+            correct.push(greedy(b.step(correct[i]).unwrap()));
+        }
+        let mut work = vec![0.; c.batch_elements(3).unwrap()];
+        for failed_read in 0.. {
+            a.reset();
+            count.set(Some(failed_read));
+            let result = a.verify_greedy(&correct[..3], &mut work);
+            count.set(None);
+            if let Ok(result) = result {
+                assert_eq!((result.consumed, result.next), (3, correct[3]));
+                break;
+            }
+            assert_eq!(result, Err(Error::ReadFailed));
+            assert_eq!(a.position(), 0);
+            let retried = a.verify_greedy(&correct[..3], &mut work).unwrap();
+            assert_eq!((retried.consumed, retried.next), (3, correct[3]));
+            assert_eq!(a.position(), 3);
+        }
     }
 }
 

@@ -353,6 +353,14 @@ impl Weights for &Llama<'_> {
 }
 
 pub type Session<'m, 'a, 's> = Decoder<'s, &'m Llama<'a>>;
+/// The first `consumed` input IDs now have committed KV rows.
+/// `next` is the verified greedy successor, still to be consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedPrefix {
+    pub consumed: usize,
+    pub next: u32,
+}
+
 pub struct Decoder<'s, W> {
     model: W,
     position: usize,
@@ -569,19 +577,14 @@ impl<'s, W: Weights> Decoder<'s, W> {
         tokens: &[u32],
         batch: usize,
         scratch: &mut [f32],
-        mut visit: impl FnMut(usize, &[f32]) -> Result<(), Error>,
+        visit: impl FnMut(usize, &[f32]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if batch == 0 {
             return Err(Error::InvalidShape);
         }
         let mut batching = (batch > 1).then_some((batch, scratch));
         let c = self.model.config();
-        if tokens.is_empty() || tokens.iter().any(|&v| v as usize >= c.vocab) {
-            return Err(Error::InvalidShape);
-        }
-        if tokens.len() > self.history.capacity - self.position {
-            return Err(Error::ContextFull);
-        }
+        self.validate_tokens(tokens)?;
         let batch = batching.as_ref().map_or(1, |(b, _)| (*b).min(tokens.len()));
         // Only new cache rows are written. Restoring the cursor makes a failed
         // file read retryable even after several successful tiles.
@@ -602,15 +605,13 @@ impl<'s, W: Weights> Decoder<'s, W> {
                 }
                 self.position += tile.len();
             }
-            self.model
-                .rms(Tensor::FinalNorm, self.work.x, self.work.norm)?;
-            for first in (0..c.vocab).step_by(self.logits.len()) {
-                let count = self.logits.len().min(c.vocab - first);
-                let rows = &mut self.logits[..count];
-                self.model.classifier_rows(self.work.norm, first, rows)?;
-                visit(first, rows)?;
-            }
-            Ok(())
+            visit_classifier(
+                &mut self.model,
+                self.work.x,
+                self.work.norm,
+                self.logits,
+                visit,
+            )
         })();
         if let Err(e) = result {
             self.position = initial;
@@ -618,6 +619,91 @@ impl<'s, W: Weights> Decoder<'s, W> {
         }
         Ok(())
     }
+
+    fn validate_tokens(&self, tokens: &[u32]) -> Result<(), Error> {
+        let vocab = self.model.config().vocab;
+        if tokens.is_empty() || tokens.iter().any(|&v| v as usize >= vocab) {
+            return Err(Error::InvalidShape);
+        }
+        if tokens.len() > self.history.capacity - self.position {
+            return Err(Error::ContextFull);
+        }
+        Ok(())
+    }
+
+    /// Consume a known token followed by tentative successors in one causal tile.
+    /// Stop at the first incorrect guess and return the actual next token, or a
+    /// bonus token when all guesses match. A failed read leaves the cursor at
+    /// its original position. Only the committed prefix is visible on retry.
+    /// A multi-token tile uses `Config::batch_elements(tokens.len())` scratch.
+    pub fn verify_greedy(
+        &mut self,
+        tokens: &[u32],
+        scratch: &mut [f32],
+    ) -> Result<VerifiedPrefix, Error> {
+        self.validate_tokens(tokens)?;
+        let c = self.model.config();
+        let mut verify = |work: &mut Work<'_>| {
+            self.history
+                .block(&mut self.model, work, tokens, self.position)?;
+            verify_successors(&mut self.model, work, self.logits, tokens)
+        };
+        let prefix = if tokens.len() == 1 {
+            verify(&mut self.work)?
+        } else {
+            let (mut work, _) = Work::take(c, tokens.len(), scratch)?;
+            verify(&mut work)?
+        };
+        self.position += prefix.consumed;
+        Ok(prefix)
+    }
+}
+
+fn verify_successors(
+    model: &mut impl Weights,
+    work: &mut Work<'_>,
+    logits: &mut [f32],
+    tokens: &[u32],
+) -> Result<VerifiedPrefix, Error> {
+    let c = model.config();
+    let mut next = 0;
+    let mut consumed = 0;
+    for x in work.x.chunks_exact(c.dim) {
+        let mut best = 0.;
+        visit_classifier(model, x, &mut work.norm[..c.dim], logits, |first, rows| {
+            for (j, &score) in rows.iter().enumerate() {
+                let index = first + j;
+                if index == 0 || score > best {
+                    best = score;
+                    next = u32::try_from(index).map_err(|_| Error::SizeOverflow)?;
+                }
+            }
+            Ok(())
+        })?;
+        consumed += 1;
+        if tokens.get(consumed) != Some(&next) {
+            break;
+        }
+    }
+    Ok(VerifiedPrefix { consumed, next })
+}
+
+fn visit_classifier(
+    model: &mut impl Weights,
+    x: &[f32],
+    norm: &mut [f32],
+    logits: &mut [f32],
+    mut visit: impl FnMut(usize, &[f32]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    model.rms(Tensor::FinalNorm, x, norm)?;
+    let vocab = model.config().vocab;
+    for first in (0..vocab).step_by(logits.len()) {
+        let count = logits.len().min(vocab - first);
+        let rows = &mut logits[..count];
+        model.classifier_rows(norm, first, rows)?;
+        visit(first, rows)?;
+    }
+    Ok(())
 }
 
 impl History<'_> {
