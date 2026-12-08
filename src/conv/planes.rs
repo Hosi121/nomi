@@ -5,6 +5,11 @@ pub type PlaneJob<'a> = dyn Fn(usize, &mut [f32]) + Sync + 'a;
 /// Call the job once per plane and join all jobs before returning. Checkpoints
 /// belong to the calling task. The estimate is the number of MACs per plane.
 pub trait PlaneExecutor {
+    /// Number of workers available for this many independent jobs of the given MAC cost.
+    fn parallelism(&self, _jobs: usize, _cost: usize) -> usize {
+        1
+    }
+
     /// Divide a single large plane into disjoint contiguous pixel ranges. The
     /// job receives the pixel offset into that plane and retains channel order.
     fn for_ranges(
@@ -29,6 +34,10 @@ pub trait PlaneExecutor {
 }
 
 impl<E: PlaneExecutor + ?Sized> PlaneExecutor for &E {
+    fn parallelism(&self, jobs: usize, cost: usize) -> usize {
+        (**self).parallelism(jobs, cost)
+    }
+
     fn for_ranges(
         &self,
         out: &mut [f32],

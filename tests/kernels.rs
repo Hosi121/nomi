@@ -328,3 +328,96 @@ fn tiled_attention_matches_two_dense_products_for_partial_tiles_and_heads() {
         );
     }
 }
+
+#[test]
+fn parallel_attention_covers_partial_query_tiles_and_odd_work_groups() {
+    use nomi::{
+        Error,
+        attention::{QUERY_TILE, Shape},
+        conv::{PlaneExecutor, PlaneJob, SerialPlanes},
+    };
+    struct Two;
+    impl PlaneExecutor for Two {
+        fn parallelism(&self, jobs: usize, _: usize) -> usize {
+            jobs.min(2)
+        }
+        fn for_each(
+            &self,
+            dst: &mut [f32],
+            plane: usize,
+            _: usize,
+            checkpoint: &mut dyn FnMut(),
+            job: &PlaneJob<'_>,
+        ) {
+            checkpoint();
+            let (first, second) = dst.split_at_mut(plane);
+            std::thread::scope(|scope| {
+                if !second.is_empty() {
+                    scope.spawn(|| job(1, second));
+                }
+                job(0, first);
+            });
+        }
+    }
+    for heads in 1..=3 {
+        for queries in [1, 4, 5, 7, 28, 33, 37] {
+            let shape = Shape {
+                heads,
+                queries,
+                keys: 7,
+                depth: 3,
+                channels: 5,
+            };
+            let vals = |n| {
+                (0..n)
+                    .map(|i| ((13 * i + 1) % 29) as f32 / 13. - 0.75)
+                    .collect::<Vec<_>>()
+            };
+            let q = vals(heads * shape.depth * queries);
+            let k = vals(heads * shape.depth * shape.keys);
+            let v = vals(heads * shape.channels * shape.keys);
+            let qkv = [&q[..], &k[..], &v[..]];
+            let mut expected = vec![0.; heads * shape.channels * queries];
+            let mut actual = vec![f32::NAN; expected.len()];
+            let mut serial = vec![0.; shape.keys * QUERY_TILE];
+            assert_eq!(shape.scratch_elements(&SerialPlanes).unwrap(), serial.len());
+            shape
+                .run(qkv, &mut expected, &mut serial, 0.3, || {})
+                .unwrap();
+            let need = shape.scratch_elements(&Two).unwrap();
+            let mut storage = vec![f32::INFINITY; need + 2];
+            assert_eq!(
+                shape.run_scheduled(
+                    qkv,
+                    &mut actual,
+                    &mut storage[1..need],
+                    0.3,
+                    &Two,
+                    &mut || {}
+                ),
+                Err(Error::ScratchTooSmall { required: need })
+            );
+            let caller = std::thread::current().id();
+            shape
+                .run_scheduled(
+                    qkv,
+                    &mut actual,
+                    &mut storage[1..=need],
+                    0.3,
+                    &Two,
+                    &mut || {
+                        assert_eq!(std::thread::current().id(), caller);
+                    },
+                )
+                .unwrap();
+            assert_eq!(storage[0], f32::INFINITY);
+            assert_eq!(storage[need + 1], f32::INFINITY);
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+}

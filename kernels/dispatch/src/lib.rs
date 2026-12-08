@@ -95,6 +95,14 @@ impl<K: Sync> RowExecutor<K> for DeviceRows {
 const FP32_MIN_PARALLEL_MACS: usize = 32768;
 
 impl nomi::conv::PlaneExecutor for DeviceRows {
+    fn parallelism(&self, jobs: usize, cost: usize) -> usize {
+        if !self.0.is_null() && jobs >= 2 && cost.saturating_mul(jobs) >= FP32_MIN_PARALLEL_MACS {
+            2
+        } else {
+            1
+        }
+    }
+
     fn for_ranges(
         &self,
         out: &mut [f32],
@@ -120,7 +128,7 @@ impl nomi::conv::PlaneExecutor for DeviceRows {
         job: &nomi::conv::PlaneJob<'_>,
     ) {
         let planes = out.len() / plane;
-        if self.0.is_null() || planes < 2 || cost.saturating_mul(planes) < FP32_MIN_PARALLEL_MACS {
+        if self.parallelism(planes, cost) == 1 {
             nomi::conv::SerialPlanes.for_each(out, plane, cost, checkpoint, job);
             return;
         }
