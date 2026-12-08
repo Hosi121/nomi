@@ -183,7 +183,17 @@ P4 はビルドターゲットを `esp32p4` に設定する。ESP-IDF v5.5.2 の
 
 ### プロンプトをまとめて読み込む
 
-最後の引数で prefill のタイル幅を指定できる。例として `stream-generate target/smollm.lm 504,3575,282,4649,314 5 5` は、5 個のプロンプトトークンで層の重みを共有する。SmolLM2 の BF16 で 108,800 バイトの追加作業領域を使い、同じ 5 生成トークンまでの重み読出しを 2,194,783,552 から 1,345,436,992 バイトに削減した。W4 は 618,362,020 から 379,483,300 バイト、W8 は 1,166,900,932 から 715,685,572 バイト。3 形式とも生成トークンは逐次 prefill と一致した。Rust API は `Decoder::prefill_batched`。ESP-IDF 例の `CONFIG_NOMI_PREFILL_BATCH` を 1 にすると、追加領域を使わず逐次処理する。
+生成トークン数に続く数値で prefill のタイル幅を指定できる。例として `stream-generate target/smollm.lm 504,3575,282,4649,314 5 5` は、5 個のプロンプトトークンで層の重みを共有する。SmolLM2 の BF16 で 108,800 バイトの追加作業領域を使い、同じ 5 生成トークンまでの重み読出しを 2,194,783,552 から 1,345,436,992 バイトに削減した。W4 は 618,362,020 から 379,483,300 バイト、W8 は 1,166,900,932 から 715,685,572 バイト。3 形式とも生成トークンは逐次 prefill と一致した。Rust API は `Decoder::prefill_batched`。ESP-IDF 例の `CONFIG_NOMI_PREFILL_BATCH` を 1 にすると、追加領域を使わず逐次処理する。
+
+### 生成中に入力の一部を再利用する
+
+`nomi-host stream-text` と `stream-generate` では、`--prompt-lookup 3` を付けると、入力と生成済みの履歴から最大3個の次トークンを提案する。末尾と同じ並びを最長3トークンまで探し、同じ長さなら直近の出現を使う。モデルは候補を1タイルで評価し、greedy 選択と一致した部分の KV 行を確定する。最初に外れた位置ではモデル自身の選択を出力する。候補の生成にはトークン ID の履歴だけを使う。
+
+```sh
+target/release/nomi-host stream-text target/smollm.lm target/smollm.tok "The capital of France is" 16 8 --prompt-lookup 3
+```
+
+`stream-text` は辞書の EOS または生成上限で止まる。入力 ID を渡す `stream-generate` は、末尾に `--eos-id ID` を指定すると、その ID を出力して終了する。デコード時は prefill の作業領域を再利用し、候補タイル・履歴・候補 ID が収まる大きさを起動時に確保する。生成上限や prefill のタイル幅によって必要量が変わる。[標準の greedy 生成との比較](../verification/README.md#llm-prompt-lookup)
 
 ### UTF-8 のプロンプトで生成する
 
