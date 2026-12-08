@@ -1,6 +1,8 @@
 //! Random access to model, input, output and optional scratch files on an SD card.
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod binary16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Io,

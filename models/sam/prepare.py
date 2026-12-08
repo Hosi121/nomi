@@ -19,7 +19,8 @@ CONV, ADD, CAT, HALF, POOL, NEAREST, SHUFFLE = range(1, 8)
 
 
 class Graph:
-    def __init__(self):
+    def __init__(self, native=None):
+        self.native = native
         self.ops = []
         self.weights = bytearray()
 
@@ -28,13 +29,37 @@ class Graph:
         self.ops.append(struct.pack("<8I", *fields, *([0] * (8 - len(fields)))))
         return len(self.ops)  # tensor zero is RGB normalized to planar float32
 
-    def weights_and_conv(self, a, weight, bias, stride, silu):
+    def weights_and_conv(self, a, weight, bias, stride, silu, source=None):
         count, _, k, kw = weight.shape
         assert k == kw and k in (1, 3)
         offset = len(self.weights)
-        for tensor in (bias, weight):
-            self.weights.extend(tensor.detach().cpu().numpy().astype("<f4").tobytes())
-        return self.op(CONV, a, 0, count, k, stride, silu, offset)
+        self.weights.extend(bias.detach().numpy().astype("<f4").tobytes())
+        fused = weight.detach().numpy().astype("<f4", copy=False)
+        storage = 0
+        payload = fused
+        if self.native is not None:
+            if source is None:
+                half = fused.astype("<f2")
+                if np.array_equal(half.astype("<f4").view("<u4"), fused.view("<u4")):
+                    storage, payload = 1, half
+            else:
+                half, scale = source
+                scale4d = scale[:, None, None, None]
+                restored = half.astype("<f4") * scale4d
+                # Diagonal GEMM can produce +0 when multiplication produces -0.
+                # Choose the half-word's sign once, keeping the device loop branch-free.
+                flip = (
+                    (restored == 0)
+                    & (fused == 0)
+                    & (np.signbit(restored) != np.signbit(fused))
+                )
+                half.view("<u2")[flip] ^= 0x8000
+                restored = half.astype("<f4") * scale4d
+                if np.array_equal(restored.view("<u4"), fused.view("<u4")):
+                    self.weights.extend(scale.tobytes())
+                    storage, payload = 2, half
+        self.weights.extend(payload.tobytes())
+        return self.op(CONV, a, storage, count, k, stride, silu, offset)
 
     def concat(self, inputs):
         a, *rest = inputs
@@ -52,7 +77,12 @@ class Graph:
             assert conv.padding == (conv.kernel_size[0] // 2,) * 2
             assert conv.stride[0] == conv.stride[1] and conv.bias is not None
             return self.weights_and_conv(
-                a, conv.weight, conv.bias, conv.stride[0], silu
+                a,
+                conv.weight,
+                conv.bias,
+                conv.stride[0],
+                silu,
+                self.native.get(id(layer)) if self.native is not None else None,
             )
         if isinstance(layer, nn.ConvTranspose2d):
             # With no overlap each 2x2 output tile is four independent 1x1 filters.
@@ -126,7 +156,7 @@ class Graph:
                 outputs.append(self.layer(layers[i], feature))
 
         with output.open("wb") as file:
-            file.write(b"NOMISAM1")
+            file.write(b"NOMISAM1" if self.native is None else b"NOMISAM2")
             file.write(struct.pack("<12I", side, len(self.ops), *outputs))
             file.writelines(self.ops)
             file.write(self.weights)
@@ -151,6 +181,12 @@ def main():
         "--input-only",
         action="store_true",
         help="write just the input and reference for an existing pack of the same side",
+    )
+    parser.add_argument(
+        "--storage",
+        choices=("fp32", "checkpoint"),
+        default="checkpoint",
+        help="checkpoint stores exactly reconstructible filters in binary16",
     )
     args = parser.parse_args()
     if hashlib.sha256(args.checkpoint.read_bytes()).hexdigest() != CHECKPOINT_SHA256:
@@ -195,7 +231,20 @@ def main():
                 f"mask_sha256={hashlib.sha256(selected.tobytes()).hexdigest()}"
             )
     if not args.input_only:
-        Graph().pack(net.fuse(verbose=False), args.side, args.output / "model.bin")
+        native = None
+        if args.storage == "checkpoint":
+            native = {}
+            for layer in net.modules():
+                if isinstance(layer, Conv) and hasattr(layer, "bn"):
+                    bn = layer.bn
+                    scale = bn.weight / torch.sqrt(bn.eps + bn.running_var)
+                    native[id(layer)] = (
+                        layer.conv.weight.detach().numpy().astype("<f2"),
+                        scale.detach().numpy().astype("<f4", copy=False),
+                    )
+        Graph(native).pack(
+            net.fuse(verbose=False), args.side, args.output / "model.bin"
+        )
     print(f"side={args.side} proposals_after_nms={len(detections)}")
 
 

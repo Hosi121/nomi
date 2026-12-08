@@ -102,12 +102,16 @@ struct WeightReader<'a, I> {
     io: &'a mut I,
     start: u64,
     end: u64,
+    native: bool,
     tile: Vec<f32>,
 }
 
 impl<I: ModelIo> WeightReader<'_, I> {
     fn convolution(&mut self, a: &Tensor, op: Record) -> Result<Tensor, Error> {
-        let [_, _, _, channels, kernel, stride, silu, position] = op;
+        let [_, _, storage, channels, kernel, stride, silu, position] = op;
+        if storage > 2 || (!self.native && storage != 0) {
+            return Err(Error::Format);
+        }
         let (channels, k, stride) = (channels as usize, kernel as usize, stride as usize);
         if !(1..=1024).contains(&channels)
             || !matches!(k, 1 | 3)
@@ -119,24 +123,40 @@ impl<I: ModelIo> WeightReader<'_, I> {
         let mut out = Tensor::new(channels, a.side.div_ceil(stride))?;
         let row = a.channels * k * k;
         let bias_at = self.start + u64::from(position);
-        let weights_at = bias_at + (channels * 4) as u64;
-        let size = row as u64 * channels as u64 * 4;
+        let scale_at = bias_at + (channels * 4) as u64;
+        let scales = if storage == 2 { channels } else { 0 };
+        let weights_at = scale_at + (scales * 4) as u64;
+        let item_bytes = if storage == 0 { 4 } else { 2 };
+        let size = row as u64 * channels as u64 * item_bytes;
         if weights_at + size > self.end || row > self.tile.len() {
             return Err(Error::Format);
         }
         let mut bias = filled(channels, 0f32)?;
         self.io
             .read(0, bias_at, bytemuck::cast_slice_mut(&mut bias))?;
+        let mut scale = filled(scales, 0f32)?;
+        if !scale.is_empty() {
+            self.io
+                .read(0, scale_at, bytemuck::cast_slice_mut(&mut scale))?;
+        }
         let block = self.tile.len() / row;
         let plane = out.side * out.side;
         for first in (0..channels).step_by(block) {
             let count = (channels - first).min(block);
             let bank = &mut self.tile[..count * row];
-            self.io.read(
-                0,
-                weights_at + (first * row * 4) as u64,
-                bytemuck::cast_slice_mut(bank),
-            )?;
+            let offset = weights_at + (first * row) as u64 * item_bytes;
+            if storage == 0 {
+                self.io.read(0, offset, bytemuck::cast_slice_mut(bank))?;
+            } else {
+                nomi_model_io::binary16::read(self.io, 0, offset, bank)?;
+                if storage == 2 {
+                    for (filter, &factor) in bank.chunks_exact_mut(row).zip(&scale[first..]) {
+                        for w in filter {
+                            *w *= factor;
+                        }
+                    }
+                }
+            }
             let shape = Conv2d::new(a.image(), count, [k; 2], [stride; 2], [k / 2; 2], 1)
                 .map_err(|_| Error::Shape)?;
             let conv = Layer::fp32(shape, bank, &bias[first..first + count], silu != 0)
@@ -247,7 +267,8 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     io.read(0, 0, &mut head)?;
     let side = word(&head, 8);
     let operations = word(&head, 12);
-    if &head[..8] != b"NOMISAM1"
+    let native = &head[..8] == b"NOMISAM2";
+    if (!native && &head[..8] != b"NOMISAM1")
         || !matches!(side, 32 | 64 | 96 | 128)
         || !(1..=512).contains(&operations)
     {
@@ -275,6 +296,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
         io,
         start: (HEADER + operations * size_of::<Record>()) as u64,
         end,
+        native,
         tile: filled(16384, 0.)?,
     };
     for op in plan {

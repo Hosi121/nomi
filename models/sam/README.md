@@ -11,8 +11,7 @@ A point outside all accepted masks returns an empty mask. The FastSAM authors
 provide the trained weights and explain the proposal-and-prompt design in
 their [project repository](https://github.com/CASIA-IVA-Lab/FastSAM).
 
-The pack stores fused FP32 convolution weights. The firmware reads up to 64 KiB
-of weights at a time and uses Nomi's FP32 convolutions. It releases activation
+The default pack stores the pretrained filters in their original binary16 format wherever their fused FP32 weights can be reconstructed exactly. The converter verifies every fused weight by its FP32 bits, including signed zero. The firmware expands one convolution tile at a time into a 64 KiB buffer and uses Nomi's FP32 convolutions. It releases activation
 buffers after their last consumer. Packer and runtime support square sides of
 32, 64, 96 and 128. The 64×64 example checks that the full network runs within
 the board's memory budget. It supplies no dataset-level estimate of segmentation
@@ -44,7 +43,7 @@ the input and reference while reusing a model pack of the same side length.
 
 | File | Contents |
 | --- | --- |
-| `model.bin` | Model header, 129 operation records and FP32 weights, totaling 47,125,604 bytes |
+| `model.bin` | 129 operation records and weights. The default checkpoint pack is 23,629,476 bytes. The expanded FP32 pack is 47,125,604 bytes. |
 | `input.bin` (one point) | ASCII `SAMRGB01`, three little-endian u32 values (side, x, y), then interleaved RGB888 |
 | `input.bin` (multiple points) | ASCII `SAMRGB02`, little-endian u32 side and positive point count, that many little-endian u32 (x, y) pairs, then one RGB888 image |
 | `reference.bin` | Independent Python reference mask |
@@ -57,7 +56,7 @@ the reference mask SHA-256 is
 ## ESP emulator results
 
 ESP-EMU 1.5.0 and ESP-IDF 5.5.2 ran the bus example from a writable FAT SD
-image. Both extracted masks matched all 4,096 reference bytes. Each run read
+image with the expanded FP32 pack (`--storage fp32`). Both extracted masks matched all 4,096 reference bytes. Each run read
 47,125,604 model bytes and 12,308 input bytes. The firmware timer covers the
 model call, including SD reads and the output write, with file close and SD
 unmount following the call. Each time below is a single guest measurement.
@@ -129,3 +128,16 @@ three point locations and all nine ordered pairs of prompts (4,608 cases).
 It compares one pass over the confidence-ordered candidates with two independent
 first-match selections after NMS. Run `quint test verification/sam_points.qnt`
 from the repository root.
+
+## Exact checkpoint storage and two-core convolution
+
+The exporter checks each convolution against the fused PyTorch implementation. It stores a convolution's original binary16 filters and one FP32 batch-normalization multiplier per output channel when their product exactly reproduces every deployed FP32 weight. It stores filters that already have an exact binary16 representation directly and falls back to FP32 for the remaining cases. The bias stays in FP32. The runtime reads each tile once and dispatches independent output planes to the available cores.
+
+Both chips returned the same 8,192 mask bytes for the two bus prompts in every run below. These are median elapsed guest seconds across three fresh runs of each combination, including SD reads and the output write. Each chip used one profiled firmware for both weight formats and core counts.
+
+| Target | Expanded, 1 core | Expanded, 2 cores | Checkpoint, 1 core | Checkpoint, 2 cores |
+| --- | ---: | ---: | ---: | ---: |
+| ESP32-S3 | 20.142 | 14.693 | 18.406 | 12.957 |
+| ESP32-P4 rev3 | 8.382 | 6.356 | 7.196 | 5.170 |
+
+Each inference read the entire pack. The checkpoint format cuts model storage and reads by 49.86%. Peak live Rust heap was 393,052 bytes, up 512 bytes from the expanded format. Use `--storage fp32` when preparing a fixture to reproduce the expanded comparison. [Individual samples, hashes and timings](../../verification/sd_model_performance.json) · [Benchmark command](../../examples/model-sd/README.md)

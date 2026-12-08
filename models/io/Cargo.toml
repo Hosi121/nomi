@@ -9,3 +9,4 @@ std = []
 
 [dependencies]
 nomi = { path = "../.." }
+bytemuck = { version = "1", default-features = false }

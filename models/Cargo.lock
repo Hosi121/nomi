@@ -54,6 +54,7 @@ dependencies = [
 name = "nomi-model-io"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "nomi",
 ]
 
