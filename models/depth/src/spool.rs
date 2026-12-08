@@ -81,9 +81,7 @@ impl Filter {
     fn band(&self, io: &impl ModelIo, full: Image, rows: Range<usize>, input: &Map) -> Result<Map> {
         let layer = self.layer(full)?;
         let mut output = Map::new(layer.shape().output().channels, rows.len(), full.width)?;
-        layer
-            .run_band_scheduled(&input.data, rows, &mut output.data, io.planes())
-            .map_err(|_| Error::Shape)?;
+        self.run_band(io, full, rows, &input.data, &mut output.data)?;
         Ok(output)
     }
 

@@ -1,5 +1,8 @@
 //! Execute large DINOv2 grids one attention head and one feed-forward tile at a time.
-use super::{EMBED, Error, Map, Model, ModelIo, Result, attention, conv, zeros};
+use super::{
+    EMBED, Error, FeatureValues, Image, Map, Model, ModelIo, Norm, Result, Vec, attention, conv,
+    gelu, zeros,
+};
 
 const HEAD: usize = 64;
 const MLP_TOKENS: usize = 448;
@@ -7,6 +10,67 @@ const MLP_TOKENS: usize = 448;
 struct Projection {
     bias: u64,
     weights: u64,
+}
+
+/// Whole output rows in separately allocated segments. The full FP32 matrix
+/// stays resident while old attention allocations can leave PSRAM fragmented.
+struct MatrixRows {
+    bias: Vec<f32>,
+    segments: Vec<Vec<f32>>,
+    channels: usize,
+    rows: usize,
+}
+
+impl MatrixRows {
+    fn read(model: &mut Model<impl ModelIo>, channels: usize, output: usize) -> Result<Self> {
+        let bias = model.vector(output)?;
+        let rows = (48 * 1024 / channels).min(output);
+        let mut segments = Vec::new();
+        segments
+            .try_reserve_exact(output.div_ceil(rows))
+            .map_err(|_| Error::Memory)?;
+        for first in (0..output).step_by(rows) {
+            let mut weights = zeros((output - first).min(rows) * channels)?;
+            for block in weights.chunks_mut(16 * 1024) {
+                let at = model.take(block.len())?;
+                model.read(at, block)?;
+            }
+            segments.push(weights);
+        }
+        Ok(Self {
+            bias,
+            segments,
+            channels,
+            rows,
+        })
+    }
+
+    fn project(
+        &self,
+        io: &impl ModelIo,
+        input: &[f32],
+        width: usize,
+        output: &mut [f32],
+    ) -> Result<()> {
+        let image = Image {
+            channels: self.channels,
+            height: 1,
+            width,
+        };
+        for ((w, bias), out) in self
+            .segments
+            .iter()
+            .zip(self.bias.chunks(self.rows))
+            .zip(output.chunks_mut(self.rows * width))
+        {
+            let shape = conv::Conv2d::new(image, bias.len(), [1; 2], [1; 2], [0; 2], 1)
+                .map_err(|_| Error::Shape)?;
+            conv::Layer::fp32(shape, w, bias, false)
+                .and_then(|l| l.run_scheduled(input, out, io.planes()))
+                .map_err(|_| Error::Shape)?;
+        }
+        Ok(())
+    }
 }
 
 impl<I: ModelIo> Model<'_, I> {
@@ -40,41 +104,26 @@ impl<I: ModelIo> Model<'_, I> {
         Ok(result)
     }
 
-    pub(super) fn transformer_bounded(&mut self, x: &mut Map) -> Result<()> {
+    pub(super) fn transformer_bounded(&mut self, x: &mut Map, tokens: usize) -> Result<()> {
         let n = x.image.width;
         self.io.phase(c"projection");
         let attended = {
-            let norm = self.norm_params()?.apply(x)?;
+            let mut norm = self.norm_params()?.apply(x)?;
             let tables = [self.projection()?, self.projection()?, self.projection()?];
             let mut result = Map::new(EMBED, 1, n)?;
-            let attention = attention::Shape {
-                heads: 1,
-                depth: HEAD,
-                channels: HEAD,
-                queries: n,
-                keys: n,
-            };
-            let mut scratch = zeros(
-                attention
-                    .scratch_elements(self.io.planes())
-                    .map_err(|_| Error::Shape)?,
-            )?;
-            for (head, out) in result.data.chunks_exact_mut(HEAD * n).enumerate() {
+            for head in 0..EMBED / HEAD {
+                let (out, spare) = result.data[head * HEAD * n..].split_at_mut(HEAD * n);
                 self.io.phase(c"projection");
                 let q = self.project_head(&norm, &tables[0], head)?;
                 let k = self.project_head(&norm, &tables[1], head)?;
-                let v = self.project_head(&norm, &tables[2], head)?;
+                let mut v = self.project_head(&norm, &tables[2], head)?;
                 self.io.phase(c"attention");
-                attention
-                    .run_scheduled(
-                        [&q.data, &k.data, &v.data],
-                        out,
-                        &mut scratch,
-                        0.125,
-                        self.io.planes(),
-                        &mut || {},
-                    )
-                    .map_err(|_| Error::Shape)?;
+                // Future heads have no output yet, so their slots can hold the
+                // score tile. For the last head, release the normalization map.
+                if spare.is_empty() {
+                    norm.data = Default::default();
+                }
+                attention::run(self.io, &q, &k, &mut v, out, tokens, spare)?;
             }
             result
         };
@@ -86,6 +135,14 @@ impl<I: ModelIo> Model<'_, I> {
         self.io.phase(c"feed_forward");
         let norm = self.norm_params()?;
         let weights = self.pos;
+        if n > MLP_TOKENS && self.io.external_ram_bytes() >= 8 << 20 {
+            // All fallible allocations precede mutation of x. If fragments
+            // cannot fit even these segments, replay weights on smaller tiles.
+            match self.resident_mlp(x, &norm) {
+                Err(Error::Memory) => self.pos = weights,
+                result => return result,
+            }
+        }
         for first in (0..n).step_by(MLP_TOKENS) {
             // After attention, normalization, GELU, and both residuals are token-local.
             self.pos = weights;
@@ -93,23 +150,53 @@ impl<I: ModelIo> Model<'_, I> {
             let inputs = norm.apply_range(x, first..first + len)?;
             let mut hidden = self.point(&inputs, EMBED * 4)?;
             drop(inputs);
-            for v in &mut hidden.data {
-                *v *= 0.5 * (1.0 + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
-            }
+            gelu(&mut hidden.data);
             let delta = self.point(&hidden, EMBED)?;
             drop(hidden);
             let scales = self.vector(EMBED)?;
-            for ((dst, src), scale) in x
-                .data
-                .chunks_exact_mut(n)
-                .zip(delta.data.chunks_exact(len))
-                .zip(scales)
-            {
-                for (v, &d) in dst[first..][..len].iter_mut().zip(src) {
-                    *v += d * scale;
-                }
-            }
+            x.add_scaled_tile(first, len, &delta.data, &scales);
         }
         Ok(())
+    }
+
+    /// Keep both FP32 matrices while visiting token tiles. Together they occupy
+    /// 4.5 MiB. With the largest 384×1376 residual, a 64-token tile needs at
+    /// most 384+1536 activation channels concurrently, fitting within 8 MiB.
+    fn resident_mlp(&mut self, x: &mut Map, norm: &Norm) -> Result<()> {
+        const TOKENS: usize = 64;
+        // Allocate activation tiles first, then take the remaining space in
+        // 192 KiB weight segments. The projection loop performs no allocations.
+        let mut narrow = FeatureValues::zeros(EMBED * TOKENS)?;
+        let mut wide = FeatureValues::zeros(4 * EMBED * TOKENS)?;
+        let expand = MatrixRows::read(self, EMBED, 4 * EMBED)?;
+        let contract = MatrixRows::read(self, 4 * EMBED, EMBED)?;
+        let scales = self.vector(EMBED)?;
+        let n = x.image.width;
+        for first in (0..n).step_by(TOKENS) {
+            let len = (n - first).min(TOKENS);
+            let narrow = &mut narrow[..EMBED * len];
+            let wide = &mut wide[..4 * EMBED * len];
+            norm.fill(x, first..first + len, narrow);
+            expand.project(self.io, narrow, len, wide)?;
+            gelu(wide);
+            contract.project(self.io, wide, len, narrow)?;
+            x.add_scaled_tile(first, len, narrow, &scales);
+        }
+        Ok(())
+    }
+}
+
+impl Map {
+    fn add_scaled_tile(&mut self, first: usize, len: usize, delta: &[f32], scales: &[f32]) {
+        for ((dst, src), &scale) in self
+            .data
+            .chunks_exact_mut(self.image.width)
+            .zip(delta.chunks_exact(len))
+            .zip(scales)
+        {
+            for (v, &d) in dst[first..][..len].iter_mut().zip(src) {
+                *v += d * scale;
+            }
+        }
     }
 }

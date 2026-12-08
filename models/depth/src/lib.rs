@@ -6,12 +6,14 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use nomi::{Image, attention, conv};
-use nomi_model_io::{Error, ModelIo};
+use nomi::{Image, conv};
+use nomi_model_io::{Error, FeatureValues, ModelIo};
 
+mod attention;
 mod encoder;
 mod head;
 mod resize;
+mod spatial;
 mod spool;
 use resize::{Axis, bilinear, cubic_axis, resize_depth};
 
@@ -29,9 +31,22 @@ fn zeros<T: Default + Clone>(len: usize) -> Result<Vec<T>> {
     Ok(data)
 }
 
+/// Select the four-float-load S3 layout or the portable P4 layout. Native
+/// comparisons model the two deployment profiles using their PSRAM budgets.
+fn s3_layout(io: &impl ModelIo) -> bool {
+    cfg!(target_arch = "xtensa")
+        || (!cfg!(target_arch = "riscv32") && io.external_ram_bytes() < 16 << 20)
+}
+
+fn gelu(data: &mut [f32]) {
+    for v in data {
+        *v *= 0.5 * (1.0 + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
+    }
+}
+
 struct Map {
     image: Image,
-    data: Vec<f32>,
+    data: FeatureValues,
 }
 
 impl Map {
@@ -44,12 +59,12 @@ impl Map {
         let len = image.elements().map_err(|_| Error::Shape)?;
         Ok(Self {
             image,
-            data: zeros(len)?,
+            data: FeatureValues::zeros(len)?,
         })
     }
 
     fn relu(&mut self) {
-        for v in &mut self.data {
+        for v in self.data.iter_mut() {
             *v = v.max(0.0);
         }
     }
@@ -58,7 +73,7 @@ impl Map {
         if self.image != rhs.image {
             return Err(Error::Shape);
         }
-        for (v, &r) in self.data.iter_mut().zip(&rhs.data) {
+        for (v, &r) in self.data.iter_mut().zip(rhs.data.iter()) {
             *v += r;
         }
         Ok(())
@@ -155,7 +170,7 @@ impl<I: ModelIo> Model<'_, I> {
         let patches = self.conv(&image, EMBED, PATCH, PATCH, 0, true)?;
         drop(image);
         let (h, w) = (patches.image.height, patches.image.width);
-        let n = h * w + 1;
+        let n = attention::stride(self.io, h * w + 1);
         let cls = self.vector(EMBED)?;
         let cls_pos = self.vector(EMBED)?;
         let pos_grid = 37;
@@ -166,21 +181,32 @@ impl<I: ModelIo> Model<'_, I> {
         }
         // Bicubic DINOv2 position embeddings, sampled from the original
         // 37×37 grid at this input's patch size. Fetch only the required rows.
-        let mut row: Vec<f32> = zeros(pos_grid * EMBED)?;
+        let native_grid = h == pos_grid && w == pos_grid;
+        let mut row = if native_grid {
+            Vec::new()
+        } else {
+            zeros(pos_grid * EMBED)?
+        };
         let mut positions = zeros(w * EMBED)?;
         for y in 0..h {
-            positions.fill(0.0);
-            let (ys, wy) = cubic_axis(pos_grid, h, y);
-            for (iy, yw) in ys.into_iter().zip(wy) {
-                self.read(at + (iy * pos_grid * EMBED * 4) as u64, &mut row)?;
-                for x in 0..w {
-                    let (xs, wx) = cubic_axis(pos_grid, w, x);
-                    for c in 0..EMBED {
-                        let value = wx[0] * row[xs[0] * EMBED + c]
-                            + wx[1] * row[xs[1] * EMBED + c]
-                            + wx[2] * row[xs[2] * EMBED + c]
-                            + wx[3] * row[xs[3] * EMBED + c];
-                        positions[x * EMBED + c] += yw * value;
+            if native_grid {
+                // At the trained grid every bicubic coordinate is integral.
+                // A single sequential read supplies all exact position vectors.
+                self.read(at + (y * w * EMBED * 4) as u64, &mut positions)?;
+            } else {
+                positions.fill(0.0);
+                let (ys, wy) = cubic_axis(pos_grid, h, y);
+                for (iy, yw) in ys.into_iter().zip(wy) {
+                    self.read(at + (iy * pos_grid * EMBED * 4) as u64, &mut row)?;
+                    for x in 0..w {
+                        let (xs, wx) = cubic_axis(pos_grid, w, x);
+                        for c in 0..EMBED {
+                            let value = wx[0] * row[xs[0] * EMBED + c]
+                                + wx[1] * row[xs[1] * EMBED + c]
+                                + wx[2] * row[xs[2] * EMBED + c]
+                                + wx[3] * row[xs[3] * EMBED + c];
+                            positions[x * EMBED + c] += yw * value;
+                        }
                     }
                 }
             }
@@ -188,7 +214,7 @@ impl<I: ModelIo> Model<'_, I> {
                 let patch = y * w + x;
                 for c in 0..EMBED {
                     tokens.data[c * n + 1 + patch] =
-                        patches.data[c * (n - 1) + patch] + positions[x * EMBED + c];
+                        patches.data[c * (h * w) + patch] + positions[x * EMBED + c];
                 }
             }
         }
@@ -211,36 +237,16 @@ impl<I: ModelIo> Model<'_, I> {
         Ok(())
     }
 
-    fn transformer(&mut self, x: &mut Map) -> Result<()> {
+    fn transformer(&mut self, x: &mut Map, tokens: usize) -> Result<()> {
         self.io.phase(c"projection");
         let n = x.image.width;
         let norm = self.norm_params()?.apply(x)?;
         let q = self.point(&norm, EMBED)?;
         let k = self.point(&norm, EMBED)?;
-        let v = self.point(&norm, EMBED)?;
+        let mut v = self.point(&norm, EMBED)?;
         let mut attended = Map::new(EMBED, 1, n)?;
         self.io.phase(c"attention");
-        let attention = attention::Shape {
-            heads: 6,
-            depth: 64,
-            channels: 64,
-            queries: n,
-            keys: n,
-        };
-        let executor = self.io.planes();
-        let scratch = attention
-            .scratch_elements(executor)
-            .map_err(|_| Error::Shape)?;
-        attention
-            .run_scheduled(
-                [&q.data, &k.data, &v.data],
-                &mut attended.data,
-                &mut zeros(scratch)?,
-                0.125,
-                executor,
-                &mut || {},
-            )
-            .map_err(|_| Error::Shape)?;
+        attention::run(self.io, &q, &k, &mut v, &mut attended.data, tokens, &mut [])?;
         drop((q, k, v, norm));
         self.io.phase(c"projection");
         let projected = self.point(&attended, EMBED)?;
@@ -250,9 +256,7 @@ impl<I: ModelIo> Model<'_, I> {
         let norm = self.norm_params()?.apply(x)?;
         let mut mlp = self.point(&norm, EMBED * 4)?;
         drop(norm);
-        for v in &mut mlp.data {
-            *v *= 0.5 * (1.0 + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
-        }
+        gelu(&mut mlp.data);
         let projected = self.point(&mlp, EMBED)?;
         self.scaled_residual(x, projected)
     }
@@ -285,7 +289,7 @@ impl<I: ModelIo> Model<'_, I> {
 
     fn residual_conv(&mut self, x: Map) -> Result<Map> {
         let mut preactivated = Map::new(64, x.image.height, x.image.width)?;
-        for (dst, &src) in preactivated.data.iter_mut().zip(&x.data) {
+        for (dst, &src) in preactivated.data.iter_mut().zip(x.data.iter()) {
             *dst = src.max(0.0);
         }
         let mut t = self.conv(&preactivated, 64, 3, 1, 1, true)?;
@@ -310,12 +314,12 @@ impl<I: ModelIo> Model<'_, I> {
         taps.try_reserve_exact(4).map_err(|_| Error::Memory)?;
         for layer in 1..=12 {
             if spill {
-                self.transformer_bounded(&mut x)?;
+                self.transformer_bounded(&mut x, h * w + 1)?;
             } else {
-                self.transformer(&mut x)?;
+                self.transformer(&mut x, h * w + 1)?;
             }
             if layer % 3 == 0 {
-                let mut patch = norm.apply_range(&x, 1..x.image.width)?;
+                let mut patch = norm.apply_range(&x, 1..1 + h * w)?;
                 patch.image.height = h;
                 patch.image.width = w;
                 if spill {
@@ -365,18 +369,22 @@ impl Norm {
     }
 
     fn apply_range(&self, x: &Map, tokens: core::ops::Range<usize>) -> Result<Map> {
+        let mut y = Map::new(EMBED, 1, tokens.len())?;
+        self.fill(x, tokens, &mut y.data);
+        Ok(y)
+    }
+
+    fn fill(&self, x: &Map, tokens: core::ops::Range<usize>, out: &mut [f32]) {
         let n = tokens.len();
-        let mut y = Map::new(EMBED, 1, n)?;
         for (token, source) in tokens.enumerate() {
             let values = || x.data[source..].iter().step_by(x.image.width).copied();
             let mean = values().sum::<f32>() / EMBED as f32;
             let variance = values().map(|v| (v - mean) * (v - mean)).sum::<f32>() / EMBED as f32;
             let inv = 1.0 / libm::sqrtf(variance + 1e-6);
             for (c, v) in values().enumerate() {
-                y.data[c * n + token] = (v - mean) * inv * self.weight[c] + self.bias[c];
+                out[c * n + token] = (v - mean) * inv * self.weight[c] + self.bias[c];
             }
         }
-        Ok(y)
     }
 }
 
@@ -469,7 +477,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     }
     match max_depth {
         Some(limit) => {
-            for value in &mut depth.data {
+            for value in depth.data.iter_mut() {
                 *value = nomi::sigmoid(*value) * limit;
             }
         }
@@ -477,4 +485,23 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     }
     io.phase(c"output");
     resize_depth(io, &depth, h, w)
+}
+
+#[cfg(test)]
+struct TestIo(usize);
+
+#[cfg(test)]
+impl ModelIo for TestIo {
+    fn external_ram_bytes(&self) -> usize {
+        self.0
+    }
+    fn len(&mut self, _: u32) -> Result<u64> {
+        Err(Error::Io)
+    }
+    fn read(&mut self, _: u32, _: u64, _: &mut [u8]) -> Result<()> {
+        Err(Error::Io)
+    }
+    fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+        Err(Error::Io)
+    }
 }

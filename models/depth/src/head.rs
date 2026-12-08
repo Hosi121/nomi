@@ -44,6 +44,27 @@ impl Filter {
         })
     }
 
+    pub(super) fn run_band(
+        &self,
+        io: &impl ModelIo,
+        image: Image,
+        rows: core::ops::Range<usize>,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        if self.kernel == 3
+            && !conv::POINTWISE_FMA
+            && super::s3_layout(io)
+            && image.width >= 32
+            && image.channels <= 64
+        {
+            return super::spatial::band(io, image, rows, input, &self.weights, &self.bias, output);
+        }
+        self.layer(image)?
+            .run_band_scheduled(input, rows, output, io.planes())
+            .map_err(|_| Error::Shape)
+    }
+
     pub(super) fn layer(&self, input: Image) -> Result<conv::Layer<'_, conv::Fp32<'_>>> {
         let s = conv::Conv2d::new(
             input,
@@ -74,7 +95,6 @@ impl<I: ModelIo> Model<'_, I> {
                 width: w,
                 channels: 64,
             };
-            let reduce = reduce.layer(shape)?;
             let resize = Bilinear::new(&fused, h, w)?;
             let mut input = zeros(64 * (ROWS + 2).min(h) * w)?;
             let mut projected = zeros(input.len())?;
@@ -83,6 +103,7 @@ impl<I: ModelIo> Model<'_, I> {
             for y in (0..h).step_by(ROWS) {
                 let rows = y..(y + ROWS).min(h);
                 let needed = reduce
+                    .layer(shape)?
                     .shape()
                     .input_rows(rows.clone())
                     .map_err(|_| Error::Shape)?;
@@ -97,9 +118,7 @@ impl<I: ModelIo> Model<'_, I> {
                     .map_err(|_| Error::Shape)?;
                 let plane = rows.len() * w;
                 let band = &mut strip[..32 * plane];
-                reduce
-                    .run_band_scheduled(&projected[..n], rows, band, self.io.planes())
-                    .map_err(|_| Error::Shape)?;
+                reduce.run_band(self.io, shape, rows, &projected[..n], band)?;
                 for (dst, src) in head
                     .data
                     .chunks_exact_mut(h * w)
@@ -119,7 +138,6 @@ impl<I: ModelIo> Model<'_, I> {
             channels: 32,
         };
         let predict = Filter::read(self, 32, 32, 3)?;
-        let predict = predict.layer(shape)?;
         let project = Filter::read(self, 32, 1, 1)?;
         let resize = Bilinear::new(&head, h, w)?;
         let mut input = zeros(32 * (ROWS + 2).min(h) * w)?;
@@ -128,15 +146,14 @@ impl<I: ModelIo> Model<'_, I> {
         for y in (0..h).step_by(ROWS) {
             let rows = y..(y + ROWS).min(h);
             let needed = predict
+                .layer(shape)?
                 .shape()
                 .input_rows(rows.clone())
                 .map_err(|_| Error::Shape)?;
             let src = &mut input[..needed.len() * w * 32];
             resize.fill(&head, needed, src);
             let band = &mut hidden[..rows.len() * w * 32];
-            predict
-                .run_band_scheduled(src, rows.clone(), band, self.io.planes())
-                .map_err(|_| Error::Shape)?;
+            predict.run_band(self.io, shape, rows.clone(), src, band)?;
             for v in band.iter_mut() {
                 *v = v.max(0.0);
             }
