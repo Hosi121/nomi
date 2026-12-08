@@ -15,7 +15,7 @@ option(NOMI_MODEL_IO_PROFILE "Measure time spent in each SD file's read and writ
 if(NOMI_MODEL_IO_PROFILE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NOMI_MODEL_IO_PROFILE=1)
 endif()
-set(NOMI_MODELS "sam,depth,whisper,vilt" CACHE STRING "Model features to include")
+set(NOMI_MODELS "sam,depth,whisper,vilt,promptsam,smolvlm" CACHE STRING "Model features to include")
 get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 set(out "${CMAKE_BINARY_DIR}/cargo")
 set(archive "${out}/${triple}/release/libnomi_model_runner.a")

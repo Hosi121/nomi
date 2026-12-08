@@ -94,6 +94,14 @@ Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |
 | SmolLM2-135M | S3 and P4, BF16 or W8 weights streamed from SD | PyTorch reference. W8 firmware matches host logits bit for bit on both chips |
 | Qwen2.5-0.5B-Instruct | Host BF16 and W4. P4 rev3 emulator, W4 from SD, Japanese chat prompt tokenized on-device | All 12 P4 greedy tokens matched the host and quantized PyTorch. All 1,823,232 P4 logits passed the PyTorch tolerance |
+| FastSAM-s | Two prompts on a 64×64 photograph. Both masks match PyTorch on S3 and P4. Exact storage cuts the pack from 47.13 to 23.63 MB. Two-core inference takes 12.96 s on S3 and 5.17 s on P4 | [Mask selection and timings](models/sam/README.md) |
+| EfficientSAM-Ti | Three prompts on one 256×256 image embedding. All nine masks agree with PyTorch on both chips. A new box on a saved embedding takes 7.94 s on S3 or 3.37 s on P4 | [Mask quality, cache and timings](models/promptsam/README.md) |
+| Depth Anything V2 Small | Full DINOv2 and DPT at 140×98, output resized to 210×147. All 30,870 depths agree with PyTorch within 0.000025 on both chips | [Depth maps, peak memory and resolution limits](models/depth/README.md) |
+| ViLT-B/32 VQA | At 192×128 both chips answer “cats” to “What animals are these?” All 3,129 answer scores agree with Transformers within 0.000058 | [Visual question answering](models/vilt/README.md) |
+| SmolVLM-256M-Instruct | The vision encoder, image connector and text decoder run from SD. Both chips generated “Cat” then EOS on a 128×128 photograph, matching the native token IDs and top-two scores | [Image-dependent answers, resolution and timings](models/smolvlm/README.md) |
+| Whisper tiny.en | Full 30-second encoder context, English greedy decoding, original FP16 checkpoint weights streamed from SD and widened exactly to FP32 | [Audio input, storage and transcription](models/whisper/README.md) |
+
+The six SD adapters share an optional Rust workspace. Select the families to link with `NOMI_MODELS`. The firmware reads weights and input from the card and writes the final mask, depth, answer or transcript back to it. [Build and run on S3 or P4](examples/model-sd/README.md)
 
 The ONNX importer covers the fixed-shape FP32 operators used by the detector. The ESP-DL importer preserves the signed 8-bit and 16-bit tensor types in supported exports. On the P4 emulator, the TinyStories W4 example took 1.71 s on one core and 0.88 s on two for a five-token prompt, four generated tokens and verification of all 128,000 logits. For SD-backed models, reading the weights for each token can dominate latency. [Model recipes, accuracy and storage requirements](docs/guide.ja.md) · [Reference results](verification/kernel_results.json)
 

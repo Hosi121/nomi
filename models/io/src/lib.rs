@@ -12,6 +12,15 @@ pub enum Error {
 }
 
 pub trait ModelIo {
+    /// Attribute subsequent model work to this stage until the next mark.
+    fn phase(&mut self, _name: &'static core::ffi::CStr) {}
+
+    /// External RAM capacity used for choosing between resident and SD-backed activations.
+    /// Allocation remains fallible on each plan.
+    fn external_ram_bytes(&self) -> usize {
+        usize::MAX
+    }
+
     /// Compute workers only access borrowed memory. File I/O stays on the caller.
     fn planes(&self) -> &dyn nomi::conv::PlaneExecutor {
         &nomi::conv::SerialPlanes
@@ -37,6 +46,7 @@ pub mod host {
         dir: PathBuf,
         temp: PathBuf,
         files: BTreeMap<u32, File>,
+        external_ram: usize,
     }
 
     impl Files {
@@ -64,6 +74,10 @@ pub mod host {
     }
 
     impl ModelIo for Files {
+        fn external_ram_bytes(&self) -> usize {
+            self.external_ram
+        }
+
         fn len(&mut self, id: u32) -> Result<u64, Error> {
             self.open(id)?
                 .metadata()
@@ -117,11 +131,21 @@ pub mod host {
         dir: &Path,
         model: impl FnOnce(&mut Files) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        run_with_ram(dir, usize::MAX, model)
+    }
+
+    /// Simulate the device's activation placement choice while running natively.
+    pub fn run_with_ram(
+        dir: &Path,
+        external_ram: usize,
+        model: impl FnOnce(&mut Files) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let temp = RunDirectory::new(dir)?;
         let mut files = Files {
             dir: dir.into(),
             temp: temp.0.clone(),
             files: BTreeMap::new(),
+            external_ram,
         };
         files.open(2)?;
         model(&mut files)?;

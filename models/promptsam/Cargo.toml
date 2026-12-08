@@ -1,0 +1,10 @@
+[package]
+name = "nomi-promptsam"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nomi = { path = "../.." }
+nomi-model-io = { path = "../io" }
+libm = { version = "0.2", default-features = false }
+bytemuck = { version = "1", default-features = false }

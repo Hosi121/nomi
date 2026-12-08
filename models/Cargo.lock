@@ -66,13 +66,35 @@ dependencies = [
  "nomi-depth",
  "nomi-esp-dispatch",
  "nomi-model-io",
+ "nomi-promptsam",
  "nomi-sam",
+ "nomi-smolvlm",
  "nomi-vilt",
  "nomi-whisper",
 ]
 
 [[package]]
+name = "nomi-promptsam"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "libm",
+ "nomi",
+ "nomi-model-io",
+]
+
+[[package]]
 name = "nomi-sam"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "libm",
+ "nomi",
+ "nomi-model-io",
+]
+
+[[package]]
+name = "nomi-smolvlm"
 version = "0.1.0"
 dependencies = [
  "bytemuck",

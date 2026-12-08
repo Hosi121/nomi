@@ -1,0 +1,287 @@
+//! SmolVLM-256M-Instruct: RGB -> SigLIP -> projected image slots -> greedy Llama.
+#![no_std]
+#![forbid(unsafe_code)]
+extern crate alloc;
+
+mod vision;
+use alloc::vec::Vec;
+use core::{cell::Cell, ffi::CStr};
+use nomi::{
+    llm::{Decoder, KvPrecision, Weights},
+    stream::{ReadAt, StreamWeights},
+};
+use nomi_model_io::{Error, ModelIo};
+
+type Result<T> = core::result::Result<T, Error>;
+const VOCAB: usize = 49280;
+const EOS: u32 = 49279;
+const IMAGE: u32 = 49190;
+const DIM: usize = 576;
+const READ_BUFFER_WORDS: usize = 65536;
+const DECODER_WORDS: usize = 7 * 1024 * 1024 / 4;
+
+fn zeros<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Error::Memory)?;
+    v.resize(n, T::default());
+    Ok(v)
+}
+
+struct Input {
+    side: usize,
+    ids: Vec<u32>,
+    rgb: Vec<u8>,
+    limit: usize,
+    image_start: usize,
+}
+
+impl Input {
+    fn open(io: &mut impl ModelIo) -> Result<Self> {
+        let mut header = [0; 20];
+        io.read(1, 0, &mut header)?;
+        if &header[..8] != b"SMINPUT1" {
+            return Err(Error::Format);
+        }
+        let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
+        let (side, n, limit) = (word(8), word(12), word(16));
+        if !(64..=512).contains(&side)
+            || !side.is_multiple_of(64)
+            || !(1..=32).contains(&limit)
+            || n == 0
+            || n > 112 - limit
+        {
+            return Err(Error::Shape);
+        }
+        let pixels = 3 * side * side;
+        let off = 20 + 4 * n;
+        if io.len(1)? != (off + pixels) as u64 {
+            return Err(Error::Format);
+        }
+        let mut raw = zeros(n * 4)?;
+        io.read(1, 20, &mut raw)?;
+        let mut ids = zeros(n)?;
+        for (id, &bytes) in ids.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *id = u32::from_le_bytes(bytes);
+        }
+        if ids.iter().any(|&id| id as usize >= VOCAB) {
+            return Err(Error::Format);
+        }
+        let count = (side / 64) * (side / 64);
+        let image_start = ids
+            .iter()
+            .position(|&id| id == IMAGE)
+            .ok_or(Error::Format)?;
+        if ids.iter().filter(|&&id| id == IMAGE).count() != count
+            || !ids[image_start..].starts_with(&[IMAGE; 64][..count])
+        {
+            return Err(Error::Format);
+        }
+        let mut rgb = zeros(pixels)?;
+        io.read(1, off as u64, &mut rgb)?;
+        Ok(Self {
+            side,
+            ids,
+            rgb,
+            limit,
+            image_start,
+        })
+    }
+}
+
+struct Section<'a, I> {
+    io: &'a mut I,
+    pending_phase: &'a Cell<Option<&'static CStr>>,
+    start: u64,
+    end: u64,
+}
+impl<I: ModelIo> ReadAt for Section<'_, I> {
+    fn projection_executor(&self) -> Option<&dyn nomi::conv::PlaneExecutor> {
+        Some(self.io.planes())
+    }
+
+    fn read_at(&mut self, off: u64, dst: &mut [u8]) -> core::result::Result<(), nomi::Error> {
+        if let Some(phase) = self.pending_phase.take() {
+            self.io.phase(phase);
+        }
+        let at = self.start.checked_add(off).ok_or(nomi::Error::ReadFailed)?;
+        if at > self.end || dst.len() as u64 > self.end - at {
+            return Err(nomi::Error::ReadFailed);
+        }
+        self.io
+            .read(0, at, dst)
+            .map_err(|_| nomi::Error::ReadFailed)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Prediction {
+    id: u32,
+    score: f32,
+    second: f32,
+}
+
+fn generate(
+    io: &mut impl ModelIo,
+    start: u64,
+    end: u64,
+    input: &Input,
+    images: &[f32],
+) -> Result<Vec<Prediction>> {
+    io.phase(c"language.prefill");
+    // The decoder owns the reader. Deliver the decode mark at the first I/O
+    // of the next generated token without exposing its model or KV state.
+    let pending_phase = Cell::new(None);
+    let section = Section {
+        io,
+        start,
+        end,
+        pending_phase: &pending_phase,
+    };
+    let length = end - start;
+    let mut buffer: Vec<f32> = zeros(READ_BUFFER_WORDS)?;
+    let model = StreamWeights::open(section, length, bytemuck::cast_slice_mut(&mut buffer))
+        .map_err(|_| Error::Format)?;
+    let c = model.config();
+    if (
+        c.dim,
+        c.hidden,
+        c.heads,
+        c.kv_heads,
+        c.layers,
+        c.vocab,
+        c.max_context,
+    ) != (DIM, 1536, 9, 3, 30, VOCAB, 8192)
+    {
+        return Err(Error::Format);
+    }
+    let context = input.ids.len() + input.limit;
+    let precision = KvPrecision::F32;
+    let work = c
+        .workspace(context, precision, 1024)
+        .map_err(|_| Error::Shape)?;
+    // Fit the largest prompt tile in the decoder budget. A short final tile
+    // would stream all thirty layers again for its remaining tokens.
+    let available = DECODER_WORDS
+        .checked_sub(work + images.len() + READ_BUFFER_WORDS + input.ids.len())
+        .ok_or(Error::Memory)?;
+    let per_token = c.batch_elements(1).map_err(|_| Error::Shape)?;
+    let batch = input.ids.len().min(available / per_token);
+    if batch == 0 {
+        return Err(Error::Memory);
+    }
+    let mut arena = zeros(work)?;
+    let mut decoder = Decoder::with_logit_rows(model, context, &mut arena, precision, 1024)
+        .map_err(|_| Error::Shape)?;
+    let mut scratch = zeros(c.batch_elements(batch).map_err(|_| Error::Shape)?)?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(input.limit)
+        .map_err(|_| Error::Memory)?;
+    for _ in 0..input.limit {
+        let last = [result.last().map_or(0, |p: &Prediction| p.id)];
+        let tokens = if result.is_empty() {
+            input.ids.as_slice()
+        } else {
+            &last
+        };
+        let mut best = Prediction {
+            id: 0,
+            score: f32::NEG_INFINITY,
+            second: f32::NEG_INFINITY,
+        };
+        decoder
+            .visit_logits_with_embeddings(
+                tokens,
+                batch,
+                &mut scratch,
+                |pos| {
+                    let row = pos.checked_sub(input.image_start)?;
+                    images.get(row * DIM..row * DIM + DIM)
+                },
+                |first, rows| {
+                    for (i, &v) in rows.iter().enumerate() {
+                        if !v.is_finite() {
+                            return Err(nomi::Error::InvalidModel);
+                        }
+                        if v > best.score {
+                            best.second = best.score;
+                            best.score = v;
+                            best.id = (first + i) as u32;
+                        } else if v > best.second {
+                            best.second = v;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| match e {
+                nomi::Error::ReadFailed => Error::Io,
+                _ => Error::Format,
+            })?;
+        result.push(best);
+        if result.len() == 1 {
+            pending_phase.set(Some(c"language.decode"));
+        }
+        if best.id == EOS {
+            break;
+        }
+    }
+    Ok(result)
+}
+
+fn output(io: &mut impl ModelIo, tokens: &[Prediction], table: u64, end: u64) -> Result<()> {
+    let text_start = table
+        .checked_add(4 * (VOCAB as u64 + 1))
+        .filter(|&v| v <= end)
+        .ok_or(Error::Format)?;
+    let mut text = Vec::new();
+    for p in tokens {
+        let mut bounds = [0; 8];
+        io.read(0, table + 4 * u64::from(p.id), &mut bounds)?;
+        let start = u32::from_le_bytes(bounds[..4].try_into().unwrap()) as u64;
+        let stop = u32::from_le_bytes(bounds[4..].try_into().unwrap()) as u64;
+        if stop < start || stop > end - text_start || stop - start > 1024 {
+            return Err(Error::Format);
+        }
+        let n = (stop - start) as usize;
+        if n > 0 {
+            let before = text.len();
+            text.try_reserve_exact(n).map_err(|_| Error::Memory)?;
+            text.resize(before + n, 0);
+            io.read(0, text_start + start, &mut text[before..])?;
+        }
+    }
+    let decoded = alloc::string::String::from_utf8_lossy(&text);
+    let text = decoded.as_bytes();
+    let mut data = zeros(16 + tokens.len() * 12 + text.len())?;
+    data[..8].copy_from_slice(b"SMGENER1");
+    data[8..12].copy_from_slice(&(tokens.len() as u32).to_le_bytes());
+    data[12..16].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    for (record, p) in data[16..].chunks_exact_mut(12).zip(tokens) {
+        record[..4].copy_from_slice(&p.id.to_le_bytes());
+        record[4..8].copy_from_slice(&p.score.to_le_bytes());
+        record[8..].copy_from_slice(&p.second.to_le_bytes());
+    }
+    data[16 + 12 * tokens.len()..].copy_from_slice(text);
+    io.write(2, 0, &data)
+}
+
+pub fn run(io: &mut impl ModelIo) -> Result<()> {
+    io.phase(c"input");
+    let mut header = [0; 24];
+    io.read(0, 0, &mut header)?;
+    if &header[..8] != b"NSMOL001" {
+        return Err(Error::Format);
+    }
+    let text = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let table = u64::from_le_bytes(header[16..].try_into().unwrap());
+    let end = io.len(0)?;
+    if text < 24 || table < text || table > end {
+        return Err(Error::Format);
+    }
+    let mut input = Input::open(io)?;
+    let images = vision::run(io, core::mem::take(&mut input.rgb), input.side, text)?;
+    let generated = generate(io, text, table, &input, &images)?;
+    io.phase(c"tokenizer.output");
+    output(io, &generated, table, end)
+}

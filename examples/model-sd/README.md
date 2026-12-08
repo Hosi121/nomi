@@ -1,10 +1,10 @@
 # Stream pretrained models from SD
 
-This ESP-IDF application runs [FastSAM-s](../../models/sam/README.md), [Depth Anything V2 Small](../../models/depth/README.md), [Whisper tiny.en](../../models/whisper/README.md) and [ViLT VQA](../../models/vilt/README.md) on ESP32-S3 or ESP32-P4 rev3. The firmware contains the Rust code. Weights, input and output stay on a FAT SD card. Signed 32-bit seek offsets limit each file to less than 2 GiB. The model-specific instructions create a pack, one input and an independent reference.
+This ESP-IDF application runs [FastSAM-s](../../models/sam/README.md), [Depth Anything V2 Small](../../models/depth/README.md), [Whisper tiny.en](../../models/whisper/README.md), [ViLT VQA](../../models/vilt/README.md), [EfficientSAM-Ti](../../models/promptsam/README.md) and [SmolVLM-256M](../../models/smolvlm/README.md) on ESP32-S3 or ESP32-P4 rev3. The firmware contains the Rust code. Weights, input and output stay on a FAT SD card. Signed 32-bit seek offsets limit each file to less than 2 GiB. The model-specific instructions create a pack, one input and an independent reference.
 
 ## Build and run
 
-Use ESP-IDF 5.5.2 with its environment activated, the Espressif Rust toolchain named `esp` with Rust sources for Xtensa, and the Rust `riscv32imafc-unknown-none-elf` target for P4. The following builds only Depth Anything. Omit `-D NOMI_MODELS=depth` on a fresh build to include all four. The valid comma-separated names are `sam,depth,whisper,vilt`.
+Use ESP-IDF 5.5.2 with its environment activated, the Espressif Rust toolchain named `esp` with Rust sources for Xtensa, and the Rust `riscv32imafc-unknown-none-elf` target for P4. The following builds only Depth Anything. Omit `-D NOMI_MODELS=depth` on a fresh build to include all six families. The valid comma-separated names are `sam,depth,whisper,vilt,promptsam,smolvlm`.
 
 ```sh
 for chip in esp32s3 esp32p4; do
@@ -18,4 +18,14 @@ done
 
 The emulator runner requires esp-emu, mkfs.fat and mcopy. It copies the firmware, model and input into a private run directory, runs the firmware with 8 MiB of PSRAM on S3 or 32 MiB on P4, and extracts the completed output as `esp32s3.bin` or `esp32p4.bin`. The corresponding `.log` records guest time, bytes read and peak live allocations by the Rust allocator. Timing includes inference and file accesses through the output write. File close and SD unmount follow the timed region. The runner removes its temporary SD image on exit.
 
-For a physical board with PSRAM and a four-bit SDMMC slot, put `MODEL.TXT` (one model name), `MODEL.BIN` and `INPUT.BIN` in the root of a writable card. Match the SDMMC slot configuration in `main/main.c` to your board wiring. The application owns `OUTPUT.BIN` and `TMP3.BIN` through `TMP7.BIN` on that card. After the UART reports `model output ready`, compare the output with the model's reference on the host. The published timings in this repository are from emulators.
+Pass `--cores 2` to run supported convolutions and projections with both cores. The worker and caller write disjoint output regions and share the same weight and activation buffers. This mode writes `esp32s3-2c.bin` or `esp32p4-2c.bin` with a matching log. The firmware reports the number of dispatched jobs. Add `-D NOMI_MODEL_IO_PROFILE=ON` to the IDF build for per-file bytes and microseconds spent inside read and write calls. With profiling enabled, models also report cumulative time and SD read/write time for named phases such as attention and feed-forward layers. These times aggregate visits during a complete inference. The peak live Rust heap size excludes the FreeRTOS worker and its 4 KiB stack.
+
+For a physical board with PSRAM and a four-bit SDMMC slot, put `MODEL.TXT` (one model name), `MODEL.BIN` and `INPUT.BIN` in the root of a writable card. Set `CORES.TXT` to `2` to enable the worker. A card without that file uses one core. Match the SDMMC slot configuration in `main/main.c` to your board wiring. The application owns `OUTPUT.BIN` and `TMP3.BIN` through `TMP7.BIN` on that card. After the UART reports `model output ready`, compare the output with the model's reference on the host. The published timings in this repository are from emulators.
+
+To compare one and two cores, create a host `output.bin` first and run three paired measurements. Each pair uses the same firmware, input and model. The script alternates the run order and verifies every target output against the host. The JSON contains individual guest timings, byte counts, hashes and medians.
+
+```sh
+python3 tools/bench_model_sd.py sam target/sam-run esp32s3 target/models/build-esp32s3 >target/sam-s3.json
+```
+
+The host runner accepts `--psram-mib 8` or `--psram-mib 32` before the model name to exercise the corresponding activation-placement policy. This selects a plan for native output comparisons. The emulator checks whether the allocations actually fit in the configured chip.

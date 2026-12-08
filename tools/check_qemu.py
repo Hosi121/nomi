@@ -8,6 +8,12 @@ import subprocess
 import sys
 import time
 
+def stop(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, stop)
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("build", type=Path)
 p.add_argument("--marker", default="nomi: PASS")
@@ -39,9 +45,9 @@ else:
     cmd = ["idf.py", "-C", str(project), "-B", str(build), "qemu"]
     if args.psram_mib:
         cmd.append(f"--qemu-extra-args=-m {args.psram_mib}M")
-proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 deadline = time.monotonic() + args.timeout
 pending = b""
+proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 try:
     with selectors.DefaultSelector() as events, (build / "verification.log").open("wb") as log:
         events.register(proc.stdout, selectors.EVENT_READ)

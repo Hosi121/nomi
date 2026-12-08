@@ -20,9 +20,56 @@ extern int32_t nomi_model_run(const char *name, size_t *peak, nomi_worker_t *wor
 static const char *tag = "nomi";
 static FILE *files[8];
 static uint64_t reads[8], writes[8];
+enum access_mode { UNPOSITIONED, READING, WRITING };
+static struct {
+    uint64_t next;
+    enum access_mode mode;
+} cursor[8];
 #ifdef NOMI_MODEL_IO_PROFILE
 static int64_t read_us[8], write_us[8];
+static uint32_t seeks[8], calls[8];
 #endif
+
+#ifdef NOMI_MODEL_IO_PROFILE
+// Aggregate stage timings on the caller. Printing at phase boundaries would
+// include UART latency in the next stage. Extra labels share the overflow slot.
+typedef struct {
+    const char *name;
+    uint32_t visits;
+    int64_t elapsed, reading, writing;
+} phase_stats_t;
+static phase_stats_t phases[16], *current;
+static int64_t phase_start, phase_reads, phase_writes;
+
+static void end_phase(int64_t now) {
+    int64_t read = 0, write = 0;
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {
+        read += read_us[i];
+        write += write_us[i];
+    }
+    if (current) {
+        current->elapsed += now - phase_start;
+        current->reading += read - phase_reads;
+        current->writing += write - phase_writes;
+    }
+    phase_start = now;
+    phase_reads = read;
+    phase_writes = write;
+}
+#endif
+
+void model_phase(const char *name) {
+#ifdef NOMI_MODEL_IO_PROFILE
+    end_phase(esp_timer_get_time());
+    size_t i = 0, last = sizeof(phases) / sizeof(*phases) - 1;
+    while (i < last && phases[i].name && strcmp(phases[i].name, name)) i++;
+    current = &phases[i];
+    current->name = i == last ? "other" : name;
+    current->visits++;
+#else
+    (void)name;
+#endif
+}
 
 void *model_alloc(size_t align, size_t size) {
     align = align < sizeof(void *) ? sizeof(void *) : align;
@@ -50,10 +97,30 @@ static FILE *open_file(unsigned id) {
     return files[id];
 }
 
+// FatFS is synchronous, and only the calling inference task accesses these files.
+// A mode change on an update stream requires a positioning operation even at
+// the same byte offset. Keep the cursor invalid after a partial transfer.
+static FILE *position_file(uint32_t id, uint64_t offset, enum access_mode mode) {
+    FILE *f = open_file(id);
+    if (!f || offset > LONG_MAX) return NULL;
+#ifdef NOMI_MODEL_IO_PROFILE
+    calls[id]++;
+#endif
+    if (cursor[id].mode != mode || cursor[id].next != offset) {
+        cursor[id].mode = UNPOSITIONED;
+        if (fseek(f, (long)offset, SEEK_SET)) return NULL;
+#ifdef NOMI_MODEL_IO_PROFILE
+        seeks[id]++;
+#endif
+    }
+    cursor[id].mode = UNPOSITIONED;
+    return f;
+}
+
 int32_t model_len(uint32_t id, uint64_t *size) {
     FILE *f = open_file(id);
     struct stat st;
-    if (!f || fflush(f) || fstat(fileno(f), &st) || st.st_size < 0) return -1;
+    if (!f || (cursor[id].mode == WRITING && fflush(f)) || fstat(fileno(f), &st) || st.st_size < 0) return -1;
     *size = (uint64_t)st.st_size;
     return 0;
 }
@@ -62,8 +129,11 @@ int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
 #ifdef NOMI_MODEL_IO_PROFILE
     int64_t start = esp_timer_get_time();
 #endif
-    FILE *f = open_file(id);
-    if (!f || offset > LONG_MAX || fseek(f, (long)offset, SEEK_SET) || fread(dst, 1, size, f) != size) return -1;
+    FILE *f = position_file(id, offset, READING);
+    if (!f) return -1;
+    if (fread(dst, 1, size, f) != size) return -1;
+    cursor[id].next = offset + size;
+    cursor[id].mode = READING;
 #ifdef NOMI_MODEL_IO_PROFILE
     read_us[id] += esp_timer_get_time() - start;
 #endif
@@ -76,8 +146,11 @@ int32_t model_write(uint32_t id, uint64_t offset, const uint8_t *src, size_t siz
 #ifdef NOMI_MODEL_IO_PROFILE
     int64_t start = esp_timer_get_time();
 #endif
-    FILE *f = open_file(id);
-    if (!f || offset > LONG_MAX || fseek(f, (long)offset, SEEK_SET) || fwrite(src, 1, size, f) != size) return -1;
+    FILE *f = position_file(id, offset, WRITING);
+    if (!f) return -1;
+    if (fwrite(src, 1, size, f) != size) return -1;
+    cursor[id].next = offset + size;
+    cursor[id].mode = WRITING;
 #ifdef NOMI_MODEL_IO_PROFILE
     write_us[id] += esp_timer_get_time() - start;
 #endif
@@ -114,7 +187,7 @@ void app_main(void) {
         cores = 0;
     }
     nomi_worker_t *worker = NULL;
-    #if !CONFIG_FREERTOS_UNICORE
+#if !CONFIG_FREERTOS_UNICORE
     if (cores == 2) worker = nomi_worker_create();
 #endif
     size_t peak = 0;
@@ -123,7 +196,17 @@ void app_main(void) {
     int rc = -1;
     if (cores && (cores == 1 || worker) && open_file(2))
         rc = nomi_model_run(name, &peak, worker);
-    int64_t elapsed = esp_timer_get_time() - start;
+    int64_t end = esp_timer_get_time();
+    int64_t elapsed = end - start;
+#ifdef NOMI_MODEL_IO_PROFILE
+    end_phase(end);
+    for (size_t i = 0; i < sizeof(phases) / sizeof(*phases) && phases[i].name; i++) {
+        const phase_stats_t *p = &phases[i];
+        ESP_LOGI(tag, "phase=%s visits=%" PRIu32 " elapsed_us=%" PRId64
+                 " read_us=%" PRId64 " write_us=%" PRId64,
+                 p->name, p->visits, p->elapsed, p->reading, p->writing);
+    }
+#endif
     uint32_t jobs = 0;
     if (worker) {
         nomi_worker_stats(worker, &jobs, NULL);
@@ -134,7 +217,8 @@ void app_main(void) {
         if (!files[i]) continue;
 #ifdef NOMI_MODEL_IO_PROFILE
         ESP_LOGI(tag, "file=%u read_bytes=%" PRIu64 " write_bytes=%" PRIu64
-                 " read_us=%" PRId64 " write_us=%" PRId64, i, reads[i], writes[i], read_us[i], write_us[i]);
+                 " read_us=%" PRId64 " write_us=%" PRId64 " seeks=%" PRIu32 " calls=%" PRIu32,
+                 i, reads[i], writes[i], read_us[i], write_us[i], seeks[i], calls[i]);
 #endif
         if (fclose(files[i])) rc = -1;
         if (i >= 3) {

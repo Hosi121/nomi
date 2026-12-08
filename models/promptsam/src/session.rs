@@ -1,0 +1,214 @@
+//! Keep image features in memory or on storage for subsequent prompts.
+use super::{
+    Error, ModelIo, Result, decoder, encoder,
+    layers::{Features, Model},
+    word,
+};
+pub use decoder::Point;
+
+const CACHE_HEADER: usize = 24;
+
+fn model_bounds(io: &mut impl ModelIo) -> Result<(u64, u64)> {
+    if !cfg!(target_endian = "little") {
+        return Err(Error::Format);
+    }
+    let mut header = [0u8; 16];
+    io.read(0, 0, &mut header)?;
+    let decoder_at = word(&header, 8) as u64;
+    let model_size = word(&header, 12) as u64;
+    if &header[..8] != b"EFFSAMT1"
+        || model_size != io.len(0)?
+        || !(16..model_size).contains(&decoder_at)
+    {
+        return Err(Error::Format);
+    }
+    Ok((decoder_at, model_size))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Dimensions {
+    pub width: usize,
+    pub height: usize,
+    pub side: usize,
+}
+impl Dimensions {
+    pub fn new(width: usize, height: usize, side: usize) -> Result<Self> {
+        let n = width.checked_mul(height).ok_or(Error::Shape)?;
+        if !(1..=1 << 20).contains(&n) || !(64..=1024).contains(&side) || !side.is_multiple_of(16) {
+            return Err(Error::Shape);
+        }
+        Ok(Self {
+            width,
+            height,
+            side,
+        })
+    }
+    pub fn pixels(self) -> usize {
+        self.width * self.height
+    }
+    pub fn grid(self) -> usize {
+        self.side / 16
+    }
+    pub fn bytes_per_query(self) -> usize {
+        12 + 3 * self.pixels().div_ceil(8)
+    }
+}
+
+// Non-cryptographic integrity check over little-endian payload bytes. The
+// cache magic identifies the checkpoint and CHW layout used by prepare.py.
+fn checksum(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(2166136261u32, |hash, &b| {
+        (hash ^ u32::from(b)).wrapping_mul(16777619)
+    })
+}
+
+/// FP32 image features and their original coordinate system. Encoding needs no
+/// prompt. Keep this value for future clicks on the same image, or call save.
+pub struct EncodedImage {
+    pub(super) dims: Dimensions,
+    features: Features,
+}
+
+impl EncodedImage {
+    pub fn encode(
+        io: &mut impl ModelIo,
+        rgb888: &[u8],
+        width: usize,
+        height: usize,
+        side: usize,
+    ) -> Result<Self> {
+        let dims = Dimensions::new(width, height, side)?;
+        if rgb888.len() != dims.pixels() * 3 {
+            return Err(Error::Shape);
+        }
+        let (decoder_at, _) = model_bounds(io)?;
+        let mut model = Model::new(io, 16, decoder_at)?;
+        let features = encoder::encode(&mut model, rgb888, width, height, side)?;
+        if model.position != decoder_at {
+            return Err(Error::Format);
+        }
+        Ok(Self { dims, features })
+    }
+
+    /// Number of bytes written by save, including its versioned geometry header.
+    pub fn serialized_size(&self) -> usize {
+        CACHE_HEADER + 4 * self.features.values.len()
+    }
+
+    /// Store this checkpoint-specific cache at an arbitrary I/O offset.
+    pub fn save(&self, io: &mut impl ModelIo, file: u32, offset: u64) -> Result<()> {
+        let data = bytemuck::cast_slice(&self.features.values);
+        offset
+            .checked_add(self.serialized_size() as u64)
+            .ok_or(Error::Shape)?;
+        let mut header = [0u8; CACHE_HEADER];
+        header[..8].copy_from_slice(b"ESAMEMB1");
+        for (word, field) in header[8..].chunks_exact_mut(4).zip([
+            self.dims.width as u32,
+            self.dims.height as u32,
+            self.dims.side as u32,
+            checksum(data),
+        ]) {
+            word.copy_from_slice(&field.to_le_bytes());
+        }
+        io.write(file, offset, &header)?;
+        io.write(file, offset + CACHE_HEADER as u64, data)
+    }
+
+    /// Reload a saved embedding without the source photograph or an encoder pass.
+    pub fn load(io: &mut impl ModelIo, file: u32, offset: u64) -> Result<Self> {
+        if !cfg!(target_endian = "little") {
+            return Err(Error::Format);
+        }
+        let mut header = [0u8; CACHE_HEADER];
+        io.read(file, offset, &mut header)?;
+        if &header[..8] != b"ESAMEMB1" {
+            return Err(Error::Format);
+        }
+        let dims = Dimensions::new(word(&header, 8), word(&header, 12), word(&header, 16))?;
+        let grid = dims.grid();
+        let end = offset
+            .checked_add((CACHE_HEADER + grid * grid * 256 * 4) as u64)
+            .ok_or(Error::Shape)?;
+        if end > io.len(file)? {
+            return Err(Error::Format);
+        }
+        let mut features = Features::zeros(256, grid * grid)?;
+        let data = bytemuck::cast_slice_mut(&mut features.values);
+        io.read(file, offset + CACHE_HEADER as u64, data)?;
+        if checksum(data) != word(&header, 20) as u32 {
+            return Err(Error::Format);
+        }
+        Ok(Self { dims, features })
+    }
+}
+
+/// Retains image features and their dense position encoding across clicks. Only
+/// decoder weights are read while answering a new query.
+pub struct Predictor<'a, I> {
+    image: EncodedImage,
+    prompts: decoder::Prompts,
+    model: Model<'a, I>,
+    start: u64,
+}
+
+impl<'a, I: ModelIo> Predictor<'a, I> {
+    pub fn new(io: &'a mut I, image: EncodedImage) -> Result<Self> {
+        let (start, end) = model_bounds(io)?;
+        let mut model = Model::new(io, start, end)?;
+        model.io.phase(c"prompt_encoder");
+        let prompts = decoder::Prompts::load(&mut model, image.dims.grid())?;
+        let start = model.position;
+        Ok(Self {
+            image,
+            prompts,
+            model,
+            start,
+        })
+    }
+
+    /// Write three FP32 quality scores followed by three packed masks to file
+    /// two, at the requested offset. Each invocation accepts a fresh query.
+    pub fn predict(&mut self, points: &[Point], output_offset: u64) -> Result<()> {
+        let shape = self.image.dims;
+        if !(1..=6).contains(&points.len())
+            || points.iter().any(|p| {
+                !(0. ..shape.width as f32).contains(&p.x)
+                    || !(0. ..shape.height as f32).contains(&p.y)
+                    || !(0..=3).contains(&p.label)
+            })
+        {
+            return Err(Error::Format);
+        }
+        output_offset
+            .checked_add(shape.bytes_per_query() as u64)
+            .ok_or(Error::Shape)?;
+        let mut padded = [decoder::PAD; 6];
+        padded[..points.len()].copy_from_slice(points);
+        self.model.position = self.start;
+        self.model.io.phase(c"decoder");
+        let masks = decoder::decode(
+            &mut self.model,
+            &self.prompts,
+            &self.image.features,
+            &padded,
+            shape.width,
+            shape.height,
+        )?;
+        if self.model.position != self.model.end {
+            return Err(Error::Format);
+        }
+        self.model.io.phase(c"output");
+        masks.write(
+            self.model.io,
+            output_offset,
+            shape.grid(),
+            shape.width,
+            shape.height,
+        )
+    }
+
+    pub(super) fn io(&mut self) -> &mut I {
+        self.model.io
+    }
+}

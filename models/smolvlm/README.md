@@ -1,0 +1,63 @@
+# SmolVLM-256M-Instruct
+
+This model takes one RGB image and a question. It runs the pretrained 12-layer SigLIP vision encoder, the 4×4 pixel-shuffle connector and the 30-layer Llama decoder. Greedy generation scores all 49,280 vocabulary entries at each step and stops on the model's end-of-utterance token (49279) or the requested token limit. The firmware decodes the answer to UTF-8.
+
+The archive contains all original weights in BF16. The Rust kernels expand them to FP32 and use FP32 activations and KV caches. The model and tokenizer revision is `d039ab0d4b9311b617e8ffec1d06c8464364aeb3`. [SmolVLM-256M-Instruct checkpoint](https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/tree/d039ab0d4b9311b617e8ffec1d06c8464364aeb3)
+
+## Run from the repository root
+
+The preparation script uses Python 3.12, PyTorch 2.10.0, Transformers 5.2.0, safetensors, Pillow, NumPy and scikit-image 0.26.0. It downloads and checks the pinned model, packages the tensors, applies the upstream chat template and tokenizer, and runs Hugging Face's FP32 Idefics3 implementation to produce an independent greedy reference. Subsequent fixtures can reuse the same archive and local model directory.
+
+```sh
+python3 models/smolvlm/prepare.py target/smolvlm-cat
+python3 -c 'from PIL import Image; from skimage.data import coffee; Image.fromarray(coffee()).save("target/coffee.png")'
+python3 models/smolvlm/prepare.py target/smolvlm-coffee --model-dir target/smolvlm-cat --image target/coffee.png
+cargo run --release --manifest-path models/runner/Cargo.toml --features smolvlm -- smolvlm target/smolvlm-coffee
+python3 models/smolvlm/compare.py target/smolvlm-coffee
+```
+
+For additional questions or images, pass `--input-only --model-dir target/smolvlm-cat` to create a fixture using the existing model archive and tokenizer. This mode skips the host generation and can run with the local tokenizer files after the original safetensors file has been removed.
+
+The default input is a 256×256 Chelsea cat photograph and the question “What is shown? Cat, coffee, or a person?” The same question produces “Cat” on the cat photograph and “Coffee” on the coffee photograph. Both responses finish with EOS. At the checkpoint's native 512×512 resolution the coffee photograph also supports an open-ended question.
+
+```sh
+python3 models/smolvlm/prepare.py target/smolvlm-caption --model-dir target/smolvlm-cat --image target/coffee.png --side 512 --question 'What is in this picture? Answer briefly.' --limit 22
+```
+
+To run a fixture on an emulated ESP after building the model SD firmware, pass its ESP-IDF build directory to the SD runner. Use `esp32s3` for the 8 MiB S3 and `esp32p4` for the 32 MiB P4.
+
+```sh
+python3 tools/run_model_sd.py smolvlm target/smolvlm-coffee esp32s3 target/models/build-esp32s3 --cores 2
+python3 models/smolvlm/compare.py target/smolvlm-coffee --output target/smolvlm-coffee/esp32s3-2c.bin
+```
+
+## Input, output and limits
+
+- `model.bin` starts with `NSMOL001` and two little-endian u64 offsets for the text-model and tokenizer sections. Its 513,499,218 bytes have SHA-256 `14c794a7db4084c3a6215b13e3007d10b395b06953d6bd17ab3aa382682232fc`. The original safetensors SHA-256 is `74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e`.
+- `input.bin` starts with `SMINPUT1`, followed by the square image side, prompt token count and generation limit as little-endian u32 values. Little-endian u32 prompt IDs and interleaved RGB8 pixels follow. The host resizes the source to a square using Lanczos. The device normalizes the pixels, computes every image embedding and replaces the contiguous image slots in the prompt. The input supports a single global image and sides from 64 through 512 in steps of 64.
+- The decoder selects the largest prefill tile that fits its 7 MiB budget for the reader, KV and activations. The 84-token caption prompt fits in one tile. Its language-model reads fall from 2,102,345,920 bytes at 80 tokens per tile to 1,890,009,280 bytes, with identical generated results. The total prompt length plus the generation limit must fit 112 tokens. The generation limit is 1 to 32. An image occupies `(side / 64)²` prompt slots. The vision encoder processes every 16×16 patch and uses the checkpoint's 32×32 positional embedding grid. The runtime compares the full feedforward working set with the reported external RAM. At 512×512 the 8 MiB S3 plan spills one 3 MiB FP32 residual to scratch file 3 and processes up to 128 positions per feedforward tile. The 32 MiB P4 plan keeps the residual and full feedforward expansion in RAM.
+- `output.bin` starts with `SMGENER1` and two little-endian u32 values giving the number of generated tokens and decoded UTF-8 bytes. Each prediction is a u32 token ID and the best two FP32 logits in descending order. The UTF-8 answer follows, including any leading space. The comparator checks every generated token including any EOS, the exact text, and both logits at each step with an absolute tolerance of 0.0005.
+
+## Reference comparisons
+
+The native Rust runner matched Transformers on these photographs. A 128×128 probe returned “Cat” for both photos when asked to choose between a cat and a person. The 256×256 pair uses an identical prompt and gives distinct, correct answers.
+
+| Image and question | Prompt tokens (image slots) | Generated IDs including EOS | Maximum absolute error, top two logits |
+| --- | ---: | --- | ---: |
+| Cat, 256×256, default question | 39 (16) | 9497, 49279 | 0.00003434 |
+| Coffee, 256×256, default question | 39 (16) | 27232, 49279 | 0.00002099 |
+| Coffee, 256×256, “What color is the cup?” | 33 (16) | 378, 7118, 314, 2382, 30, 49279 | 0.00003052 |
+| Coffee, 512×512, “What is in this picture? Answer briefly.” | 84 (64) | 27232, 281, 253, 2382, 7118, 30, 49279 | 0.00007630 |
+
+The color question decodes to “The cup is red.” The final row decodes to “Coffee in a red cup.” The host reference uses the same resized RGB data for both implementations. These examples measure inference agreement on individual inputs.
+
+## ESP emulator measurements
+
+The 128×128 Chelsea smoke test asked “Is this a cat or a person? Answer in one word.” Both targets generated token 9497 (“ Cat”) followed by EOS and matched the native Rust output byte for byte. These one-core runs read 725,797,356 model bytes and peaked at 2,418,272 bytes of requested Rust heap. Elapsed guest time was 501.689 s on the 8 MiB ESP32-S3 and 193.672 s on the 32 MiB ESP32-P4 using ESP-EMU 1.5.0.
+
+On the 512×512 caption, the 8 MiB and 32 MiB placement plans returned identical native output with SHA-256 `9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721`. Selecting the two-worker attention tile geometry gives the following host allocation and traffic measurements. The text decoder reads 1,890,009,280 bytes in both plans.
+
+| 512×512 placement | Requested heap peak | Vision model bytes read | Scratch bytes written | Scratch bytes read |
+| --- | ---: | ---: | ---: | ---: |
+| 8 MiB | 7,216,720 | 980,390,424 | 75,497,472 | 75,497,472 |
+| 32 MiB | 22,158,672 | 187,021,848 | 0 | 0 |

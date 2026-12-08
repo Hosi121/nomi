@@ -1,5 +1,5 @@
 [workspace]
-members = ["io", "sam", "depth", "whisper", "vilt", "runner"]
+members = ["io", "sam", "depth", "whisper", "vilt", "promptsam", "smolvlm", "runner"]
 resolver = "3"
 
 [profile.release]

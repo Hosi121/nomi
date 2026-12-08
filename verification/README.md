@@ -1069,3 +1069,10 @@ python3 -c 'import numpy as n,sys; ((n.arange(3*320*320)*37%251).astype("<f4")/2
 "$host" run "$out/yolo.nomi" "$out/input.f32" "$out/ordered.f32"
 python3 tools/verify_yolo.py "$out/yolo.onnx" --compact --input "$out/input.f32" --binary "$host"
 ```
+
+<a id="sd-models"></a>
+## SD から実行する学習済みモデル
+
+写真・音声・質問を入力し、マスク、深度、文字列などの最終出力を SD カードから回収する。ESP-EMU 1.5.0 と ESP-IDF 5.5.2 を使い、S3 は 160 MHz・PSRAM 8 MiB、P4 rev3 は 400 MHz・PSRAM 32 MiB に設定した。タイマーにはモデル実行、重み読み込み、結果の書き込みが入る。ファイルのクローズとアンマウントは計測区間の後に実行する。[実行方法](../examples/model-sd/README.md)
+
+同一ファームウェアでの 1 コアと 2 コアの比較では、起動ごとの経過時間、ワーカーへの分担回数、モデル読み込み時間、ピーク Rust ヒープを記録する。各実行の出力をホストで照合し、入力、モデル、ファームウェア、出力の SHA-256 を残した。[各実行の測定値](sd_model_performance.json) · [比較スクリプト](../tools/bench_model_sd.py)

@@ -3,13 +3,23 @@
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+
+def stop(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, stop)
+
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument("model", choices=("sam", "depth", "whisper", "vilt"))
+p.add_argument(
+    "model", choices=("sam", "depth", "whisper", "vilt", "promptsam", "smolvlm")
+)
 p.add_argument("directory", type=Path, help="contains model.bin and input.bin")
 p.add_argument("chip", choices=("esp32s3", "esp32p4"))
 p.add_argument("build", type=Path, help="ESP-IDF build containing merged-binary.bin")
@@ -44,28 +54,34 @@ with tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp
             ["mcopy", "-i", str(card), str(path), f"::{path.name.upper()}"], check=True
         )
     shutil.copyfile(firmware, work / "merged-binary.bin")
+    monitor = subprocess.Popen(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("check_qemu.py")),
+            str(work),
+            "--chip",
+            args.chip,
+            "--psram-mib",
+            "8" if args.chip == "esp32s3" else "32",
+            "--esp-emu",
+            args.esp_emu,
+            "--sd-writable",
+            str(card),
+            "--timeout",
+            str(args.timeout),
+            "--marker",
+            "nomi: model output ready",
+        ]
+    )
     try:
-        subprocess.run(
-            [
-                sys.executable,
-                str(Path(__file__).with_name("check_qemu.py")),
-                str(work),
-                "--chip",
-                args.chip,
-                "--psram-mib",
-                "8" if args.chip == "esp32s3" else "32",
-                "--esp-emu",
-                args.esp_emu,
-                "--sd-writable",
-                str(card),
-                "--timeout",
-                str(args.timeout),
-                "--marker",
-                "nomi: model output ready",
-            ],
-            check=True,
-        )
+        if monitor.wait() != 0:
+            raise SystemExit("model verification failed")
+
     finally:
+        if monitor.poll() is None:
+            # Let check_qemu reap the separate emulator process group before deleting its card.
+            monitor.terminate()
+            monitor.wait()
         if (work / "verification.log").exists():
             os.replace(work / "verification.log", directory / f"{result_name}.log")
     # Only replace a previous successful output after the entire file was extracted.

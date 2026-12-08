@@ -3,6 +3,7 @@
 use nomi_model_io::{Error, ModelIo};
 
 pub fn run(name: &str, io: &mut impl ModelIo) -> Result<(), Error> {
+    io.phase(c"input");
     match (name, io) {
         #[cfg(feature = "sam")]
         ("sam", io) => nomi_sam::run(io),
@@ -12,6 +13,10 @@ pub fn run(name: &str, io: &mut impl ModelIo) -> Result<(), Error> {
         ("whisper", io) => nomi_whisper::run(io),
         #[cfg(feature = "vilt")]
         ("vilt", io) => nomi_vilt::run(io),
+        #[cfg(feature = "promptsam")]
+        ("promptsam", io) => nomi_promptsam::run(io),
+        #[cfg(feature = "smolvlm")]
+        ("smolvlm", io) => nomi_smolvlm::run(io),
         _ => Err(Error::Format),
     }
 }
