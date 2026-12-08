@@ -35,6 +35,19 @@ module projection_energy {
   run thresholdTest = assert(0.to(12).forall(headroom => 0.to(16).forall(weights =>
     0.to(24).forall(input => (input*weights <= sq(headroom)) ==
         (if (weights == 0) true else input <= sq(headroom)/weights)))))
+  // The compiler can publish an unrestricted dense threshold when the
+  // rounded bias and every prefix fit for all signed bytes, including -128.
+  pure def mag(x) = if (x < 0) 0-x else x
+  run unrestrictedDenseTest = {
+    val bytes = Set(-128,-1,0,1,127)
+    assert(Set(-524287,-524159,0,524159,524160,524287).forall(b =>
+      bytes.forall(w => bytes.forall(v => 128*(mag(w)+mag(v)) > 524287-mag(b) or
+        bytes.forall(x => bytes.forall(y => {
+          val sums = Set(b, b+w*x, b+v*y, b+w*x+v*y)
+          sums.forall(s => -524288 <= s and s <= 524287)
+        }))))))
+  }
+  run minByteWitnessTest = assert(524160+127 == 524287 and 524160+(-128)*(-1) > 524287)
   // Omitting the rounded bias from the available budget would accept this dot.
   run biasWitnessTest = assert(sq(1) <= sq(524287) and 524287+1 > 524287)
 }

@@ -195,23 +195,8 @@ impl BlockKernel for Pie {
         }
         let half_vector = block.filter_geometry()[2] % 16 == 8;
         #[cfg(target_arch = "xtensa")]
-        let projection = {
-            let sources = [block.input_band(out.len())];
-            // The lane range scanner assumes whole 16-byte input pixels.
-            let measured = (!block.is_depthwise() && !half_vector)
-                .then_some((block.range_cache, &sources[..]));
-            let signed = || s3::projection_bias(&block.channels, measured);
-            let energy = || s3::energy_bias(block, sources[0]);
-            let bias = if block.energy_limit.is_some()
-                && matches!(block.filter_geometry(), [1, 1, _])
-                || matches!(block.filter_geometry(), [3, 3, c] if c >= 128)
-            {
-                energy().or_else(signed)
-            } else {
-                signed().or_else(energy)
-            };
-            bias.map(|bias| Projection::with_bias(&block.channels, bias))
-        };
+        let projection = s3::convolution_bias(block, out.len(), half_vector)
+            .map(|bias| Projection::with_bias(&block.channels, bias));
         #[cfg(target_arch = "riscv32")]
         let projection = Projection::new(&block.channels, None);
         let Some(mut params) = projection else {

@@ -1,5 +1,5 @@
 use core::mem::MaybeUninit;
-use nomi::qgraph::{ChannelBlock, LaneBounds, RangeCache, rounded_bias};
+use nomi::qgraph::{ChannelBlock, ConvBlock, LaneBounds, RangeCache, rounded_bias};
 use nomi::quant::Rounding;
 
 // Each half of QACC is 160 bits. The uninitialized bytes between halves
@@ -86,6 +86,34 @@ fn initial_bias(block: &ChannelBlock<'_>) -> Option<([i32; 16], [u32; 16])> {
     rounded_bias(block.bias, s as u8)
 }
 
+// Select the accumulator once per filter block, outside the hot strip visitor.
+#[inline(never)]
+pub(super) fn convolution_bias(
+    block: &ConvBlock<'_>,
+    output_bytes: usize,
+    half_vector: bool,
+) -> Option<[u32; 16]> {
+    let geometry = block.filter_geometry();
+    if block.energy_limit == Some(u32::MAX) && matches!(geometry, [3, 3, _]) {
+        // Dense 3x3 limits cover both input signs. Pointwise limits use a
+        // different certificate and still go through energy_bias.
+        return initial_bias(&block.channels).map(|(_, packed)| packed);
+    }
+    let sources = [block.input_band(output_bytes)];
+    // The lane range scanner assumes whole 16-byte input pixels.
+    let measured =
+        (!block.is_depthwise() && !half_vector).then_some((block.range_cache, &sources[..]));
+    let signed = || projection_bias(&block.channels, measured);
+    let energy = || energy_bias(block, sources[0]);
+    if block.energy_limit.is_some() && matches!(geometry, [1, 1, _])
+        || matches!(geometry, [3, 3, c] if c >= 128)
+    {
+        energy().or_else(signed)
+    } else {
+        signed().or_else(energy)
+    }
+}
+
 fn lane_bounds<'a>(cache: &'a RangeCache, sources: &[&[i8]]) -> &'a LaneBounds {
     cache.get_or_init(|| {
         let mut extrema = LaneBounds::default();
@@ -152,7 +180,7 @@ unsafe extern "C" {
 /// Cauchy-Schwarz bounds the absolute value of every prefix, including border
 /// windows with taps omitted. This certificate is useful for sparse activations
 /// whose largest values occur in different pixels and channels.
-pub(super) fn energy_bias(block: &nomi::qgraph::ConvBlock<'_>, input: &[i8]) -> Option<[u32; 16]> {
+fn energy_bias(block: &ConvBlock<'_>, input: &[i8]) -> Option<[u32; 16]> {
     let [kh, kw, channels] = block.filter_geometry();
     let weights = block.channels.weights;
     let pointwise = kh == 1 && kw == 1 && block.energy_limit.is_some();
