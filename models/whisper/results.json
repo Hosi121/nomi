@@ -1,0 +1,132 @@
+{
+  "environment": {
+    "esp_idf": "5.5.2",
+    "esp_emu": "1.5.0",
+    "esp32s3": "160 MHz, 8 MiB PSRAM",
+    "esp32p4": "rev3, 400 MHz, 32 MiB PSRAM",
+    "timer": "Single guest-time observation per row including SD I/O through output write. Excludes close and unmount. Timings are emulator observations."
+  },
+  "reference": "OpenAI whisper 20250625, FP32, greedy no-timestamps decoding. Each recorded run matched all output bytes, including the predicted EOT and UTF-8 text.",
+  "binary_formats": {
+    "tiny.en-fp32": "NWHISP01 expanded weights",
+    "tiny.en-fp16": "NWHISP02 original binary16 dense vocabulary rows",
+    "split": "NWHISP03 original binary16 with split vocabulary byte planes"
+  },
+  "packs": {
+    "tiny.en-fp32": {
+      "bytes": 151641010,
+      "sha256": "cf507368eee6d5801c011d31b73da96c3fe9209fdf7679257700cd7f52476e09"
+    },
+    "tiny.en-fp16": {
+      "bytes": 76120498,
+      "sha256": "63ec7273d8c4e7054f0a983e6dee91a28be5d150ba230ee71218e9397fed4aaa"
+    },
+    "tiny.en-split": {
+      "bytes": 76120498,
+      "sha256": "022832f579dfb43db9bc5ba9b683e04f4ba31457c32adf51261508ad12fdaa38"
+    },
+    "tiny-ja-split": {
+      "bytes": 76107609,
+      "sha256": "cf7a57b008d3ac530c81b1e33e3c04b659d8f6d24021bd6ba78cb21978bc18e4"
+    }
+  },
+  "fixtures": {
+    "jfk": {
+      "source_wav_sha256": "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e",
+      "pcm16le": {
+        "bytes": 352000,
+        "sha256": "a29462b8ebd467318000e683b9117ade46230d3255ed2024e7db894abd9b38c9"
+      },
+      "reference": {
+        "bytes": 223,
+        "sha256": "78f05fd397db50f03d902e9ea5fe27fed8ee6617a0ee1d6a8e4c870bc9730ecf"
+      },
+      "greedy_ids": [
+        843,
+        523,
+        616,
+        5891,
+        3399,
+        1265,
+        407,
+        644,
+        534,
+        1499,
+        460,
+        466,
+        329,
+        345,
+        11,
+        1265,
+        644,
+        345,
+        460,
+        466,
+        329,
+        534,
+        1499,
+        13,
+        50256
+      ],
+      "decoded_text": " And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+    },
+    "jsut4622": {
+      "source_wav_sha256": "a8cd3de4874ce88ff69c92ceafd1077babb65f101dec1cc236e6bb46f0488f10",
+      "pcm16le": {
+        "bytes": 66538,
+        "sha256": "f6851b7462659b7fb118f4dd814efd2a5d28fc8a56e37a2be5a2820cdaaac1ab"
+      },
+      "reference": {
+        "bytes": 56,
+        "sha256": "f88731a4e3fbac22a1c8057eaccad66d744015fbb9efb6024b9d12e223c59e3b"
+      },
+      "greedy_ids": [
+        42,
+        5998,
+        24293,
+        22041,
+        22570,
+        50257
+      ],
+      "decoded_text": "Kを確認する"
+    },
+    "cached-jfk": {
+      "steps": [
+        0,
+        6,
+        12,
+        24
+      ],
+      "queries": {
+        "bytes": 6156,
+        "sha256": "097fb9a10ebe004a15c378bcdaa0b47260b5b71fd5882e2ecd7586d544e936b5"
+      },
+      "reference": {
+        "bytes": 16,
+        "sha256": "5f3dc6d71e425082211f62d430aded610d2ee20d8a2a6f01d0e29b9d5820f443"
+      },
+      "greedy_ids": [
+        843,
+        407,
+        329,
+        50256
+      ]
+    }
+  },
+  "runs": [
+    {"fixture": "jfk", "pack": "tiny.en-fp32", "execution": "full convolution and serial attention", "chip": "esp32s3", "cores": 1, "elf_sha256_prefix": "7ca849842", "elapsed_us": 1527346729, "peak_rust_heap": 7288514, "model_read": 2890712567, "input_read": 352000, "output_written": 223},
+    {"fixture": "jfk", "pack": "tiny.en-fp32", "execution": "full convolution and serial attention", "chip": "esp32p4", "cores": 1, "elf_sha256_prefix": "168824de6", "elapsed_us": 624368456, "peak_rust_heap": 7288514, "model_read": 2890712567, "input_read": 352000, "output_written": 223},
+    {"fixture": "jfk", "pack": "tiny.en-fp16", "execution": "full convolution and serial attention", "chip": "esp32s3", "cores": 1, "elf_sha256_prefix": "1a2e130b1", "elapsed_us": 1402090180, "peak_rust_heap": 7288514, "model_read": 1445394935, "input_read": 352000, "output_written": 223},
+    {"fixture": "jfk", "pack": "tiny.en-fp16", "execution": "full convolution and serial attention", "chip": "esp32p4", "cores": 1, "elf_sha256_prefix": "01a7d5e49", "elapsed_us": 543265829, "peak_rust_heap": 7288514, "model_read": 1445394935, "input_read": 352000, "output_written": 223},
+    {"fixture": "jfk", "pack": "tiny.en-split", "execution": "full convolution and serial attention", "chip": "esp32s3", "cores": 1, "elf_sha256_prefix": "81acaf630", "parallel_jobs": 0, "elapsed_us": 1252276603, "peak_rust_heap": 7288514, "model_read": 949039223, "input_read": 352008, "output_written": 223},
+    {"fixture": "jfk", "pack": "tiny.en-split", "execution": "full convolution and serial attention", "chip": "esp32s3", "cores": 2, "elf_sha256_prefix": "81acaf630", "parallel_jobs": 16104, "elapsed_us": 960702179, "peak_rust_heap": 7288514, "model_read": 949039223, "input_read": 352008, "output_written": 223},
+    {"fixture": "jfk", "pack": "tiny.en-split", "execution": "full convolution and serial attention", "chip": "esp32p4", "cores": 1, "elf_sha256_prefix": "8d85101d5", "parallel_jobs": 0, "elapsed_us": 486502458, "peak_rust_heap": 7288514, "model_read": 949039223, "input_read": 352008, "output_written": 223},
+    {"fixture": "jfk", "pack": "tiny.en-split", "execution": "full convolution and serial attention", "chip": "esp32p4", "cores": 2, "elf_sha256_prefix": "8d85101d5", "parallel_jobs": 16104, "elapsed_us": 375429952, "peak_rust_heap": 7288514, "model_read": 949039223, "input_read": 352008, "output_written": 223},
+    {"fixture": "cached-jfk", "pack": "tiny.en-fp16", "execution": "classifier only", "chip": "esp32s3", "cores": 1, "elf_sha256_prefix": "f88dc9936", "parallel_jobs": 0, "elapsed_us": 42553628, "peak_rust_heap": 259404, "model_read": 159338892, "input_read": 6156, "output_written": 16},
+    {"fixture": "cached-jfk", "pack": "tiny.en-fp16", "execution": "classifier only", "chip": "esp32p4", "cores": 1, "elf_sha256_prefix": "4a027f176", "parallel_jobs": 0, "elapsed_us": 17870754, "peak_rust_heap": 259404, "model_read": 159338892, "input_read": 6156, "output_written": 16},
+    {"fixture": "cached-jfk", "pack": "tiny.en-split", "execution": "classifier only", "chip": "esp32s3", "cores": 1, "elf_sha256_prefix": "f88dc9936", "parallel_jobs": 0, "elapsed_us": 18640708, "peak_rust_heap": 506700, "model_read": 79757580, "input_read": 6156, "output_written": 16},
+    {"fixture": "cached-jfk", "pack": "tiny.en-split", "execution": "classifier only", "chip": "esp32p4", "cores": 1, "elf_sha256_prefix": "4a027f176", "parallel_jobs": 0, "elapsed_us": 8590346, "peak_rust_heap": 506700, "model_read": 79757580, "input_read": 6156, "output_written": 16},
+    {"fixture": "jsut4622", "pack": "tiny-ja-split", "execution": "full convolution and serial attention", "chip": "esp32s3", "cores": 1, "elf_sha256_prefix": "c5068f0c2", "parallel_jobs": 0, "elapsed_us": 1010225574, "peak_rust_heap": 7288562, "model_read": 289902308, "input_read": 66538, "output_written": 56, "phase_us": {"input": 22934, "frontend": 129612724, "encoder": 774713082, "decoder": 76845561, "vocabulary": 29028786, "output": 2332}},
+    {"fixture": "jsut4622", "pack": "tiny-ja-split", "execution": "full convolution and serial attention", "chip": "esp32p4", "cores": 1, "elf_sha256_prefix": "8b650bc42", "parallel_jobs": 0, "elapsed_us": 372512221, "peak_rust_heap": 7288562, "model_read": 289902308, "input_read": 66538, "output_written": 56, "phase_us": {"input": 13262, "frontend": 51351623, "encoder": 271680748, "decoder": 35808857, "vocabulary": 13656488, "output": 1164}}
+  ]
+}

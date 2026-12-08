@@ -49,7 +49,11 @@ impl Linear {
 
     /// Tokens are contiguous in the surrounding model. Nomi's pointwise
     /// convolution expects planes, so transpose only the current token tile.
-    pub fn run(&self, x: &[f32]) -> Result<Vec<f32>, Error> {
+    pub fn run(
+        &self,
+        x: &[f32],
+        executor: &dyn nomi::conv::PlaneExecutor,
+    ) -> Result<Vec<f32>, Error> {
         let rows = x.len() / self.input;
         let image = Image {
             channels: self.input,
@@ -62,11 +66,13 @@ impl Linear {
             Layer::fp32(shape, &self.weights, &self.biases, false).map_err(|_| Error::Shape)?;
         let mut y = vec![0.; rows * self.output];
         if rows == 1 {
-            layer.run(x, &mut y).map_err(|_| Error::Shape)?;
+            layer
+                .run_scheduled(x, &mut y, executor)
+                .map_err(|_| Error::Shape)?;
             Ok(y)
         } else {
             layer
-                .run(&transpose(x, self.input), &mut y)
+                .run_scheduled(&transpose(x, self.input), &mut y, executor)
                 .map_err(|_| Error::Shape)?;
             Ok(transpose(&y, rows))
         }
@@ -122,9 +128,9 @@ pub fn mlp(
     for residual in x.chunks_mut(TILE * D) {
         let mut input = residual.to_vec();
         ln.apply(&mut input);
-        let mut activated = up.run(&input)?;
+        let mut activated = up.run(&input, io.planes())?;
         gelu(&mut activated);
-        add(residual, &down.run(&activated)?);
+        add(residual, &down.run(&activated, io.planes())?);
     }
     Ok(())
 }

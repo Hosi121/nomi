@@ -1,4 +1,4 @@
-//! Whisper tiny.en, English greedy transcription of a single 16 kHz PCM clip.
+//! Whisper tiny and tiny.en greedy decoding of a single 16 kHz PCM clip.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -6,11 +6,13 @@ extern crate alloc;
 
 mod archive;
 mod audio;
+mod classifier;
 mod layers;
 mod transformer;
 
 use alloc::{vec, vec::Vec};
-use archive::{Archive, Tensor};
+use archive::Archive;
+use classifier::{Embedding, Mask};
 use nomi_model_io::{Error, ModelIo};
 
 const D: usize = 384;
@@ -22,65 +24,81 @@ const POSITIONS: usize = 1500;
 const FRAMES: usize = POSITIONS * 2;
 const TEXT_CTX: usize = 448;
 const MAX_TOKENS: usize = TEXT_CTX / 2;
-const MAX_STEPS: usize = MAX_TOKENS + 2;
+const MAX_PREFIX: usize = 4;
+const MAX_STEPS: usize = MAX_TOKENS + MAX_PREFIX;
 const TILE: usize = 16;
-const VOCAB: usize = 51864;
-const EOT: usize = 50256;
-const SOT: usize = 50257;
-const NO_TIMESTAMPS: usize = 50362;
+struct Decoding {
+    vocab: usize,
+    eot: usize,
+    timestamp: usize,
+    blank: usize,
+    prefix: Vec<usize>,
+}
 
-fn suppress(archive: &Archive, io: &mut impl ModelIo) -> Result<Vec<bool>, Error> {
+impl Decoding {
+    fn read(archive: &Archive, io: &mut impl ModelIo) -> Result<Self, Error> {
+        let Some((offset, bytes)) = archive.optional_region("decoding") else {
+            // All historical archives held the English-only tokenizer.
+            return Ok(Self {
+                vocab: 51864,
+                eot: 50256,
+                timestamp: 50363,
+                blank: 220,
+                prefix: vec![50257, 50362],
+            });
+        };
+        if bytes % 4 != 0 || !(6 * 4..=(4 + MAX_PREFIX) * 4).contains(&bytes) {
+            return Err(Error::Format);
+        }
+        let mut data = vec![0u32; bytes / 4];
+        io.read(0, offset, bytemuck::cast_slice_mut(&mut data))?;
+        let vocab = data[0] as usize;
+        if !(51864..=51865).contains(&vocab)
+            || data[1..].iter().any(|&v| v as usize >= vocab)
+            || data[1] >= data[2]
+        {
+            return Err(Error::Format);
+        }
+        Ok(Self {
+            vocab,
+            eot: data[1] as usize,
+            timestamp: data[2] as usize,
+            blank: data[3] as usize,
+            prefix: data[4..].iter().map(|&v| v as usize).collect(),
+        })
+    }
+}
+
+fn suppress(archive: &Archive, io: &mut impl ModelIo, decoding: &Decoding) -> Result<Mask, Error> {
     let (offset, bytes) = archive.region("suppressed")?;
-    if bytes > VOCAB * 4 || bytes % 4 != 0 {
+    if bytes > decoding.vocab * 4 || bytes % 4 != 0 {
         return Err(Error::Format);
     }
     let mut ids = vec![0u32; bytes / 4];
     io.read(0, offset, bytemuck::cast_slice_mut(&mut ids))?;
-    let mut mask = vec![false; VOCAB];
+    let mut mask = vec![false; decoding.vocab];
     for id in ids {
         *mask.get_mut(id as usize).ok_or(Error::Format)? = true;
     }
-    Ok(mask)
+    Ok(Mask {
+        always: mask,
+        first_only: [decoding.eot, decoding.blank],
+    })
 }
 
-fn select(
+fn output(
+    archive: &Archive,
     io: &mut impl ModelIo,
-    embedding: Tensor,
-    x: &[f32],
-    mask: &[bool],
-    first: bool,
-) -> Result<usize, Error> {
-    const BATCH: usize = 128;
-    let mut weights = vec![0.; BATCH * D];
-    let mut maximum = f32::NEG_INFINITY;
-    let mut best = None;
-    for row in (0..VOCAB).step_by(BATCH) {
-        let n = BATCH.min(VOCAB - row);
-        let tile = &mut weights[..n * D];
-        embedding.read(io, row * D, tile)?;
-        for (i, w) in tile.chunks_exact(D).enumerate() {
-            let token = row + i;
-            if mask[token] || (first && (token == EOT || token == 220)) {
-                continue;
-            }
-            let score = w.iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
-            if score > maximum {
-                maximum = score;
-                best = Some(token);
-            }
-        }
-    }
-    best.ok_or(Error::Format)
-}
-
-fn output(archive: &Archive, io: &mut impl ModelIo, ids: &[u32]) -> Result<(), Error> {
-    let timestamp_begin = NO_TIMESTAMPS + 1;
+    ids: &[u32],
+    decoding: &Decoding,
+) -> Result<(), Error> {
+    let timestamp_begin = decoding.timestamp;
     let offsets = archive.array("bpe.starts", timestamp_begin + 1)?;
     let (spelling, bytes) = archive.region("bpe.bytes")?;
     let mut text = Vec::new();
     for &id in ids {
         // No-timestamps mode normally selects text IDs followed by EOT.
-        if id as usize == EOT {
+        if id as usize == decoding.eot {
             break;
         }
         if id as usize >= timestamp_begin {
@@ -116,31 +134,48 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
         return Err(Error::Format);
     }
     let archive = Archive::open(io)?;
+    let decoding = Decoding::read(&archive, io)?;
+    let embedding = Embedding::open(&archive, decoding.vocab)?;
+    #[cfg(feature = "classifier-bench")]
+    if io.len(1)? >= 8 {
+        let mut magic = [0; 8];
+        io.read(1, 0, &mut magic)?;
+        if &magic == b"NWHQRY01" {
+            io.phase(c"vocabulary");
+            let mask = suppress(&archive, io, &decoding)?;
+            return classifier::benchmark(io, &embedding, &mask);
+        }
+    }
+    io.phase(c"frontend");
     let input = audio::frontend(&archive, io)?;
+    io.phase(c"encoder");
     transformer::encode(&archive, io, input)?;
-    let mask = suppress(&archive, io)?;
-    let embedding = archive.tensor("decoder.token_embedding.weight", VOCAB * D)?;
+    io.phase(c"decoder");
+    let mask = suppress(&archive, io, &decoding)?;
     let positional = archive.tensor("decoder.positional_embedding", TEXT_CTX * D)?;
     let mut ids = Vec::new();
-    let mut token = SOT;
-    for pos in 0..MAX_STEPS - 1 {
+    let mut token = decoding.prefix[0];
+    for pos in 0..decoding.prefix.len() + MAX_TOKENS - 1 {
+        io.phase(c"decoder");
         let mut x = vec![0.; D];
         let mut p = vec![0.; D];
-        embedding.read(io, token * D, &mut x)?;
+        embedding.row(io, token, &mut x)?;
         positional.read(io, pos * D, &mut p)?;
         layers::add(&mut x, &p);
         let x = transformer::decoder_step(&archive, io, x, pos)?;
-        if pos == 0 {
-            token = NO_TIMESTAMPS;
+        if let Some(&next) = decoding.prefix.get(pos + 1) {
+            token = next;
             continue;
         }
-        token = select(io, embedding, &x, &mask, pos == 1)?;
+        io.phase(c"vocabulary");
+        token = embedding.select(io, &x, &mask, pos + 1 == decoding.prefix.len())?;
         ids.push(token as u32);
-        if token == EOT {
+        if token == decoding.eot {
             break;
         }
     }
     // If 224 predictions exhausted the budget, return the actual predictions.
     // Callers distinguish this case from a predicted EOT via the final ID.
-    output(&archive, io, &ids)
+    io.phase(c"output");
+    output(&archive, io, &ids, &decoding)
 }

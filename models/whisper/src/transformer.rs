@@ -1,5 +1,5 @@
 use alloc::{format, vec, vec::Vec};
-use nomi::attention::{QUERY_TILE, Shape};
+use nomi::{attention::Shape, conv::PlaneExecutor};
 use nomi_model_io::{Error, ModelIo};
 
 use crate::{
@@ -26,7 +26,7 @@ fn project_heads(
         if let Some(norm) = norm {
             norm.apply(&mut input);
         }
-        let projected = projection.run(&input)?;
+        let projected = projection.run(&input, io.planes())?;
         let mut packed = vec![0.; rows.len() / HEADS];
         for h in 0..HEADS {
             for (out, row) in packed.chunks_exact_mut(HEAD).zip(projected.chunks_exact(D)) {
@@ -47,7 +47,7 @@ fn read_head(io: &mut impl ModelIo, file: u32, offset: u64) -> Result<Vec<f32>, 
 
 /// All inputs are feature-major for one head. Nomi tiles four queries at a
 /// time, so scratch grows linearly with the number of keys.
-fn attend(q: &[f32], k: &[f32], v: &[f32]) -> Result<Vec<f32>, Error> {
+fn attend(q: &[f32], k: &[f32], v: &[f32], planes: &dyn PlaneExecutor) -> Result<Vec<f32>, Error> {
     let shape = Shape {
         heads: 1,
         depth: HEAD,
@@ -56,14 +56,15 @@ fn attend(q: &[f32], k: &[f32], v: &[f32]) -> Result<Vec<f32>, Error> {
         keys: k.len() / HEAD,
     };
     let mut out = vec![0.; q.len()];
-    let mut scratch = vec![0.; shape.keys * QUERY_TILE];
+    let mut scratch = vec![0.; shape.scratch_elements(planes).map_err(|_| Error::Shape)?];
     shape
-        .run(
+        .run_scheduled(
             [q, k, v],
             &mut out,
             &mut scratch,
             1. / libm::sqrtf(HEAD as f32),
-            || {},
+            planes,
+            &mut || {},
         )
         .map_err(|_| Error::Shape)?;
     Ok(out)
@@ -93,7 +94,7 @@ fn encoder_attention(
         let q = read_head(io, 3, offset)?;
         let k = read_head(io, 4, offset)?;
         let v = read_head(io, 5, offset)?;
-        let result = attend(&q, &k, &v)?;
+        let result = attend(&q, &k, &v, io.planes())?;
         for (channel, plane) in result.chunks_exact(POSITIONS).enumerate() {
             for (row, &val) in all.chunks_exact_mut(D).zip(plane) {
                 row[h * HEAD + channel] = val;
@@ -102,7 +103,7 @@ fn encoder_attention(
     }
     let out = Linear::load(archive, io, &format!("{block}.attn.out"), D, D)?;
     for (row, residual) in all.chunks(TILE * D).zip(x.chunks_mut(TILE * D)) {
-        add(residual, &out.run(row)?);
+        add(residual, &out.run(row, io.planes())?);
     }
     Ok(())
 }
@@ -165,7 +166,7 @@ fn cached_self(
         };
         let k = load(0, key)?;
         let v = load(1, value)?;
-        let attention = attend(&q[part.clone()], &k, &v)?;
+        let attention = attend(&q[part.clone()], &k, &v, io.planes())?;
         joined[part].copy_from_slice(&attention);
     }
     Ok(joined)
@@ -178,7 +179,7 @@ fn cached_cross(io: &mut impl ModelIo, layer: usize, q: &[f32]) -> Result<Vec<f3
         let k = read_head(io, 3, start)?;
         let v = read_head(io, 4, start)?;
         let part = h * HEAD..(h + 1) * HEAD;
-        let result = attend(&q[part.clone()], &k, &v)?;
+        let result = attend(&q[part.clone()], &k, &v, io.planes())?;
         joined[part].copy_from_slice(&result);
     }
     Ok(joined)
@@ -196,15 +197,19 @@ pub fn decoder_step(
             let base = format!("{block}.{kind}");
             let mut input = x.clone();
             Norm::load(archive, io, &format!("{base}_ln"))?.apply(&mut input);
-            let q = Linear::load(archive, io, &format!("{base}.query"), D, D)?.run(&input)?;
+            let q = Linear::load(archive, io, &format!("{base}.query"), D, D)?
+                .run(&input, io.planes())?;
             let attended = if kind == "attn" {
-                let k = Linear::load(archive, io, &format!("{base}.key"), D, D)?.run(&input)?;
-                let v = Linear::load(archive, io, &format!("{base}.value"), D, D)?.run(&input)?;
+                let k = Linear::load(archive, io, &format!("{base}.key"), D, D)?
+                    .run(&input, io.planes())?;
+                let v = Linear::load(archive, io, &format!("{base}.value"), D, D)?
+                    .run(&input, io.planes())?;
                 cached_self(io, layer, pos, &q, &k, &v)?
             } else {
                 cached_cross(io, layer, &q)?
             };
-            let out = Linear::load(archive, io, &format!("{base}.out"), D, D)?.run(&attended)?;
+            let out = Linear::load(archive, io, &format!("{base}.out"), D, D)?
+                .run(&attended, io.planes())?;
             add(&mut x, &out);
         }
         mlp(archive, io, &block, &mut x)?;

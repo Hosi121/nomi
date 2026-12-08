@@ -4,6 +4,7 @@ use nomi_model_io::{Error, ModelIo};
 pub(crate) struct Archive {
     entries: Vec<(String, u64, u32)>,
     binary16_weights: bool,
+    pub split_embedding: bool,
 }
 
 impl Archive {
@@ -14,7 +15,7 @@ impl Archive {
         let count = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
         let binary16_weights = match &header[..8] {
             b"NWHISP01" => false,
-            b"NWHISP02" => true,
+            b"NWHISP02" | b"NWHISP03" => true,
             _ => return Err(Error::Format),
         };
         if !(1..=512).contains(&count) {
@@ -44,15 +45,19 @@ impl Archive {
         Ok(Self {
             entries,
             binary16_weights,
+            split_embedding: &header[..8] == b"NWHISP03",
         })
     }
 
-    pub fn region(&self, name: &str) -> Result<(u64, usize), Error> {
+    pub fn optional_region(&self, name: &str) -> Option<(u64, usize)> {
         self.entries
             .iter()
             .find(|(n, _, _)| n == name)
             .map(|(_, offset, bytes)| (*offset, *bytes as usize))
-            .ok_or(Error::Format)
+    }
+
+    pub fn region(&self, name: &str) -> Result<(u64, usize), Error> {
+        self.optional_region(name).ok_or(Error::Format)
     }
 
     pub fn array(&self, name: &str, len: usize) -> Result<u64, Error> {
@@ -92,38 +97,8 @@ impl Tensor {
         if !self.half {
             return read_floats(io, 0, self.offset + (first * 4) as u64, out);
         }
-        // Read into the first half of the destination. Expanding backwards
-        // means a newly written FP32 never overwrites an unread binary16.
-        let count = out.len();
-        let words = bytemuck::cast_slice_mut::<f32, u16>(out);
-        io.read(
-            0,
-            self.offset + (first * 2) as u64,
-            bytemuck::cast_slice_mut(&mut words[..count]),
-        )?;
-        for i in (0..count).rev() {
-            let bits = widen(words[i]);
-            words[2 * i] = bits as u16;
-            words[2 * i + 1] = (bits >> 16) as u16;
-        }
-        Ok(())
+        nomi_model_io::binary16::read(io, 0, self.offset + (first * 2) as u64, out)
     }
-}
-
-fn widen(bits: u16) -> u32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let magnitude = u32::from(bits & 0x7fff);
-    let value = match magnitude {
-        0 => 0,
-        1..=0x03ff => {
-            // A binary16 subnormal has value magnitude * 2^-24.
-            let top = 31 - magnitude.leading_zeros();
-            ((103 + top) << 23) | ((magnitude << (23 - top)) & 0x7f_ffff)
-        }
-        0x7c00.. => 0x7f80_0000 | ((magnitude & 0x03ff) << 13),
-        _ => (magnitude << 13) + 0x3800_0000,
-    };
-    sign | value
 }
 
 pub fn read_floats(
@@ -142,27 +117,4 @@ pub fn write_floats(
     values: &[f32],
 ) -> Result<(), Error> {
     io.write(file, start, bytemuck::cast_slice(values))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn half_to_float() {
-        for (bits, expected) in [
-            (0x0000, 0),
-            (0x8000, 0x8000_0000),
-            (1, 0x3380_0000),
-            (0x8001, 0xb380_0000),
-            (0x03ff, 0x387f_c000),
-            (0x0400, 0x3880_0000),
-            (0x3c00, 0x3f80_0000),
-            (0xbc00, 0xbf80_0000),
-            (0x7bff, 0x477f_e000),
-            (0x7c00, 0x7f80_0000),
-            (0xfc00, 0xff80_0000),
-            (0x7e01, 0x7fc0_2000),
-        ] {
-            assert_eq!(super::widen(bits), expected);
-        }
-    }
 }
