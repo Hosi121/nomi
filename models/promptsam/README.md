@@ -57,6 +57,22 @@ python3 models/promptsam/verify.py target/promptsam-small-256/{input,reference,o
 
 At encoder side 256, both emulators returned all nine masks and scores byte for byte as computed by native Rust. All 129,600 mask decisions agreed with upstream PyTorch. The maximum absolute score error was 0.00000209. With two cores, the S3 used 83.069 guest seconds and the P4 used 47.920. Peak Rust heap was 2,862,784 bytes on each. At side 512 the host matched all nine PyTorch masks with a maximum score error of 0.00000075. These comparisons use upstream inference at the same resolution. [Small checkpoint, input and device measurements](../../verification/promptsam_small.json)
 
+The Small encoder can process Q/K/V one head at a time. It reads each head's original matrix rows once and stores its result directly in that head's output channels. When a full feed-forward expansion exceeds the planner's budget, it divides independent image tokens into strips. Each strip rereads the same two feed-forward matrices. In both modes the normalized-input allocation also holds the contraction output.
+
+At encoder side 512 on the native host, the 8 MiB placement reduced measured peak live allocations from 11,120,320 to 5,896,896 bytes. Model traffic increased from 136,433,872 to 193,186,000 bytes on this three-query input. Both outputs matched at every byte. The 32 MiB plan kept the model traffic at 136,433,872 bytes and used 9,552,064 peak bytes after reuse. The Rust comparison covers an uneven last token strip and checks the weight cursor after both operations. The bounded Quint check verifies ownership of output channels and token positions. [Placement checks](../../verification/prompt_tiles.qnt)
+
+To measure both native allocation peaks and file traffic, export the same 512-side fixture into `target/promptsam-small-512` using `prepare.py --side 512`. With the model and input in place, compare the two runs below.
+
+```sh
+for ram in 8 32; do
+  cargo run --release --locked --manifest-path models/runner/Cargo.toml \
+    --features promptsam,heap-profile -- --profile-io --psram-mib "$ram" target/promptsam-small-512
+  python3 models/promptsam/verify.py target/promptsam-small-512/{input,reference,output}.bin
+done
+```
+
+For later questions, both devices can encode the image at 256, save the Small embedding and use it in a new boot. The saved 262,168 bytes were identical between chips and to the native encoder. At side 512 both emulators also decoded three queries from a host-generated embedding, matching the nine PyTorch masks. The latter measurement covers the decoder and prompt encoder. [Cache producers, hashes, timings and heap](../../verification/promptsam_small.json)
+
 ## Ask a new question after encoding
 
 With the Rust API, call `EncodedImage::encode` with RGB888 and the source geometry.

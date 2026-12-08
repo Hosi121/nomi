@@ -12,6 +12,7 @@
 #include "driver/sdmmc_host.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_psram.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
@@ -71,6 +72,15 @@ void model_phase(const char *name) {
 #else
     (void)name;
 #endif
+}
+
+size_t model_external_ram_bytes(void) {
+    size_t available = esp_psram_get_size();
+#if NOMI_MODEL_PLAN_MIB > 0
+    size_t budget = (size_t)NOMI_MODEL_PLAN_MIB * 1024 * 1024;
+    if (budget < available) return budget;
+#endif
+    return available;
 }
 
 void *model_alloc(size_t align, size_t size) {

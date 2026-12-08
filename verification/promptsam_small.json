@@ -22,22 +22,45 @@
         "esp32s3": {
           "elapsed_us": 83068873,
           "peak_rust_heap": 2862784,
+          "parallel_jobs": 8365,
           "model_read": 136433872,
           "input_read": 43308,
           "output_written": 16236,
-          "parallel_jobs": 8365,
           "firmware_sha256": "8d39283a8ac6b3a6b00b07398b55d09f82532830746443f6152a32a887590d82",
           "uart_sha256": "42d8927e02ab90092b71b307bfe4e1b7bbe3315f53ecdd1f700b0798657c2c20"
         },
         "esp32p4": {
           "elapsed_us": 47919531,
           "peak_rust_heap": 2862784,
+          "parallel_jobs": 8365,
           "model_read": 136433872,
           "input_read": 43308,
           "output_written": 16236,
-          "parallel_jobs": 8365,
           "firmware_sha256": "6c55b9494779536c710dafb1bda64200d8e9bf0e149568995c51cd9cbd057bde",
           "uart_sha256": "b97fc759a6874d309bb5f8d4905987658d864a893ed85a6dbd8d020bd4671d04"
+        }
+      }
+    },
+    "384": {
+      "input_sha256": "6f32dcdd8244b0a49fdea08f93969ac2ab23d813bc8b9373773893dd9ce95620",
+      "native_sha256": "3854f85c516df38178ae2152796745ed83aa82220eaffff6b1d4253b7b4cecc3",
+      "pytorch_sha256": "dae9b2e58c5495183d24ad1490befcd251faf4eac29142a2017857e84a476203",
+      "pytorch_parity": {
+        "masks": 9,
+        "pixels": 129600,
+        "differing_bits": 0,
+        "max_score_abs": 1.2516975e-06
+      },
+      "devices": {
+        "esp32s3": {
+          "elapsed_us": 279723868,
+          "peak_rust_heap": 5423296,
+          "parallel_jobs": 14904,
+          "model_read": 136433872,
+          "input_read": 43308,
+          "output_written": 16236,
+          "firmware_sha256": "c0a4fde917fc1ab5eed291f215a00a41bfdd88fb2aaa4ed46cb1a692339c262b",
+          "uart_sha256": "d48490c93329434946b18b0542d6faa5191aa2194c067c91bff2be4a359deea0"
         }
       }
     },
@@ -61,5 +84,195 @@
     "three_query_input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
     "three_query_output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d",
     "cross_checks": "Both the Tiny predictor with the Small embedding and the Small predictor with the Tiny embedding returned Error::Format on the host."
+  },
+  "cache_runs": {
+    "256": {
+      "producer": "device on a previous boot",
+      "devices": {
+        "esp32s3": {
+          "embedding_bytes": 262168,
+          "embedding_sha256": "d19cf1aea98081dcb259bd0334e73232a0873293306005e54ffd7906cb746c2a",
+          "decode": {
+            "elapsed_us": 11008871,
+            "peak_rust_heap": 1552384,
+            "parallel_jobs": 879,
+            "model_read": 47020736,
+            "input_read": 262264,
+            "output_written": 16236,
+            "firmware_sha256": "5d4ca28bc936a06a42a60e5cc021ed65459ec7818f8d59809a864b89608a9029",
+            "uart_sha256": "94b3d7148521cdc90362edbd0e64120a9b7a04f6adf6a3f30f5b25661898f90b"
+          },
+          "encode": {
+            "elapsed_us": 105647553,
+            "peak_rust_heap": 2862784,
+            "parallel_jobs": 7486,
+            "model_read": 89413136,
+            "input_read": 43224,
+            "output_written": 262168,
+            "firmware_sha256": "5d4ca28bc936a06a42a60e5cc021ed65459ec7818f8d59809a864b89608a9029",
+            "uart_sha256": "b01a1b20df35a58e1f038cdc6e03fef649c6521a4924022ffbd3b0f66786270f"
+          }
+        },
+        "esp32p4": {
+          "embedding_bytes": 262168,
+          "embedding_sha256": "d19cf1aea98081dcb259bd0334e73232a0873293306005e54ffd7906cb746c2a",
+          "decode": {
+            "elapsed_us": 7220139,
+            "peak_rust_heap": 1552384,
+            "parallel_jobs": 879,
+            "model_read": 47020736,
+            "input_read": 262264,
+            "output_written": 16236,
+            "firmware_sha256": "53effc9d207b9932c44c3be4ce6b8abc01cab92b35d495530ea728e8c0adb4c0",
+            "uart_sha256": "8b9386aa188bf84dfac67612ad4d05462514a619ae97889803b0a086d211f145"
+          },
+          "encode": {
+            "elapsed_us": 40749203,
+            "peak_rust_heap": 2862784,
+            "parallel_jobs": 7486,
+            "model_read": 89413136,
+            "input_read": 43224,
+            "output_written": 262168,
+            "firmware_sha256": "53effc9d207b9932c44c3be4ce6b8abc01cab92b35d495530ea728e8c0adb4c0",
+            "uart_sha256": "d6385d295be7dad3d317e037ec1266db2aa227801100f0c4dc85e076d5a21257"
+          }
+        }
+      }
+    },
+    "512": {
+      "producer": "native host",
+      "devices": {
+        "esp32s3": {
+          "embedding_bytes": 1048600,
+          "embedding_sha256": "30d8f726750beaf50405b2b7c3ca620b27bcd937b9214fc535ff0764f14dbee8",
+          "decode": {
+            "elapsed_us": 31213869,
+            "peak_rust_heap": 5877760,
+            "parallel_jobs": 1815,
+            "model_read": 47020736,
+            "input_read": 1048696,
+            "output_written": 16236,
+            "firmware_sha256": "5d4ca28bc936a06a42a60e5cc021ed65459ec7818f8d59809a864b89608a9029",
+            "uart_sha256": "a6d4fe01d642feec912c2bcd331dfdcc17d7e5c12cc21cb10d18297e0951c017"
+          }
+        },
+        "esp32p4": {
+          "embedding_bytes": 1048600,
+          "embedding_sha256": "30d8f726750beaf50405b2b7c3ca620b27bcd937b9214fc535ff0764f14dbee8",
+          "decode": {
+            "elapsed_us": 13661016,
+            "peak_rust_heap": 5877760,
+            "parallel_jobs": 1815,
+            "model_read": 47020736,
+            "input_read": 1048696,
+            "output_written": 16236,
+            "firmware_sha256": "53effc9d207b9932c44c3be4ce6b8abc01cab92b35d495530ea728e8c0adb4c0",
+            "uart_sha256": "7d2917d70f71d77b1651af3bbe6ea8871a6eb9813931f4d1911779123c251d10"
+          }
+        }
+      }
+    }
+  },
+  "encoder_placement": {
+    "256_resident_reuse": {
+      "esp32s3": {
+        "elapsed_us": 116518873,
+        "peak_rust_heap": 2474176,
+        "parallel_jobs": 8365,
+        "model_read": 136433872,
+        "input_read": 43308,
+        "output_written": 16236,
+        "firmware_sha256": "c0a4fde917fc1ab5eed291f215a00a41bfdd88fb2aaa4ed46cb1a692339c262b",
+        "uart_sha256": "b239a6eafb9bfcadd203baee6bfb5785bed81aaec7789cfdf188284373446559"
+      },
+      "esp32p4": {
+        "elapsed_us": 47939481,
+        "peak_rust_heap": 2474176,
+        "parallel_jobs": 8365,
+        "model_read": 136433872,
+        "input_read": 43308,
+        "output_written": 16236,
+        "firmware_sha256": "bcd8790fcd1d1d94dcc0175710d21556f5a475c577b56392af3c8c2134f31d0a",
+        "uart_sha256": "1b9c26afe55a3401643162918b1bd81f4fc87c63c917420a7f13f619a27b49ac"
+      }
+    },
+    "256_2_MiB_placement": {
+      "esp32s3": {
+        "elapsed_us": 128683873,
+        "peak_rust_heap": 1571520,
+        "parallel_jobs": 7573,
+        "model_read": 193186000,
+        "input_read": 43308,
+        "output_written": 16236,
+        "firmware_sha256": "3b1e58de2e65e166412246278854d4970d65c0038d025c4b8b0b481d4df56cbd",
+        "uart_sha256": "201470848da6216548d3510c0d1dce6204d7dc23de022d3a966ffb897d675d74"
+      },
+      "esp32p4": {
+        "elapsed_us": 55451297,
+        "peak_rust_heap": 1571520,
+        "parallel_jobs": 7573,
+        "model_read": 193186000,
+        "input_read": 43308,
+        "output_written": 16236,
+        "firmware_sha256": "480ffa235168759e7e795fee72839a47ff4f0410c8b25061b65053ba53f4e008",
+        "uart_sha256": "f920d93e392de9fb32800217a2a41de19dc5e3d0e48fb8c9cca94c344c3f5433"
+      }
+    },
+    "256_release_default": {
+      "esp32s3": {
+        "elapsed_us": 83143871,
+        "peak_rust_heap": 2474212,
+        "parallel_jobs": 8365,
+        "model_read": 136433872,
+        "input_read": 43308,
+        "output_written": 16236,
+        "firmware_sha256": "cee07ece30e36c64f9d123f12fbf44b05c6070b4041b928222bb75921b763709",
+        "uart_sha256": "93195c4873f706d648ee002db294ef0260b393143a19d662e1a5c20d48bcb989"
+      }
+    }
+  },
+  "native_placement_control": {
+    "scope": "Native heap-profile runner; high-water mark in additional live Rust allocation bytes between model dispatch and return. Both implementations use the same runner and allocator, identical pack, image and three prompts. Original encoder is commit 932dedd.",
+    "cases": {
+      "256": {
+        "original_8_MiB": {
+          "peak_rust_heap": 2862784,
+          "model_read_bytes": 136433872,
+          "model_read_calls": 2459
+        },
+        "new_2_MiB": {
+          "peak_rust_heap": 1559232,
+          "model_read_bytes": 193186000,
+          "model_read_calls": 3515
+        },
+        "new_8_MiB": {
+          "peak_rust_heap": 2474176,
+          "model_read_bytes": 136433872,
+          "model_read_calls": 2459
+        },
+        "new_32_MiB": {
+          "peak_rust_heap": 2474176,
+          "model_read_bytes": 136433872,
+          "model_read_calls": 2459
+        }
+      },
+      "512": {
+        "original_8_MiB": {
+          "peak_rust_heap": 11120320,
+          "model_read_bytes": 136433872,
+          "model_read_calls": 2459
+        },
+        "new_8_MiB": {
+          "peak_rust_heap": 5896896,
+          "model_read_bytes": 193186000,
+          "model_read_calls": 3515
+        },
+        "new_32_MiB": {
+          "peak_rust_heap": 9552064,
+          "model_read_bytes": 136433872,
+          "model_read_calls": 2459
+        }
+      }
+    }
   }
 }

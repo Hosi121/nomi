@@ -32,6 +32,99 @@ fn patches(rgb: &[u8], w: usize, h: usize, side: usize) -> Result<Features> {
     Ok(output)
 }
 
+// The packed Q, K and V matrices each store consecutive output-channel rows.
+// Only one head's projections and scores need to be live together.
+fn attention_by_head(model: &mut Model<'_, impl ModelIo>, image: &Features) -> Result<Features> {
+    const HEAD: usize = 64;
+    let width = image.channels;
+    let n = image.positions;
+    let mut normalized = image.copy()?;
+    model.norm(&mut normalized, 1e-6)?;
+    let bias = model.floats(width * 3)?;
+    let start = model.position;
+    let mut out = Features::zeros(width, n)?;
+    let mut qkv = Features::zeros(3 * HEAD, n)?;
+    model.io.phase(c"attention");
+    for first in (0..width).step_by(HEAD) {
+        for (i, dst) in qkv.values.chunks_exact_mut(HEAD * n).enumerate() {
+            let row = i * width + first;
+            model.position = start + (row * width * size_of::<f32>()) as u64;
+            model.convolve_rows(&normalized, None, &bias[row..row + HEAD], dst)?;
+        }
+        let (q, kv) = qkv.values.split_at(HEAD * n);
+        let (k, v) = kv.split_at(HEAD * n);
+        let head = attend(model.io.planes(), [q, k, v], n, n, HEAD, 1)?;
+        out.values[first * n..][..HEAD * n].copy_from_slice(&head.values);
+    }
+    // The final head read ends at the end of the original fused projection.
+    Ok(out)
+}
+
+fn self_attention(model: &mut Model<'_, impl ModelIo>, image: &Features) -> Result<Features> {
+    let width = image.channels;
+    let n = image.positions;
+    if image.values.len() * 3 * size_of::<f32>() > model.io.external_ram_bytes() / 2 {
+        return attention_by_head(model, image);
+    }
+    let mut x = image.copy()?;
+    model.norm(&mut x, 1e-6)?;
+    let fused = model.linear(&x, 3 * width)?;
+    drop(x);
+    let (q, kv) = fused.values.split_at(width * n);
+    let (k, v) = kv.split_at(width * n);
+    model.io.phase(c"attention");
+    attend(model.io.planes(), [q, k, v], n, n, width, width / 64)
+}
+
+// The normalization and both feed-forward maps are independent per image token.
+// Retain the original channel reduction order even when only a token strip fits.
+fn feed_forward(model: &mut Model<'_, impl ModelIo>, image: &mut Features) -> Result<()> {
+    let width = image.channels;
+    let ram = model.io.external_ram_bytes() / size_of::<f32>();
+    let available = ram.saturating_sub(image.values.len()) / (5 * width);
+    if available == 0 {
+        return Err(Error::Memory);
+    }
+    let strips = image.positions.div_ceil(available);
+    let tile = image.positions.div_ceil(strips);
+    let weights_at = model.position;
+    for first in (0..image.positions).step_by(tile) {
+        let n = tile.min(image.positions - first);
+        let mut x = Features::zeros(width, n)?;
+        if n == image.positions {
+            x.values.copy_from_slice(&image.values);
+        } else {
+            for (dst, src) in x
+                .values
+                .chunks_exact_mut(n)
+                .zip(image.values.chunks_exact(image.positions))
+            {
+                dst.copy_from_slice(&src[first..first + n]);
+            }
+        }
+        model.position = weights_at;
+        model.norm(&mut x, 1e-6)?;
+        let mut hidden = model.linear(&x, 4 * width)?;
+        hidden.gelu();
+        // Reuse the normalized input for the contraction once the expansion has consumed it.
+        model.conv_into(&hidden, None, true, &mut x)?;
+        if n == image.positions {
+            image.add(&x)?;
+        } else {
+            for (dst, src) in image
+                .values
+                .chunks_exact_mut(image.positions)
+                .zip(x.values.chunks_exact(n))
+            {
+                for (value, &residual) in dst[first..first + n].iter_mut().zip(src) {
+                    *value += residual;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn encode(
     model: &mut Model<'_, impl ModelIo>,
     rgb: &[u8],
@@ -57,34 +150,12 @@ pub fn encode(
     drop(pos);
     for _ in 0..12 {
         model.io.phase(c"projection");
-        let mut x = image.copy()?;
-        model.norm(&mut x, 1e-6)?;
-        let fused = model.linear(&x, 3 * width)?;
-        drop(x);
-        let chunk = width * image.positions;
-        let mut parts = fused.values.chunks_exact(chunk);
-        let (q, k, v) = (
-            parts.next().ok_or(Error::Shape)?,
-            parts.next().ok_or(Error::Shape)?,
-            parts.next().ok_or(Error::Shape)?,
-        );
-        model.io.phase(c"attention");
-        let attn = attend(
-            model.io.planes(),
-            [q, k, v],
-            image.positions,
-            image.positions,
-            width,
-            width / 64,
-        )?;
-        drop(fused);
+        let attn = self_attention(model, &image)?;
         model.io.phase(c"projection");
         image.add(&model.linear(&attn, width)?)?;
         drop(attn);
         model.io.phase(c"feed_forward");
-        let mut x = image.copy()?;
-        model.norm(&mut x, 1e-6)?;
-        image.add(&model.mlp(&x, 4 * width, width, 1)?)?;
+        feed_forward(model, &mut image)?;
     }
     model.io.phase(c"neck");
     let mut neck = model.conv(&image, 256, None, false)?;
@@ -92,4 +163,77 @@ pub fn encode(
     let mut output = model.conv(&neck, 256, Some(grid), false)?;
     model.norm(&mut output, 1e-6)?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    struct Weights {
+        values: Vec<f32>,
+        budget: usize,
+    }
+
+    impl ModelIo for Weights {
+        fn len(&mut self, _file: u32) -> core::result::Result<u64, Error> {
+            Ok((self.values.len() * size_of::<f32>()) as u64)
+        }
+
+        fn read(&mut self, file: u32, offset: u64, dst: &mut [u8]) -> Result<()> {
+            assert_eq!(file, 0);
+            let bytes = bytemuck::cast_slice(&self.values);
+            dst.copy_from_slice(&bytes[offset as usize..][..dst.len()]);
+            Ok(())
+        }
+
+        fn write(&mut self, _file: u32, _offset: u64, _src: &[u8]) -> Result<()> {
+            Err(Error::Io)
+        }
+
+        fn external_ram_bytes(&self) -> usize {
+            self.budget
+        }
+    }
+
+    #[test]
+    fn split_heads_and_uneven_token_strips_match_resident_operations() {
+        let width = 128;
+        let tokens = 13;
+        // Two heads, and three feed-forward tiles of five, five and three tokens.
+        let constrained = (width * tokens + 5 * width * 5) * size_of::<f32>();
+        // Trigger head splitting separately: Q/K/V must exceed half of this budget.
+        let qkv_budget = width * tokens * 4 * size_of::<f32>();
+        let samples = |n| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * 17 % 31) as f32 - 15.) / 128.)
+                .collect()
+        };
+        let norm_qkv = 2 * width + 3 * width * (1 + width);
+        let norm_mlp = 2 * width + 4 * width * (1 + width) + width * (1 + 4 * width);
+        let mut image = Features::zeros(width, tokens).unwrap();
+        image.values.copy_from_slice(&samples(width * tokens));
+        let run = |head_budget, mlp_budget| {
+            let mut io = Weights {
+                values: samples(norm_qkv + norm_mlp),
+                budget: head_budget,
+            };
+            let end = io.len(0).unwrap();
+            let mut model = Model::new(&mut io, 0, end).unwrap();
+            let mut out = self_attention(&mut model, &image).unwrap();
+            assert_eq!(model.position, (norm_qkv * 4) as u64);
+            model.io.budget = mlp_budget;
+            feed_forward(&mut model, &mut out).unwrap();
+            assert_eq!(model.position, end);
+            out
+        };
+        let full = run(usize::MAX, usize::MAX);
+        let tiled = run(qkv_budget, constrained);
+        assert!(
+            full.values
+                .iter()
+                .zip(tiled.values.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 }

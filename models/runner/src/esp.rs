@@ -10,7 +10,7 @@ unsafe extern "C" {
     fn model_alloc(align: usize, size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
     fn abort() -> !;
-    fn esp_psram_get_size() -> usize;
+    fn model_external_ram_bytes() -> usize;
     fn model_phase(name: *const core::ffi::c_char);
     fn model_len(file: u32, len: *mut u64) -> i32;
     fn model_read(file: u32, offset: u64, data: *mut u8, len: usize) -> i32;
@@ -51,7 +51,7 @@ impl ModelIo for Sd {
     }
 
     fn external_ram_bytes(&self) -> usize {
-        unsafe { esp_psram_get_size() }
+        unsafe { model_external_ram_bytes() }
     }
 
     fn planes(&self) -> &dyn nomi::conv::PlaneExecutor {

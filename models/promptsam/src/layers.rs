@@ -6,10 +6,44 @@ use nomi::{
     conv::{Conv2d, Layer},
 };
 
+// The S3 pointwise kernel loads aligned groups of four FP registers. Advance
+// within the owning allocation so its alignment does not depend on heap layout.
+pub struct FeatureValues {
+    buffer: Vec<f32>,
+    first: usize,
+}
+
+impl FeatureValues {
+    fn zeros(len: usize) -> Result<Self> {
+        let extra = if cfg!(target_arch = "xtensa") { 3 } else { 0 };
+        let mut buffer = filled(len.checked_add(extra).ok_or(Error::Shape)?, 0.)?;
+        let first = if extra == 0 {
+            0
+        } else {
+            buffer.as_ptr().align_offset(16)
+        };
+        buffer.truncate(first + len);
+        Ok(Self { buffer, first })
+    }
+}
+
+impl core::ops::Deref for FeatureValues {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.buffer[self.first..]
+    }
+}
+
+impl core::ops::DerefMut for FeatureValues {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.buffer[self.first..]
+    }
+}
+
 pub struct Features {
     pub channels: usize,
     pub positions: usize,
-    pub values: Vec<f32>,
+    pub values: FeatureValues,
 }
 
 impl Features {
@@ -18,7 +52,7 @@ impl Features {
         Ok(Self {
             channels,
             positions,
-            values: filled(size, 0.)?,
+            values: FeatureValues::zeros(size)?,
         })
     }
 
@@ -32,7 +66,7 @@ impl Features {
         if self.channels != rhs.channels || self.positions != rhs.positions {
             return Err(Error::Shape);
         }
-        for (dst, &value) in self.values.iter_mut().zip(&rhs.values) {
+        for (dst, &value) in self.values.iter_mut().zip(rhs.values.iter()) {
             *dst += value;
         }
         Ok(())
@@ -45,7 +79,7 @@ impl Features {
     }
 
     pub fn gelu(&mut self) {
-        for x in &mut self.values {
+        for x in self.values.iter_mut() {
             *x = 0.5 * *x * (1. + libm::erff(*x * core::f32::consts::FRAC_1_SQRT_2));
         }
     }
@@ -103,11 +137,20 @@ impl<'a, I: ModelIo> Model<'a, I> {
         grid: Option<usize>,
         bias: bool,
     ) -> Result<Features> {
-        let (height, cols, k) = match grid {
-            Some(n) => (n, n, 3),
-            None => (1, input.positions, 1),
-        };
-        if height * cols != input.positions {
+        let mut output = Features::zeros(width, input.positions)?;
+        self.conv_into(input, grid, bias, &mut output)?;
+        Ok(output)
+    }
+
+    pub fn conv_into(
+        &mut self,
+        input: &Features,
+        grid: Option<usize>,
+        bias: bool,
+        output: &mut Features,
+    ) -> Result<()> {
+        let width = output.channels;
+        if output.positions != input.positions {
             return Err(Error::Shape);
         }
         let bias = if bias {
@@ -115,12 +158,29 @@ impl<'a, I: ModelIo> Model<'a, I> {
         } else {
             filled(width, 0.)?
         };
+        self.convolve_rows(input, grid, &bias, &mut output.values)
+    }
+
+    pub fn convolve_rows(
+        &mut self,
+        input: &Features,
+        grid: Option<usize>,
+        bias: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        let width = bias.len();
+        let (height, cols, k) = match grid {
+            Some(n) => (n, n, 3),
+            None => (1, input.positions, 1),
+        };
+        if height * cols != input.positions || width * input.positions != output.len() {
+            return Err(Error::Shape);
+        }
         let row = input.channels * k * k;
         let tile_rows = self.tile.len() / row;
         if tile_rows == 0 || self.position + width as u64 * row as u64 * 4 > self.end {
             return Err(Error::Format);
         }
-        let mut output = Features::zeros(width, input.positions)?;
         for first in (0..width).step_by(tile_rows) {
             let rows = (width - first).min(tile_rows);
             let weights = &mut self.tile[..rows * row];
@@ -144,14 +204,13 @@ impl<'a, I: ModelIo> Model<'a, I> {
                 .and_then(|layer| {
                     layer.run_scheduled(
                         &input.values,
-                        &mut output.values
-                            [first * input.positions..(first + rows) * input.positions],
+                        &mut output[first * input.positions..(first + rows) * input.positions],
                         self.io.planes(),
                     )
                 })
                 .map_err(|_| Error::Shape)?;
         }
-        Ok(output)
+        Ok(())
     }
 
     pub fn norm(&mut self, x: &mut Features, epsilon: f32) -> Result<()> {
