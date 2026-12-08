@@ -11,9 +11,7 @@ A point outside all accepted masks returns an empty mask. The FastSAM authors
 provide the trained weights and explain the proposal-and-prompt design in
 their [project repository](https://github.com/CASIA-IVA-Lab/FastSAM).
 
-The default pack stores the pretrained filters in their original binary16 format wherever their fused FP32 weights can be reconstructed exactly. The converter verifies every fused weight by its FP32 bits, including signed zero. The firmware expands one convolution tile at a time into a 64 KiB buffer and uses Nomi's FP32 convolutions. It releases activation
-buffers after their last consumer. Packer and runtime support square sides of
-32, 64, 96 and 128. The 64×64 example checks that the full network runs within
+The default pack stores the pretrained filters in their original binary16 format wherever their fused FP32 weights can be reconstructed exactly. The converter verifies every fused weight by its FP32 bits, including signed zero. The firmware expands one convolution tile at a time into a 64 KiB buffer and uses Nomi's FP32 convolutions. The runtime releases activation buffers after their last consumer. One pack accepts square inputs from 32 to 640 pixels in steps of 32. The 64×64 example checks that the full network runs within
 the board's memory budget. It supplies no dataset-level estimate of segmentation
 quality at that resolution.
 
@@ -39,7 +37,7 @@ PyTorch checkpoint, Ultralytics NMS and Ultralytics prototype mask processing.
 The 64×64 photo at point (12, 34) has 256 foreground pixels, all 4,096 bytes
 matching the reference on the host. The same image at (32, 22) yields 320
 foreground pixels, and (2, 2) yields zero. Pass `--input-only` to regenerate
-the input and reference while reusing a model pack of the same side length.
+the input and reference while reusing the same model pack at any supported side length.
 
 | File | Contents |
 | --- | --- |
@@ -141,3 +139,26 @@ Both chips returned the same 8,192 mask bytes for the two bus prompts in every r
 | ESP32-P4 rev3 | 8.382 | 6.356 | 7.196 | 5.170 |
 
 Each inference read the entire pack. The checkpoint format cuts model storage and reads by 49.86%. Peak live Rust heap was 393,052 bytes, up 512 bytes from the expanded format. Use `--storage fp32` when preparing a fixture to reproduce the expanded comparison. [Individual samples, hashes and timings](../../verification/sd_model_performance.json) · [Benchmark command](../../examples/model-sd/README.md)
+
+
+## Larger inputs
+
+At 320×320 the two prompts on the bus photo select masks of 3,435 and 4,024 pixels. Both emulators reproduced all 204,800 PyTorch output bytes. The P4 resident plan used 8,060,764 bytes of peak live Rust heap and took 38.967 s on two cores. The same plan failed an allocation on the 8 MiB S3. Its prototype head now evaluates the pointwise expansion, pixel shuffle, spatial convolution and final projection in full-width bands. The S3 completed in 107.120 s with a peak of 5,602,140 bytes. Both read the 23,629,476-byte pack once.
+
+For larger activations the runtime can keep live tensors on SD. A full-width band occupies a contiguous region of the scratch file. Each convolution loads its weights once and fetches the input rows needed for its output band. Scratch ranges are reused after the last consumer. The 640×640 plan assigns 130 tensor lifetimes to 35,225,600 bytes of scratch, with 31,948,800 bytes live at its busiest step. The native runner with the S3 placement policy matched all 819,200 reference bytes for points (120, 340) and (320, 220).
+
+To reproduce the larger fixture using the pack and photograph above, run these commands from the repository root.
+
+```sh
+mkdir -p target/sam-640
+ln -sf ../sam-run/model.bin target/sam-640/model.bin
+python3 models/sam/prepare.py target/sam-src/FastSAM-s.pt target/sam-src/bus.jpg target/sam-640 \
+  --input-only --side 640 --point 120 340 --point 320 220
+cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- --psram-mib 8 target/sam-640
+cmp target/sam-640/reference.bin target/sam-640/output.bin
+cargo run --release --manifest-path models/sam/Cargo.toml --example spill_plan -- \
+  target/sam-640/model.bin 640 >target/sam-640/plan.json
+python3 tools/verify_arena.py target/sam-640/plan.json
+```
+
+The final command checks the actual allocation bounds and live-range overlaps with Quint. For a board run, use the same pack and input and select two cores with `tools/run_model_sd.py --cores 2`.

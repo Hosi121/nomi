@@ -1,4 +1,5 @@
-use super::{Map, ModelIo, Result, zeros};
+use super::{Error, Map, ModelIo, Result, Vec, zeros};
+use core::ops::Range;
 
 pub(super) struct Axis {
     pub lo: usize,
@@ -31,21 +32,65 @@ impl Axis {
     }
 }
 
-pub(super) fn bilinear(source: &Map, h: usize, w: usize) -> Result<Map> {
-    let (sh, sw) = (source.image.height, source.image.width);
-    let mut out = Map::new(source.image.channels, h, w)?;
-    for y in 0..h {
-        let ay = Axis::new(sh, h, y, true);
-        for x in 0..w {
-            let ax = Axis::new(sw, w, x, true);
-            let inputs = source.data.chunks_exact(sh * sw);
-            for (src, dst) in inputs.zip(out.data.chunks_exact_mut(h * w)) {
-                let top = ax.mix(src[ay.lo * sw + ax.lo], src[ay.lo * sw + ax.hi]);
-                let bottom = ax.mix(src[ay.hi * sw + ax.lo], src[ay.hi * sw + ax.hi]);
-                dst[y * w + x] = ay.mix(top, bottom);
+pub(super) struct Bilinear {
+    rows: Vec<Axis>,
+    columns: Vec<Axis>,
+}
+
+impl Bilinear {
+    pub fn new(source: &Map, h: usize, w: usize) -> Result<Self> {
+        Self::dimensions(source.image.height, source.image.width, h, w)
+    }
+
+    pub fn dimensions(sh: usize, sw: usize, h: usize, w: usize) -> Result<Self> {
+        let axis = |input, length| -> Result<Vec<Axis>> {
+            let mut positions = Vec::new();
+            positions
+                .try_reserve_exact(length)
+                .map_err(|_| Error::Memory)?;
+            positions.extend((0..length).map(|i| Axis::new(input, length, i, true)));
+            Ok(positions)
+        };
+        Ok(Self {
+            rows: axis(sh, h)?,
+            columns: axis(sw, w)?,
+        })
+    }
+
+    pub fn input_rows(&self, rows: Range<usize>) -> Range<usize> {
+        self.rows[rows.start].lo..self.rows[rows.end - 1].hi + 1
+    }
+
+    /// All coordinates refer to the full resized image, including at band boundaries.
+    pub fn fill(&self, source: &Map, rows: Range<usize>, out: &mut [f32]) {
+        self.fill_band(source, 0, rows, out);
+    }
+
+    pub fn fill_band(&self, source: &Map, source_row: usize, rows: Range<usize>, out: &mut [f32]) {
+        let sw = source.image.width;
+        let band = rows.len() * self.columns.len();
+        let planes = source.data.chunks_exact(sw * source.image.height);
+        for (src, dst) in planes.zip(out.chunks_exact_mut(band)) {
+            for (row, ay) in dst
+                .chunks_exact_mut(self.columns.len())
+                .zip(&self.rows[rows.clone()])
+            {
+                let top = &src[(ay.lo - source_row) * sw..][..sw];
+                let bottom = &src[(ay.hi - source_row) * sw..][..sw];
+                for (value, ax) in row.iter_mut().zip(&self.columns) {
+                    *value = ay.mix(
+                        ax.mix(top[ax.lo], top[ax.hi]),
+                        ax.mix(bottom[ax.lo], bottom[ax.hi]),
+                    );
+                }
             }
         }
     }
+}
+
+pub(super) fn bilinear(source: &Map, h: usize, w: usize) -> Result<Map> {
+    let mut out = Map::new(source.image.channels, h, w)?;
+    Bilinear::new(source, h, w)?.fill(source, 0..h, &mut out.data);
     Ok(out)
 }
 

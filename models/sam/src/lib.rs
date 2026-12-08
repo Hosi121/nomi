@@ -10,7 +10,9 @@ use nomi::{
 };
 use nomi_model_io::{Error, ModelIo};
 
+mod disk;
 mod mask;
+mod strips;
 
 const CONV: u32 = 1;
 const ADD: u32 = 2;
@@ -20,7 +22,14 @@ const POOL: u32 = 5;
 const NEAREST: u32 = 6;
 const SHUFFLE: u32 = 7;
 const HEADER: usize = 56;
-const TENSOR_LIMIT: usize = 512 * 1024;
+// The 640-side stem has 32 × 320 × 320 elements.
+const MAX_SIDE: usize = 640;
+const FILTER_TILE: usize = 16 * 1024;
+const TENSOR_LIMIT: usize = 32 * (MAX_SIDE / 2) * (MAX_SIDE / 2);
+
+fn valid_side(side: usize) -> bool {
+    (32..=MAX_SIDE).contains(&side) && side.is_multiple_of(32)
+}
 type Record = [u32; 8];
 
 fn filled<T: Clone>(size: usize, value: T) -> Result<Vec<T>, Error> {
@@ -63,10 +72,17 @@ impl Tensor {
     }
 }
 
-fn input(io: &mut impl ModelIo, side: usize) -> Result<(Tensor, Vec<[u32; 2]>), Error> {
+struct Input {
+    side: usize,
+    points: Vec<[u32; 2]>,
+    rgb_at: u64,
+}
+
+fn input(io: &mut impl ModelIo) -> Result<Input, Error> {
     let mut head = [0u8; 12];
     io.read(1, 0, &mut head)?;
-    if word(&head, 8) != side {
+    let side = word(&head, 8);
+    if !valid_side(side) {
         return Err(Error::Shape);
     }
     let (start, count) = match &head[..8] {
@@ -87,15 +103,31 @@ fn input(io: &mut impl ModelIo, side: usize) -> Result<(Tensor, Vec<[u32; 2]>), 
     if points.iter().flatten().any(|&x| x as usize >= side) {
         return Err(Error::Format);
     }
-    let mut t = Tensor::new(3, side)?;
-    let mut rgb = filled(t.values.len(), 0u8)?;
-    io.read(1, rgb_at, &mut rgb)?;
-    for (c, plane) in t.values.chunks_exact_mut(side * side).enumerate() {
-        for (out, pixel) in plane.iter_mut().zip(rgb.chunks_exact(3)) {
-            *out = f32::from(pixel[c]) / 255.;
+    Ok(Input {
+        side,
+        points,
+        rgb_at,
+    })
+}
+
+impl Input {
+    fn resident_image(&self, io: &mut impl ModelIo) -> Result<Tensor, Error> {
+        let mut t = Tensor::new(3, self.side)?;
+        let mut row = filled(self.side * 3, 0u8)?;
+        let plane = self.side * self.side;
+        for y in 0..self.side {
+            io.read(1, self.rgb_at + (y * row.len()) as u64, &mut row)?;
+            for (c, dest) in t.values.chunks_exact_mut(plane).enumerate() {
+                for (out, pixel) in dest[y * self.side..][..self.side]
+                    .iter_mut()
+                    .zip(row.chunks_exact(3))
+                {
+                    *out = f32::from(pixel[c]) / 255.;
+                }
+            }
         }
+        Ok(t)
     }
-    Ok((t, points))
 }
 
 struct WeightReader<'a, I> {
@@ -106,8 +138,59 @@ struct WeightReader<'a, I> {
     tile: Vec<f32>,
 }
 
+struct Filters {
+    channels: usize,
+    row: usize,
+    k: usize,
+    stride: usize,
+    silu: bool,
+    weights_at: u64,
+    item_bytes: u64,
+    bias: Vec<f32>,
+    scales: Vec<f32>,
+}
+
+impl Filters {
+    fn read(&self, io: &mut impl ModelIo, first: usize, bank: &mut [f32]) -> Result<(), Error> {
+        let offset = self.weights_at + (first * self.row) as u64 * self.item_bytes;
+        if self.item_bytes == 4 {
+            io.read(0, offset, bytemuck::cast_slice_mut(bank))?;
+        } else {
+            nomi_model_io::binary16::read(io, 0, offset, bank)?;
+            if !self.scales.is_empty() {
+                for (row, &scale) in bank.chunks_exact_mut(self.row).zip(&self.scales[first..]) {
+                    for w in row {
+                        *w *= scale;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn layer<'a>(
+        &'a self,
+        input: Image,
+        first: usize,
+        bank: &'a [f32],
+    ) -> Result<Layer<'a, nomi::conv::Fp32<'a>>, Error> {
+        let count = bank.len() / self.row;
+        let shape = Conv2d::new(
+            input,
+            count,
+            [self.k; 2],
+            [self.stride; 2],
+            [self.k / 2; 2],
+            1,
+        )
+        .map_err(|_| Error::Shape)?;
+        Layer::fp32(shape, bank, &self.bias[first..first + count], self.silu)
+            .map_err(|_| Error::Shape)
+    }
+}
+
 impl<I: ModelIo> WeightReader<'_, I> {
-    fn convolution(&mut self, a: &Tensor, op: Record) -> Result<Tensor, Error> {
+    fn filters(&mut self, input_channels: usize, op: Record) -> Result<Filters, Error> {
         let [_, _, storage, channels, kernel, stride, silu, position] = op;
         if storage > 2 || (!self.native && storage != 0) {
             return Err(Error::Format);
@@ -120,53 +203,54 @@ impl<I: ModelIo> WeightReader<'_, I> {
         {
             return Err(Error::Shape);
         }
-        let mut out = Tensor::new(channels, a.side.div_ceil(stride))?;
-        let row = a.channels * k * k;
+        let row = input_channels * k * k;
         let bias_at = self.start + u64::from(position);
         let scale_at = bias_at + (channels * 4) as u64;
-        let scales = if storage == 2 { channels } else { 0 };
-        let weights_at = scale_at + (scales * 4) as u64;
+        let scale_count = if storage == 2 { channels } else { 0 };
+        let weights_at = scale_at + (scale_count * 4) as u64;
         let item_bytes = if storage == 0 { 4 } else { 2 };
         let size = row as u64 * channels as u64 * item_bytes;
-        if weights_at + size > self.end || row > self.tile.len() {
+        if weights_at + size > self.end || row > FILTER_TILE {
             return Err(Error::Format);
         }
         let mut bias = filled(channels, 0f32)?;
         self.io
             .read(0, bias_at, bytemuck::cast_slice_mut(&mut bias))?;
-        let mut scale = filled(scales, 0f32)?;
-        if !scale.is_empty() {
+        let mut scales = filled(scale_count, 0f32)?;
+        if !scales.is_empty() {
             self.io
-                .read(0, scale_at, bytemuck::cast_slice_mut(&mut scale))?;
+                .read(0, scale_at, bytemuck::cast_slice_mut(&mut scales))?;
         }
-        let block = self.tile.len() / row;
+        Ok(Filters {
+            channels,
+            row,
+            k,
+            stride,
+            silu: silu != 0,
+            weights_at,
+            item_bytes,
+            bias,
+            scales,
+        })
+    }
+
+    fn convolution(&mut self, a: &Tensor, op: Record) -> Result<Tensor, Error> {
+        let filter = self.filters(a.channels, op)?;
+        let mut out = Tensor::new(filter.channels, a.side.div_ceil(filter.stride))?;
+        let block = self.tile.len() / filter.row;
         let plane = out.side * out.side;
-        for first in (0..channels).step_by(block) {
-            let count = (channels - first).min(block);
-            let bank = &mut self.tile[..count * row];
-            let offset = weights_at + (first * row) as u64 * item_bytes;
-            if storage == 0 {
-                self.io.read(0, offset, bytemuck::cast_slice_mut(bank))?;
-            } else {
-                nomi_model_io::binary16::read(self.io, 0, offset, bank)?;
-                if storage == 2 {
-                    for (filter, &factor) in bank.chunks_exact_mut(row).zip(&scale[first..]) {
-                        for w in filter {
-                            *w *= factor;
-                        }
-                    }
-                }
-            }
-            let shape = Conv2d::new(a.image(), count, [k; 2], [stride; 2], [k / 2; 2], 1)
+        for first in (0..filter.channels).step_by(block) {
+            let count = (filter.channels - first).min(block);
+            let bank = &mut self.tile[..count * filter.row];
+            filter.read(self.io, first, bank)?;
+            filter
+                .layer(a.image(), first, bank)?
+                .run_scheduled(
+                    &a.values,
+                    &mut out.values[first * plane..][..count * plane],
+                    self.io.planes(),
+                )
                 .map_err(|_| Error::Shape)?;
-            let conv = Layer::fp32(shape, bank, &bias[first..first + count], silu != 0)
-                .map_err(|_| Error::Shape)?;
-            conv.run_scheduled(
-                &a.values,
-                &mut out.values[first * plane..(first + count) * plane],
-                self.io.planes(),
-            )
-            .map_err(|_| Error::Shape)?;
         }
         Ok(out)
     }
@@ -257,19 +341,24 @@ fn use_count(count: &mut [u16], id: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs the image network once. Writes one row-major binary mask per point,
-/// in input order, at the network input resolution.
-pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
+struct Graph {
+    ops: Vec<Record>,
+    outputs: [u32; 10],
+    native: bool,
+    uses: Vec<u16>,
+}
+
+fn graph(io: &mut impl ModelIo) -> Result<Graph, Error> {
     if !cfg!(target_endian = "little") {
         return Err(Error::Format);
     }
     let mut head = [0u8; HEADER];
     io.read(0, 0, &mut head)?;
-    let side = word(&head, 8);
+    let preferred_side = word(&head, 8);
     let operations = word(&head, 12);
     let native = &head[..8] == b"NOMISAM2";
     if (!native && &head[..8] != b"NOMISAM1")
-        || !matches!(side, 32 | 64 | 96 | 128)
+        || !valid_side(preferred_side)
         || !(1..=512).contains(&operations)
     {
         return Err(Error::Format);
@@ -286,22 +375,75 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
             use_count(&mut uses[..=index], id)?;
         }
     }
-    let (image, points) = input(io, side)?;
+    Ok(Graph {
+        ops: plan,
+        outputs,
+        native,
+        uses,
+    })
+}
+
+pub use disk::inspect_storage;
+
+/// Runs the image network once. Writes one row-major binary mask per point,
+/// in input order, at the network input resolution.
+pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
+    let mut graph = graph(io)?;
+    let request = input(io)?;
+    // In the source FPN a three-branch concatenation keeps at least 48 bytes
+    // per input pixel live. Skip the resident attempt when it cannot fit.
+    if request.side * request.side * 48 <= io.external_ram_bytes() {
+        match resident(io, &mut graph, &request) {
+            Err(Error::Memory) => {}
+            completed => return completed,
+        }
+    }
+    disk::run(io, graph.ops, request, graph.outputs, graph.native)
+}
+
+fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result<(), Error> {
+    let Graph {
+        ops: plan,
+        outputs,
+        native,
+        uses,
+    } = graph;
+    let operations = plan.len();
+    let side = request.side;
     let mut bank = Vec::new();
     bank.try_reserve_exact(operations + 1)
         .map_err(|_| Error::Memory)?;
-    bank.push(Some(image));
+    bank.push(Some(request.resident_image(io)?));
     let end = io.len(0)?;
     let mut weights = WeightReader {
         io,
         start: (HEADER + operations * size_of::<Record>()) as u64,
         end,
-        native,
-        tile: filled(16384, 0.)?,
+        native: *native,
+        tile: filled(FILTER_TILE, 0.)?,
     };
-    for op in plan {
+    let mut index = 0;
+    while index < plan.len() {
+        let op = plan[index];
         let [code, a, b, half, ..] = op;
         let a = tensor(&bank, a)?;
+        if let Some(chain) = strips::chain(
+            &plan[index..],
+            uses,
+            index + 1,
+            a,
+            weights.io.external_ram_bytes(),
+        ) {
+            let out = weights.shuffle_chain(a, chain)?;
+            let source = op[1] as usize;
+            uses[source] -= 1;
+            if uses[source] == 0 {
+                bank[source] = None;
+            }
+            bank.extend([None, None, None, Some(out)]);
+            index += 4;
+            continue;
+        }
         let value = match code {
             CONV => weights.convolution(a, op)?,
             ADD | CAT => binary(code, a, tensor(&bank, b)?)?,
@@ -326,9 +468,10 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
             }
         }
         bank.push(Some(value));
+        index += 1;
     }
     let proto = tensor(&bank, outputs[0])?;
-    mask::write(io, &bank, &outputs[1..], proto, side, &points)
+    mask::write(io, &bank, &outputs[1..], proto, side, &request.points)
 }
 
 fn operands(op: &Record) -> &[u32] {

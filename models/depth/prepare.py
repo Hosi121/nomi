@@ -144,9 +144,9 @@ def main():
     )
     args = parser.parse_args()
     w, h = args.net_size
-    if any(x < 14 or x > 140 or x % 14 for x in (w, h)) or (w // 14) * (h // 14) > 70:
+    if any(x < 14 or x > 518 or x % 14 for x in (w, h)):
         parser.error(
-            "network dimensions must be multiples of 14 up to 140, with at most 70 patches"
+            "network dimensions must be multiples of 14 up to the nominal 518 pixels"
         )
     if min(args.source_size) <= 0 or max(args.source_size) > 512:
         parser.error("source dimensions must be in 1..512")

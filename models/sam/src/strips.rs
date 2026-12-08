@@ -1,0 +1,154 @@
+//! Evaluate a single-consumer subpixel prototype head without its full hidden images.
+use super::{
+    CONV, Error, Filters, Image, ModelIo, Record, SHUFFLE, Tensor, Vec, WeightReader, filled,
+};
+
+const ROWS: usize = 8;
+
+pub(super) fn chain<'a>(
+    ops: &'a [Record],
+    uses: &[u16],
+    first: usize,
+    input: &Tensor,
+    ram: usize,
+) -> Option<&'a [Record; 4]> {
+    let ops: &[Record; 4] = ops.get(..4)?.try_into().ok()?;
+    let [expand, shuffle, spatial, project] = ops;
+    let is_conv = |op: &Record, kernel| op[0] == CONV && op[4] == kernel && op[5] == 1;
+    let phase_channels = expand[3] as usize;
+    // Keep the tiled weight bank bounded even for a custom graph.
+    let supported = is_conv(expand, 1)
+        && shuffle[0] == SHUFFLE
+        && is_conv(spatial, 3)
+        && is_conv(project, 1)
+        && shuffle[1] as usize == first
+        && spatial[1] as usize == first + 1
+        && project[1] as usize == first + 2
+        && uses[first..first + 3] == [1; 3]
+        && (4..=512).contains(&phase_channels)
+        && phase_channels.is_multiple_of(4)
+        && input.channels <= 128
+        && spatial[3] <= 128
+        && project[3] <= 32;
+    if !supported {
+        return None;
+    }
+    let hidden_bytes = phase_channels
+        .checked_mul(input.side)?
+        .checked_mul(input.side)?
+        .checked_mul(4)?;
+    (hidden_bytes > ram / 3).then_some(ops)
+}
+
+pub(super) struct Bank {
+    pub(super) desc: Filters,
+    pub(super) values: Vec<f32>,
+}
+
+impl Bank {
+    pub(super) fn load(
+        io: &mut WeightReader<'_, impl ModelIo>,
+        input_channels: usize,
+        op: Record,
+    ) -> Result<Self, Error> {
+        let desc = io.filters(input_channels, op)?;
+        let mut values = filled(desc.row * desc.channels, 0.)?;
+        let rows = (super::FILTER_TILE / desc.row).min(desc.channels);
+        for (i, chunk) in values.chunks_mut(rows * desc.row).enumerate() {
+            desc.read(io.io, i * rows, chunk)?;
+        }
+        Ok(Self { desc, values })
+    }
+}
+
+impl<I: ModelIo> WeightReader<'_, I> {
+    pub(super) fn shuffle_chain(&mut self, a: &Tensor, ops: &[Record; 4]) -> Result<Tensor, Error> {
+        let expand = Bank::load(self, a.channels, ops[0])?;
+        let channels = expand.desc.channels / 4;
+        let spatial = Bank::load(self, channels, ops[2])?;
+        let project = Bank::load(self, spatial.desc.channels, ops[3])?;
+        let side = a.side * 2;
+        let shape = Image {
+            channels,
+            height: side,
+            width: side,
+        };
+        let spatial_layer = spatial.desc.layer(shape, 0, &spatial.values)?;
+        let mut out = Tensor::new(project.desc.channels, side)?;
+        let nrows = ROWS.min(side);
+        let halo = (nrows + 2).min(side);
+        let low_rows = (halo + 1).div_ceil(2).min(a.side);
+        let mut input = filled(a.channels * low_rows * a.side, 0.)?;
+        let mut phases = filled(expand.desc.channels * low_rows * a.side, 0.)?;
+        let mut shuffled = filled(channels * halo * side, 0.)?;
+        let mut hidden = filled(spatial.desc.channels * nrows * side, 0.)?;
+        let mut output_band = filled(out.channels * nrows * side, 0.)?;
+        for y in (0..side).step_by(ROWS) {
+            let rows = y..(y + ROWS).min(side);
+            let needed = spatial_layer
+                .shape()
+                .input_rows(rows.clone())
+                .map_err(|_| Error::Shape)?;
+            let low = needed.start / 2..needed.end.div_ceil(2);
+            let low_plane = low.len() * a.side;
+            let input = &mut input[..a.channels * low_plane];
+            for (src, dst) in a
+                .values
+                .chunks_exact(a.side * a.side)
+                .zip(input.chunks_exact_mut(low_plane))
+            {
+                dst.copy_from_slice(&src[low.start * a.side..][..low_plane]);
+            }
+            let phases = &mut phases[..expand.desc.channels * low_plane];
+            expand
+                .desc
+                .layer(
+                    Image {
+                        height: low.len(),
+                        ..a.image()
+                    },
+                    0,
+                    &expand.values,
+                )?
+                .run_scheduled(input, phases, self.io.planes())
+                .map_err(|_| Error::Shape)?;
+            let shuffled = &mut shuffled[..channels * needed.len() * side];
+            for (c, plane) in shuffled.chunks_exact_mut(needed.len() * side).enumerate() {
+                for (r, row) in plane.chunks_exact_mut(side).enumerate() {
+                    let iy = needed.start + r;
+                    let offset = (c * 4 + iy % 2 * 2) * low_plane + (iy / 2 - low.start) * a.side;
+                    let even = &phases[offset..][..a.side];
+                    let odd = &phases[offset + low_plane..][..a.side];
+                    for ((pair, &left), &right) in
+                        row.as_chunks_mut::<2>().0.iter_mut().zip(even).zip(odd)
+                    {
+                        *pair = [left, right];
+                    }
+                }
+            }
+            let pixels = rows.len() * side;
+            let hidden = &mut hidden[..spatial.desc.channels * pixels];
+            spatial_layer
+                .run_band_scheduled(shuffled, rows.clone(), hidden, self.io.planes())
+                .map_err(|_| Error::Shape)?;
+            let final_shape = Image {
+                height: rows.len(),
+                width: side,
+                channels: spatial.desc.channels,
+            };
+            let band = &mut output_band[..out.channels * pixels];
+            project
+                .desc
+                .layer(final_shape, 0, &project.values)?
+                .run_scheduled(hidden, band, self.io.planes())
+                .map_err(|_| Error::Shape)?;
+            for (src, dst) in band
+                .chunks_exact(pixels)
+                .zip(out.values.chunks_exact_mut(side * side))
+            {
+                dst[y * side..][..pixels].copy_from_slice(src);
+            }
+        }
+        Ok(out)
+    }
+}

@@ -9,15 +9,16 @@ use alloc::vec::Vec;
 use nomi::{Image, attention, conv};
 use nomi_model_io::{Error, ModelIo};
 
+mod encoder;
+mod head;
 mod resize;
+mod spool;
 use resize::{Axis, bilinear, cubic_axis, resize_depth};
 
 const EMBED: usize = 384;
 const PATCH: usize = 14;
-// The largest supported grid has 70 patches. The two live full-resolution
-// 32-channel depth-head maps then occupy 3,512,320 bytes in total.
-const MAX_AXIS_PATCHES: usize = 10;
-const MAX_PATCHES: usize = 70;
+// Bound resident encoder features and DPT skip maps independently of aspect ratio.
+const MAX_AXIS_PATCHES: usize = 37;
 
 type Result<T> = core::result::Result<T, Error>;
 
@@ -150,8 +151,9 @@ impl<I: ModelIo> Model<'_, I> {
         })
     }
 
-    fn embeddings(&mut self, image: &Map) -> Result<Map> {
-        let patches = self.conv(image, EMBED, PATCH, PATCH, 0, true)?;
+    fn embeddings(&mut self, image: Map) -> Result<Map> {
+        let patches = self.conv(&image, EMBED, PATCH, PATCH, 0, true)?;
+        drop(image);
         let (h, w) = (patches.image.height, patches.image.width);
         let n = h * w + 1;
         let cls = self.vector(EMBED)?;
@@ -210,31 +212,44 @@ impl<I: ModelIo> Model<'_, I> {
     }
 
     fn transformer(&mut self, x: &mut Map) -> Result<()> {
+        self.io.phase(c"projection");
         let n = x.image.width;
         let norm = self.norm_params()?.apply(x)?;
         let q = self.point(&norm, EMBED)?;
         let k = self.point(&norm, EMBED)?;
         let v = self.point(&norm, EMBED)?;
         let mut attended = Map::new(EMBED, 1, n)?;
-        attention::Shape {
+        self.io.phase(c"attention");
+        let attention = attention::Shape {
             heads: 6,
             depth: 64,
             channels: 64,
             queries: n,
             keys: n,
-        }
-        .run(
-            [&q.data, &k.data, &v.data],
-            &mut attended.data,
-            &mut zeros(n * attention::QUERY_TILE)?,
-            0.125,
-            || {},
-        )
-        .map_err(|_| Error::Shape)?;
+        };
+        let executor = self.io.planes();
+        let scratch = attention
+            .scratch_elements(executor)
+            .map_err(|_| Error::Shape)?;
+        attention
+            .run_scheduled(
+                [&q.data, &k.data, &v.data],
+                &mut attended.data,
+                &mut zeros(scratch)?,
+                0.125,
+                executor,
+                &mut || {},
+            )
+            .map_err(|_| Error::Shape)?;
+        drop((q, k, v, norm));
+        self.io.phase(c"projection");
         let projected = self.point(&attended, EMBED)?;
+        drop(attended);
         self.scaled_residual(x, projected)?;
+        self.io.phase(c"feed_forward");
         let norm = self.norm_params()?.apply(x)?;
         let mut mlp = self.point(&norm, EMBED * 4)?;
+        drop(norm);
         for v in &mut mlp.data {
             *v *= 0.5 * (1.0 + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
         }
@@ -274,35 +289,49 @@ impl<I: ModelIo> Model<'_, I> {
             *dst = src.max(0.0);
         }
         let mut t = self.conv(&preactivated, 64, 3, 1, 1, true)?;
+        drop(preactivated);
         t.relu();
         let mut y = self.conv(&t, 64, 3, 1, 1, true)?;
         y.add(&x)?;
         Ok(y)
     }
 
-    fn depth(&mut self, input: &Map) -> Result<Map> {
+    fn depth(&mut self, input: Map) -> Result<Map> {
         let h = input.image.height / PATCH;
         let w = input.image.width / PATCH;
+        // Budget for four simultaneous 64-channel maps at four pixels per
+        // patch axis, plus working bands, streamed weights and small tables.
+        let resident_estimate = h * w * 64 * 4 * 4 * 4 * 4 + w * 52 * 1024 + 512 * 1024;
+        let spill = self.io.external_ram_bytes() < resident_estimate;
+        self.io.phase(c"embedding");
         let mut x = self.embeddings(input)?;
         let norm = self.norm_params()?;
         let mut taps = Vec::new();
         taps.try_reserve_exact(4).map_err(|_| Error::Memory)?;
         for layer in 1..=12 {
-            self.transformer(&mut x)?;
+            if spill {
+                self.transformer_bounded(&mut x)?;
+            } else {
+                self.transformer(&mut x)?;
+            }
             if layer % 3 == 0 {
-                let normalized = norm.apply(&x)?;
-                let mut patch = Map::new(EMBED, h, w)?;
-                for (p, tokens) in patch
-                    .data
-                    .chunks_exact_mut(h * w)
-                    .zip(normalized.data.chunks_exact(h * w + 1))
-                {
-                    p.copy_from_slice(&tokens[1..]);
+                let mut patch = norm.apply_range(&x, 1..x.image.width)?;
+                patch.image.height = h;
+                patch.image.width = w;
+                if spill {
+                    let offset = ((layer / 3 - 1) * patch.data.len() * 4) as u64;
+                    self.io
+                        .write(3, offset, bytemuck::cast_slice(&patch.data))?;
+                } else {
+                    taps.push(patch);
                 }
-                taps.push(patch);
             }
         }
         drop(x);
+        self.io.phase(c"depth_head");
+        if spill {
+            return self.disk_head(h, w);
+        }
         for (i, tap) in taps.iter_mut().enumerate() {
             *tap = self.reassemble(tap, i)?;
         }
@@ -313,20 +342,15 @@ impl<I: ModelIo> Model<'_, I> {
                 fused.add(&skip)?;
             }
             fused = self.residual_conv(fused)?;
-            let (height, width) = taps
-                .last()
-                .map(|t| (t.image.height, t.image.width))
-                .unwrap_or((2 * fused.image.height, 2 * fused.image.width));
-            fused = self.point(&bilinear(&fused, height, width)?, 64)?;
+            if let Some(next) = taps.last() {
+                let resized = bilinear(&fused, next.image.height, next.image.width)?;
+                drop(fused);
+                fused = self.point(&resized, 64)?;
+            } else {
+                return self.output_head(fused, h, w);
+            }
         }
-        let mut head = self.conv(&fused, 32, 3, 1, 1, true)?;
-        drop(fused);
-        head = bilinear(&head, h * PATCH, w * PATCH)?;
-        head = self.conv(&head, 32, 3, 1, 1, true)?;
-        head.relu();
-        head = self.point(&head, 1)?;
-        head.relu();
-        Ok(head)
+        Err(Error::Shape)
     }
 }
 
@@ -337,10 +361,14 @@ struct Norm {
 
 impl Norm {
     fn apply(&self, x: &Map) -> Result<Map> {
-        let n = x.image.width;
+        self.apply_range(x, 0..x.image.width)
+    }
+
+    fn apply_range(&self, x: &Map, tokens: core::ops::Range<usize>) -> Result<Map> {
+        let n = tokens.len();
         let mut y = Map::new(EMBED, 1, n)?;
-        for token in 0..n {
-            let values = || x.data[token..].iter().step_by(n).copied();
+        for (token, source) in tokens.enumerate() {
+            let values = || x.data[source..].iter().step_by(x.image.width).copied();
             let mean = values().sum::<f32>() / EMBED as f32;
             let variance = values().map(|v| (v - mean) * (v - mean)).sum::<f32>() / EMBED as f32;
             let inv = 1.0 / libm::sqrtf(variance + 1e-6);
@@ -366,7 +394,6 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
     if [nw, nh]
         .iter()
         .any(|x| !(PATCH..=MAX_AXIS_PATCHES * PATCH).contains(x) || x % PATCH != 0)
-        || (nw / PATCH) * (nh / PATCH) > MAX_PATCHES
         || [sw, sh].iter().any(|x| !(1..=512).contains(x))
     {
         return Err(Error::Shape);
@@ -408,9 +435,10 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     }
     let end = io.len(0)?;
     let mut model = Model { io, pos: 8, end };
-    let depth = model.depth(&x)?;
+    let depth = model.depth(x)?;
     if model.pos != end {
         return Err(Error::Format);
     }
+    io.phase(c"output");
     resize_depth(io, &depth, h, w)
 }

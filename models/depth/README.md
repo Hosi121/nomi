@@ -21,7 +21,7 @@ The conversion script verifies both upstream file digests and creates the model,
 | `reference.bin` | PyTorch relative depth computed with the original Transformers checkpoint and resized to the source dimensions. |
 | `output.bin` | Rust relative depth in row-major, little-endian float32, one value per source pixel. |
 
-Use `--image PATH --source-size W H --net-size W H` with the conversion script for a different image. Each network dimension must be a multiple of 14 between 14 and 140 pixels, with at most 70 image patches in total. For a 140 × 98 network, the two simultaneously live FP32 depth-head maps require 3,512,320 bytes. Source dimensions are between 1 and 512 pixels each. Both runtimes use bilinear input resizing with half-pixel coordinates and bicubic output resizing with the same coordinate convention. Reference comparisons use maximum per-pixel tolerance `1e-4 + 1e-4 × abs(reference)`. Pass a separately retrieved output to `compare.py` with `--output FILE`.
+Use `--image PATH --source-size W H --net-size W H` with the conversion script for a different image. Each network dimension must be a multiple of 14 between 14 and the nominal 518 pixels. The runtime prepares the aligned bilinear coordinates once and keeps only row bands for the last two resizes and convolutions. Large grids can stream attention heads, token-local feed-forward tiles and DPT feature maps through scratch files when the external RAM estimate calls for it. Source dimensions are between 1 and 512 pixels each. Both runtimes use bilinear input resizing with half-pixel coordinates and bicubic output resizing with the same coordinate convention. Reference comparisons use maximum per-pixel tolerance `1e-4 + 1e-4 × abs(reference)`. Pass a separately retrieved output to `compare.py` with `--output FILE`.
 
 To prepare the 70-patch fixture with the same photograph and existing checkpoint, run the following commands. Both fixture directories share one `model.bin`.
 
@@ -43,3 +43,15 @@ ESP-EMU v1.5.0 ran both sizes of the photograph through ESP-IDF v5.5.2 firmware.
 S3 used 8 MiB of emulated PSRAM and P4 used 32 MiB. The 140 × 98 run compares 30,870 source-resolution depth pixels. The 98 × 140 and 112 × 112 network shapes also passed the host reference comparison.
 
 For an existing merged build, run `python3 tools/run_model_sd.py depth target/depth esp32s3 target/models/build-esp32s3` and `python3 models/depth/compare.py target/depth --output target/depth/esp32s3.bin`. Substitute `esp32p4` in both commands for the P4 build.
+
+## Larger grids and working memory
+
+The 224×224 network (256 image patches) produced a 336×336 depth map of the astronaut on both emulators. All 112,896 FP32 values match the native output byte for byte. The maximum absolute difference from Transformers was 0.00008762. The two-core runs took 169.085 s on S3 and 61.151 s on P4, with the same peak live Rust heap of 4,864,352 bytes. The two runs each read 100,381,900 bytes of original FP32 weights.
+
+At 518×518 the encoder has 1,369 image patches and a class token. The smaller-memory plan writes four encoder taps to SD as they are produced. It evaluates the DPT decoder in full-width bands, reusing scratch offsets after their last consumer. On the host, both activation plans returned identical bits at all 262,144 source pixels. Maximum absolute error against Transformers was 0.00018144 and mean absolute error was 0.00000150, within the same per-pixel tolerance as the smaller grids. The measured host peak with the 8 MiB placement policy was 7,439,456 bytes. The four scratch files reached 29,881,856 bytes in total.
+
+```sh
+python3 models/depth/prepare.py --dir target/depth-518 --model-dir target/depth --source-size 512 512 --net-size 518 518
+cargo run --release --manifest-path models/runner/Cargo.toml --features depth -- --psram-mib 8 target/depth-518
+python3 models/depth/compare.py target/depth-518
+```

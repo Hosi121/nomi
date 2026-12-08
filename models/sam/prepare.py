@@ -168,7 +168,7 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--side", type=int, choices=[32, 64, 96, 128], default=64)
+    parser.add_argument("--side", type=int, choices=range(32, 641, 32), default=64)
     parser.add_argument(
         "--point",
         type=int,
@@ -180,7 +180,7 @@ def main():
     parser.add_argument(
         "--input-only",
         action="store_true",
-        help="write just the input and reference for an existing pack of the same side",
+        help="write just the input and reference for an existing, resolution-independent pack",
     )
     parser.add_argument(
         "--storage",
