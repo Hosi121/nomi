@@ -25,7 +25,8 @@ python3 models/promptsam/verify.py target/promptsam-run/{input,reference,output}
 The example transports a 160×90 RGB888 photograph. The runtime bilinearly resizes
 it to a 256×256 encoder input, normalizes it with the checkpoint's ImageNet mean
 and standard deviation, and bicubically interpolates the trained positional table.
-The encoder side is selectable in multiples of 16. Upstream uses 1024. The
+The runtime accepts encoder sides from 64 through 1024 in multiples of 16
+and source images of up to 1,048,576 pixels. Upstream uses 1024. The
 reference runs the upstream checkpoint at the same chosen side, including
 upstream bicubic interpolation of all three logits back to the original 160×90.
 Smaller sides change predictions. The comparison measures implementation parity
@@ -146,8 +147,10 @@ sha256sum -c target/promptsam-encode/esp32s3.sha256
 All scalars are little-endian. The Ti pack starts with `EFFSAMT1` and holds 40,335,008 bytes. The S pack starts with `EFFSAMS1` and holds 105,093,536 bytes. It uses
 the trained FP32 parameters, removes the unused class-position row and omits
 the discarded first mask's output-only hypernetwork. All four mask tokens
-participate in the transformer. Convolution weights stream in tiles of at most
-64 KiB. Attention uses four query rows of score scratch at a time.
+participate in the transformer. Ordinary convolutions stream tiles of up to
+64 KiB. A memory-constrained multi-prompt decoder can stage the projection
+weights for one high-resolution cross-attention layer. Attention uses four
+query rows of score scratch at a time.
 
 | Payload | Binary layout in order |
 | --- | --- |
@@ -275,11 +278,22 @@ filter while reading the hypernetworks. Four output channels at a time
 contribute to the three mask logits in training order. The decoder rearranges
 only the three accumulated planes into image coordinates.
 
-At encoder side 256 the resulting group limit is eight for an 8 MiB S3 and
-35 for a 32 MiB P4. At side 512 those limits are two and ten. Longer
-requests continue with the remaining queries in order. If a decoder allocation
-fails, the predictor retries a smaller group before publishing its masks. The output scaler caches four horizontal
-bicubic rows in strips of up to 256 columns. The horizontal and vertical
+At encoder side 256 the group limit is eight for an 8 MiB S3 and 35 for a
+32 MiB P4. At sides of 512 and above the planner also considers retaining the
+four projection matrices and biases of one cross-attention layer (526,848
+bytes). After the first image update, this lets it project and update one
+prompt's dense image tokens at a time. It also retains one 263,168-byte
+upsampling projection while replacing each prompt's input. The filters are
+released at the end of their respective operations. This path runs when it
+allows a larger group to fit. The 512-side group limits are three on S3 and
+19 on P4. With a 32 MiB placement budget on the native host, 19 queries at
+side 512 took one weight pass and 32,491,416 peak bytes. A twentieth query
+started a second pass. P4 can group three prompts at the upstream 1024 side.
+
+Longer requests continue with the remaining queries in order. If a decoder
+allocation fails, the predictor retries a smaller group before publishing
+its masks. The output scaler caches four horizontal bicubic rows in strips of
+up to 256 columns. The horizontal and vertical
 sums retain the original order at edges and between strips.
 
 The full-size output fixture uses the original 1072×603 dog photograph,

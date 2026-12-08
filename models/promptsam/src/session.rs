@@ -248,7 +248,7 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
         Ok(padded)
     }
 
-    pub(super) fn batch_capacity(&self) -> usize {
+    fn projection_capacity(&self) -> usize {
         let tokens = self.image.features.positions;
         // Shared image features and position encoding have 256 channels each.
         // Each prompt can also own an image state (256), positioned input or
@@ -260,6 +260,23 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
         // that use the default, unspecified RAM budget.
         let ram = self.model.io.external_ram_bytes().min(32 << 20);
         (ram.saturating_sub(shared) / per_query).max(1)
+    }
+
+    pub(super) fn batch_capacity(&self) -> usize {
+        let tiled = self.projection_capacity();
+        let positions = self.image.features.positions;
+        if positions < 1024 {
+            return tiled;
+        }
+        let bytes = positions * size_of::<f32>();
+        let ram = self.model.io.external_ram_bytes().min(32 << 20);
+        // The first shared-image projection retains input and output for all
+        // prompts; subsequent layers project one conditioned image at a time.
+        let shared = 512 * bytes + (256 << 10);
+        let first = ram.saturating_sub(shared) / (384 * bytes + (32 << 10));
+        let workspace = 384 * bytes + super::staged::CrossAttention::BYTES;
+        let later = ram.saturating_sub(shared + workspace) / (256 * bytes + (32 << 10));
+        tiled.max(first.min(later))
     }
 
     pub(super) fn predict_padded(
@@ -277,6 +294,7 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
             let n = batch.min(queries.len());
             self.model.position = self.start;
             self.model.io.phase(c"decoder");
+            let stage_weights = n > self.projection_capacity();
             let masks = match decoder::decode(
                 &mut self.model,
                 &self.prompts,
@@ -284,6 +302,7 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
                 &queries[..n],
                 shape.width,
                 shape.height,
+                stage_weights,
             ) {
                 Err(Error::Memory) if n > 1 => {
                     // No outputs were published. Retry from the first decoder

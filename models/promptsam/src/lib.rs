@@ -9,6 +9,7 @@ mod encoder;
 mod layers;
 mod masks;
 mod session;
+mod staged;
 pub use session::{EncodedImage, Point, Predictor};
 type Result<T> = core::result::Result<T, Error>;
 
