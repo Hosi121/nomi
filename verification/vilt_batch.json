@@ -1,0 +1,484 @@
+{
+  "model": "ViLT-B/32 VQAv2",
+  "checkpoint": "https://huggingface.co/dandelin/vilt-b32-finetuned-vqa/tree/d0a1f6ab88522427a7ae76ceb6e1e1e7b68a1d08",
+  "archive_sha256": "178b3f3545073c41a7aba7344a167b6c1230be7bf6d45929621e8c04270dd81c",
+  "archive_bytes": 470388314,
+  "image": {
+    "source": "https://huggingface.co/datasets/huggingface/documentation-images/resolve/88a9d47487e2c66f846e4fb9726346cd4858ab41/coco_sample.png",
+    "png_sha256": "cf6f3c4befa148732c7453e0de5afab00f682427435fead2d88b07a9615cdac2",
+    "rgb888_sha256": "5d8310d3c3de624562d695a1c59ae5a2fc7e0b8611494be2b2a48f26c95a5cd9",
+    "width": 192,
+    "height": 128,
+    "patches": 24
+  },
+  "single_questions": [
+    {
+      "question": "What animals are these?",
+      "wordpieces": 7,
+      "tokens": [
+        101,
+        2054,
+        4176,
+        2024,
+        2122,
+        1029,
+        102
+      ],
+      "label_id": 1667,
+      "answer": "cats",
+      "max_abs_logit_error": 5.7220458984375e-05,
+      "input_sha256": "92cce36dbd20ad4e05d715e106b014e73604f1e488f62c2f1e96e812cb7ebf45",
+      "reference_sha256": "5fa164465eed988f8f048e4af0bed441b4d302478e706fcca52bd7f668ed3729",
+      "host_sha256": "ec8a69ce4beb9dcb5dae6415d6ca6bbb7b78cd394f5fd7a46bf52d48218820bf"
+    },
+    {
+      "question": "Is this indoors or outdoors?",
+      "wordpieces": 8,
+      "tokens": [
+        101,
+        2003,
+        2023,
+        24274,
+        2030,
+        19350,
+        1029,
+        102
+      ],
+      "label_id": 1360,
+      "answer": "outdoors",
+      "max_abs_logit_error": 5.53131103515625e-05,
+      "input_sha256": "da68115eb5bf79f91566e5d07d29039fb196b94baa1133b7a28151d1c158832e",
+      "reference_sha256": "92a14318f4138b81e40ba0212c0b173bc8fd0eb862f69a68e0e0b0acd550d984",
+      "host_sha256": "37eff351429298dad06aa527ba6f673c76f1ccd200634bad9bfe469b7728f2ac"
+    }
+  ],
+  "batch": {
+    "input_sha256": "17c9a91b752a2cfbf5350e12889b6f966b53e9911213a84f7cc5622748bd3537",
+    "hf_independent_reference_sha256": "7d595b204c3536a3bdf6bd947ffccdd9670b7d1c8777ecaf33bd68bd98afb0df",
+    "host_output_sha256": "ee3855acf9d4e1f436b60f403345a80da9cfe0ee7ab05dc8603da52e18f12596",
+    "joint_lengths": [
+      32,
+      33
+    ],
+    "logits_compared": 6258,
+    "all_framed_rust_records_bit_equal_to_singles": true,
+    "hf_score_atol": 0.001,
+    "hf_score_rtol": 5e-05
+  },
+  "host_reads": {
+    "scope": "Counted ModelIo reads in the actual release host model. During the transformer phase every read started at the end of the preceding read. All three runs read the same 340,217,856-byte contiguous range exactly once.",
+    "single_question_1": {
+      "peak": 1013796,
+      "model_read": 376507640,
+      "input_read": 73776,
+      "transformer_start": 103793672,
+      "transformer_end": 444011528,
+      "transformer_bytes": 340217856,
+      "transformer_reads": 5508,
+      "discontinuities": 0
+    },
+    "single_question_2": {
+      "peak": 1019944,
+      "model_read": 376513788,
+      "input_read": 73780,
+      "transformer_start": 103793672,
+      "transformer_end": 444011528,
+      "transformer_bytes": 340217856,
+      "transformer_reads": 5508,
+      "discontinuities": 0
+    },
+    "batched": {
+      "peak": 1274896,
+      "model_read": 376556808,
+      "input_read": 73816,
+      "transformer_start": 103793672,
+      "transformer_end": 444011528,
+      "transformer_bytes": 340217856,
+      "transformer_reads": 5508,
+      "discontinuities": 0
+    }
+  },
+  "host_limits": {
+    "max_joint_positions": 320,
+    "ten_questions_peak_live_rust_bytes": 5975120,
+    "ten_records_equal_to_singles": true,
+    "321_positions": "Shape",
+    "malformed_inputs": [
+      "extra byte -> Format",
+      "unsigned token ID out of trained vocab -> Format",
+      "zero questions -> Shape",
+      "huge question count -> Shape",
+      "overlength question -> Shape",
+      "empty question -> Shape",
+      "unaligned image width -> Shape",
+      "missing final RGB byte -> Format"
+    ],
+    "extra_host_controls": [
+      "bus-location: unchanged legacy outdoors, max abs upstream error 7.62939453125e-05",
+      "red: unchanged legacy red, max abs upstream error 4.9591064453125e-05",
+      "blue: unchanged legacy yellow, max abs upstream error 5.340576171875e-05",
+      "2,40,7 text IDs: all 3 records bitwise equal to singles, batch SHA-256 c19f7508e84251fc12ffab52d7174b267fe141195389dc0ff067f2507986ddf8"
+    ],
+    "reordered_repeated_and_one_record_batches": "exactly matched independent Rust records"
+  },
+  "bounded_index_check": {
+    "command": "quint test verification/vilt_batch.qnt --backend typescript",
+    "shapes": 336,
+    "scope": "1\u20133 questions, 1\u20134 text IDs per question, 1\u20134 patches. Checks ragged span ownership, per-head CHW gathering, final CLS compaction. The omitted-question-offset mutation failed the assertion."
+  },
+  "device_method": "ESP-EMU 1.5.0 with ESP-IDF 5.5.2. One completed run per fixture per target. All three runs used two cores and the same firmware per chip. Elapsed guest time covers the complete model call including SD I/O. Each target output matched the corresponding host file in full.",
+  "device": {
+    "esp32s3": {
+      "psram_mib": 8,
+      "merged_firmware_sha256": "b21a90ca6eb19d70bd0c0cb262f98784cb7e48e5e67a3db8da1ea262605e28b0",
+      "records": {
+        "one": {
+          "model_file_read_us": 61999186,
+          "phases": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 100836,
+              "read_us": 12260,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 3149118,
+              "read_us": 1639921,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 34085988,
+              "read_us": 18684434,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 408067,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 70615863,
+              "read_us": 37337408,
+              "write_us": 0
+            },
+            "classifier": {
+              "visits": 1,
+              "elapsed_us": 4769641,
+              "read_us": 4337030,
+              "write_us": 0
+            },
+            "output": {
+              "visits": 1,
+              "elapsed_us": 2176,
+              "read_us": 303,
+              "write_us": 1182
+            }
+          },
+          "elapsed_us": 113131849,
+          "peak_rust_heap_bytes": 1013792,
+          "model_read_bytes": 376507640,
+          "input_read_bytes": 73776,
+          "output_bytes": 12524,
+          "uart": "target/vilt-batch/one/esp32s3-2c.log",
+          "uart_sha256": "3ad46bc3f54c32d03d2727eafa82950d90e78081f282fc6e92feda7f1cbba0d5",
+          "elf_prefix": "de0dfa64c"
+        },
+        "two": {
+          "model_file_read_us": 61995428,
+          "phases": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 100835,
+              "read_us": 12260,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 3150926,
+              "read_us": 1641354,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 34886764,
+              "read_us": 18681646,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 470518,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 72284554,
+              "read_us": 37334479,
+              "write_us": 0
+            },
+            "classifier": {
+              "visits": 1,
+              "elapsed_us": 4770197,
+              "read_us": 4337552,
+              "write_us": 0
+            },
+            "output": {
+              "visits": 1,
+              "elapsed_us": 2200,
+              "read_us": 307,
+              "write_us": 1200
+            }
+          },
+          "elapsed_us": 115666154,
+          "peak_rust_heap_bytes": 1019940,
+          "model_read_bytes": 376513788,
+          "input_read_bytes": 73780,
+          "output_bytes": 12528,
+          "uart": "target/vilt-batch/two/esp32s3-2c.log",
+          "uart_sha256": "ed6d3901bb7867c03e20db1b952cc0c343bb9f660c1f782589586fa11aa708bd",
+          "elf_prefix": "de0dfa64c"
+        },
+        "both": {
+          "model_file_read_us": 62006569,
+          "phases": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 100887,
+              "read_us": 12279,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 3163018,
+              "read_us": 1650050,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 48918968,
+              "read_us": 18682934,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 984881,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 102728650,
+              "read_us": 37335292,
+              "write_us": 0
+            },
+            "classifier": {
+              "visits": 1,
+              "elapsed_us": 4989179,
+              "read_us": 4337594,
+              "write_us": 0
+            },
+            "output": {
+              "visits": 1,
+              "elapsed_us": 4356,
+              "read_us": 609,
+              "write_us": 2407
+            }
+          },
+          "elapsed_us": 160890099,
+          "peak_rust_heap_bytes": 1274888,
+          "model_read_bytes": 376556808,
+          "input_read_bytes": 73816,
+          "output_bytes": 25072,
+          "uart": "target/vilt-batch/both/esp32s3-2c.log",
+          "uart_sha256": "e13b4675161d632bc808446c84cec6ee3cb65c59ca218edc451eb746261e3b1c",
+          "elf_prefix": "de0dfa64c"
+        }
+      },
+      "two_single_calls_us": 228798003,
+      "single_sum_over_batch_elapsed": 1.422076339203446,
+      "model_bytes_saved": 376464620,
+      "framed_device_singles_equal_to_device_batch": true,
+      "model_read_us_saved": 61988045
+    },
+    "esp32p4": {
+      "psram_mib": 32,
+      "merged_firmware_sha256": "84ade468b3d13b9801056ac70e9f12bbb3b885e95095a5a7b0bc7b42803dd542",
+      "records": {
+        "one": {
+          "model_file_read_us": 32955087,
+          "phases": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 58278,
+              "read_us": 6065,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1412573,
+              "read_us": 872223,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 15459340,
+              "read_us": 9931285,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 136328,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 31658459,
+              "read_us": 19846332,
+              "write_us": 0
+            },
+            "classifier": {
+              "visits": 1,
+              "elapsed_us": 2507898,
+              "read_us": 2305031,
+              "write_us": 0
+            },
+            "output": {
+              "visits": 1,
+              "elapsed_us": 1159,
+              "read_us": 169,
+              "write_us": 716
+            }
+          },
+          "elapsed_us": 51234114,
+          "peak_rust_heap_bytes": 1013792,
+          "model_read_bytes": 376507640,
+          "input_read_bytes": 73776,
+          "output_bytes": 12524,
+          "uart": "target/vilt-batch/one/esp32p4-2c.log",
+          "uart_sha256": "56196291339e3b8204a98470e56ad2d2089273e167c1165935d3a554a98f389e",
+          "elf_prefix": "c34a6bc5f"
+        },
+        "two": {
+          "model_file_read_us": 32975028,
+          "phases": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 58278,
+              "read_us": 6065,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1416573,
+              "read_us": 876112,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 15748413,
+              "read_us": 9934735,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 156675,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 32254970,
+              "read_us": 19849713,
+              "write_us": 0
+            },
+            "classifier": {
+              "visits": 1,
+              "elapsed_us": 2517125,
+              "read_us": 2314252,
+              "write_us": 0
+            },
+            "output": {
+              "visits": 1,
+              "elapsed_us": 1160,
+              "read_us": 169,
+              "write_us": 716
+            }
+          },
+          "elapsed_us": 52153273,
+          "peak_rust_heap_bytes": 1019940,
+          "model_read_bytes": 376513788,
+          "input_read_bytes": 73780,
+          "output_bytes": 12528,
+          "uart": "target/vilt-batch/two/esp32p4-2c.log",
+          "uart_sha256": "178da216004b29ba68fd09ef62781b910791975a4ae13323ab6eec0b2a72b4e8",
+          "elf_prefix": "c34a6bc5f"
+        },
+        "both": {
+          "model_file_read_us": 32973969,
+          "phases": {
+            "input": {
+              "visits": 1,
+              "elapsed_us": 58245,
+              "read_us": 6073,
+              "write_us": 0
+            },
+            "embedding": {
+              "visits": 1,
+              "elapsed_us": 1419208,
+              "read_us": 877481,
+              "write_us": 0
+            },
+            "projection": {
+              "visits": 24,
+              "elapsed_us": 20572150,
+              "read_us": 9935169,
+              "write_us": 0
+            },
+            "attention": {
+              "visits": 12,
+              "elapsed_us": 334639,
+              "read_us": 0,
+              "write_us": 0
+            },
+            "feed_forward": {
+              "visits": 12,
+              "elapsed_us": 42608284,
+              "read_us": 19854248,
+              "write_us": 0
+            },
+            "classifier": {
+              "visits": 1,
+              "elapsed_us": 2592666,
+              "read_us": 2306686,
+              "write_us": 0
+            },
+            "output": {
+              "visits": 1,
+              "elapsed_us": 2303,
+              "read_us": 338,
+              "write_us": 1442
+            }
+          },
+          "elapsed_us": 67587574,
+          "peak_rust_heap_bytes": 1274888,
+          "model_read_bytes": 376556808,
+          "input_read_bytes": 73816,
+          "output_bytes": 25072,
+          "uart": "target/vilt-batch/both/esp32p4-2c.log",
+          "uart_sha256": "d827b39f8c2549d07b7c5308bd6a52d2a3b5ecd45c3e19b8eae7e507c9195acf",
+          "elf_prefix": "c34a6bc5f"
+        }
+      },
+      "two_single_calls_us": 103387387,
+      "single_sum_over_batch_elapsed": 1.5296803965770394,
+      "model_bytes_saved": 376464620,
+      "framed_device_singles_equal_to_device_batch": true,
+      "model_read_us_saved": 32956146
+    }
+  }
+}

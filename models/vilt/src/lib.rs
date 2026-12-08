@@ -12,6 +12,9 @@ const LABELS: usize = 3129;
 const PATCH: usize = 32;
 const TEXT_VOCAB: usize = 30522;
 const MAX_TEXT: usize = 40;
+// Six 768-channel projections at this extent occupy 5.625 MiB. Separate
+// attention heads reuse a small pack/unpack buffer on the 8 MiB ESP32-S3.
+const MAX_BATCH_TOKENS: usize = 320;
 type Result<T> = core::result::Result<T, Error>;
 
 fn zeros<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
@@ -29,6 +32,8 @@ struct Input {
     width: usize,
     height: usize,
     ids: Vec<u32>,
+    text_lengths: Vec<usize>,
+    batch: bool,
     rgb: Vec<u8>,
 }
 
@@ -36,36 +41,63 @@ impl Input {
     fn read(io: &mut impl ModelIo) -> Result<Self> {
         let mut header = [0; 20];
         io.read(1, 0, &mut header)?;
-        if &header[..8] != b"VQAIMAGE" {
-            return Err(Error::Format);
-        }
+        let batch = match &header[..8] {
+            b"VQAIMAGE" => false,
+            b"VQABAT01" => true,
+            _ => return Err(Error::Format),
+        };
         let width = u32le(&header[8..12]);
         let height = u32le(&header[12..16]);
-        let n = u32le(&header[16..20]);
+        let field = u32le(&header[16..20]);
         let pixels = width.checked_mul(height).ok_or(Error::Shape)?;
         if pixels == 0
             || pixels > PATCH * PATCH * 200
             || !width.is_multiple_of(PATCH)
             || !height.is_multiple_of(PATCH)
-            || !(1..=MAX_TEXT).contains(&n)
         {
             return Err(Error::Shape);
         }
-        let start = 20 + 4 * n;
-        if io.len(1)? != (start + 3 * pixels) as u64 {
-            return Err(Error::Format);
+        let vision_tokens = pixels / (PATCH * PATCH) + 1;
+        let count = if batch { field } else { 1 };
+        if count == 0 || count > MAX_BATCH_TOKENS / (vision_tokens + 1) {
+            return Err(Error::Shape);
         }
-        let mut ids: Vec<u32> = zeros(n)?;
-        io.read(1, 20, bytemuck::cast_slice_mut(&mut ids))?;
-        if ids.iter().any(|&x| x as usize >= TEXT_VOCAB) {
+        let mut ids = Vec::new();
+        let mut text_lengths = zeros(count)?;
+        let mut at = 20u64;
+        for length in &mut text_lengths {
+            let len = if batch {
+                let mut word = [0; 4];
+                io.read(1, at, &mut word)?;
+                at += 4;
+                u32le(&word)
+            } else {
+                field
+            };
+            if !(1..=MAX_TEXT).contains(&len)
+                || ids.len() + len + vision_tokens * count > MAX_BATCH_TOKENS
+            {
+                return Err(Error::Shape);
+            }
+            *length = len;
+            let start = ids.len();
+            ids.try_reserve_exact(len).map_err(|_| Error::Memory)?;
+            ids.resize(start + len, 0u32);
+            io.read(1, at, bytemuck::cast_slice_mut(&mut ids[start..]))?;
+            at += (4 * len) as u64;
+        }
+        if ids.iter().any(|&id| id as usize >= TEXT_VOCAB) || io.len(1)? != at + (3 * pixels) as u64
+        {
             return Err(Error::Format);
         }
         let mut rgb = zeros(3 * pixels)?;
-        io.read(1, start as u64, &mut rgb)?;
+        io.read(1, at, &mut rgb)?;
         Ok(Self {
             width,
             height,
             ids,
+            text_lengths,
+            batch,
             rgb,
         })
     }
@@ -160,20 +192,25 @@ impl<I: ModelIo> Model<'_, I> {
         let mut ty: Vec<f32> = zeros(D)?;
         self.io.read(0, types, bytemuck::cast_slice_mut(&mut ty))?;
         let mut text = zeros(n * D)?;
-        for (i, &id) in input.ids.iter().enumerate() {
-            self.io.read(
-                0,
-                words + 4 * D as u64 * u64::from(id),
-                bytemuck::cast_slice_mut(&mut word),
-            )?;
-            self.io.read(
-                0,
-                positions + (4 * D * i) as u64,
-                bytemuck::cast_slice_mut(&mut pos),
-            )?;
-            for c in 0..D {
-                text[c * n + i] = (word[c] + ty[c]) + pos[c];
+        let mut start = 0;
+        for &length in &input.text_lengths {
+            let question = &input.ids[start..start + length];
+            for (i, &id) in question.iter().enumerate() {
+                self.io.read(
+                    0,
+                    words + 4 * D as u64 * u64::from(id),
+                    bytemuck::cast_slice_mut(&mut word),
+                )?;
+                self.io.read(
+                    0,
+                    positions + (4 * D * i) as u64,
+                    bytemuck::cast_slice_mut(&mut pos),
+                )?;
+                for c in 0..D {
+                    text[c * n + start + i] = (word[c] + ty[c]) + pos[c];
+                }
             }
+            start += length;
         }
         let text = self.norm(&text, n, 1e-12)?;
         let modality = self.floats(2 * D)?;
@@ -193,7 +230,8 @@ impl<I: ModelIo> Model<'_, I> {
             }
         }
         let visual = self.linear(&patches, p, D)?;
-        let tokens = n + 1 + p;
+        drop(patches);
+        let tokens = n + (1 + p) * input.text_lengths.len();
         let mut embedded = zeros(D * tokens)?;
         // The trained 12x12 table uses bilinear interpolation with align_corners.
         let axis = |i, extent: usize| {
@@ -205,12 +243,9 @@ impl<I: ModelIo> Model<'_, I> {
             let lo = coord as usize;
             (lo, (lo + 1).min(11), coord - lo as f32)
         };
+        let mut image_tokens = zeros(p + 1)?;
         for c in 0..D {
-            let row = &mut embedded[c * tokens..(c + 1) * tokens];
-            for i in 0..n {
-                row[i] = text[c * n + i] + modality[c];
-            }
-            row[n] = (cls[c] + grid[c]) + modality[D + c];
+            image_tokens[0] = (cls[c] + grid[c]) + modality[D + c];
             let at = |y: usize, x: usize| grid[(1 + y * 12 + x) * D + c];
             for y in 0..h {
                 let (y0, y1, dy) = axis(y, h);
@@ -219,53 +254,92 @@ impl<I: ModelIo> Model<'_, I> {
                     let a = at(y0, x0) * (1. - dx) + at(y0, x1) * dx;
                     let b = at(y1, x0) * (1. - dx) + at(y1, x1) * dx;
                     let j = y * w + x;
-                    row[n + 1 + j] =
+                    image_tokens[1 + j] =
                         (visual[c * p + j] + (a * (1. - dy) + b * dy)) + modality[D + c];
                 }
+            }
+            let row = &mut embedded[c * tokens..(c + 1) * tokens];
+            let mut pos = 0;
+            let mut src = c * n;
+            for &length in &input.text_lengths {
+                for (out, &word) in row[pos..pos + length]
+                    .iter_mut()
+                    .zip(&text[src..src + length])
+                {
+                    *out = word + modality[c];
+                }
+                row[pos + length..pos + length + 1 + p].copy_from_slice(&image_tokens);
+                pos += length + p + 1;
+                src += length;
             }
         }
         Ok(embedded)
     }
 
-    fn layer(&mut self, mut x: Vec<f32>, n: usize, last: bool) -> Result<Vec<f32>> {
+    fn layer(&mut self, mut x: Vec<f32>, lengths: &[usize], last: bool) -> Result<Vec<f32>> {
+        self.io.phase(c"projection");
+        let n = x.len() / D;
         let norm = self.norm(&x, n, 1e-12)?;
         // Only the text CLS query reaches the final answer head in the last layer.
-        let rows = if last { 1 } else { n };
-        let mut first = zeros(if last { D } else { 0 })?;
+        let rows = if last { lengths.len() } else { n };
+        let mut first = zeros(if last { rows * D } else { 0 })?;
         if last {
             for c in 0..D {
-                first[c] = norm[c * n];
-                x[c] = x[c * n];
+                let mut src = c * n;
+                for (j, &length) in lengths.iter().enumerate() {
+                    first[c * rows + j] = norm[src];
+                    x[c * rows + j] = x[src];
+                    src += length;
+                }
             }
-            x.truncate(D);
+            x.truncate(D * rows);
         }
         let q = self.linear(if last { &first } else { &norm }, rows, D)?;
         let k = self.linear(&norm, n, D)?;
         let v = self.linear(&norm, n, D)?;
         drop(norm);
         let mut attention_out = zeros(rows * D)?;
-        attention::Shape {
-            heads: 12,
-            depth: 64,
-            channels: 64,
-            queries: rows,
-            keys: n,
+        self.io.phase(c"attention");
+        if lengths.len() == 1 {
+            let shape = attention::Shape {
+                heads: 12,
+                depth: 64,
+                channels: 64,
+                queries: rows,
+                keys: n,
+            };
+            let ex = self.io.planes();
+            let mut scratch = zeros(shape.scratch_elements(ex).map_err(|_| Error::Shape)?)?;
+            shape
+                .run_scheduled(
+                    [&q, &k, &v],
+                    &mut attention_out,
+                    &mut scratch,
+                    0.125,
+                    ex,
+                    &mut || {},
+                )
+                .map_err(|_| Error::Shape)?;
+        } else {
+            batch_attention(
+                self.io.planes(),
+                [&q, &k, &v],
+                lengths,
+                last,
+                &mut attention_out,
+            )?;
         }
-        .run(
-            [&q, &k, &v],
-            &mut attention_out,
-            &mut zeros(n * attention::QUERY_TILE)?,
-            0.125,
-            || {},
-        )
-        .map_err(|_| Error::Shape)?;
         drop((q, k, v));
+        self.io.phase(c"projection");
         let project = self.linear(&attention_out, rows, D)?;
+        drop(attention_out);
         for (a, b) in x.iter_mut().zip(project) {
             *a += b;
         }
+        self.io.phase(c"feed_forward");
         let norm = self.norm(&x, rows, 1e-12)?;
         let mut hidden = self.linear(&norm, rows, 4 * D)?;
+        drop(norm);
         gelu(&mut hidden);
         let project = self.linear(&hidden, rows, D)?;
         for (a, b) in x.iter_mut().zip(project) {
@@ -273,6 +347,68 @@ impl<I: ModelIo> Model<'_, I> {
         }
         Ok(x)
     }
+}
+
+// Packed linear projections operate on every token. For attention, one
+// question and one 64-channel head at a time are gathered into contiguous
+// CHW rows. A key from another question never enters a softmax denominator.
+fn batch_attention(
+    ex: &dyn conv::PlaneExecutor,
+    [q, k, v]: [&[f32]; 3],
+    lengths: &[usize],
+    last: bool,
+    out: &mut [f32],
+) -> Result<()> {
+    let n = lengths.iter().sum::<usize>();
+    let rows = if last { lengths.len() } else { n };
+    let largest = *lengths.iter().max().ok_or(Error::Shape)?;
+    let max_q = if last { 1 } else { largest };
+    let mut qs = zeros(64 * max_q)?;
+    let mut ks = zeros(64 * largest)?;
+    let mut vs = zeros(64 * largest)?;
+    let mut result = zeros(64 * max_q)?;
+    let mut qstart = 0;
+    let mut kstart = 0;
+    for &keys in lengths {
+        let queries = if last { 1 } else { keys };
+        let shape = attention::Shape {
+            heads: 1,
+            depth: 64,
+            channels: 64,
+            queries,
+            keys,
+        };
+        let mut scratch = zeros(shape.scratch_elements(ex).map_err(|_| Error::Shape)?)?;
+        let qbuf = &mut qs[..64 * queries];
+        let kbuf = &mut ks[..64 * keys];
+        let vbuf = &mut vs[..64 * keys];
+        let dest = &mut result[..64 * queries];
+        for h in 0..12 {
+            for c in 0..64 {
+                let ch = h * 64 + c;
+                qbuf[c * queries..][..queries].copy_from_slice(&q[ch * rows + qstart..][..queries]);
+                kbuf[c * keys..][..keys].copy_from_slice(&k[ch * n + kstart..][..keys]);
+                vbuf[c * keys..][..keys].copy_from_slice(&v[ch * n + kstart..][..keys]);
+            }
+            shape
+                .run_scheduled(
+                    [qbuf, kbuf, vbuf],
+                    dest,
+                    &mut scratch,
+                    0.125,
+                    ex,
+                    &mut || {},
+                )
+                .map_err(|_| Error::Shape)?;
+            for c in 0..64 {
+                out[(h * 64 + c) * rows + qstart..][..queries]
+                    .copy_from_slice(&dest[c * queries..][..queries]);
+            }
+        }
+        qstart += queries;
+        kstart += keys;
+    }
+    Ok(())
 }
 
 fn gelu(x: &mut [f32]) {
@@ -284,7 +420,7 @@ fn gelu(x: &mut [f32]) {
 /// Input is RGB888 plus WordPiece IDs including CLS/SEP. Output contains the
 /// predicted label ID, the 3129 little-endian FP32 logits and the UTF-8 answer.
 pub fn run(io: &mut impl ModelIo) -> Result<()> {
-    let input = Input::read(io)?;
+    let mut input = Input::read(io)?;
     let end = io.len(0)?;
     let mut magic = [0; 8];
     io.read(0, 0, &mut magic)?;
@@ -292,42 +428,70 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
         return Err(Error::Format);
     }
     let mut m = Model { io, offset: 8, end };
+    m.io.phase(c"embedding");
     let mut x = m.embeddings(&input)?;
+    let vision_tokens = input.width / PATCH * (input.height / PATCH) + 1;
+    let batch = input.batch;
+    let mut lengths = core::mem::take(&mut input.text_lengths);
     drop(input);
-    let n = x.len() / D;
-    for i in 0..12 {
-        x = m.layer(x, n, i == 11)?;
+    for n in &mut lengths {
+        *n += vision_tokens;
     }
-    let cls = m.norm(&x, 1, 1e-12)?;
-    let mut pool = m.linear(&cls, 1, D)?;
+    let count = lengths.len();
+    for i in 0..12 {
+        x = m.layer(x, &lengths, i == 11)?;
+    }
+    m.io.phase(c"classifier");
+    let cls = m.norm(&x, count, 1e-12)?;
+    let mut pool = m.linear(&cls, count, D)?;
     for v in &mut pool {
         *v = libm::tanhf(*v);
     }
-    let head = m.linear(&pool, 1, 2 * D)?;
-    let mut head = m.norm(&head, 1, 1e-5)?;
+    let head = m.linear(&pool, count, 2 * D)?;
+    let mut head = m.norm(&head, count, 1e-5)?;
     gelu(&mut head);
-    let logits = m.linear(&head, 1, LABELS)?;
-    let mut best = 0;
-    for (i, &s) in logits.iter().enumerate() {
-        if !s.is_finite() {
+    let logits = m.linear(&head, count, LABELS)?;
+    let offsets = m.take(LABELS + 1)?;
+    m.io.phase(c"output");
+    let mut at = 0;
+    if batch {
+        m.io.write(2, 0, b"VQAOUT01")?;
+        m.io.write(2, 8, &(count as u32).to_le_bytes())?;
+        at = 12;
+    }
+    let mut scores = zeros(LABELS)?;
+    for i in 0..count {
+        for (dst, &v) in scores.iter_mut().zip(logits[i..].iter().step_by(count)) {
+            *dst = v;
+        }
+        let mut best = 0;
+        for (j, &v) in scores.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(Error::Format);
+            }
+            if v > scores[best] {
+                best = j;
+            }
+        }
+        let mut range = [0; 8];
+        m.io.read(0, offsets + 4 * best as u64, &mut range)?;
+        let start = u32le(&range[..4]);
+        let stop = u32le(&range[4..]);
+        if stop <= start || stop - start > 1024 || m.offset + stop as u64 > end {
             return Err(Error::Format);
         }
-        if s > logits[best] {
-            best = i;
+        let mut answer = zeros(stop - start)?;
+        m.io.read(0, m.offset + start as u64, &mut answer)?;
+        core::str::from_utf8(&answer).map_err(|_| Error::Format)?;
+        let bytes = 4 + 4 * LABELS + answer.len();
+        if batch {
+            m.io.write(2, at, &(bytes as u32).to_le_bytes())?;
+            at += 4;
         }
+        m.io.write(2, at, &(best as u32).to_le_bytes())?;
+        m.io.write(2, at + 4, bytemuck::cast_slice(&scores))?;
+        m.io.write(2, at + (4 + 4 * LABELS) as u64, &answer)?;
+        at += bytes as u64;
     }
-    let offsets = m.take(LABELS + 1)?;
-    let mut range = [0; 8];
-    m.io.read(0, offsets + 4 * best as u64, &mut range)?;
-    let start = u32le(&range[..4]);
-    let stop = u32le(&range[4..]);
-    if stop <= start || stop - start > 1024 || m.offset + stop as u64 > end {
-        return Err(Error::Format);
-    }
-    let mut answer = zeros(stop - start)?;
-    m.io.read(0, m.offset + start as u64, &mut answer)?;
-    core::str::from_utf8(&answer).map_err(|_| Error::Format)?;
-    m.io.write(2, 0, &(best as u32).to_le_bytes())?;
-    m.io.write(2, 4, bytemuck::cast_slice(&logits))?;
-    m.io.write(2, (4 + 4 * LABELS) as u64, &answer)
+    Ok(())
 }

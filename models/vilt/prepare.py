@@ -69,7 +69,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory", type=Path)
     p.add_argument("image", type=Path)
-    p.add_argument("question")
+    p.add_argument("questions", nargs="+", metavar="QUESTION")
     p.add_argument("--source", help="local snapshot of the pinned checkpoint")
     p.add_argument(
         "--size", type=int, nargs=2, default=[192, 128], metavar=("WIDTH", "HEIGHT")
@@ -91,13 +91,26 @@ def main():
     if not args.skip_pack:
         pack(model, args.directory / "model.bin")
     rgb = Image.open(args.image).convert("RGB").resize((w, h), Image.Resampling.BICUBIC)
-    ids = processor.tokenizer(args.question, return_tensors="pt")["input_ids"]
-    if ids.shape[1] > 40:
-        p.error("question exceeds the model's 40 learned text positions")
+    questions = [
+        processor.tokenizer(question, return_tensors="pt")["input_ids"]
+        for question in args.questions
+    ]
+    if any(ids.shape[1] > 40 for ids in questions):
+        p.error("each question must fit the model's 40 learned text positions")
+    vision_tokens = 1 + (w // 32) * (h // 32)
+    if sum(ids.shape[1] + vision_tokens for ids in questions) > 320:
+        p.error("combined text, visual CLS and patch positions must fit 320 tokens")
     data = np.asarray(rgb)
+    batch = len(questions) > 1
     with (args.directory / "input.bin").open("wb") as f:
-        f.write(struct.pack("<8sIII", b"VQAIMAGE", w, h, ids.shape[1]))
-        f.write(ids.numpy().astype("<u4").tobytes())
+        if batch:
+            f.write(struct.pack("<8sIII", b"VQABAT01", w, h, len(questions)))
+        else:
+            f.write(struct.pack("<8sIII", b"VQAIMAGE", w, h, questions[0].shape[1]))
+        for ids in questions:
+            if batch:
+                f.write(struct.pack("<I", ids.shape[1]))
+            f.write(ids.numpy().astype("<u4").tobytes())
         f.write(data.tobytes())
     pixels = (
         torch.tensor(data.copy())
@@ -107,28 +120,38 @@ def main():
         .sub(0.5)
         .div(0.5)
     )
-    with torch.inference_mode():
-        logits = model(
-            input_ids=ids, pixel_values=pixels, pixel_mask=torch.ones(1, h, w)
-        ).logits[0]
-    idx = logits.argmax().item()
-    answer = model.config.id2label[idx]
-    (args.directory / "reference.bin").write_bytes(
-        struct.pack("<I", idx)
-        + logits.numpy().astype("<f4").tobytes()
-        + answer.encode()
-    )
-    print(
-        json.dumps(
-            {
-                "question": args.question,
-                "size": [w, h],
-                "answer": answer,
-                "argmax": idx,
-                "logits": logits.numel(),
-            }
-        )
-    )
+    # HF samples a patch permutation even in eval mode. Restore the state a
+    # separate, identically seeded one-question process would use for each call.
+    reference_rng = torch.random.get_rng_state()
+    with torch.inference_mode(), (args.directory / "reference.bin").open("wb") as f:
+        if batch:
+            f.write(struct.pack("<8sI", b"VQAOUT01", len(questions)))
+        for question, ids in zip(args.questions, questions):
+            torch.random.set_rng_state(reference_rng)
+            logits = model(
+                input_ids=ids, pixel_values=pixels, pixel_mask=torch.ones(1, h, w)
+            ).logits[0]
+            idx = logits.argmax().item()
+            answer = model.config.id2label[idx]
+            packet = (
+                struct.pack("<I", idx)
+                + logits.numpy().astype("<f4").tobytes()
+                + answer.encode()
+            )
+            if batch:
+                f.write(struct.pack("<I", len(packet)))
+            f.write(packet)
+            print(
+                json.dumps(
+                    {
+                        "question": question,
+                        "size": [w, h],
+                        "answer": answer,
+                        "argmax": idx,
+                        "logits": logits.numel(),
+                    }
+                )
+            )
 
 
 if __name__ == "__main__":
