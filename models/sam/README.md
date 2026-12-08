@@ -1,0 +1,131 @@
+# FastSAM-s on ESP32
+
+A packed FastSAM-s takes a square RGB888 image and one or more independent
+foreground points. The Rust runtime computes the image features, three sets of detection and mask
+coefficient heads, and 32 mask prototypes. It decodes the 16-bin box
+distributions, applies confidence filtering at 0.25 and non-maximum suppression
+at IoU 0.7, then returns the highest-confidence mask containing each point.
+Ultralytics can return several matching proposals for a positive point. This
+one-mask-per-point interface selects the first match in descending confidence.
+A point outside all accepted masks returns an empty mask. The FastSAM authors
+provide the trained weights and explain the proposal-and-prompt design in
+their [project repository](https://github.com/CASIA-IVA-Lab/FastSAM).
+
+The pack stores fused FP32 convolution weights. The firmware reads up to 64 KiB
+of weights at a time and uses Nomi's FP32 convolutions. It releases activation
+buffers after their last consumer. Packer and runtime support square sides of
+32, 64, 96 and 128. The 64×64 example checks that the full network runs within
+the board's memory budget. It supplies no dataset-level estimate of segmentation
+quality at that resolution.
+
+## Reproduce the bus example
+
+From the repository root, use Python with PyTorch, torchvision, NumPy, OpenCV
+and `ultralytics==8.3.175`. The reference ran with PyTorch 2.10.0, NumPy 2.4.2
+and OpenCV 4.13.0.
+
+```sh
+mkdir -p target/sam-src
+curl -fL https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-s.pt -o target/sam-src/FastSAM-s.pt
+curl -fL https://raw.githubusercontent.com/ultralytics/ultralytics/v8.3.175/ultralytics/assets/bus.jpg -o target/sam-src/bus.jpg
+python3 models/sam/prepare.py target/sam-src/FastSAM-s.pt target/sam-src/bus.jpg target/sam-run --side 64 --point 12 34
+cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- target/sam-run
+cmp target/sam-run/reference.bin target/sam-run/output.bin
+```
+
+The preparation script verifies the checkpoint SHA-256 before loading. OpenCV
+resizes the whole photograph to the selected square using area interpolation.
+The point is specified as `x y` in that square. The reference runs the original
+PyTorch checkpoint, Ultralytics NMS and Ultralytics prototype mask processing.
+The 64×64 photo at point (12, 34) has 256 foreground pixels, all 4,096 bytes
+matching the reference on the host. The same image at (32, 22) yields 320
+foreground pixels, and (2, 2) yields zero. Pass `--input-only` to regenerate
+the input and reference while reusing a model pack of the same side length.
+
+| File | Contents |
+| --- | --- |
+| `model.bin` | Model header, 129 operation records and FP32 weights, totaling 47,125,604 bytes |
+| `input.bin` (one point) | ASCII `SAMRGB01`, three little-endian u32 values (side, x, y), then interleaved RGB888 |
+| `input.bin` (multiple points) | ASCII `SAMRGB02`, little-endian u32 side and positive point count, that many little-endian u32 (x, y) pairs, then one RGB888 image |
+| `reference.bin` | Independent Python reference mask |
+| `output.bin` | One row-major mask per input point in the same order, concatenated without a header. Each pixel is a byte, 0 for background and 1 for foreground |
+
+Only `model.bin` and `input.bin` are needed for inference. For this sample
+the reference mask SHA-256 is
+`c02db0158b31d85b280e196fc56ba8f7ff3968933e7630bbc3c8cbfaed3491aa`.
+
+## ESP emulator results
+
+ESP-EMU 1.5.0 and ESP-IDF 5.5.2 ran the bus example from a writable FAT SD
+image. Both extracted masks matched all 4,096 reference bytes. Each run read
+47,125,604 model bytes and 12,308 input bytes. The firmware timer covers the
+model call, including SD reads and the output write, with file close and SD
+unmount following the call. Each time below is a single guest measurement.
+
+| Target | PSRAM | Guest elapsed | Peak Rust heap |
+| --- | ---: | ---: | ---: |
+| ESP32-S3 | 8 MiB | 20.137123 s | 392,532 bytes |
+| ESP32-P4 rev3 | 32 MiB | 8.379528 s | 392,532 bytes |
+
+With the shared ESP-IDF model runner built for each chip, reproduce and compare
+the SD card outputs from the repository root.
+
+```sh
+for chip in esp32s3 esp32p4; do
+  python3 tools/run_model_sd.py sam target/sam-run "$chip" "target/models/build-$chip"
+  cmp "target/sam-run/$chip.bin" target/sam-run/reference.bin
+done
+```
+
+## Reuse the image network for independent prompts
+
+Pass `--point` once for each desired mask. Points are independent requests.
+The image network and non-maximum suppression run once. When several points
+fall in the same surviving proposal, the runtime renders its full-size mask
+once and writes it at each point's output offset. It keeps one full-size mask
+buffer regardless of the number of prompts.
+
+On the same 64×64 image, point (12, 34) matched one proposal and point (32, 22)
+matched four. The two selected masks had 256 and 320 foreground pixels. Both
+emulated chips reproduced all 8,192 concatenated PyTorch bytes, also matching
+the concatenated outputs of two independent single-prompt calls.
+
+| Target | (12, 34) alone | (32, 22) alone | Separate total | Both in one call | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ESP32-S3 | 20.137123 s | 20.138196 s | 40.275319 s | 20.141754 s | 1.9996× |
+| ESP32-P4 rev3 | 8.379528 s | 8.379880 s | 16.759408 s | 8.381174 s | 1.9996× |
+
+Each chip used the same firmware for all three measurements. Sending both
+prompts together reduced model reads from 94,251,208 to 47,125,604 bytes and
+input reads from 24,616 to 12,320 bytes. Peak live Rust heap grew by 8 bytes
+to 392,540 bytes. The output SHA-256 for the combined masks was
+`7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8`.
+
+Prepare the legacy single-point inputs and a two-point input for the same
+photograph and weights. Each directory can reuse the model prepared above.
+
+```sh
+for variant in sam-base-a sam-base-b sam-multi; do
+  mkdir -p "target/$variant"
+  test -e "target/$variant/model.bin" || ln -s ../sam-run/model.bin "target/$variant/model.bin"
+done
+prepare_sam() {
+  python3 models/sam/prepare.py target/sam-src/FastSAM-s.pt target/sam-src/bus.jpg "$@" --input-only
+}
+prepare_sam target/sam-base-a --point 12 34
+prepare_sam target/sam-base-b --point 32 22
+prepare_sam target/sam-multi --point 12 34 --point 32 22
+for chip in esp32s3 esp32p4; do
+  for variant in sam-base-a sam-base-b sam-multi; do
+    python3 tools/run_model_sd.py sam "target/$variant" "$chip" "target/models/build-$chip"
+    cmp "target/$variant/$chip.bin" "target/$variant/reference.bin"
+  done
+  cat "target/sam-base-a/$chip.bin" "target/sam-base-b/$chip.bin" | cmp - "target/sam-multi/$chip.bin"
+done
+```
+
+The bounded Quint check enumerates every ordered triple of candidate masks over
+three point locations and all nine ordered pairs of prompts (4,608 cases).
+It compares one pass over the confidence-ordered candidates with two independent
+first-match selections after NMS. Run `quint test verification/sam_points.qnt`
+from the repository root.

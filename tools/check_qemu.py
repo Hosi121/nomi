@@ -17,7 +17,9 @@ p.add_argument("--esp-emu", metavar="EXECUTABLE", help="Use esp-emu with a merge
 p.add_argument("--chip", choices=["esp32s3","esp32p4"])
 p.add_argument("--rom", type=Path)
 p.add_argument("--efuse", type=Path)
-p.add_argument("--sd", type=Path, help="Mount a read-only raw SD card image in esp-emu")
+sd_mode = p.add_mutually_exclusive_group()
+sd_mode.add_argument("--sd-writable", type=Path, help="Mount a writable private card image in esp-emu")
+sd_mode.add_argument("--sd", type=Path, help="Mount a read-only raw SD card image in esp-emu")
 p.add_argument("--live-uart", action="store_true", help="Forward UART bytes immediately, including partial lines")
 args = p.parse_args()
 build = args.build.resolve()
@@ -26,13 +28,13 @@ if args.esp_emu:
     if not args.chip:
         p.error("--esp-emu requires --chip")
     cmd = [args.esp_emu, "--chip", args.chip, "--firmware", str(build / "merged-binary.bin")]
-    for flag, val in [("--rom",args.rom),("--efuse",args.efuse),("--sd",str(args.sd)+",ro" if args.sd else None)]:
+    for flag, val in [("--rom",args.rom),("--efuse",args.efuse),("--sd",str(args.sd)+",ro" if args.sd else args.sd_writable)]:
         if val:
             cmd.extend([flag,str(val)])
     if args.psram_mib:
         cmd.extend(["--psram-size",f"{args.psram_mib}M"])
 else:
-    if args.chip or args.rom or args.efuse or args.sd:
+    if args.chip or args.rom or args.efuse or args.sd or args.sd_writable:
         p.error("--chip, --rom, --efuse and --sd require --esp-emu")
     cmd = ["idf.py", "-C", str(project), "-B", str(build), "qemu"]
     if args.psram_mib:

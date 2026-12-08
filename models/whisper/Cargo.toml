@@ -1,0 +1,11 @@
+[package]
+name = "nomi-whisper"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", default-features = false }
+libm = "0.2"
+nomi = { path = "../.." }
+nomi-model-io = { path = "../io" }

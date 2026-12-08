@@ -1,0 +1,74 @@
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    ffi::c_void,
+    panic::PanicInfo,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
+use nomi_model_io::{Error, ModelIo};
+
+unsafe extern "C" {
+    fn model_alloc(align: usize, size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    fn abort() -> !;
+    fn model_len(file: u32, len: *mut u64) -> i32;
+    fn model_read(file: u32, offset: u64, data: *mut u8, len: usize) -> i32;
+    fn model_write(file: u32, offset: u64, data: *const u8, len: usize) -> i32;
+}
+struct EspHeap;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for EspHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { model_alloc(layout.align(), layout.size()) };
+        if !p.is_null() {
+            let live = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
+            PEAK.fetch_max(live, Relaxed);
+        }
+        p.cast()
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Relaxed);
+        unsafe { free(p.cast()) }
+    }
+}
+#[global_allocator]
+static HEAP: EspHeap = EspHeap;
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    unsafe { abort() }
+}
+
+struct Sd;
+fn status(rc: i32) -> Result<(), Error> {
+    if rc == 0 { Ok(()) } else { Err(Error::Io) }
+}
+impl ModelIo for Sd {
+    fn len(&mut self, id: u32) -> Result<u64, Error> {
+        let mut size = 0;
+        status(unsafe { model_len(id, &mut size) })?;
+        Ok(size)
+    }
+    fn read(&mut self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        status(unsafe { model_read(id, offset, out.as_mut_ptr(), out.len()) })
+    }
+    fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
+        status(unsafe { model_write(id, offset, data.as_ptr(), data.len()) })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_model_run(name: *const core::ffi::c_char, peak: *mut usize) -> i32 {
+    let Ok(name) = (unsafe { core::ffi::CStr::from_ptr(name) }).to_str() else {
+        return 2;
+    };
+    let res = super::run(name, &mut Sd);
+    unsafe { *peak = PEAK.load(Relaxed) };
+    match res {
+        Ok(()) => 0,
+        Err(Error::Io) => 1,
+        Err(Error::Format) => 2,
+        Err(Error::Shape) => 3,
+        Err(Error::Memory) => 4,
+    }
+}

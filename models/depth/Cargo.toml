@@ -1,0 +1,11 @@
+[package]
+name = "nomi-depth"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1.25.2", default-features = false }
+libm = { version = "0.2", default-features = false }
+nomi = { path = "../.." }
+nomi-model-io = { path = "../io" }

@@ -14,3 +14,8 @@ __pycache__/
 /verification/catalog/sdkconfig.old
 /verification/catalog/dependencies.lock
 /verification/catalog/managed_components/
+/examples/model-sd/build/
+/examples/model-sd/sdkconfig
+/examples/model-sd/sdkconfig.old
+/models/target/
+/models/*/target/

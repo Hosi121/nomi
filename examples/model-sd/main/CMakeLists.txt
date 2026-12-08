@@ -1,0 +1,30 @@
+idf_component_register(SRCS "main.c" INCLUDE_DIRS "." REQUIRES fatfs sdmmc esp_driver_sdmmc esp_timer esp_psram)
+if(CMAKE_BUILD_EARLY_EXPANSION)
+    return()
+endif()
+if(IDF_TARGET STREQUAL "esp32s3")
+    set(triple xtensa-esp32s3-none-elf)
+    set(toolchain +esp)
+    set(build_std -Zbuild-std=core,alloc)
+elseif(IDF_TARGET STREQUAL "esp32p4")
+    set(triple riscv32imafc-unknown-none-elf)
+else()
+    message(FATAL_ERROR "Select esp32s3 or esp32p4")
+endif()
+set(NOMI_MODELS "sam,depth,whisper,vilt" CACHE STRING "Model features to include")
+get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(out "${CMAKE_BINARY_DIR}/cargo")
+set(archive "${out}/${triple}/release/libnomi_model_runner.a")
+# Cargo tracks transitive Rust dependencies. Calling it also catches removed files.
+add_custom_target(build_models
+    COMMAND cargo ${toolchain} build ${build_std} --locked --release --lib --manifest-path
+        "${root}/models/runner/Cargo.toml" --features "${NOMI_MODELS}" --target ${triple} --target-dir "${out}"
+    BYPRODUCTS "${archive}" VERBATIM)
+add_prebuilt_library(model_runtime "${archive}")
+add_dependencies(model_runtime build_models)
+if(IDF_TARGET STREQUAL "esp32p4")
+    execute_process(COMMAND "${CMAKE_C_COMPILER}" -march=rv32imafc -mabi=ilp32f -print-libgcc-file-name
+        OUTPUT_VARIABLE gcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "${gcc}")
+endif()
+target_link_libraries(${COMPONENT_LIB} INTERFACE model_runtime)

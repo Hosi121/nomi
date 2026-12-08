@@ -1,0 +1,24 @@
+[package]
+name = "nomi-model-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+sam = ["dep:nomi-sam"]
+depth = ["dep:nomi-depth"]
+whisper = ["dep:nomi-whisper"]
+vilt = ["dep:nomi-vilt"]
+
+[dependencies]
+nomi-model-io = { path = "../io" }
+nomi-sam = { path = "../sam", optional = true }
+nomi-depth = { path = "../depth", optional = true }
+nomi-whisper = { path = "../whisper", optional = true }
+nomi-vilt = { path = "../vilt", optional = true }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+nomi-model-io = { path = "../io", features = ["std"] }
