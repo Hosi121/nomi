@@ -29,6 +29,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "libm",
+ "nomi-esp-kernels",
  "postcard",
  "serde",
 ]
@@ -49,6 +50,10 @@ version = "0.1.0"
 dependencies = [
  "nomi",
 ]
+
+[[package]]
+name = "nomi-esp-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "nomi-model-io"

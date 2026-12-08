@@ -76,8 +76,24 @@ void model_phase(const char *name) {
 void *model_alloc(size_t align, size_t size) {
     align = align < sizeof(void *) ? sizeof(void *) : align;
     unsigned caps = MALLOC_CAP_8BIT | (size >= 4096 ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);
+#ifdef NOMI_MODEL_S3_FP
+    // Align working tiles for four-float loads. Full-image activations use
+    // their requested alignment to limit fragmentation.
+    if (size >= 4096 && size <= 256 * 1024 && align < 16) {
+        void *tile = heap_caps_aligned_alloc(16, size, caps);
+        if (tile) return tile;
+    }
+#endif
     void *ptr = heap_caps_aligned_alloc(align, size, caps);
-    return ptr ? ptr : heap_caps_aligned_alloc(align, size, MALLOC_CAP_8BIT);
+    if (!ptr) ptr = heap_caps_aligned_alloc(align, size, MALLOC_CAP_8BIT);
+#ifdef NOMI_MODEL_IO_PROFILE
+    if (!ptr) {
+        ESP_LOGW(tag, "allocation_failed phase=%s bytes=%zu align=%zu free_psram=%zu largest_psram=%zu",
+                 current ? current->name : "startup", size, align,
+                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    }
+#endif
+    return ptr;
 }
 
 static void file_path(unsigned id, char path[32]) {

@@ -6,6 +6,11 @@ if(IDF_TARGET STREQUAL "esp32s3")
     set(triple xtensa-esp32s3-none-elf)
     set(toolchain +esp)
     set(build_std -Zbuild-std=core,alloc)
+    option(NOMI_MODEL_S3_FP "Use aligned S3 FP register loads in pointwise convolution" ON)
+    if(NOMI_MODEL_S3_FP)
+        set(fp_feature --features s3-fp)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE NOMI_MODEL_S3_FP=1)
+    endif()
 elseif(IDF_TARGET STREQUAL "esp32p4")
     set(triple riscv32imafc-unknown-none-elf)
 else()
@@ -22,7 +27,7 @@ set(archive "${out}/${triple}/release/libnomi_model_runner.a")
 # Cargo tracks transitive Rust dependencies. Calling it also catches removed files.
 add_custom_target(build_models
     COMMAND cargo ${toolchain} build ${build_std} --locked --release --lib --manifest-path
-        "${root}/models/runner/Cargo.toml" --features "${NOMI_MODELS}" --target ${triple} --target-dir "${out}"
+        "${root}/models/runner/Cargo.toml" --features "${NOMI_MODELS}" ${fp_feature} --target ${triple} --target-dir "${out}"
     BYPRODUCTS "${archive}" VERBATIM)
 add_prebuilt_library(model_runtime "${archive}")
 add_dependencies(model_runtime build_models)
@@ -32,3 +37,7 @@ if(IDF_TARGET STREQUAL "esp32p4")
     target_link_libraries(${COMPONENT_LIB} INTERFACE "${gcc}")
 endif()
 target_link_libraries(${COMPONENT_LIB} INTERFACE model_runtime)
+if(IDF_TARGET STREQUAL "esp32s3" AND NOMI_MODEL_S3_FP)
+    add_library(model_s3_kernels STATIC "${root}/esp-idf/isa/s3.S")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE model_s3_kernels)
+endif()

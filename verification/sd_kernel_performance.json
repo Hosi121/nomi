@@ -1,0 +1,702 @@
+{
+  "environment": "ESP-EMU 1.5.0, ESP-IDF 5.5.2, S3 160 MHz/8 MiB PSRAM, P4 rev3 400 MHz/32 MiB PSRAM. Two cores, fresh boot per invocation, file and phase timers enabled. Samples are guest microseconds, including SD input and output writes. Each sample was compared byte for byte to the host output.",
+  "experiments": {
+    "direct_spatial_rows": {
+      "sam64": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 12320,
+            "output.bin": 8192
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "array_map": {
+            "firmware_sha256": "ee1a1d78910462fda2a32b45afe5ebc6fbfff71cddc3c6ed7982ba7187dd1e1c",
+            "elapsed_us": [
+              11097314,
+              11097314,
+              11097314
+            ],
+            "median_elapsed_us": 11097314,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 593072,
+            "phases_us": {
+              "image": 6353,
+              "conv_3x3": 9243957,
+              "conv_1x1": 1810111
+            }
+          },
+          "direct_slices": {
+            "firmware_sha256": "ccf49bd40e81ccc4586d5d51a095fb0af44f217aab3f4d3b58481a7351b2a35c",
+            "elapsed_us": [
+              10640326,
+              10640326
+            ],
+            "median_elapsed_us": 10640326.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 591584,
+            "phases_us": {
+              "image": 6353.0,
+              "conv_3x3": 8783806.0,
+              "conv_1x1": 1813280.0
+            }
+          }
+        },
+        "esp32p4": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 12320,
+            "output.bin": 8192
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "array_map": {
+            "firmware_sha256": "d50043d55b34780f48fa8638339f55a26274c0445fbc9bac24ca943835967f3d",
+            "elapsed_us": [
+              5062583,
+              5062583
+            ],
+            "median_elapsed_us": 5062583.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 581920,
+            "phases_us": {
+              "image": 1761.0,
+              "conv_3x3": 4146380.0,
+              "conv_1x1": 897770.0
+            }
+          },
+          "direct_slices": {
+            "firmware_sha256": "2a636635dee77488961c8b6877374edd912bf9eca204ca5ee01c1a59bd02a056",
+            "elapsed_us": [
+              4848310,
+              4848310
+            ],
+            "median_elapsed_us": 4848310.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 580128,
+            "phases_us": {
+              "image": 1761.0,
+              "conv_3x3": 3932093.0,
+              "conv_1x1": 897786.0
+            }
+          }
+        }
+      },
+      "sam320": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 307240,
+            "output.bin": 307200
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "fb2c60d3d4320c7d876cb9e51e26c6769b352a4743beff8481b99710d8895d54",
+            "output.bin": "965dfc47c7d832cccb346e1d07462a54978eeb73d3f4e88407a0dd330ef47780"
+          },
+          "array_map": {
+            "firmware_sha256": "ee1a1d78910462fda2a32b45afe5ebc6fbfff71cddc3c6ed7982ba7187dd1e1c",
+            "elapsed_us": [
+              105474308
+            ],
+            "median_elapsed_us": 105474308,
+            "peak_rust_heap": 5602148,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 593072,
+            "phases_us": {
+              "image": 138793,
+              "conv_3x3": 69481635,
+              "conv_1x1": 13772362,
+              "prototype_head": 21474736
+            }
+          },
+          "direct_slices": {
+            "firmware_sha256": "ccf49bd40e81ccc4586d5d51a095fb0af44f217aab3f4d3b58481a7351b2a35c",
+            "elapsed_us": [
+              79422912
+            ],
+            "median_elapsed_us": 79422912,
+            "peak_rust_heap": 5602148,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 591584,
+            "phases_us": {
+              "image": 138838,
+              "conv_3x3": 50110892,
+              "conv_1x1": 13780711,
+              "prototype_head": 14785569
+            }
+          }
+        },
+        "esp32p4": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 307240,
+            "output.bin": 307200
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "fb2c60d3d4320c7d876cb9e51e26c6769b352a4743beff8481b99710d8895d54",
+            "output.bin": "965dfc47c7d832cccb346e1d07462a54978eeb73d3f4e88407a0dd330ef47780"
+          },
+          "array_map": {
+            "firmware_sha256": "d50043d55b34780f48fa8638339f55a26274c0445fbc9bac24ca943835967f3d",
+            "elapsed_us": [
+              38942979
+            ],
+            "median_elapsed_us": 38942979,
+            "peak_rust_heap": 8060772,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 581920,
+            "phases_us": {
+              "image": 35892,
+              "conv_3x3": 33101337,
+              "conv_1x1": 5562061
+            }
+          },
+          "direct_slices": {
+            "firmware_sha256": "2a636635dee77488961c8b6877374edd912bf9eca204ca5ee01c1a59bd02a056",
+            "elapsed_us": [
+              27216582
+            ],
+            "median_elapsed_us": 27216582,
+            "peak_rust_heap": 8060772,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 580128,
+            "phases_us": {
+              "image": 35893,
+              "conv_3x3": 21374905,
+              "conv_1x1": 5562084
+            }
+          }
+        }
+      }
+    },
+    "joined_resident_projection": {
+      "sam64": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 12320,
+            "output.bin": 8192
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "explicit_concat": {
+            "firmware_sha256": "a988996b33a1ac8923f687f1104ce9ca26fda2ff6945fbf243807fb1a2cd1ca9",
+            "elapsed_us": [
+              10402017,
+              10402017
+            ],
+            "median_elapsed_us": 10402017.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 593664,
+            "phases_us": {
+              "image": 6353.0,
+              "conv_3x3": 8782781.0,
+              "conv_1x1": 1575743.0
+            }
+          },
+          "separate_inputs": {
+            "firmware_sha256": "fa8fdb9ef71131941e4e6815d86e72273c23391cd61854d0dc4db605782ee1c2",
+            "elapsed_us": [
+              10397368,
+              10397368
+            ],
+            "median_elapsed_us": 10397368.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 599808,
+            "phases_us": {
+              "image": 6369.0,
+              "conv_3x3": 8784284.0,
+              "conv_1x1": 1572826.0
+            }
+          }
+        },
+        "esp32p4": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 12320,
+            "output.bin": 8192
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "explicit_concat": {
+            "firmware_sha256": "2a636635dee77488961c8b6877374edd912bf9eca204ca5ee01c1a59bd02a056",
+            "elapsed_us": [
+              4848310,
+              4848310
+            ],
+            "median_elapsed_us": 4848310.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 580128,
+            "phases_us": {
+              "image": 1761.0,
+              "conv_3x3": 3932093.0,
+              "conv_1x1": 897786.0
+            }
+          },
+          "separate_inputs": {
+            "firmware_sha256": "081f1d04ccc7442e00efcb571d8b5746acadc5d3e4ba64fe247faa7a26c2b521",
+            "elapsed_us": [
+              4847530,
+              4847530
+            ],
+            "median_elapsed_us": 4847530.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 595072,
+            "phases_us": {
+              "image": 1761.0,
+              "conv_3x3": 3932072.0,
+              "conv_1x1": 898433.0
+            }
+          }
+        }
+      },
+      "sam320": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 307240,
+            "output.bin": 307200
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "fb2c60d3d4320c7d876cb9e51e26c6769b352a4743beff8481b99710d8895d54",
+            "output.bin": "965dfc47c7d832cccb346e1d07462a54978eeb73d3f4e88407a0dd330ef47780"
+          },
+          "explicit_concat": {
+            "firmware_sha256": "a988996b33a1ac8923f687f1104ce9ca26fda2ff6945fbf243807fb1a2cd1ca9",
+            "elapsed_us": [
+              98793193
+            ],
+            "median_elapsed_us": 98793193,
+            "peak_rust_heap": 5550860,
+            "model_read": 23714916,
+            "input_read": 614440,
+            "app_bytes": 593664,
+            "phases_us": {
+              "image": 138847,
+              "conv_3x3": 60450240,
+              "conv_1x1": 13718745,
+              "prototype_head": 14005987
+            }
+          },
+          "separate_inputs": {
+            "firmware_sha256": "fa8fdb9ef71131941e4e6815d86e72273c23391cd61854d0dc4db605782ee1c2",
+            "elapsed_us": [
+              74789477
+            ],
+            "median_elapsed_us": 74789477,
+            "peak_rust_heap": 5449828,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 599808,
+            "phases_us": {
+              "image": 138802,
+              "conv_3x3": 50111656,
+              "conv_1x1": 10278531,
+              "prototype_head": 13730039
+            }
+          }
+        },
+        "esp32p4": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 307240,
+            "output.bin": 307200
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "fb2c60d3d4320c7d876cb9e51e26c6769b352a4743beff8481b99710d8895d54",
+            "output.bin": "965dfc47c7d832cccb346e1d07462a54978eeb73d3f4e88407a0dd330ef47780"
+          },
+          "explicit_concat": {
+            "firmware_sha256": "2a636635dee77488961c8b6877374edd912bf9eca204ca5ee01c1a59bd02a056",
+            "elapsed_us": [
+              27216582
+            ],
+            "median_elapsed_us": 27216582,
+            "peak_rust_heap": 8060772,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 580128,
+            "phases_us": {
+              "image": 35893,
+              "conv_3x3": 21374905,
+              "conv_1x1": 5562084
+            }
+          },
+          "separate_inputs": {
+            "firmware_sha256": "081f1d04ccc7442e00efcb571d8b5746acadc5d3e4ba64fe247faa7a26c2b521",
+            "elapsed_us": [
+              27190361
+            ],
+            "median_elapsed_us": 27190361,
+            "peak_rust_heap": 8060772,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 595072,
+            "phases_us": {
+              "image": 35892,
+              "conv_3x3": 21374773,
+              "conv_1x1": 5569048
+            }
+          }
+        }
+      }
+    },
+    "s3_allocation_alignment": {
+      "sam64": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 12320,
+            "output.bin": 8192
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "ordinary_alignment": {
+            "firmware_sha256": "ccf49bd40e81ccc4586d5d51a095fb0af44f217aab3f4d3b58481a7351b2a35c",
+            "elapsed_us": [
+              10640326,
+              10640326
+            ],
+            "median_elapsed_us": 10640326.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 591584,
+            "phases_us": {
+              "image": 6353.0,
+              "conv_3x3": 8783806.0,
+              "conv_1x1": 1813280.0
+            }
+          },
+          "all_large_buffers": {
+            "firmware_sha256": "a988996b33a1ac8923f687f1104ce9ca26fda2ff6945fbf243807fb1a2cd1ca9",
+            "elapsed_us": [
+              10402017,
+              10402017
+            ],
+            "median_elapsed_us": 10402017.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 593664,
+            "phases_us": {
+              "image": 6353.0,
+              "conv_3x3": 8782781.0,
+              "conv_1x1": 1575743.0
+            }
+          }
+        }
+      },
+      "sam320": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 307240,
+            "output.bin": 307200
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "fb2c60d3d4320c7d876cb9e51e26c6769b352a4743beff8481b99710d8895d54",
+            "output.bin": "965dfc47c7d832cccb346e1d07462a54978eeb73d3f4e88407a0dd330ef47780"
+          },
+          "ordinary_alignment": {
+            "firmware_sha256": "ccf49bd40e81ccc4586d5d51a095fb0af44f217aab3f4d3b58481a7351b2a35c",
+            "elapsed_us": [
+              79422912
+            ],
+            "median_elapsed_us": 79422912,
+            "peak_rust_heap": 5602148,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 591584,
+            "phases_us": {
+              "image": 138838,
+              "conv_3x3": 50110892,
+              "conv_1x1": 13780711,
+              "prototype_head": 14785569
+            }
+          },
+          "all_large_buffers": {
+            "firmware_sha256": "a988996b33a1ac8923f687f1104ce9ca26fda2ff6945fbf243807fb1a2cd1ca9",
+            "elapsed_us": [
+              98793193
+            ],
+            "median_elapsed_us": 98793193,
+            "peak_rust_heap": 5550860,
+            "model_read": 23714916,
+            "input_read": 614440,
+            "app_bytes": 593664,
+            "phases_us": {
+              "image": 138847,
+              "conv_3x3": 60450240,
+              "conv_1x1": 13718745,
+              "prototype_head": 14005987
+            }
+          }
+        }
+      },
+      "efficient_sam_ti_256": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 40335008,
+            "input.bin": 43252,
+            "output.bin": 5412
+          },
+          "sha256": {
+            "model.bin": "dc9d94c3c23c672be63c92eb352840cc9e2171c8b5f469339e336592d643a1c3",
+            "input.bin": "4a4e10439f1bf8491db1aefc6394f3caec3398a35eed996a4bb7fd57a4ed62f7",
+            "output.bin": "44cbdee0b8d5fc71dcdadefdfde8b8ecf033a7a41e75b94298d766bb9ab5d815"
+          },
+          "ordinary_alignment": {
+            "firmware_sha256": "ccf49bd40e81ccc4586d5d51a095fb0af44f217aab3f4d3b58481a7351b2a35c",
+            "elapsed_us": [
+              40433866,
+              40433866
+            ],
+            "median_elapsed_us": 40433866.0,
+            "peak_rust_heap": 1552384,
+            "model_read": 40335024,
+            "input_read": 43252,
+            "app_bytes": 591584,
+            "phases_us": {
+              "projection": 7630664.0,
+              "attention": 6353556.0,
+              "feed_forward": 17823649.0,
+              "decoder": 4094168.0
+            }
+          },
+          "all_large_buffers": {
+            "firmware_sha256": "a988996b33a1ac8923f687f1104ce9ca26fda2ff6945fbf243807fb1a2cd1ca9",
+            "elapsed_us": [
+              30293870,
+              30293870
+            ],
+            "median_elapsed_us": 30293870.0,
+            "peak_rust_heap": 1552384,
+            "model_read": 40335024,
+            "input_read": 43252,
+            "app_bytes": 593664,
+            "phases_us": {
+              "projection": 4743169.0,
+              "attention": 6353599.0,
+              "feed_forward": 11581014.0,
+              "decoder": 3443137.0
+            }
+          },
+          "working_tiles": {
+            "firmware_sha256": "8f360023c29a2da00009b74193b633bbb40f4de80b23dd45347b1f39a6629a17",
+            "elapsed_us": [
+              39023869,
+              39023869
+            ],
+            "median_elapsed_us": 39023869.0,
+            "peak_rust_heap": 1552384,
+            "model_read": 40335024,
+            "input_read": 43252,
+            "app_bytes": 605440,
+            "phases_us": {
+              "projection": 6902338.0,
+              "attention": 6353599.0,
+              "feed_forward": 17826461.0,
+              "decoder": 3491680.0
+            }
+          }
+        }
+      }
+    },
+    "s3_joined_alignment": {
+      "sam64": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 12320,
+            "output.bin": 8192
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "all_large_buffers": {
+            "firmware_sha256": "fa8fdb9ef71131941e4e6815d86e72273c23391cd61854d0dc4db605782ee1c2",
+            "elapsed_us": [
+              10397368,
+              10397368
+            ],
+            "median_elapsed_us": 10397368.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 599808,
+            "phases_us": {
+              "image": 6369.0,
+              "conv_3x3": 8784284.0,
+              "conv_1x1": 1572826.0
+            }
+          },
+          "working_tiles": {
+            "firmware_sha256": "8f360023c29a2da00009b74193b633bbb40f4de80b23dd45347b1f39a6629a17",
+            "elapsed_us": [
+              10397218,
+              10397218
+            ],
+            "median_elapsed_us": 10397218.0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 605440,
+            "phases_us": {
+              "image": 6361.0,
+              "conv_3x3": 8784053.0,
+              "conv_1x1": 1572941.0
+            }
+          }
+        }
+      },
+      "sam320": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 307240,
+            "output.bin": 307200
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "fb2c60d3d4320c7d876cb9e51e26c6769b352a4743beff8481b99710d8895d54",
+            "output.bin": "965dfc47c7d832cccb346e1d07462a54978eeb73d3f4e88407a0dd330ef47780"
+          },
+          "all_large_buffers": {
+            "firmware_sha256": "fa8fdb9ef71131941e4e6815d86e72273c23391cd61854d0dc4db605782ee1c2",
+            "elapsed_us": [
+              74789477
+            ],
+            "median_elapsed_us": 74789477,
+            "peak_rust_heap": 5449828,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 599808,
+            "phases_us": {
+              "image": 138802,
+              "conv_3x3": 50111656,
+              "conv_1x1": 10278531,
+              "prototype_head": 13730039
+            }
+          },
+          "working_tiles": {
+            "firmware_sha256": "8f360023c29a2da00009b74193b633bbb40f4de80b23dd45347b1f39a6629a17",
+            "elapsed_us": [
+              79193097
+            ],
+            "median_elapsed_us": 79193097,
+            "peak_rust_heap": 5449828,
+            "model_read": 23629476,
+            "input_read": 307240,
+            "app_bytes": 605440,
+            "phases_us": {
+              "image": 138813,
+              "conv_3x3": 50114558,
+              "conv_1x1": 13778781,
+              "prototype_head": 14630556
+            }
+          }
+        }
+      }
+    },
+    "s3_register_loads": {
+      "sam64": {
+        "esp32s3": {
+          "bytes": {
+            "model.bin": 23629476,
+            "input.bin": 12320,
+            "output.bin": 8192
+          },
+          "sha256": {
+            "model.bin": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+            "input.bin": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output.bin": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8"
+          },
+          "portable": {
+            "firmware_sha256": "2a8b6f86fb4d159107239a8794af476b99b9391a87427702ea30e874b55af0a5",
+            "elapsed_us": [
+              11102111,
+              11102111,
+              11102111
+            ],
+            "median_elapsed_us": 11102111,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 592896,
+            "phases_us": {
+              "image": 6352,
+              "conv_3x3": 9243843,
+              "conv_1x1": 1815014
+            }
+          },
+          "assembly_natural_alignment": {
+            "firmware_sha256": "ee1a1d78910462fda2a32b45afe5ebc6fbfff71cddc3c6ed7982ba7187dd1e1c",
+            "elapsed_us": [
+              11097314,
+              11097314,
+              11097314
+            ],
+            "median_elapsed_us": 11097314,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "app_bytes": 593072,
+            "phases_us": {
+              "image": 6353,
+              "conv_3x3": 9243957,
+              "conv_1x1": 1810111
+            }
+          }
+        }
+      }
+    }
+  },
+  "notes": [
+    "The 3x3 change replaces a per-four-pixel array map with three direct input row slices; the accumulation order is identical.",
+    "The allocator trial aligning all buffers of at least 4096 bytes caused the old 320 resident graph to fall back to SD. The row-slice and joined-projection comparisons each use the same allocator on both sides. The shipped S3 allocator prefers 16-byte alignment for buffers of 4 to 256 KiB and retries the original requested alignment."
+  ]
+}

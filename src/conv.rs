@@ -243,7 +243,10 @@ fn add_plane3<const STEP: usize>(
             let [wg, wh, wi] = coeffs[2];
             let (tiles, tail) = bulk[1..].as_chunks_mut::<4>();
             for tile in tiles {
-                let [xa, xb, xc] = r.map(|row| &row[start..][..3 * STEP + 3]);
+                let stop = start + 3 * STEP + 3;
+                let xa = &r[0][start..stop];
+                let xb = &r[1][start..stop];
+                let xc = &r[2][start..stop];
                 for (i, o) in tile.iter_mut().enumerate() {
                     let j = i * STEP;
                     let mut sum = *o;
@@ -519,6 +522,51 @@ impl<'a> Layer<'a, Fp32<'a>> {
                 checkpoint: &mut || {},
             },
         )
+    }
+
+    /// Project two CHW channel groups in concatenation order without copying
+    /// either activation. Bias and the output activation are applied once.
+    pub fn project_joined(
+        &self,
+        left: &[f32],
+        right: &[f32],
+        output: &mut [f32],
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
+        let s = self.shape;
+        if !s.is_pointwise() || s.groups != 1 {
+            return Err(Error::InvalidShape);
+        }
+        let plane = s.input.height * s.input.width;
+        if left.is_empty()
+            || right.is_empty()
+            || !left.len().is_multiple_of(plane)
+            || left.len().checked_add(right.len()) != Some(s.input.elements()?)
+            || output.len() != s.output.elements()?
+        {
+            return Err(Error::Length);
+        }
+        let split = left.len() / plane;
+        let project = |channel: usize, offset: usize, out: &mut [f32]| {
+            let row = &self.weights[channel * s.input.channels..][..s.input.channels];
+            out.fill(self.math.bias[channel]);
+            add_pointwise_range(out, &row[..split], &left[offset..], plane);
+            add_pointwise_range(out, &row[split..], &right[offset..], plane);
+            if self.math.use_silu {
+                for value in out {
+                    *value = silu(*value);
+                }
+            }
+        };
+        let cost = plane.saturating_mul(s.input.channels);
+        if s.output.channels == 1 {
+            executor.for_ranges(output, cost, &mut || {}, &|at, out| project(0, at, out));
+        } else {
+            executor.for_each(output, plane, cost, &mut || {}, &|c, out| {
+                project(c, 0, out)
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn run_with(
@@ -1142,6 +1190,50 @@ mod tests {
 
     use self::std::vec::Vec;
     use super::add_pointwise;
+
+    #[test]
+    fn joined_pointwise_matches_materialized_channels_and_rejects_partial_planes() {
+        use super::{Conv2d, Image, Layer, SerialPlanes};
+        for width in [1, 7, 8, 49] {
+            let image = Image {
+                channels: 7,
+                height: 1,
+                width,
+            };
+            let input: Vec<_> = (0..image.elements().unwrap())
+                .map(|i| ((i * 17 % 23) as f32 - 10.0) / 7.0)
+                .collect();
+            for channels in [1, 3] {
+                let shape = Conv2d::new(image, channels, [1; 2], [1; 2], [0; 2], 1).unwrap();
+                let w: Vec<_> = (0..shape.weight_elements())
+                    .map(|i| (i as f32 - 7.0) / 11.0)
+                    .collect();
+                let bias = [-0.35, 0.2, 1.7];
+                let layer = Layer::fp32(shape, &w, &bias[..channels], true).unwrap();
+                let mut whole = std::vec![0.; channels * width];
+                layer.run(&input, &mut whole).unwrap();
+                let mut actual = whole.clone();
+                for split in 1..image.channels {
+                    let (left, right) = input.split_at(split * width);
+                    actual.fill(f32::NAN);
+                    layer
+                        .project_joined(left, right, &mut actual, &SerialPlanes)
+                        .unwrap();
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(&whole)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                }
+                assert!(
+                    layer
+                        .project_joined(&input[..1], &input[2..], &mut actual, &SerialPlanes)
+                        .is_err()
+                );
+            }
+        }
+    }
 
     #[test]
     fn packed_fp32_bands_match_a_whole_grouped_convolution() {

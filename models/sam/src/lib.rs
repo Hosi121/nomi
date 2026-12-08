@@ -236,8 +236,20 @@ impl<I: ModelIo> WeightReader<'_, I> {
         })
     }
 
-    fn convolution(&mut self, a: &Tensor, op: Record) -> Result<Tensor, Error> {
-        let filter = self.filters(a.channels, op)?;
+    fn convolution(
+        &mut self,
+        a: &Tensor,
+        right: Option<&Tensor>,
+        op: Record,
+    ) -> Result<Tensor, Error> {
+        let mut image = a.image();
+        if let Some(b) = right {
+            if a.side != b.side {
+                return Err(Error::Shape);
+            }
+            image.channels += b.channels;
+        }
+        let filter = self.filters(image.channels, op)?;
         let mut out = Tensor::new(filter.channels, a.side.div_ceil(filter.stride))?;
         let block = self.tile.len() / filter.row;
         let plane = out.side * out.side;
@@ -245,14 +257,13 @@ impl<I: ModelIo> WeightReader<'_, I> {
             let count = (filter.channels - first).min(block);
             let bank = &mut self.tile[..count * filter.row];
             filter.read(self.io, first, bank)?;
-            filter
-                .layer(a.image(), first, bank)?
-                .run_scheduled(
-                    &a.values,
-                    &mut out.values[first * plane..][..count * plane],
-                    self.io.planes(),
-                )
-                .map_err(|_| Error::Shape)?;
+            let tile = &mut out.values[first * plane..][..count * plane];
+            let layer = filter.layer(image, first, bank)?;
+            match right {
+                Some(b) => layer.project_joined(&a.values, &b.values, tile, self.io.planes()),
+                None => layer.run_scheduled(&a.values, tile, self.io.planes()),
+            }
+            .map_err(|_| Error::Shape)?;
         }
         Ok(out)
     }
@@ -449,23 +460,29 @@ fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result
             index += 4;
             continue;
         }
-        weights.io.phase(op_phase(op));
-        let value = match code {
-            CONV => weights.convolution(a, op)?,
-            ADD | CAT => binary(code, a, tensor(&bank, b)?)?,
-            HALF => {
-                if !a.channels.is_multiple_of(2) || half > 1 {
-                    return Err(Error::Shape);
+        let joined = joined_conv(&plan[index..], index + 1, uses[index + 1] == 1)
+            .filter(|conv| conv[4..6] == [1, 1]);
+        weights.io.phase(op_phase(joined.unwrap_or(op)));
+        let value = if let Some(conv) = joined {
+            weights.convolution(a, Some(tensor(&bank, b)?), conv)?
+        } else {
+            match code {
+                CONV => weights.convolution(a, None, op)?,
+                ADD | CAT => binary(code, a, tensor(&bank, b)?)?,
+                HALF => {
+                    if !a.channels.is_multiple_of(2) || half > 1 {
+                        return Err(Error::Shape);
+                    }
+                    let mut out = Tensor::new(a.channels / 2, a.side)?;
+                    let n = out.values.len();
+                    let i = half as usize * n;
+                    out.values.copy_from_slice(&a.values[i..i + n]);
+                    out
                 }
-                let mut out = Tensor::new(a.channels / 2, a.side)?;
-                let n = out.values.len();
-                let i = half as usize * n;
-                out.values.copy_from_slice(&a.values[i..i + n]);
-                out
+                POOL => pool(a)?,
+                NEAREST | SHUFFLE => upsample(code, a)?,
+                _ => return Err(Error::Format),
             }
-            POOL => pool(a)?,
-            NEAREST | SHUFFLE => upsample(code, a)?,
-            _ => return Err(Error::Format),
         };
         for &id in operands(&op) {
             uses[id as usize] -= 1;
@@ -473,11 +490,27 @@ fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result
                 bank[id as usize] = None;
             }
         }
+        if joined.is_some() {
+            bank.push(None);
+            index += 1;
+        }
         bank.push(Some(value));
         index += 1;
     }
     let proto = tensor(&bank, outputs[0])?;
     mask::write(io, &bank, &outputs[1..], proto, side, &request.points)
+}
+
+fn joined_conv(ops: &[Record], id: usize, private: bool) -> Option<Record> {
+    let [join, conv, rest @ ..] = ops else {
+        return None;
+    };
+    (join[0] == CAT
+        && conv[0] == CONV
+        && conv[1] as usize == id
+        && private
+        && rest.first().is_none_or(|next| next[0] != SHUFFLE))
+    .then_some(*conv)
 }
 
 fn operands(op: &Record) -> &[u32] {

@@ -14,6 +14,7 @@ struct Slot {
     disk: RowFile,
     end: u64,
     last_use: usize,
+    joined: Option<[u32; 2]>,
 }
 
 fn shape(op: Record, maps: &[Slot]) -> Result<Image, Error> {
@@ -84,7 +85,9 @@ fn compact(maps: &mut [Slot]) -> Result<(), Error> {
         *slot = i;
     }
     let size = |i: usize| maps[i].end - maps[i].disk.base;
-    order.sort_unstable_by_key(|&i| (Reverse(size(i)), i));
+    // For equally large branches the later release is placed first, matching
+    // the host compiler's tie-break. This keeps longer free spans contiguous.
+    order.sort_unstable_by_key(|&i| (Reverse(size(i)), Reverse(maps[i].last_use), i));
     let mut starts = filled(maps.len(), 0u64)?;
     let mut peak = 0;
     for (placed, &i) in order.iter().enumerate() {
@@ -122,6 +125,19 @@ fn layout(input: Image, plan: &[Record], outputs: &[u32; 10]) -> Result<Vec<Slot
     for &id in outputs {
         last[id as usize] = plan.len() + 1;
     }
+    // A convolution can read each channel group straight into its input band.
+    // Keep both sources live until the convolution has read its final band.
+    let mut joins = filled(last.len(), None)?;
+    for (index, join) in plan.iter().enumerate() {
+        let id = index + 1;
+        if super::joined_conv(&plan[index..], id, last[id] == id + 1).is_some() {
+            let parts = [join[1], join[2]];
+            joins[id] = Some(parts);
+            for src in parts {
+                last[src as usize] = last[src as usize].max(id + 1);
+            }
+        }
+    }
     let mut maps: Vec<Slot> = Vec::new();
     maps.try_reserve_exact(last.len())
         .map_err(|_| Error::Memory)?;
@@ -150,7 +166,7 @@ fn layout(input: Image, plan: &[Record], outputs: &[u32; 10]) -> Result<Vec<Slot
                 src.last_use = src.last_use.max(fused_until);
             }
         }
-        let bytes = if index < fused_until {
+        let bytes = if index < fused_until || joins[index].is_some() {
             0
         } else {
             image.elements().map_err(|_| Error::Shape)? as u64 * 4
@@ -176,6 +192,7 @@ fn layout(input: Image, plan: &[Record], outputs: &[u32; 10]) -> Result<Vec<Slot
             },
             end,
             last_use: last_use.max(index),
+            joined: joins[index],
         });
     }
     compact(&mut maps)?;
@@ -314,7 +331,8 @@ fn upsample(input: &[f32], out: &mut [f32], source: Image, rows: Range<usize>, s
 impl<I: ModelIo> WeightReader<'_, I> {
     fn disk_op(&mut self, op: Record, maps: &[Slot], out: RowFile) -> Result<(), Error> {
         let [code, a, b, arg, ..] = op;
-        let a = maps[a as usize].disk;
+        let slot = maps[a as usize];
+        let a = slot.disk;
         let bank = if code == CONV {
             Some(Bank::load(self, a.image.channels, op)?)
         } else {
@@ -344,12 +362,30 @@ impl<I: ModelIo> WeightReader<'_, I> {
             };
             let src = resized(&mut input, needed.len() * a.image.width * a.image.channels)?;
             let dst = &mut result[..rows.len() * w * out.image.channels];
-            a.read(
-                self.io,
-                needed.clone(),
-                src,
-                resized(&mut scratch, src.len())?,
-            )?;
+            if let Some([left, right]) = slot.joined {
+                let x = maps[left as usize].disk;
+                let y = maps[right as usize].disk;
+                let (lo, hi) = src.split_at_mut(needed.len() * x.image.width * x.image.channels);
+                x.read(
+                    self.io,
+                    needed.clone(),
+                    lo,
+                    resized(&mut scratch, lo.len())?,
+                )?;
+                y.read(
+                    self.io,
+                    needed.clone(),
+                    hi,
+                    resized(&mut scratch, hi.len())?,
+                )?;
+            } else {
+                a.read(
+                    self.io,
+                    needed.clone(),
+                    src,
+                    resized(&mut scratch, src.len())?,
+                )?;
+            }
             match code {
                 CONV => layer
                     .as_ref()
@@ -434,7 +470,9 @@ pub(super) fn run(
         let first = index + 1;
         let op = plan[index];
         let source = maps[op[1] as usize].disk;
-        if maps[first].end == maps[first].disk.base {
+        if maps[first].joined.is_some() {
+            index += 1;
+        } else if maps[first].end == maps[first].disk.base {
             let ops = plan[index..index + 4]
                 .try_into()
                 .map_err(|_| Error::Format)?;
@@ -482,6 +520,29 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_convolution_reads_both_sources_through_its_last_band() {
+        let image = Image {
+            channels: 3,
+            height: 32,
+            width: 32,
+        };
+        let ops = [
+            [CONV, 0, 0, 3, 1, 1, 0, 0],
+            [CAT, 0, 1, 0, 0, 0, 0, 0],
+            [CONV, 2, 0, 4, 3, 1, 0, 0],
+        ];
+        let slots = layout(image, &ops, &[3; 10]).unwrap();
+        assert_eq!(slots[2].joined, Some([0, 1]));
+        assert_eq!(slots[2].disk.base, slots[2].end);
+        assert!(slots[..2].iter().all(|s| s.last_use == 3));
+        let mut outputs = [3; 10];
+        outputs[1] = 2;
+        let exported = layout(image, &ops, &outputs).unwrap();
+        assert!(exported[2].joined.is_none());
+        assert!(exported[2].end > exported[2].disk.base);
+    }
 
     #[test]
     fn streamed_subpixel_head_keeps_source_until_final_store() {
