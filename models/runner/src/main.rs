@@ -14,32 +14,59 @@ fn main() {
     .filter(|(_, on)| *on)
     .map(|(name, _)| name)
     .collect();
-    let (external_ram, args) = match args.as_slice() {
-        [flag, value, args @ ..] if flag == "--psram-mib" => {
-            let Some(bytes) = value
-                .to_str()
-                .and_then(|s| s.parse::<usize>().ok())
-                .and_then(|n| n.checked_mul(1 << 20))
-            else {
-                eprintln!("--psram-mib requires a nonnegative MiB count");
-                std::process::exit(2);
-            };
-            (bytes, args)
+    let mut args = args.as_slice();
+    let mut external_ram = usize::MAX;
+    let mut profile = false;
+    loop {
+        match args {
+            [flag, rest @ ..] if flag == "--profile-io" => {
+                profile = true;
+                args = rest;
+            }
+            [flag, value, rest @ ..] if flag == "--psram-mib" => {
+                let Some(bytes) = value
+                    .to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|n| n.checked_mul(1 << 20))
+                else {
+                    eprintln!("--psram-mib requires a nonnegative MiB count");
+                    std::process::exit(2);
+                };
+                external_ram = bytes;
+                args = rest;
+            }
+            _ => break,
         }
-        args => (usize::MAX, args),
-    };
+    }
     let (model, path) = match args {
         [path] if only.len() == 1 => (only[0], path),
         [name, path] if name.to_str().is_some_and(|s| only.contains(&s)) => {
             (name.to_str().unwrap(), path)
         }
         _ => {
-            eprintln!("usage: nomi-model-runner [--psram-mib N] [MODEL] DIR (built with {only:?})");
+            eprintln!(
+                "usage: nomi-model-runner [--profile-io] [--psram-mib N] [MODEL] DIR (built with {only:?})"
+            );
             std::process::exit(2);
         }
     };
     if let Err(e) = nomi_model_io::host::run_with_ram(Path::new(path), external_ram, |io| {
-        nomi_model_runner::run(model, io)
+        nomi_model_runner::run(model, io)?;
+        if profile {
+            for (id, f) in io.stats().iter().enumerate() {
+                if f.read_calls + f.write_calls != 0 {
+                    println!(
+                        "file={id} read_bytes={} write_bytes={} read_calls={} write_calls={} written_extent={}",
+                        f.read_bytes,
+                        f.written_bytes,
+                        f.read_calls,
+                        f.write_calls,
+                        f.written_extent
+                    );
+                }
+            }
+        }
+        Ok(())
     }) {
         eprintln!("{model}: {e:?}");
         std::process::exit(1);

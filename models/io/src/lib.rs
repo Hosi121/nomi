@@ -46,14 +46,29 @@ pub mod host {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    #[derive(Clone, Copy, Default)]
+    pub struct FileStats {
+        pub read_bytes: u64,
+        pub written_bytes: u64,
+        pub read_calls: u64,
+        pub write_calls: u64,
+        pub written_extent: u64,
+    }
+
     pub struct Files {
         dir: PathBuf,
         temp: PathBuf,
         files: BTreeMap<u32, File>,
         external_ram: usize,
+        stats: [FileStats; CACHE_FILE as usize + 1],
     }
 
     impl Files {
+        /// Logical transfers through the model interface, before filesystem buffering.
+        pub fn stats(&self) -> &[FileStats] {
+            &self.stats
+        }
+
         fn open(&mut self, id: u32) -> Result<&mut File, Error> {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.files.entry(id) {
                 let name = match id {
@@ -95,7 +110,11 @@ pub mod host {
             let file = self.open(id)?;
             file.seek(SeekFrom::Start(offset))
                 .and_then(|_| file.read_exact(out))
-                .map_err(|_| Error::Io)
+                .map_err(|_| Error::Io)?;
+            let stat = &mut self.stats[id as usize];
+            stat.read_bytes += out.len() as u64;
+            stat.read_calls += 1;
+            Ok(())
         }
 
         fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
@@ -105,7 +124,12 @@ pub mod host {
             let file = self.open(id)?;
             file.seek(SeekFrom::Start(offset))
                 .and_then(|_| file.write_all(data))
-                .map_err(|_| Error::Io)
+                .map_err(|_| Error::Io)?;
+            let stat = &mut self.stats[id as usize];
+            stat.written_bytes += data.len() as u64;
+            stat.write_calls += 1;
+            stat.written_extent = stat.written_extent.max(offset + data.len() as u64);
+            Ok(())
         }
     }
 
@@ -152,6 +176,7 @@ pub mod host {
             temp: temp.0.clone(),
             files: BTreeMap::new(),
             external_ram,
+            stats: [FileStats::default(); CACHE_FILE as usize + 1],
         };
         files.open(2)?;
         model(&mut files)?;
