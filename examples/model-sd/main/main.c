@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,6 +101,17 @@ static FILE *open_file(unsigned id) {
     return files[id];
 }
 
+// The S3 weight stream uses the underlying file descriptor for every data
+// transfer. Input, output and scratch keep stdio's buffering for small records.
+static bool direct_weights(unsigned id) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    return id == 0;
+#else
+    (void)id;
+    return false;
+#endif
+}
+
 // FatFS is synchronous, and only the calling inference task accesses these files.
 // A mode change on an update stream requires a positioning operation even at
 // the same byte offset. Keep the cursor invalid after a partial transfer.
@@ -111,7 +123,9 @@ static FILE *position_file(uint32_t id, uint64_t offset, enum access_mode mode) 
 #endif
     if (cursor[id].mode != mode || cursor[id].next != offset) {
         cursor[id].mode = UNPOSITIONED;
-        if (fseek(f, (long)offset, SEEK_SET)) return NULL;
+        if (direct_weights(id)) {
+            if (lseek(fileno(f), (off_t)offset, SEEK_SET) != (off_t)offset) return NULL;
+        } else if (fseek(f, (long)offset, SEEK_SET)) return NULL;
 #ifdef NOMI_MODEL_IO_PROFILE
         seeks[id]++;
 #endif
@@ -134,7 +148,15 @@ int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
 #endif
     FILE *f = position_file(id, offset, READING);
     if (!f) return -1;
-    if (fread(dst, 1, size, f) != size) return -1;
+    if (direct_weights(id)) {
+        size_t pos = 0;
+        while (pos < size) {
+            ssize_t n = read(fileno(f), dst + pos, size - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return -1;
+            pos += (size_t)n;
+        }
+    } else if (fread(dst, 1, size, f) != size) return -1;
     cursor[id].next = offset + size;
     cursor[id].mode = READING;
 #ifdef NOMI_MODEL_IO_PROFILE

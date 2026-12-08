@@ -28,4 +28,6 @@ To compare one and two cores, create a host `output.bin` first and run three pai
 python3 tools/bench_model_sd.py sam target/sam-run esp32s3 target/models/build-esp32s3 >target/sam-s3.json
 ```
 
+On S3 the runner reads the model file through the FatFS file descriptor. Depth Anything at 42×28 fell from 20.822 to 14.116 guest seconds across three two-core runs. FastSAM at 64×64 fell from 12.674 to 11.098 s across two runs. Both comparisons produced identical output bytes and peak Rust heap on each path. P4 uses buffered reads. [Individual samples and firmware hashes](../../verification/sd_io.json)
+
 The host runner accepts `--psram-mib 8` or `--psram-mib 32` before the model name to exercise the corresponding activation-placement policy. This selects a plan for native output comparisons. The emulator checks whether the allocations actually fit in the configured chip.
