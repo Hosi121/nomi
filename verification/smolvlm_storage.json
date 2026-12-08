@@ -193,6 +193,44 @@
         "question": "What is in this picture? Answer briefly."
       }
     },
+    "cached_caption512": {
+      "input.bin": {
+        "bytes": 360,
+        "sha256": "407f5424a7bfbd040f4518fbed9e10d28ab01b53793c2fb169f7074c3f824fc4"
+      },
+      "output.bin": {
+        "bytes": 121,
+        "sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721"
+      },
+      "cache.bin": {
+        "bytes": 147492,
+        "sha256": "3738145c7d136d887ea6421256173a3fa208b73895367f9f00b5a881f90170e9"
+      },
+      "transformers": {
+        "ids": [
+          27232,
+          281,
+          253,
+          2382,
+          7118,
+          30,
+          49279
+        ],
+        "text": " Coffee in a red cup.",
+        "eos": true,
+        "question": "What is in this picture? Answer briefly."
+      }
+    },
+    "encode128": {
+      "input.bin": {
+        "bytes": 49164,
+        "sha256": "378ab2a62d86945c322b976fe4219e91f13779ed3fd36fdc6cba0bc9fd12c449"
+      },
+      "output.bin": {
+        "bytes": 9252,
+        "sha256": "d6939728b68fff798a9e4913c4320c7d3ee278a6c9d08acb1f25d110a3b39afc"
+      }
+    },
     "encode256": {
       "input.bin": {
         "bytes": 196620,
@@ -232,6 +270,44 @@
     }
   },
   "target_runs": {
+    "final-all": {
+      "configuration": "Probe with P4 four-row register tiles; current balanced rows are split evenly between workers.",
+      "profiled": false,
+      "chips": {
+        "esp32p4": [
+          {
+            "fixture": "encode128",
+            "archive": "bands",
+            "firmware_sha256": "ba709de5dae486d1bb524696ab4a2e626067a54f5746a81e429ad4dc1a0e01bd",
+            "elapsed_us": 43207802,
+            "peak_rust_heap": 819200,
+            "model_read": 185547288,
+            "input_read": 49164,
+            "output_written": 9252,
+            "parallel_jobs": 10697
+          }
+        ]
+      }
+    },
+    "vision-rows": {
+      "configuration": "Same P4 build and fixture as final-all, rounding streamed projection rows to full register groups.",
+      "profiled": false,
+      "chips": {
+        "esp32p4": [
+          {
+            "fixture": "encode128",
+            "archive": "bands",
+            "firmware_sha256": "0e2ed2717947693b9364e85ff2e339d007feaaf39cd6b7af32637732a53ca7b5",
+            "elapsed_us": 42066760,
+            "peak_rust_heap": 806912,
+            "model_read": 185547288,
+            "input_read": 49164,
+            "output_written": 9252,
+            "parallel_jobs": 7728
+          }
+        ]
+      }
+    },
     "base-profile": {
       "configuration": "Original row-major vision and original language matrices.",
       "profiled": true,
@@ -390,6 +466,45 @@
         ]
       }
     }
+  },
+  "native_cached_caption_512": {
+    "configuration": "Compact blocked archive, 8 MiB placement, 512x512 coffee image encoded once. The cached request uses the same prompt and produces all 121 bytes of the RGB caption in smolvlm.json, including top-two FP32 logits.",
+    "peak_rust_heap": 6969220,
+    "files": [
+      {
+        "file": 0,
+        "read_bytes": 1441550388,
+        "write_bytes": 0,
+        "read_calls": 116815,
+        "write_calls": 0,
+        "written_extent": 0
+      },
+      {
+        "file": 1,
+        "read_bytes": 360,
+        "write_bytes": 0,
+        "read_calls": 4,
+        "write_calls": 0,
+        "written_extent": 0
+      },
+      {
+        "file": 2,
+        "read_bytes": 0,
+        "write_bytes": 121,
+        "read_calls": 0,
+        "write_calls": 1,
+        "written_extent": 121
+      },
+      {
+        "file": 8,
+        "read_bytes": 147492,
+        "write_bytes": 0,
+        "read_calls": 2,
+        "write_calls": 0,
+        "written_extent": 0
+      }
+    ],
+    "cache_bytes": 147492
   },
   "native_geometry": {
     "check": "Byte-identical original and blocked connector cache at both 8 MiB and 32 MiB placements. The coffee input at each side was resized from the 512 fixture.",

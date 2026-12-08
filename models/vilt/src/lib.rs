@@ -138,11 +138,7 @@ impl<I: ModelIo> Model<'_, I> {
         };
         // Each P4 worker accumulates four projection rows in registers. For a
         // 3,072-wide MLP this needs eight rows (96 KiB) to occupy both cores.
-        let group = if cfg!(target_arch = "riscv32") && n >= 24 && dim >= 32 {
-            4 * workers
-        } else {
-            workers
-        };
+        let group = workers * conv::pointwise_row_group(dim, n);
         let block = ((16_384 / dim / group).max(1) * group).min(out);
         let mut weights: Vec<f32> = zeros(block * dim)?;
         let mut y = FeatureValues::zeros(out * n)?;

@@ -17,7 +17,11 @@ impl Projection<'_> {
         positions: usize,
         schedule: &mut Schedule<'_>,
     ) -> bool {
-        if positions < 24 || inputs.iter().any(|src| src.len() / positions < 32) {
+        if positions == 0
+            || inputs
+                .iter()
+                .any(|src| super::pointwise_row_group(src.len() / positions, positions) == 1)
+        {
             return false;
         }
         let rows = output.len() / positions;

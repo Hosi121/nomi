@@ -107,11 +107,10 @@ impl<I: ModelIo> Vision<'_, I> {
             self.read(at + 2 * start as u64, &mut bias)?;
         }
         let capacity = (16384 / dim).clamp(1, channels);
-        let chunk = if capacity > 1
-            && capacity < channels
-            && self.io.planes().parallelism(capacity, dim * n) == 2
-        {
-            capacity & !1
+        let workers = self.io.planes().parallelism(capacity, dim * n).clamp(1, 2);
+        let group = workers * conv::pointwise_row_group(dim, n);
+        let chunk = if capacity >= group && capacity < channels {
+            capacity / group * group
         } else {
             capacity
         };

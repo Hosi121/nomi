@@ -375,6 +375,19 @@ pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
     add_pointwise_range(out, weights, source, out.len());
 }
 
+/// Number of output rows sharing each input in the selected FP32 kernel.
+/// A streamed weight reader can batch one such group per available worker.
+pub const fn pointwise_row_group(channels: usize, positions: usize) -> usize {
+    if cfg!(all(feature = "esp32p4-fp", target_arch = "riscv32"))
+        && channels >= 32
+        && positions >= 24
+    {
+        4
+    } else {
+        1
+    }
+}
+
 /// Add a block of input channels to existing CHW output planes. Weights are
 /// packed as [output, input]. Seed each plane with its bias before the first
 /// block and submit blocks in channel order to reproduce a full projection.
