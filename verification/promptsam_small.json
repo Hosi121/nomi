@@ -61,6 +61,16 @@
           "output_written": 16236,
           "firmware_sha256": "c0a4fde917fc1ab5eed291f215a00a41bfdd88fb2aaa4ed46cb1a692339c262b",
           "uart_sha256": "d48490c93329434946b18b0542d6faa5191aa2194c067c91bff2be4a359deea0"
+        },
+        "esp32p4": {
+          "elapsed_us": 101404816,
+          "peak_rust_heap": 5423296,
+          "parallel_jobs": 14904,
+          "model_read": 136433872,
+          "input_read": 43308,
+          "output_written": 16236,
+          "firmware_sha256": "bcd8790fcd1d1d94dcc0175710d21556f5a475c577b56392af3c8c2134f31d0a",
+          "uart_sha256": "b8ba1b36787672c97105cd268de078342bcda9ca483253aa542bb4526566e24f"
         }
       }
     },
@@ -228,6 +238,16 @@
         "output_written": 16236,
         "firmware_sha256": "cee07ece30e36c64f9d123f12fbf44b05c6070b4041b928222bb75921b763709",
         "uart_sha256": "93195c4873f706d648ee002db294ef0260b393143a19d662e1a5c20d48bcb989"
+      },
+      "esp32p4": {
+        "elapsed_us": 47934270,
+        "peak_rust_heap": 2474176,
+        "parallel_jobs": 8365,
+        "model_read": 136433872,
+        "input_read": 43308,
+        "output_written": 16236,
+        "firmware_sha256": "3f2f4f9135440b3d0618b0a88c583fa99d40fbf11af4aec08c5f05605d636c46",
+        "uart_sha256": "3b046419486090b5c66900f67eda8bc81e0e0a1c577c1d21e7724f19f6b8936a"
       }
     }
   },

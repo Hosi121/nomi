@@ -2226,6 +2226,19 @@
           "firmware_sha256": "fa8fdb9ef71131941e4e6815d86e72273c23391cd61854d0dc4db605782ee1c2"
         }
       },
+      "shipping": {
+        "esp32p4": {
+          "elapsed_us": 98969425,
+          "peak_rust_heap": 19733852,
+          "model_read": 23629476,
+          "input_read": 1228832,
+          "output_written": 819200,
+          "parallel_jobs": 6546,
+          "boot_elf_sha256_prefix": "28284ab7e",
+          "uart_sha256": "779e326946390930eae44073bd9c23b9f6b59e23f649083d1b6d920484bce0c0",
+          "firmware_sha256": "53effc9d207b9932c44c3be4ce6b8abc01cab92b35d495530ea728e8c0adb4c0"
+        }
+      },
       "measured_host_sd_plans": {
         "full_graph": {
           "scratch_read_bytes": 367109440,

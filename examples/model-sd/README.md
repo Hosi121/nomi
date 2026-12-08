@@ -23,7 +23,7 @@ The release application sizes below come from ESP-IDF 5.5.2 with profiling disab
 | ESP32-S3 | 361,872 B | 606,912 B | 672,448 B |
 | ESP32-P4 rev3 | 384,720 B | 602,288 B | 667,824 B |
 
-Both depth-only images ran a depth map. Both six-family images ran FastSAM and decoded three prompts with the EfficientSAM-S cache. Each output matched its host reference byte for byte. [Build hashes, sizes and boot checks](../../verification/sd_firmware.json)
+Both depth-only images ran a depth map. Both six-family images ran FastSAM, answered a ViLT question, and returned nine EfficientSAM-S masks from RGB and from saved image features. Each output matched its host reference byte for byte. [Build hashes, sizes and boot checks](../../verification/sd_firmware.json)
 
 The emulator runner requires esp-emu, mkfs.fat and mcopy. It copies the firmware, model and input into a private run directory, runs the firmware with 8 MiB of PSRAM on S3 or 32 MiB on P4, and extracts the completed output as `esp32s3.bin` or `esp32p4.bin`. The corresponding `.log` records guest time, bytes read and peak live allocations by the Rust allocator. Timing includes inference and file accesses through the output write. File close and SD unmount follow the timed region. The runner removes its temporary SD image on exit.
 

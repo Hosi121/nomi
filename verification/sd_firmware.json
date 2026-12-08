@@ -37,6 +37,20 @@
             "output_written": 16236,
             "input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
             "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
+          },
+          "efficient_sam_small_256_rgb_three_prompts": {
+            "elapsed_us": 83143871,
+            "peak_rust_heap": 2474212,
+            "output_written": 16236,
+            "input_sha256": "a4225054a1ddc13d2938b2b3199e973658b98f31d1dab09e9fbde47c317a3d39",
+            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
+          },
+          "vilt_192_question": {
+            "elapsed_us": 79085763,
+            "peak_rust_heap": 1013792,
+            "output_written": 12524,
+            "input_sha256": "92cce36dbd20ad4e05d715e106b014e73604f1e488f62c2f1e96e812cb7ebf45",
+            "output_sha256": "ec8a69ce4beb9dcb5dae6415d6ca6bbb7b78cd394f5fd7a46bf52d48218820bf"
           }
         }
       }
@@ -76,6 +90,20 @@
             "output_written": 16236,
             "input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
             "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
+          },
+          "efficient_sam_small_256_rgb_three_prompts": {
+            "elapsed_us": 47934270,
+            "peak_rust_heap": 2474176,
+            "output_written": 16236,
+            "input_sha256": "a4225054a1ddc13d2938b2b3199e973658b98f31d1dab09e9fbde47c317a3d39",
+            "output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d"
+          },
+          "vilt_192_question": {
+            "elapsed_us": 51232238,
+            "peak_rust_heap": 1013792,
+            "output_written": 12524,
+            "input_sha256": "92cce36dbd20ad4e05d715e106b014e73604f1e488f62c2f1e96e812cb7ebf45",
+            "output_sha256": "ec8a69ce4beb9dcb5dae6415d6ca6bbb7b78cd394f5fd7a46bf52d48218820bf"
           }
         }
       }

@@ -1082,3 +1082,6 @@ EfficientSAM-Ti は、写真からの初回推論と、端末が保存した特�
 FastSAM-s の 320×320 では、3×3 畳み込みが参照する3行を直接スライスし、全推論が S3 で 105.474 秒から 79.423 秒、P4 で 38.943 秒から 27.217 秒に短縮された。両機種とも 3 点分のマスクを全バイト照合した。640×640 では、S3 用の SD 配置で必要な作業領域を 35.23 MB から 17.20 MB に削減し、実行グラフから出力したテンソル寿命と割り当てを Quint で検証した。[カーネル別の比較値](sd_kernel_performance.json) · [領域計算と再現手順](../models/sam/README.md) · [両チップの画像モデル計測](sd_spatial_models.json)
 
 EfficientSAM-S の 256×256・3 プロンプトでは両チップとも PyTorch と全 129,600 マスク画素が一致した。画像説明・質問応答と音声認識についても、入力、最終出力、比較条件をモデルごとに記録している。[EfficientSAM-S](promptsam_small.json) · [ViLT](vilt_batch.json) · [SmolVLM](smolvlm.json) · [Whisper](../models/whisper/results.json)
+
+
+共通の FP32 畳み込みを使う YOLO11n 320 でも、シード 42 の同一入力から通常・省メモリ・入力ストリーミングの 3 通りを再実行した。6 個のヘッド・計 302,400 値はすべて ONNX Runtime との許容差内で、最大絶対誤差は 5.73×10⁻⁵ 未満だった。各経路は `tools/verify_yolo.py` の既定、`--compact`、`--stream` で再現できる。[照合スクリプト](../tools/verify_yolo.py)

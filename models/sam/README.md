@@ -175,7 +175,7 @@ On the native 8 MiB placement path, the complete 640×640 inference read the ori
 
 For sparse prompts the mask selector evaluates the four neighboring prototype samples needed for the interpolated click. It expands a proposal inside its crop only after a click hits. At 320×320 the bus example with three clicks produced 3,435, 4,024 and zero foreground pixels, matching all 307,200 PyTorch bytes on both chips. The prompt stage fell from 1.293 to 0.187 guest seconds on S3 and from 0.433 to 0.068 on P4. Whole-model times fell from 108.173 to 107.067 s and from 39.307 to 38.942 s respectively. Convolution still accounts for most of each run. [Timings, traffic and output digests](../../verification/sd_spatial_models.json)
 
-The P4 emulator also completed inference at 640×640 on the two bus prompts in 146.695 guest seconds using 22,190,940 bytes of peak live Rust heap. All 819,200 output bytes matched PyTorch. This measurement uses the resident graph with a banded prototype head.
+At 640×640 the original resident P4 graph with a banded prototype head took 146.695 guest seconds and used 22,190,940 bytes of peak live Rust heap. With the revised spatial kernel and separate pointwise inputs, the release build took 98.969 seconds and peaked at 19,733,852 bytes. Both runs returned all 819,200 PyTorch mask bytes on the same two bus prompts.
 
 
 ## Convolution and SD placement
