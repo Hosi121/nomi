@@ -1,0 +1,327 @@
+{
+  "baseline": "ec8b96b1d2306395d06fb62424934103d3961742",
+  "optimized": "23b0bd2dea5329f2d936cc6d9fbadfb04fb1275e",
+  "conditions": "ESP-EMU 1.4.0, ESP-IDF 5.5.2, release speed profile, resident input, flash-mapped weights. S3 at 160 MHz with 8 MiB PSRAM, P4 rev3 at 400 MHz with 32 MiB PSRAM. 32 MiB flash. Guest microseconds, three unprofiled runs per core count after warm-up, interleaved with op profiles. Xtensa Rust 1.97.0.0 and riscv32imafc-unknown-none-elf rustc 1.97.1.",
+  "patterns": [
+    "fixed pattern",
+    "signed xorshift32",
+    "signed extremes",
+    "all zeros",
+    "photo"
+  ],
+  "esp_dl_samples": "mobilenetv2_kernel_results.json",
+  "chips": {
+    "s3": {
+      "yolo11n_320": {
+        "baseline_pack_sha256": "9017626a5bfe2ac6e1461ad2a8521642fbd002be4d7b3646da7dd316cc8cc215",
+        "optimized_pack_sha256": "03883f415ec5fafdef354269a9c0b9e308d6feadba260699509d14231202844d",
+        "pack_bytes": 2657344,
+        "changed_bytes": 187,
+        "arena_bytes": 716800,
+        "worker_heap_bytes": 4748,
+        "output_bytes": 302400,
+        "photo": {
+          "baseline": {
+            "clean_us": {
+              "1": [573674, 573674, 573674],
+              "2": [303309, 303290, 303290]
+            },
+            "app_bytes": 251712,
+            "worker_min_free_bytes": 1528,
+            "dense_3x3_us": [127949, 127947, 127947],
+            "op9_us": [14559, 14558, 14558]
+          },
+          "optimized": {
+            "clean_us": {
+              "1": [571871, 571871, 571871],
+              "2": [301517, 301523, 301506]
+            },
+            "app_bytes": 251568,
+            "worker_min_free_bytes": 1420,
+            "dense_3x3_us": [126215, 126215, 126215],
+            "op9_us": [14385, 14385, 14385]
+          },
+          "selector_in_visitor": {
+            "clean_us": {
+              "1": [572446, 572446, 572446],
+              "2": [301831, 301839, 301839]
+            },
+            "app_bytes": 251808,
+            "worker_min_free_bytes": 1512,
+            "dense_3x3_us": [126409, 126409, 126409],
+            "op9_us": [14395, 14395, 14395]
+          },
+          "new_runtime_old_pack": {
+            "clean_us": {
+              "1": [573574, 573574, 573574],
+              "2": [303227, 303202, 303202]
+            },
+            "app_bytes": 251568,
+            "worker_min_free_bytes": 1272,
+            "dense_3x3_us": [127911, 127911, 127911],
+            "op9_us": [14557, 14557, 14557]
+          },
+          "old_runtime_new_pack": {
+            "clean_us": {
+              "1": [573674, 573674, 573674],
+              "2": [303309, 303290, 303290]
+            },
+            "app_bytes": 251712,
+            "worker_min_free_bytes": 1528,
+            "dense_3x3_us": [127949, 127947, 127947],
+            "op9_us": [14559, 14558, 14558]
+          }
+        },
+        "weights": {
+          "layers": 32,
+          "output_blocks": 124,
+          "filter_vectors": 91296,
+          "zero_vectors": 3,
+          "vector_macs": 29179936,
+          "zero_vector_macs": 523,
+          "unrestricted_blocks": 47,
+          "unrestricted_vector_macs": 17069344
+        },
+        "synthetic_clean_us": {
+          "baseline": [
+            {
+              "1": [573305, 573303, 573303],
+              "2": [302748, 302757, 302757]
+            },
+            {
+              "1": [589970, 589969, 589969],
+              "2": [312594, 312633, 312633]
+            },
+            {
+              "1": [582952, 582951, 582951],
+              "2": [308329, 308343, 308346]
+            },
+            {
+              "1": [573395, 573393, 573393],
+              "2": [302817, 302818, 302818]
+            }
+          ],
+          "optimized": [
+            {
+              "1": [571501, 571501, 571501],
+              "2": [300995, 300988, 300988]
+            },
+            {
+              "1": [588182, 588182, 588182],
+              "2": [310884, 310887, 310887]
+            },
+            {
+              "1": [581158, 581158, 581158],
+              "2": [306585, 306567, 306582]
+            },
+            {
+              "1": [571590, 571590, 571590],
+              "2": [301042, 301038, 301038]
+            }
+          ]
+        }
+      },
+      "mobilenetv2_224": {
+        "baseline_pack_sha256": "7d2d4e3c5042e36262e2cc43119c3c43364c15d76da0b37424cc2b4d1ce94d57",
+        "optimized_pack_sha256": "7d2d4e3c5042e36262e2cc43119c3c43364c15d76da0b37424cc2b4d1ce94d57",
+        "pack_bytes": 3561736,
+        "changed_bytes": 0,
+        "arena_bytes": 1505280,
+        "worker_heap_bytes": 4748,
+        "output_bytes": 1000,
+        "photo": {
+          "baseline": {
+            "clean_us": {
+              "1": [236410, 236410, 236410],
+              "2": [134176, 134174, 134174]
+            },
+            "app_bytes": 251712,
+            "worker_min_free_bytes": 1528
+          },
+          "optimized": {
+            "clean_us": {
+              "1": [236166, 236166, 236166],
+              "2": [134015, 134009, 134009]
+            },
+            "app_bytes": 251568,
+            "worker_min_free_bytes": 1272
+          },
+          "selector_in_visitor": {
+            "clean_us": {
+              "1": [237303, 237303, 237303],
+              "2": [134692, 134692, 134691]
+            },
+            "app_bytes": 251808,
+            "worker_min_free_bytes": 1432
+          }
+        },
+        "synthetic_clean_us": {
+          "baseline": [
+            {
+              "1": [239543, 239543, 239543],
+              "2": [136465, 136465, 136465]
+            },
+            {
+              "1": [236118, 236118, 236118],
+              "2": [133940, 133948, 133948]
+            },
+            {
+              "1": [236389, 236388, 236388],
+              "2": [134155, 134160, 134160]
+            },
+            {
+              "1": [257122, 257122, 257122],
+              "2": [150489, 150476, 150476]
+            }
+          ],
+          "optimized": [
+            {
+              "1": [239296, 239296, 239296],
+              "2": [136288, 136289, 136289]
+            },
+            {
+              "1": [235875, 235874, 235874],
+              "2": [133767, 133773, 133773]
+            },
+            {
+              "1": [236144, 236145, 236145],
+              "2": [133991, 133993, 133993]
+            },
+            {
+              "1": [256884, 256884, 256884],
+              "2": [150328, 150318, 150318]
+            }
+          ]
+        }
+      }
+    },
+    "p4": {
+      "yolo11n_320": {
+        "baseline_pack_sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6",
+        "optimized_pack_sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6",
+        "pack_bytes": 2661408,
+        "changed_bytes": 0,
+        "arena_bytes": 716800,
+        "worker_heap_bytes": 4748,
+        "output_bytes": 302400,
+        "photo": {
+          "baseline": {
+            "clean_us": {
+              "1": [188656, 188656, 188656],
+              "2": [97352, 97343, 97343]
+            },
+            "app_bytes": 254880,
+            "worker_min_free_bytes": 2264,
+            "dense_3x3_us": [45597, 45597, 45597],
+            "op9_us": [5387, 5387, 5387]
+          },
+          "optimized": {
+            "clean_us": {
+              "1": [188656, 188656, 188656],
+              "2": [97352, 97343, 97343]
+            },
+            "app_bytes": 254880,
+            "worker_min_free_bytes": 2264,
+            "dense_3x3_us": [45597, 45597, 45597],
+            "op9_us": [5387, 5387, 5387]
+          }
+        },
+        "weights": {
+          "layers": 32,
+          "output_blocks": 124,
+          "filter_vectors": 91296,
+          "zero_vectors": 0,
+          "vector_macs": 29179936,
+          "zero_vector_macs": 0,
+          "unrestricted_blocks": 0,
+          "unrestricted_vector_macs": 0
+        },
+        "synthetic_clean_us": {
+          "baseline": [
+            {
+              "1": [188623, 188623, 188623],
+              "2": [97326, 97332, 97332]
+            },
+            {
+              "1": [188618, 188618, 188618],
+              "2": [97326, 97341, 97341]
+            },
+            {
+              "1": [188624, 188624, 188624],
+              "2": [97332, 97333, 97333]
+            },
+            {
+              "1": [188615, 188615, 188615],
+              "2": [97328, 97338, 97338]
+            }
+          ],
+          "optimized": [
+            {
+              "1": [188623, 188623, 188623],
+              "2": [97326, 97332, 97332]
+            },
+            {
+              "1": [188618, 188618, 188618],
+              "2": [97326, 97341, 97341]
+            },
+            {
+              "1": [188624, 188624, 188624],
+              "2": [97332, 97333, 97333]
+            },
+            {
+              "1": [188615, 188615, 188615],
+              "2": [97328, 97338, 97338]
+            }
+          ]
+        }
+      },
+      "mobilenetv2_224": {
+        "baseline_pack_sha256": "2a53ed23271d001a405dc7b658bb9c4a39d14c36393ce05022729fa3b1e1eefb",
+        "optimized_pack_sha256": "2a53ed23271d001a405dc7b658bb9c4a39d14c36393ce05022729fa3b1e1eefb",
+        "pack_bytes": 3565512,
+        "changed_bytes": 0,
+        "arena_bytes": 1505280,
+        "worker_heap_bytes": 4748,
+        "output_bytes": 1000,
+        "photo": {
+          "baseline": {
+            "clean_us": {
+              "1": [87693, 87693, 87693],
+              "2": [46951, 46950, 46950]
+            },
+            "app_bytes": 254880,
+            "worker_min_free_bytes": 2264
+          },
+          "optimized": {
+            "clean_us": {
+              "1": [87693, 87693, 87693],
+              "2": [46951, 46950, 46950]
+            },
+            "app_bytes": 254880,
+            "worker_min_free_bytes": 2264
+          }
+        },
+        "synthetic_clean_us": {
+          "optimized": [
+            {
+              "1": [87695, 87695, 87695],
+              "2": [46954, 46953, 46953]
+            },
+            {
+              "1": [87695, 87695, 87695],
+              "2": [46953, 46953, 46953]
+            },
+            {
+              "1": [87695, 87695, 87695],
+              "2": [46953, 46953, 46953]
+            },
+            {
+              "1": [87696, 87696, 87696],
+              "2": [46954, 46953, 46953]
+            }
+          ]
+        }
+      }
+    }
+  }
+}
