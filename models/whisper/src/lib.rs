@@ -7,7 +7,10 @@ extern crate alloc;
 mod archive;
 mod audio;
 mod classifier;
+mod head;
 mod layers;
+#[cfg(test)]
+mod test_io;
 mod transformer;
 
 use alloc::{vec, vec::Vec};
@@ -27,6 +30,13 @@ const MAX_TOKENS: usize = TEXT_CTX / 2;
 const MAX_PREFIX: usize = 4;
 const MAX_STEPS: usize = MAX_TOKENS + MAX_PREFIX;
 const TILE: usize = 16;
+// The P4 pointwise kernel accumulates 14 neighboring tokens per strip. The
+// S3's 8-wide register-load kernel consumes the standard 16-token tile.
+const TRANSFORMER_TILE: usize = if cfg!(target_arch = "riscv32") {
+    14
+} else {
+    16
+};
 struct Decoding {
     vocab: usize,
     eot: usize,
@@ -154,23 +164,30 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     let mask = suppress(&archive, io, &decoding)?;
     let positional = archive.tensor("decoder.positional_embedding", TEXT_CTX * D)?;
     let mut ids = Vec::new();
-    let mut token = decoding.prefix[0];
-    for pos in 0..decoding.prefix.len() + MAX_TOKENS - 1 {
+    let mut next = [0usize];
+    let mut pos = 0;
+    for step in 0..MAX_TOKENS {
         io.phase(c"decoder");
-        let mut x = vec![0.; D];
+        // The entire fixed prompt is known before the first prediction. Later
+        // tokens are chosen from the preceding logits and run one at a time.
+        let tokens = if step == 0 {
+            &decoding.prefix[..]
+        } else {
+            &next
+        };
+        let mut x = vec![0.; tokens.len() * D];
         let mut p = vec![0.; D];
-        embedding.row(io, token, &mut x)?;
-        positional.read(io, pos * D, &mut p)?;
-        layers::add(&mut x, &p);
-        let x = transformer::decoder_step(&archive, io, x, pos)?;
-        if let Some(&next) = decoding.prefix.get(pos + 1) {
-            token = next;
-            continue;
+        for (i, (&token, row)) in tokens.iter().zip(x.chunks_exact_mut(D)).enumerate() {
+            embedding.row(io, token, row)?;
+            positional.read(io, (pos + i) * D, &mut p)?;
+            layers::add(row, &p);
         }
+        let x = transformer::decoder_step(&archive, io, x, pos)?;
+        pos += tokens.len();
         io.phase(c"vocabulary");
-        token = embedding.select(io, &x, &mask, pos + 1 == decoding.prefix.len())?;
-        ids.push(token as u32);
-        if token == decoding.eot {
+        next[0] = embedding.select(io, &x[x.len() - D..], &mask, step == 0)?;
+        ids.push(next[0] as u32);
+        if next[0] == decoding.eot {
             break;
         }
     }
@@ -178,4 +195,51 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     // Callers distinguish this case from a predicted EOT via the final ID.
     io.phase(c"output");
     output(&archive, io, &ids, &decoding)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires NOMI_WHISPER_MODEL and its companion input.bin"]
+    fn batched_prompt_matches_every_sequential_state_and_cached_key_value() {
+        let mut io = test_io::Memory::trained(true);
+        let archive = Archive::open(&mut io).unwrap();
+        let decoding = Decoding::read(&archive, &mut io).unwrap();
+        let audio = audio::frontend(&archive, &mut io).unwrap();
+        transformer::encode(&archive, &mut io, audio).unwrap();
+
+        let embedding = Embedding::open(&archive, decoding.vocab).unwrap();
+        let positional = archive
+            .tensor("decoder.positional_embedding", TEXT_CTX * D)
+            .unwrap();
+        let mut prompt = vec![0.; D * decoding.prefix.len()];
+        let mut p = vec![0.; D];
+        for (pos, (&id, row)) in decoding
+            .prefix
+            .iter()
+            .zip(prompt.chunks_exact_mut(D))
+            .enumerate()
+        {
+            embedding.row(&mut io, id, row).unwrap();
+            positional.read(&mut io, pos * D, &mut p).unwrap();
+            layers::add(row, &p);
+        }
+        let initial = io.files[5].clone();
+        let mut expected = Vec::new();
+        for (pos, row) in prompt.chunks_exact(D).enumerate() {
+            expected
+                .extend(transformer::decoder_step(&archive, &mut io, row.to_vec(), pos).unwrap());
+        }
+        let sequential_cache = core::mem::replace(&mut io.files[5], initial);
+        let actual = transformer::decoder_step(&archive, &mut io, prompt, 0).unwrap();
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(&a, &b)| a.to_bits() == b.to_bits())
+        );
+        assert!(io.files[5] == sequential_cache);
+    }
 }

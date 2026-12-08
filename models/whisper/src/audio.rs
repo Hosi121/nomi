@@ -184,39 +184,7 @@ mod tests {
     #[test]
     #[ignore = "requires the trained archive at NOMI_WHISPER_MODEL"]
     fn constant_convolution_is_bitwise_dense_with_trained_weights() {
-        extern crate std;
-        use std::{env, fs, vec::Vec};
-        struct Memory {
-            model: Vec<u8>,
-            spool: Vec<u8>,
-        }
-        impl ModelIo for Memory {
-            fn len(&mut self, id: u32) -> Result<u64, Error> {
-                match id {
-                    0 => Ok(self.model.len() as u64),
-                    3 => Ok(self.spool.len() as u64),
-                    _ => Err(Error::Io),
-                }
-            }
-            fn read(&mut self, id: u32, at: u64, out: &mut [u8]) -> Result<(), Error> {
-                let src = match id {
-                    0 => &self.model,
-                    3 => &self.spool,
-                    _ => return Err(Error::Io),
-                };
-                out.copy_from_slice(&src[at as usize..][..out.len()]);
-                Ok(())
-            }
-            fn write(&mut self, id: u32, at: u64, data: &[u8]) -> Result<(), Error> {
-                assert_eq!(id, 3);
-                self.spool[at as usize..][..data.len()].copy_from_slice(data);
-                Ok(())
-            }
-        }
-        let mut io = Memory {
-            model: fs::read(env::var_os("NOMI_WHISPER_MODEL").unwrap()).unwrap(),
-            spool: vec![0; FRAMES * D * 4],
-        };
+        let mut io = crate::test_io::Memory::trained(false);
         let archive = Archive::open(&mut io).unwrap();
         for active in [
             0,
@@ -236,10 +204,10 @@ mod tests {
             let mut dense = vec![0.; D * POSITIONS];
             let mut actual = vec![0.; D * POSITIONS];
             convolutions(&archive, &mut io, mels.clone(), FRAMES, &mut dense).unwrap();
-            let dense_spool = io.spool.clone();
-            io.spool.fill(0xff);
+            let dense_spool = io.files[3].clone();
+            io.files[3].fill(0xff);
             convolutions(&archive, &mut io, mels, active, &mut actual).unwrap();
-            assert!(io.spool == dense_spool, "first convolution at {active}");
+            assert!(io.files[3] == dense_spool, "first convolution at {active}");
             assert!(
                 actual
                     .iter()

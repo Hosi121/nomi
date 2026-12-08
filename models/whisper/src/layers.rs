@@ -5,7 +5,7 @@ use nomi::{
 };
 use nomi_model_io::{Error, ModelIo};
 
-use crate::{D, FF, TILE, archive::Archive};
+use crate::{D, FF, TRANSFORMER_TILE, archive::Archive};
 
 pub fn transpose(values: &[f32], columns: usize) -> Vec<f32> {
     let rows = values.len() / columns;
@@ -47,14 +47,44 @@ impl Linear {
         })
     }
 
-    /// Tokens are contiguous in the surrounding model. Nomi's pointwise
-    /// convolution expects planes, so transpose only the current token tile.
     pub fn run(
         &self,
         x: &[f32],
         executor: &dyn nomi::conv::PlaneExecutor,
     ) -> Result<Vec<f32>, Error> {
+        let output = self.run_planes(x, executor)?;
         let rows = x.len() / self.input;
+        Ok(if rows == 1 {
+            output
+        } else {
+            transpose(&output, rows)
+        })
+    }
+
+    /// Return channel-major activations for callers that consume projection
+    /// planes. Other layers transpose the current token tile back to row order.
+    pub fn run_planes(
+        &self,
+        x: &[f32],
+        executor: &dyn nomi::conv::PlaneExecutor,
+    ) -> Result<Vec<f32>, Error> {
+        let rows = x.len() / self.input;
+        let packed;
+        let source = if rows == 1 {
+            x
+        } else {
+            packed = transpose(x, self.input);
+            &packed
+        };
+        self.project_planes(source, rows, executor)
+    }
+
+    fn project_planes(
+        &self,
+        source: &[f32],
+        rows: usize,
+        executor: &dyn nomi::conv::PlaneExecutor,
+    ) -> Result<Vec<f32>, Error> {
         let image = Image {
             channels: self.input,
             height: 1,
@@ -65,17 +95,10 @@ impl Linear {
         let layer =
             Layer::fp32(shape, &self.weights, &self.biases, false).map_err(|_| Error::Shape)?;
         let mut y = vec![0.; rows * self.output];
-        if rows == 1 {
-            layer
-                .run_scheduled(x, &mut y, executor)
-                .map_err(|_| Error::Shape)?;
-            Ok(y)
-        } else {
-            layer
-                .run_scheduled(&transpose(x, self.input), &mut y, executor)
-                .map_err(|_| Error::Shape)?;
-            Ok(transpose(&y, rows))
-        }
+        layer
+            .run_scheduled(source, &mut y, executor)
+            .map_err(|_| Error::Shape)?;
+        Ok(y)
     }
 }
 
@@ -125,12 +148,20 @@ pub fn mlp(
     let ln = Norm::load(archive, io, &format!("{block}.mlp_ln"))?;
     let up = Linear::load(archive, io, &format!("{block}.mlp.0"), D, FF)?;
     let down = Linear::load(archive, io, &format!("{block}.mlp.2"), FF, D)?;
-    for residual in x.chunks_mut(TILE * D) {
-        let mut input = residual.to_vec();
-        ln.apply(&mut input);
-        let mut activated = up.run(&input, io.planes())?;
+    for residual in x.chunks_mut(TRANSFORMER_TILE * D) {
+        let count = residual.len() / D;
+        let mut activated = {
+            let mut input = residual.to_vec();
+            ln.apply(&mut input);
+            up.run_planes(&input, io.planes())?
+        };
         gelu(&mut activated);
-        add(residual, &down.run(&activated, io.planes())?);
+        let update = down.project_planes(&activated, count, io.planes())?;
+        for (c, plane) in update.chunks_exact(count).enumerate() {
+            for (row, &value) in residual.chunks_exact_mut(D).zip(plane) {
+                row[c] += value;
+            }
+        }
     }
     Ok(())
 }
