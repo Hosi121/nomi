@@ -38,7 +38,7 @@ struct sd_reader {
 struct result {
     struct sd_reader *model;
     struct read_stats previous;
-    int64_t step_start;
+    int64_t request_start, step_start;
     size_t step, mismatches, checked, bit_differences, text_bytes;
     FILE *reference;
     bool has_ids;
@@ -147,14 +147,16 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
 
 static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab) {
     struct result *r = ctx;
-    int64_t elapsed = esp_timer_get_time() - r->step_start;
+    int64_t now_us = esp_timer_get_time();
+    int64_t elapsed = now_us - r->step_start;
     struct read_stats now = r->model->stats;
     int64_t read_us = now.read_us - r->previous.read_us;
     int64_t yield_us = now.yield_us - r->previous.yield_us;
     ESP_LOGI("nomi", "step=%u token=%" PRIu32 " model_bytes=%" PRIu64 " reads=%" PRIu64
-             " elapsed_us=%" PRId64 " read_us=%" PRId64 " yield_us=%" PRId64 " other_us=%" PRId64,
+             " elapsed_us=%" PRId64 " read_us=%" PRId64 " yield_us=%" PRId64 " other_us=%" PRId64
+             " request_us=%" PRId64,
              (unsigned)r->step, token, now.bytes - r->previous.bytes, now.calls - r->previous.calls,
-             elapsed, read_us, yield_us, elapsed - read_us - yield_us);
+             elapsed, read_us, yield_us, elapsed - read_us - yield_us, now_us - r->request_start);
     r->previous = now;
     bool have_default = r->default_prompt && !r->has_ids && r->step<COUNT(expected);
     uint32_t target = have_default ? expected[r->step] : 0;
@@ -200,7 +202,7 @@ void app_main(void) {
         ESP_LOGE("nomi", "SD mount failed (%s)", esp_err_to_name(rc));
         return;
     }
-    int64_t request_start = esp_timer_get_time();
+    result.request_start = esp_timer_get_time();
     struct sd_reader source = {0};
     struct sd_reader tok = {0};
     nomi_lm_source_t vocab = {0};
@@ -246,7 +248,7 @@ void app_main(void) {
         .new_tokens=CONFIG_NOMI_GENERATE_TOKENS, .user=&result, .emit=emit };
     ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u setup_us=%" PRId64,
              info.file_bytes, (unsigned)(b.arena_floats*sizeof(float)), (unsigned)b.io_bytes,
-             (unsigned)(scratch_floats*sizeof(float)), esp_timer_get_time() - request_start);
+             (unsigned)(scratch_floats*sizeof(float)), esp_timer_get_time() - result.request_start);
     result.model = &source;
     result.previous = source.stats;
     result.step_start = esp_timer_get_time();
