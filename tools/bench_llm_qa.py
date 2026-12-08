@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -57,8 +58,25 @@ def run(build, card, dest, expected, emu, timeout):
     cmd = [sys.executable, str(ROOT / "tools/check_qemu.py"), str(dest), "--esp-emu", emu,
            "--chip", "esp32p4", "--psram-mib", "32", "--sd", str(card.resolve()),
            "--timeout", str(timeout), "--marker", "nomi: LLM PASS"]
-    with (dest / "runner.log").open("w") as output:
-        subprocess.run(cmd, stdout=output, stderr=subprocess.STDOUT, check=True)
+    with (dest / "runner.log").open("w") as output, subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+        try:
+            for line in process.stdout:
+                output.write(line)
+                if "nomi: step=" in line:
+                    token = fields(line)
+                    i = token["step"]
+                    if i < len(expected) and token["token"] != expected[i]:
+                        raise ValueError(f"{dest.name}: token {i} was {token['token']}, expected {expected[i]}")
+                    if i == 0 or i + 1 == len(expected):
+                        event = "EOS" if i + 1 == len(expected) else "first token"
+                        print(f"{dest.name}  {event} at {token['request_us']/1e6:.2f} s", flush=True)
+            if process.wait():
+                raise ValueError(f"emulator failed, see {dest / 'runner.log'}")
+        finally:
+            if process.poll() is None:
+                # Let check_qemu's finally block stop the emulator process group.
+                process.send_signal(signal.SIGINT)
     return sample(dest / "verification.log", expected)
 
 
