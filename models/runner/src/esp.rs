@@ -39,11 +39,15 @@ fn panic(_: &PanicInfo) -> ! {
     unsafe { abort() }
 }
 
-struct Sd;
+struct Sd(nomi_esp_dispatch::DeviceRows);
 fn status(rc: i32) -> Result<(), Error> {
     if rc == 0 { Ok(()) } else { Err(Error::Io) }
 }
 impl ModelIo for Sd {
+    fn planes(&self) -> &dyn nomi::conv::PlaneExecutor {
+        &self.0
+    }
+
     fn len(&mut self, id: u32) -> Result<u64, Error> {
         let mut size = 0;
         status(unsafe { model_len(id, &mut size) })?;
@@ -58,11 +62,17 @@ impl ModelIo for Sd {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nomi_model_run(name: *const core::ffi::c_char, peak: *mut usize) -> i32 {
+pub unsafe extern "C" fn nomi_model_run(
+    name: *const core::ffi::c_char,
+    peak: *mut usize,
+    worker: *mut c_void,
+) -> i32 {
     let Ok(name) = (unsafe { core::ffi::CStr::from_ptr(name) }).to_str() else {
         return 2;
     };
-    let res = super::run(name, &mut Sd);
+    // app_main owns the worker until this synchronous call returns.
+    let mut sd = Sd(unsafe { nomi_esp_dispatch::DeviceRows::from_raw(worker) });
+    let res = super::run(name, &mut sd);
     unsafe { *peak = PEAK.load(Relaxed) };
     match res {
         Ok(()) => 0,

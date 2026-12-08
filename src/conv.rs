@@ -489,11 +489,22 @@ impl<'a> Layer<'a, Fp32<'a>> {
     /// Traverse adjacent output columns together, preserving the accumulation order
     /// within each pixel. All temporary values live in the output tensor.
     pub fn run(&self, input: &[f32], output: &mut [f32]) -> Result<(), Error> {
+        self.run_scheduled(input, output, &SerialPlanes)
+    }
+
+    /// Schedule disjoint output channels (or pixel ranges for one projection).
+    /// All work joins before the borrowed input, weights or output are released.
+    pub fn run_scheduled(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
         self.run_with(
             input,
             output,
             &mut Schedule {
-                executor: &SerialPlanes,
+                executor,
                 checkpoint: &mut || {},
             },
         )

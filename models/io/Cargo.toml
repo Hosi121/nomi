@@ -6,3 +6,6 @@ publish = false
 
 [features]
 std = []
+
+[dependencies]
+nomi = { path = "../.." }

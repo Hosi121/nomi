@@ -1,4 +1,5 @@
 // Keep model/input outside firmware. Each run owns its output and scratch files.
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -13,11 +14,15 @@
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
+#include "nomi.h"
 
-extern int32_t nomi_model_run(const char *name, size_t *peak);
+extern int32_t nomi_model_run(const char *name, size_t *peak, nomi_worker_t *worker);
 static const char *tag = "nomi";
 static FILE *files[8];
 static uint64_t reads[8], writes[8];
+#ifdef NOMI_MODEL_IO_PROFILE
+static int64_t read_us[8], write_us[8];
+#endif
 
 void *model_alloc(size_t align, size_t size) {
     align = align < sizeof(void *) ? sizeof(void *) : align;
@@ -54,16 +59,28 @@ int32_t model_len(uint32_t id, uint64_t *size) {
 }
 
 int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
+#ifdef NOMI_MODEL_IO_PROFILE
+    int64_t start = esp_timer_get_time();
+#endif
     FILE *f = open_file(id);
     if (!f || offset > LONG_MAX || fseek(f, (long)offset, SEEK_SET) || fread(dst, 1, size, f) != size) return -1;
+#ifdef NOMI_MODEL_IO_PROFILE
+    read_us[id] += esp_timer_get_time() - start;
+#endif
     reads[id] += size;
     return 0;
 }
 
 int32_t model_write(uint32_t id, uint64_t offset, const uint8_t *src, size_t size) {
     if (id < 2) return -1;
+#ifdef NOMI_MODEL_IO_PROFILE
+    int64_t start = esp_timer_get_time();
+#endif
     FILE *f = open_file(id);
     if (!f || offset > LONG_MAX || fseek(f, (long)offset, SEEK_SET) || fwrite(src, 1, size, f) != size) return -1;
+#ifdef NOMI_MODEL_IO_PROFILE
+    write_us[id] += esp_timer_get_time() - start;
+#endif
     writes[id] += size;
     return 0;
 }
@@ -85,13 +102,40 @@ void app_main(void) {
         fclose(select);
         name[strcspn(name, "\r\n")] = 0;
     }
+    int cores = 1;
+    FILE *core_file = fopen("/sd/CORES.TXT", "r");
+    if (core_file) {
+        int digit = fgetc(core_file);
+        int tail;
+        do { tail = fgetc(core_file); } while (tail != EOF && isspace(tail));
+        cores = tail == EOF && !ferror(core_file) && (digit == '1' || digit == '2') ? digit - '0' : 0;
+        fclose(core_file);
+    } else if (errno != ENOENT) {
+        cores = 0;
+    }
+    nomi_worker_t *worker = NULL;
+    #if !CONFIG_FREERTOS_UNICORE
+    if (cores == 2) worker = nomi_worker_create();
+#endif
     size_t peak = 0;
     ESP_LOGI(tag, "starting model=%s", name);
     int64_t start = esp_timer_get_time();
-    int rc = open_file(2) ? nomi_model_run(name, &peak) : -1;
+    int rc = -1;
+    if (cores && (cores == 1 || worker) && open_file(2))
+        rc = nomi_model_run(name, &peak, worker);
     int64_t elapsed = esp_timer_get_time() - start;
+    uint32_t jobs = 0;
+    if (worker) {
+        nomi_worker_stats(worker, &jobs, NULL);
+        nomi_worker_destroy(worker);
+    }
+    ESP_LOGI(tag, "cores=%d parallel_jobs=%" PRIu32, cores, jobs);
     for (unsigned i = 0; i < sizeof(files) / sizeof(*files); i++) {
         if (!files[i]) continue;
+#ifdef NOMI_MODEL_IO_PROFILE
+        ESP_LOGI(tag, "file=%u read_bytes=%" PRIu64 " write_bytes=%" PRIu64
+                 " read_us=%" PRId64 " write_us=%" PRId64, i, reads[i], writes[i], read_us[i], write_us[i]);
+#endif
         if (fclose(files[i])) rc = -1;
         if (i >= 3) {
             char path[32]; file_path(i, path);

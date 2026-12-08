@@ -13,10 +13,18 @@ p.add_argument("model", choices=("sam", "depth", "whisper", "vilt"))
 p.add_argument("directory", type=Path, help="contains model.bin and input.bin")
 p.add_argument("chip", choices=("esp32s3", "esp32p4"))
 p.add_argument("build", type=Path, help="ESP-IDF build containing merged-binary.bin")
+p.add_argument(
+    "--cores",
+    type=int,
+    choices=(1, 2),
+    default=1,
+    help="dispatch independent planes to one or two cores",
+)
 p.add_argument("--esp-emu", default="esp-emu")
 p.add_argument("--timeout", type=int, default=14400, help="wall seconds")
 args = p.parse_args()
 directory = args.directory.resolve()
+result_name = args.chip if args.cores == 1 else f"{args.chip}-2c"
 firmware = (args.build / "merged-binary.bin").resolve(strict=True)
 files = [directory / name for name in ("model.bin", "input.bin")]
 # The card needs empty clusters for transient Q/K/V and for FatFS metadata.
@@ -30,7 +38,8 @@ with tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp
         f.truncate(size)
     subprocess.run(["mkfs.fat", "-n", "NOMI", str(card)], check=True)
     (work / "model.txt").write_text(args.model + "\n", encoding="ascii")
-    for path in [*files, work / "model.txt"]:
+    (work / "cores.txt").write_text(str(args.cores) + "\n", encoding="ascii")
+    for path in [*files, work / "model.txt", work / "cores.txt"]:
         subprocess.run(
             ["mcopy", "-i", str(card), str(path), f"::{path.name.upper()}"], check=True
         )
@@ -58,8 +67,8 @@ with tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp
         )
     finally:
         if (work / "verification.log").exists():
-            os.replace(work / "verification.log", directory / f"{args.chip}.log")
+            os.replace(work / "verification.log", directory / f"{result_name}.log")
     # Only replace a previous successful output after the entire file was extracted.
     result = work / "result.bin"
     subprocess.run(["mcopy", "-i", str(card), "::OUTPUT.BIN", str(result)], check=True)
-    result.replace(directory / f"{args.chip}.bin")
+    result.replace(directory / f"{result_name}.bin")

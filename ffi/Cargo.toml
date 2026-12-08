@@ -12,9 +12,10 @@ doctest = false
 [features]
 esp-pie = ["nomi/esp32s3-fp"]
 video = ["nomi/video"]
-esp-dual-core = []
+esp-dual-core = ["dep:nomi-esp-dispatch"]
 pointwise-fma = ["nomi/pointwise-fma"]
 espdl-transformer = ["nomi/espdl-transformer"]
 
 [dependencies]
 nomi = { path = ".." }
+nomi-esp-dispatch = { path = "../kernels/dispatch", optional = true }

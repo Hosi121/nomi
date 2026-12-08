@@ -37,7 +37,8 @@ endif()
 get_filename_component(nomi_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(cargo_dir "${CMAKE_BINARY_DIR}/nomi-cargo")
 set(archive "${cargo_dir}/${target_triple}/release/libnomi_ffi.a")
-file(GLOB_RECURSE rust_sources CONFIGURE_DEPENDS "${nomi_root}/src/*.rs" "${nomi_root}/ffi/src/*.rs")
+file(GLOB_RECURSE rust_sources CONFIGURE_DEPENDS "${nomi_root}/src/*.rs" "${nomi_root}/ffi/src/*.rs"
+     "${nomi_root}/kernels/dispatch/src/*.rs" "${nomi_root}/kernels/dispatch/Cargo.toml")
 if(CONFIG_NOMI_POINTWISE_FMA OR (CONFIG_NOMI_PIE AND IDF_TARGET STREQUAL "esp32s3"))
     list(APPEND rust_sources "${nomi_root}/kernels/esp/Cargo.toml"
          "${nomi_root}/kernels/esp/src/lib.rs")

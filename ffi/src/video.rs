@@ -180,7 +180,7 @@ pub unsafe extern "C" fn nomi_video_run_dispatched(
             arena,
             capacity,
             hooks,
-            &super::rows::DeviceRows(worker),
+            &super::rows::DeviceRows::from_raw(worker),
         )
     }
 }

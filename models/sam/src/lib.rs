@@ -141,9 +141,10 @@ impl<I: ModelIo> WeightReader<'_, I> {
                 .map_err(|_| Error::Shape)?;
             let conv = Layer::fp32(shape, bank, &bias[first..first + count], silu != 0)
                 .map_err(|_| Error::Shape)?;
-            conv.run(
+            conv.run_scheduled(
                 &a.values,
                 &mut out.values[first * plane..(first + count) * plane],
+                self.io.planes(),
             )
             .map_err(|_| Error::Shape)?;
         }

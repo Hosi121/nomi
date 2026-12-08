@@ -121,7 +121,9 @@ impl<I: ModelIo> Model<'_, I> {
             )
             .map_err(|_| Error::Shape)?;
             conv::Layer::fp32(shape, w, &bias[start..start + rows], false)
-                .and_then(|l| l.run(x, &mut y[start * n..(start + rows) * n]))
+                .and_then(|l| {
+                    l.run_scheduled(x, &mut y[start * n..(start + rows) * n], self.io.planes())
+                })
                 .map_err(|_| Error::Shape)?;
         }
         Ok(y)

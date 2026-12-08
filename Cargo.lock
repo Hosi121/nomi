@@ -147,6 +147,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nomi-esp-dispatch"
+version = "0.1.0"
+dependencies = [
+ "nomi",
+]
+
+[[package]]
 name = "nomi-esp-kernels"
 version = "0.1.0"
 
@@ -155,6 +162,7 @@ name = "nomi-ffi"
 version = "0.1.0"
 dependencies = [
  "nomi",
+ "nomi-esp-dispatch",
 ]
 
 [[package]]

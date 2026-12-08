@@ -44,14 +44,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nomi-esp-dispatch"
+version = "0.1.0"
+dependencies = [
+ "nomi",
+]
+
+[[package]]
 name = "nomi-model-io"
 version = "0.1.0"
+dependencies = [
+ "nomi",
+]
 
 [[package]]
 name = "nomi-model-runner"
 version = "0.1.0"
 dependencies = [
+ "nomi",
  "nomi-depth",
+ "nomi-esp-dispatch",
  "nomi-model-io",
  "nomi-sam",
  "nomi-vilt",

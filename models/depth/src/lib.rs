@@ -129,7 +129,11 @@ impl<I: ModelIo> Model<'_, I> {
             let layer = conv::Layer::fp32(shape(end - first)?, w, &bias[first..end], false)
                 .map_err(|_| Error::Shape)?;
             layer
-                .run(&x.data, &mut y.data[first * plane..end * plane])
+                .run_scheduled(
+                    &x.data,
+                    &mut y.data[first * plane..end * plane],
+                    self.io.planes(),
+                )
                 .map_err(|_| Error::Shape)?;
         }
         Ok(y)

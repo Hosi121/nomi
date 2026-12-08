@@ -211,7 +211,7 @@ pub unsafe extern "C" fn nomi_fp32_run_dispatched(
             arena,
             arena_floats,
             hooks,
-            &rows::DeviceRows(worker),
+            &rows::DeviceRows::from_raw(worker),
         )
     }
 }
@@ -444,7 +444,7 @@ pub unsafe extern "C" fn nomi_i8_run(
 }
 
 #[cfg(feature = "esp-dual-core")]
-mod rows;
+use nomi_esp_dispatch as rows;
 
 /// # Safety
 /// Called by the ESP-IDF component with an exclusively acquired, live worker.
@@ -509,7 +509,7 @@ unsafe fn run_i8(
         }
     };
     #[cfg(feature = "esp-dual-core")]
-    let rows = rows::DeviceRows(_worker);
+    let rows = unsafe { rows::DeviceRows::from_raw(_worker) };
     #[cfg(not(feature = "esp-dual-core"))]
     let rows = nomi::qgraph::Serial;
     let result = if let Some(reader) = reader {

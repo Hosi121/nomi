@@ -10,6 +10,11 @@ pub enum Error {
 }
 
 pub trait ModelIo {
+    /// Compute workers only access borrowed memory. File I/O stays on the caller.
+    fn planes(&self) -> &dyn nomi::conv::PlaneExecutor {
+        &nomi::conv::SerialPlanes
+    }
+
     fn len(&mut self, file: u32) -> Result<u64, Error>;
     fn read(&mut self, file: u32, offset: u64, out: &mut [u8]) -> Result<(), Error>;
     fn write(&mut self, file: u32, offset: u64, data: &[u8]) -> Result<(), Error>;

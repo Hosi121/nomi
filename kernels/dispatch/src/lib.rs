@@ -1,12 +1,14 @@
 //! The caller executes its band on its own stack while a persistent FreeRTOS
 //! worker owns the other. The join bounds the remote tensor and closure borrows.
+#![no_std]
+
 use core::ffi::c_void;
 use nomi::{
     Error,
     qgraph::{RowExecutor, RowWork},
 };
 
-pub(crate) struct DeviceRows(pub(crate) *mut c_void);
+pub struct DeviceRows(*mut c_void);
 
 unsafe extern "C" {
     fn nomi_fork(worker: *mut c_void, job: unsafe extern "C" fn(*mut c_void), remote: *mut c_void);
@@ -37,6 +39,15 @@ impl Drop for Join {
 }
 
 impl DeviceRows {
+    /// Borrow the ESP-IDF worker used for one synchronous inference.
+    ///
+    /// # Safety
+    /// The pointer must be null (serial) or refer to a live worker reserved
+    /// exclusively for this caller until the returned executor is dropped.
+    pub unsafe fn from_raw(worker: *mut c_void) -> Self {
+        Self(worker)
+    }
+
     fn split<T: Send, R: Send, F>(
         &self,
         output: &mut [T],

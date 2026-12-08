@@ -460,7 +460,7 @@ pub(crate) unsafe extern "C" fn nomi_lm_generate_mapped_dispatched(
 ) -> i32 {
     unsafe {
         mapped_generation(
-            &crate::rows::DeviceRows(worker),
+            &crate::rows::DeviceRows::from_raw(worker),
             ptr,
             len,
             b,
