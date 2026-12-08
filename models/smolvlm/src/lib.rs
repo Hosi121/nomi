@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod cache;
+mod compact;
 mod vision;
 use alloc::vec::Vec;
 use core::{cell::Cell, ffi::CStr};
@@ -144,8 +145,8 @@ fn generate(
     // of the next generated token without exposing its model or KV state.
     let pending_phase = Cell::new(None);
     let parallel = io.planes().parallelism(2, DIM * 128) > 1;
-    // Two workers share expanded row tiles. Serial decoding can stream packed
-    // bytes directly with the original 64 KiB read buffer.
+    // Batched prompt projections reuse expanded rows. Two-core decoding can
+    // reuse the same buffer for a larger tile of packed BF16 weights.
     let read_words = if parallel { 65536 } else { 16384 };
     let section = Section {
         io,
@@ -287,9 +288,12 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     io.phase(c"input");
     let mut header = [0; 24];
     io.read(0, 0, &mut header)?;
-    if &header[..8] != b"NSMOL001" {
-        return Err(Error::Format);
-    }
+    let io = &mut compact::ModelFile::open(io, &mut header)?;
+    let layout = match &header[..8] {
+        b"NSMOL001" => vision::DownLayout::Rows,
+        b"NSMOL002" => vision::DownLayout::Bands,
+        _ => return Err(Error::Format),
+    };
     let text = u64::from_le_bytes(header[8..16].try_into().unwrap());
     let table = u64::from_le_bytes(header[16..].try_into().unwrap());
     let end = io.len(0)?;
@@ -300,13 +304,19 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     let mut input_tag = [0; 8];
     io.read(1, 0, &mut input_tag)?;
     if &input_tag == b"SMIMAGE1" {
-        return cache::encode(io, text);
+        return cache::encode(io, text, layout);
     }
     let mut input = Input::open(io, &input_tag)?;
     let images = if let Some(key) = input.cache_key {
         cache::load(io, input.side, key)?
     } else {
-        vision::run(io, core::mem::take(&mut input.rgb), input.side, text)?
+        vision::run(
+            io,
+            core::mem::take(&mut input.rgb),
+            input.side,
+            text,
+            layout,
+        )?
     };
     let generated = generate(io, text, table, &input, &images)?;
     io.phase(c"tokenizer.output");

@@ -12,7 +12,7 @@ fn fingerprint(bytes: &[u8]) -> u32 {
     })
 }
 
-pub(super) fn encode(io: &mut impl ModelIo, end: u64) -> Result<()> {
+pub(super) fn encode(io: &mut impl ModelIo, end: u64, layout: vision::DownLayout) -> Result<()> {
     let mut h = [0; 4];
     io.read(1, 8, &mut h)?;
     let side = u32::from_le_bytes(h) as usize;
@@ -22,7 +22,7 @@ pub(super) fn encode(io: &mut impl ModelIo, end: u64) -> Result<()> {
     let mut rgb = zeros(side * side * 3)?;
     io.read(1, 12, &mut rgb)?;
     let key = fingerprint(&rgb);
-    let mut rows = vision::run(io, rgb, side, end)?;
+    let mut rows = vision::run(io, rgb, side, end, layout)?;
     io.phase(c"cache.write");
     let count = rows.len() / DIM;
     for f in &mut rows {

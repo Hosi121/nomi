@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from compact import COMPACT_SHA256
+from pack_vision import BAND_ARCHIVE_SHA256, ROW_ARCHIVE_SHA256, write_down
 from PIL import Image
 from safetensors import safe_open
 from transformers import AutoProcessor, Idefics3ForConditionalGeneration
@@ -19,7 +21,6 @@ from transformers.models.idefics3.processing_idefics3 import _prompt_single_imag
 REPO = "HuggingFaceTB/SmolVLM-256M-Instruct"
 REV = "d039ab0d4b9311b617e8ffec1d06c8464364aeb3"
 MODEL_SHA256 = "74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e"
-ARCHIVE_SHA256 = "14c794a7db4084c3a6215b13e3007d10b395b06953d6bd17ab3aa382682232fc"
 FILES = [
     "config.json",
     "generation_config.json",
@@ -35,9 +36,9 @@ VOCAB = 49280
 EOS = 49279
 
 
-def verify(path, expected):
+def verify(path, *expected):
     with path.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+        if hashlib.file_digest(f, "sha256").hexdigest() not in expected:
             raise ValueError(f"SHA-256 mismatch for {path}")
 
 
@@ -93,7 +94,13 @@ def pack(folder, path, tokenizer):
             w = state.get_tensor(name)
             if w.dtype != torch.bfloat16:
                 raise ValueError(f"unexpected checkpoint precision for {name}")
-            w.view(torch.uint16).numpy().astype("<u2", copy=False).tofile(f)
+            values = w.view(torch.uint16).numpy().astype("<u2", copy=False)
+            if name.startswith("model.vision_model.") and name.endswith(
+                ".mlp.fc2.weight"
+            ):
+                write_down(f, values)
+            else:
+                values.tofile(f)
 
         def pair(name):
             tensor(name + ".bias")
@@ -146,7 +153,7 @@ def pack(folder, path, tokenizer):
         table = f.tell()
         decoder_table(f, tokenizer)
         f.seek(0)
-        f.write(struct.pack("<8sQQ", b"NSMOL001", text, table))
+        f.write(struct.pack("<8sQQ", b"NSMOL002", text, table))
 
 
 def link_file(link, source):
@@ -199,10 +206,12 @@ def prepare(args):
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             temp = Path(tmp) / "model.bin"
             pack(folder / "hf", temp, proc.tokenizer)
-            verify(temp, ARCHIVE_SHA256)
+            verify(temp, BAND_ARCHIVE_SHA256)
             temp.replace(archive)
     else:
-        verify(archive, ARCHIVE_SHA256)
+        verify(
+            archive, BAND_ARCHIVE_SHA256, ROW_ARCHIVE_SHA256, *COMPACT_SHA256.values()
+        )
     if folder != args.directory.resolve():
         link_file(args.directory / "model.bin", archive)
     side = args.side or 256

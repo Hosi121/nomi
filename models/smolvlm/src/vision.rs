@@ -3,12 +3,26 @@
 use super::{Error, ModelIo, Result, zeros};
 use alloc::vec::Vec;
 use nomi::{Image, attention, conv};
+use nomi_model_io::FeatureValues;
 
 const D: usize = 768;
+const HIDDEN: usize = 4 * D;
+const HIDDEN_BAND: usize = 256;
 const PATCH: usize = 16;
 const TEXT: usize = 576;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DownLayout {
+    Rows,
+    Bands,
+}
+
+fn query_tile(n: usize) -> usize {
+    n.min(if cfg!(target_arch = "xtensa") { 16 } else { 56 })
+}
+
 struct Vision<'a, I> {
+    layout: DownLayout,
     io: &'a mut I,
     pos: u64,
     end: u64,
@@ -55,7 +69,13 @@ impl<I: ModelIo> Vision<'_, I> {
         Ok(out)
     }
 
-    fn linear(&mut self, x: &[f32], n: usize, channels: usize, bias: bool) -> Result<Vec<f32>> {
+    fn linear(
+        &mut self,
+        x: &[f32],
+        n: usize,
+        channels: usize,
+        bias: bool,
+    ) -> Result<FeatureValues> {
         let layer = self.affine(x.len() / n, channels, bias)?;
         self.project(x, n, layer, 0, channels)
     }
@@ -80,15 +100,23 @@ impl<I: ModelIo> Vision<'_, I> {
         layer: Linear,
         start: usize,
         channels: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<FeatureValues> {
         let dim = layer.dim;
         let mut bias = zeros(channels)?;
         if let Some(at) = layer.bias {
             self.read(at + 2 * start as u64, &mut bias)?;
         }
-        let chunk = (16384 / dim).clamp(1, channels);
+        let capacity = (16384 / dim).clamp(1, channels);
+        let chunk = if capacity > 1
+            && capacity < channels
+            && self.io.planes().parallelism(capacity, dim * n) == 2
+        {
+            capacity & !1
+        } else {
+            capacity
+        };
         let mut weights = zeros(dim * chunk)?;
-        let mut out = zeros(n * channels)?;
+        let mut out = FeatureValues::zeros(n * channels)?;
         for first in (0..channels).step_by(chunk) {
             let rows = chunk.min(channels - first);
             let tile = &mut weights[..rows * dim];
@@ -135,10 +163,10 @@ impl<I: ModelIo> Vision<'_, I> {
         Ok(())
     }
 
-    fn embed(&mut self, rgb: &[u8], side: usize) -> Result<Vec<f32>> {
+    fn embed(&mut self, rgb: &[u8], side: usize) -> Result<FeatureValues> {
         let grid = side / PATCH;
         let patches = grid * grid;
-        let mut data = zeros(D * patches)?;
+        let mut data = FeatureValues::zeros(D * patches)?;
         for y in 0..side {
             for x in 0..side {
                 for c in 0..3 {
@@ -195,41 +223,41 @@ impl<I: ModelIo> Vision<'_, I> {
         Ok(())
     }
 
-    fn block(&mut self, x: &mut Vec<f32>, n: usize) -> Result<()> {
+    fn block(&mut self, x: &mut FeatureValues, n: usize) -> Result<()> {
         self.io.phase(c"vision.norm");
         let saved = self.save(x)?;
         self.norm(x, n)?;
         let q = self.affine(D, D, true)?;
         let k = self.affine(D, D, true)?;
         let v = self.affine(D, D, true)?;
-        let mut attended = zeros(n * D)?;
-        let shape = attention::Shape {
-            heads: 1,
-            depth: 64,
-            channels: 64,
+        let mut attended = FeatureValues::zeros(n * D)?;
+        let mut head = attention::ProjectedHead {
             queries: n,
             keys: n,
+            depth: 64,
+            channels: 64,
+            q_stride: n,
+            k_stride: n,
+            out_stride: n,
+            tile: 1,
         };
-        let mut scores = zeros(
-            shape
-                .scratch_elements(self.io.planes())
-                .map_err(|_| Error::Shape)?,
-        )?;
-        for (h, dst) in attended.chunks_exact_mut(64 * n).enumerate() {
+        let per_query = head.scratch_elements().map_err(|_| Error::Shape)?;
+        for h in 0..D / 64 {
             self.io.phase(c"vision.qkv");
             let q = self.project(x, n, q, h * 64, 64)?;
             let k = self.project(x, n, k, h * 64, 64)?;
             let v = self.project(x, n, v, h * 64, 64)?;
             self.io.phase(c"vision.attention");
-            shape
-                .run_scheduled(
-                    [&q, &k, &v],
-                    dst,
-                    &mut scores,
-                    0.125,
-                    self.io.planes(),
-                    &mut || {},
-                )
+            let (dst, unused) = attended[h * 64 * n..].split_at_mut(64 * n);
+            // Later head outputs have no live values. For the last head all
+            // three projections are finished, so its input map is also free.
+            let scratch = if unused.is_empty() {
+                &mut x[..]
+            } else {
+                unused
+            };
+            head.tile = query_tile(n).min(scratch.len() / per_query);
+            head.run([&q, &k, &v], dst, scratch, 0.125, self.io.planes())
                 .map_err(|_| Error::Shape)?;
         }
         self.io.phase(c"vision.attn_out");
@@ -241,20 +269,22 @@ impl<I: ModelIo> Vision<'_, I> {
         self.io.phase(c"vision.ffn");
         let saved = self.save(x)?;
         self.norm(x, n)?;
-        let up = self.affine(D, 3072, true)?;
-        let down = self.affine(3072, D, true)?;
-        if self.resident {
-            *x = self.mlp(x, n, up, down)?;
+        let up = self.affine(D, HIDDEN, true)?;
+        let down = self.affine(HIDDEN, D, true)?;
+        if self.layout == DownLayout::Bands {
+            *x = self.blocked_mlp(x, n, up, down)?;
+        } else if self.resident {
+            *x = self.row_mlp(x, n, up, down)?;
         } else {
-            // Each token has an independent MLP. Reread the original weights
-            // per tile when the 3072-channel intermediate would exceed RAM.
+            // The original row-major archive can be read sequentially per
+            // token tile even when its full hidden activation does not fit.
             for first in (0..n).step_by(128) {
                 let len = 128.min(n - first);
-                let mut tile = zeros(len * D)?;
+                let mut tile = FeatureValues::zeros(len * D)?;
                 for (src, dst) in x.chunks_exact(n).zip(tile.chunks_exact_mut(len)) {
                     dst.copy_from_slice(&src[first..first + len]);
                 }
-                let delta = self.mlp(&tile, len, up, down)?;
+                let delta = self.row_mlp(&tile, len, up, down)?;
                 for (dst, src) in x.chunks_exact_mut(n).zip(delta.chunks_exact(len)) {
                     dst[first..first + len].copy_from_slice(src);
                 }
@@ -263,19 +293,50 @@ impl<I: ModelIo> Vision<'_, I> {
         self.restore(x, saved)
     }
 
-    fn mlp(&mut self, x: &[f32], n: usize, up: Linear, down: Linear) -> Result<Vec<f32>> {
-        let mut ff = self.project(x, n, up, 0, 3072)?;
-        for v in &mut ff {
-            *v *= 0.5 * (1.0 + libm::tanhf(0.797_884_6 * (*v + 0.044_715 * *v * *v * *v)));
-        }
+    fn row_mlp(&mut self, x: &[f32], n: usize, up: Linear, down: Linear) -> Result<FeatureValues> {
+        let mut ff = self.project(x, n, up, 0, HIDDEN)?;
+        activate(&mut ff);
         self.project(&ff, n, down, 0, D)
+    }
+
+    // Keep all spatial positions in each hidden-channel block. This lets
+    // every up/down weight serve the whole image on its only read from SD.
+    fn blocked_mlp(
+        &mut self,
+        x: &[f32],
+        n: usize,
+        up: Linear,
+        down: Linear,
+    ) -> Result<FeatureValues> {
+        let band = HIDDEN_BAND;
+        let mut out = FeatureValues::zeros(D * n)?;
+        let mut bias = zeros(D)?;
+        self.read(down.bias.ok_or(Error::Format)?, &mut bias)?;
+        for (dst, &b) in out.chunks_exact_mut(n).zip(&bias) {
+            dst.fill(b);
+        }
+        let rows = 16384 / band;
+        let mut weights = zeros(rows * band)?;
+        for first in (0..HIDDEN).step_by(band) {
+            let mut ff = self.project(x, n, up, first, band)?;
+            activate(&mut ff);
+            for (group, dest) in out.chunks_mut(rows * n).enumerate() {
+                let count = dest.len() / n;
+                let tile = &mut weights[..count * band];
+                let offset = first * D + group * rows * band;
+                self.read(down.weight + (2 * offset) as u64, tile)?;
+                conv::accumulate_pointwise(&ff, tile, dest, n, self.io.planes())
+                    .map_err(|_| Error::Shape)?;
+            }
+        }
+        Ok(out)
     }
 
     fn connector(&mut self, x: &[f32], grid: usize) -> Result<Vec<f32>> {
         let n = grid * grid;
         let side = grid / 4;
         let images = side * side;
-        let mut shuffled = zeros(n * D)?;
+        let mut shuffled = FeatureValues::zeros(n * D)?;
         for y in 0..grid {
             for j in 0..grid {
                 let token = (y / 4) * side + j / 4;
@@ -296,15 +357,35 @@ impl<I: ModelIo> Vision<'_, I> {
     }
 }
 
-pub(super) fn run(io: &mut impl ModelIo, rgb: Vec<u8>, side: usize, end: u64) -> Result<Vec<f32>> {
+fn activate(ff: &mut [f32]) {
+    for v in ff {
+        *v *= 0.5 * (1.0 + libm::tanhf(0.797_884_6 * (*v + 0.044_715 * *v * *v * *v)));
+    }
+}
+
+pub(super) fn run(
+    io: &mut impl ModelIo,
+    rgb: Vec<u8>,
+    side: usize,
+    end: u64,
+    layout: DownLayout,
+) -> Result<Vec<f32>> {
     let grid = side / PATCH;
     let n = grid * grid;
-    // The down projection holds input, residual, expansion and output. Leave
-    // room for the weight tile, file buffer and SDK allocations.
-    let resident = n * 4 * (3 * D + 3072) + 512 * 1024 <= io.external_ram_bytes();
+    // Three D-wide maps include the saved residual. During attention the
+    // other live buffers are one head of Q/K/V. Queries borrow unused maps.
+    // During feedforward only the selected expansion block is live.
+    let expansion = match layout {
+        DownLayout::Rows => HIDDEN,
+        DownLayout::Bands => HIDDEN_BAND,
+    };
+    let attention = 3 * 64 * n;
+    let live = 3 * D * n + attention.max(expansion * n);
+    let resident = 4 * live + 512 * 1024 <= io.external_ram_bytes();
     io.phase(c"vision.embed");
     let mut vision = Vision {
         io,
+        layout,
         pos: 24,
         end,
         resident,

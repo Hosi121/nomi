@@ -33,10 +33,27 @@ python3 models/smolvlm/compare.py target/smolvlm-coffee --output target/smolvlm-
 
 ## Input, output and limits
 
-- `model.bin` starts with `NSMOL001` and two little-endian u64 offsets for the text-model and tokenizer sections. Its 513,499,218 bytes have SHA-256 `14c794a7db4084c3a6215b13e3007d10b395b06953d6bd17ab3aa382682232fc`. The original safetensors SHA-256 is `74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e`.
+- The default `NSMOL002` and the earlier `NSMOL001` archives each occupy 513,499,218 bytes. Both start with the eight-byte marker and two little-endian u64 offsets for the text model and tokenizer. The second version stores the vision feedforward down-projection weights in blocks of 256 hidden channels. Both preserve the checkpoint’s BF16 bits. The source safetensors SHA-256 is `74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e`.
 - `input.bin` starts with `SMINPUT1`, followed by the square image side, prompt token count and generation limit as little-endian u32 values. Little-endian u32 prompt IDs and interleaved RGB8 pixels follow. The host resizes the source to a square using Lanczos. The device normalizes the pixels, computes every image embedding and replaces the contiguous image slots in the prompt. The input supports a single global image and sides from 64 through 512 in steps of 64.
-- The decoder selects the largest prefill tile that fits its 7 MiB budget for the reader, KV and activations. The 84-token caption prompt fits in one tile. Its language-model reads fall from 2,102,345,920 bytes at 80 tokens per tile to 1,890,009,280 bytes, with identical generated results. The total prompt length plus the generation limit must fit 112 tokens. The generation limit is 1 to 32. An image occupies `(side / 64)²` prompt slots. The vision encoder processes every 16×16 patch and uses the checkpoint's 32×32 positional embedding grid. The runtime compares the full feedforward working set with the reported external RAM. At 512×512 the 8 MiB S3 plan spills one 3 MiB FP32 residual to scratch file 3 and processes up to 128 positions per feedforward tile. The 32 MiB P4 plan keeps the residual and full feedforward expansion in RAM.
+- The decoder selects the largest prefill tile that fits its 7 MiB budget for the reader, KV and activations. The 84-token caption prompt fits in one tile. Its language-model reads fall from 2,102,345,920 bytes at 80 tokens per tile to 1,890,009,280 bytes, with identical generated results. The total prompt length plus the generation limit must fit 112 tokens. The generation limit is 1 to 32. An image occupies `(side / 64)²` prompt slots. The vision encoder processes every 16×16 patch and uses the checkpoint's 32×32 positional embedding grid. With the new archive the encoder expands 256 hidden channels at a time and reduces them into the output in original channel order. Each vision weight serves all image positions on one read. The residual uses RAM when its peak working set fits and SD scratch otherwise.
 - `output.bin` starts with `SMGENER1` and two little-endian u32 values giving the number of generated tokens and decoded UTF-8 bytes. Each prediction is a u32 token ID and the best two FP32 logits in descending order. The UTF-8 answer follows, including any leading space. The comparator checks every generated token including any EOS, the exact text, and both logits at each step with an absolute tolerance of 0.0005.
+
+## Model storage
+
+New preparations produce the blocked archive. To convert an existing verified archive, or to make a smaller copy for SD, run the following commands on the host. Set the final file name on the card to `MODEL.BIN`. The image cache and input formats are shared by all layouts.
+
+```sh
+python3 models/smolvlm/pack_vision.py old/model.bin blocked.bin
+python3 models/smolvlm/compact.py blocked.bin compact.bin
+```
+
+The optional compact file occupies **390,058,796 bytes**, saving 123,440,422 bytes (24.0%). A 16 KiB logical page has 128 blocks. Within a block of 64 BF16 values, the encoder keeps every low byte and stores the sign and relative high byte in four bits when their range fits. Wider blocks store all 128 original bytes. The reader loads one page and a window of file offsets on demand. This also preserves the header, tokenizer and all text weights byte for byte.
+
+| Archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Original rows | 513,499,218 | `14c794a7db4084c3a6215b13e3007d10b395b06953d6bd17ab3aa382682232fc` |
+| Hidden-channel blocks | 513,499,218 | `b6d1669668bf32d38090b9e89128afb11a5cccbfcea94a0b131a910bfd1061f0` |
+| Compact blocks | 390,058,796 | `5726b88ea7df92a3205eb15b4fcacd4c2c20d1342886a1be76290f0ecb644382` |
 
 ## Reuse one photograph for multiple questions
 
@@ -54,7 +71,7 @@ python3 models/smolvlm/compare.py target/smolvlm-ask --show --output target/smol
 
 To reproduce the exact RGB comparison, prepare a second fixture with the same question, token limit and `--image target/coffee.png`, run it on the same chip and compare the two generated `esp32s3-2c.bin` files with `cmp`. This compares the token IDs and FP32 score bits as well as the text.
 
-The `SMFEAT01` cache version is defined for the pinned SmolVLM checkpoint and the `NSMOL001` archive whose SHA-256 is listed above. Preparation verifies the complete archive digest. Firmware checks the cache marker, model tag, geometry, RGB identifier and payload checksum. Supplying an image with `--cache` also checks its resized RGB identifier, including in `--input-only` mode.
+The `SMFEAT01` cache identifies the pinned SmolVLM checkpoint and works across these weight layouts. Preparation verifies the complete archive digest. Firmware checks the cache marker, model tag, geometry, RGB identifier and payload checksum. Supplying an image with `--cache` also checks its resized RGB identifier, including in `--input-only` mode.
 
 The encode-only input is `SMIMAGE1`, a little-endian u32 side and interleaved RGB8 pixels. The cache is `SMFEAT01`, the upstream checkpoint SHA-256's first eight bytes and five little-endian u32 values giving the image side, row count, row width, FNV-1a of the RGB and FNV-1a of the payload. The payload stores little-endian FP32 rows in image-token order. A 256×256 image uses 16 rows × 576 channels, or 36,900 bytes including the header. A cached query uses `SMQUERY1` with the same three length fields as a raw question, the RGB identifier as a u32, then prompt IDs. The 39-token example requires 180 bytes, and the 33-token color question requires 156 bytes.
 
@@ -90,14 +107,19 @@ The following comparison uses the identical 256×256 cat input, two cores and th
 
 ## 512×512 caption
 
-On the 512×512 caption, the 8 MiB and 32 MiB placement plans returned identical native output with SHA-256 `9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721`. Selecting the two-worker attention tile geometry gives the following host allocation and traffic measurements. The text decoder reads 1,890,009,280 bytes in both plans.
+The 84-token prompt generated “Coffee in a red cup.” followed by EOS. The original, blocked and compact layouts reproduce the same seven IDs, 14 FP32 scores and UTF-8 bytes. The 121-byte result has SHA-256 `9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721`. The largest difference from Transformers' top two logits was 0.0000763.
 
-| 512×512 placement | Requested heap peak | Vision model bytes read | Scratch bytes written | Scratch bytes read |
-| --- | ---: | ---: | ---: | ---: |
-| 8 MiB | 7,216,720 | 980,390,424 | 75,497,472 | 75,497,472 |
-| 32 MiB | 22,158,672 | 187,021,848 | 0 | 0 |
+The table uses the serial native runner and the same 512×512 RGB input. Peak heap counts live bytes requested by Rust. Model reads include image encoding, generation and token decoding. The ordinary language weights account for 1,890,009,280 bytes of these reads.
 
-The native runner completed the 512×512 caption for both placements. The corresponding S3 and P4 emulator runs were stopped during vision block 4 and block 2 of 12, respectively, to prioritize the 256×256 photo questions and cache workflows within the session deadline.
+| Placement and archive | Peak heap | Model bytes read | Scratch bytes written / read |
+| --- | ---: | ---: | ---: |
+| 8 MiB, original runtime and rows | 7,192,144 | 2,870,399,781 | 75,497,472 / 75,497,472 |
+| 8 MiB, blocked | 7,507,280 | 2,077,031,205 | 75,497,472 / 75,497,472 |
+| 8 MiB, compact blocked | 7,524,308 | 1,599,246,688 | 75,497,472 / 75,497,472 |
+| 32 MiB, original runtime and rows | 22,134,096 | 2,077,031,205 | 0 / 0 |
+| 32 MiB, blocked | 10,653,008 | 2,077,031,205 | 0 / 0 |
+
+At 8 MiB, each block of 256 hidden channels serves all 1,024 image patches on its only weight read. This removes 793,368,576 bytes of model traffic, at a cost of 315,136 bytes of additional peak heap. At 32 MiB, the previous plan already read each weight once. Keeping one hidden-channel block live at a time saves 11,481,088 bytes of heap. The native encoder also reproduced the original feature bytes at every supported image side from 64 to 512. [Archive hashes, memory and target measurements](../../verification/smolvlm_storage.json)
 
 ## Repeated questions on the emulators
 

@@ -1,0 +1,339 @@
+{
+  "checkpoint": "HuggingFaceTB/SmolVLM-256M-Instruct@d039ab0d4b9311b617e8ffec1d06c8464364aeb3",
+  "baseline_source": "f363f274373f26da45ddf4b051476896575a4995",
+  "reference_receipt": "smolvlm.json",
+  "units": "Bytes are unrounded. ESP-EMU 1.5.0, ESP-IDF 5.5.2, S3 160 MHz/8 MiB PSRAM, P4 rev3 400 MHz/32 MiB. Each target sample is one fresh two-core boot, time in guest microseconds.",
+  "archives": {
+    "rows": {
+      "bytes": 513499218,
+      "sha256": "14c794a7db4084c3a6215b13e3007d10b395b06953d6bd17ab3aa382682232fc"
+    },
+    "bands": {
+      "bytes": 513499218,
+      "sha256": "b6d1669668bf32d38090b9e89128afb11a5cccbfcea94a0b131a910bfd1061f0"
+    },
+    "compact_bands": {
+      "bytes": 390058796,
+      "sha256": "5726b88ea7df92a3205eb15b4fcacd4c2c20d1342886a1be76290f0ecb644382",
+      "expanded_sha256": "b6d1669668bf32d38090b9e89128afb11a5cccbfcea94a0b131a910bfd1061f0"
+    },
+    "compact_rows": {
+      "bytes": 390058508,
+      "sha256": "bde860dbe6e757650fa93208c6b664c152d30a4460dda99219c19adcefe4e563",
+      "expanded_sha256": "14c794a7db4084c3a6215b13e3007d10b395b06953d6bd17ab3aa382682232fc"
+    }
+  },
+  "host_caption_512": {
+    "8_MiB": {
+      "rows_baseline": {
+        "peak_rust_heap": 7192144,
+        "files": {
+          "0": {
+            "read_bytes": 2870399781,
+            "read_calls": 68219,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "1": {
+            "read_bytes": 786788,
+            "read_calls": 4,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "2": {
+            "read_bytes": 0,
+            "read_calls": 0,
+            "write_bytes": 121,
+            "written_extent": 121
+          },
+          "3": {
+            "read_bytes": 75497472,
+            "read_calls": 2304,
+            "write_bytes": 75497472,
+            "written_extent": 3145728
+          }
+        },
+        "output_sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721"
+      },
+      "bands": {
+        "peak_rust_heap": 7507280,
+        "files": {
+          "0": {
+            "read_bytes": 2077031205,
+            "read_calls": 42887,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "1": {
+            "read_bytes": 786788,
+            "read_calls": 4,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "2": {
+            "read_bytes": 0,
+            "read_calls": 0,
+            "write_bytes": 121,
+            "written_extent": 121
+          },
+          "3": {
+            "read_bytes": 75497472,
+            "read_calls": 2304,
+            "write_bytes": 75497472,
+            "written_extent": 3145728
+          }
+        },
+        "output_sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721",
+        "top2_logit_max_abs": 7.62939453125e-05
+      },
+      "compact_bands": {
+        "peak_rust_heap": 7524308,
+        "files": {
+          "0": {
+            "read_bytes": 1599246688,
+            "read_calls": 130270,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "1": {
+            "read_bytes": 786788,
+            "read_calls": 4,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "2": {
+            "read_bytes": 0,
+            "read_calls": 0,
+            "write_bytes": 121,
+            "written_extent": 121
+          },
+          "3": {
+            "read_bytes": 75497472,
+            "read_calls": 2304,
+            "write_bytes": 75497472,
+            "written_extent": 3145728
+          }
+        },
+        "output_sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721"
+      }
+    },
+    "32_MiB": {
+      "rows_baseline": {
+        "peak_rust_heap": 22134096,
+        "files": {
+          "0": {
+            "read_bytes": 2077031205,
+            "read_calls": 42767,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "1": {
+            "read_bytes": 786788,
+            "read_calls": 4,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "2": {
+            "read_bytes": 0,
+            "read_calls": 0,
+            "write_bytes": 121,
+            "written_extent": 121
+          }
+        },
+        "output_sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721"
+      },
+      "bands": {
+        "peak_rust_heap": 10653008,
+        "files": {
+          "0": {
+            "read_bytes": 2077031205,
+            "read_calls": 42887,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "1": {
+            "read_bytes": 786788,
+            "read_calls": 4,
+            "write_bytes": 0,
+            "written_extent": 0
+          },
+          "2": {
+            "read_bytes": 0,
+            "read_calls": 0,
+            "write_bytes": 121,
+            "written_extent": 121
+          }
+        },
+        "output_sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721"
+      }
+    }
+  },
+  "fixtures": {
+    "caption512": {
+      "input.bin": {
+        "bytes": 786788,
+        "sha256": "83d283452873905a34f14c0d65819c7292ac58cbbb33694a2d03467baa0ac81b"
+      },
+      "output.bin": {
+        "bytes": 121,
+        "sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721"
+      },
+      "transformers": {
+        "ids": [
+          27232,
+          281,
+          253,
+          2382,
+          7118,
+          30,
+          49279
+        ],
+        "text": " Coffee in a red cup.",
+        "eos": true,
+        "question": "What is in this picture? Answer briefly."
+      }
+    },
+    "encode256": {
+      "input.bin": {
+        "bytes": 196620,
+        "sha256": "d2b69dabc2edd4314f93f218316a0b3cde53797d9c1f78882ee282ec69b71071"
+      },
+      "output.bin": {
+        "bytes": 36900,
+        "sha256": "503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351"
+      }
+    },
+    "color_from_cache": {
+      "input.bin": {
+        "bytes": 156,
+        "sha256": "8559caf19e6f630267127b710fa4d1b07c49d75a6e9dbf1a336f3769e3f13ac8"
+      },
+      "output.bin": {
+        "bytes": 104,
+        "sha256": "609eb6df2b1e8babeb3b5c7a6a9cef06664a56484d7bd02d6070bf513446fb84"
+      },
+      "cache.bin": {
+        "bytes": 36900,
+        "sha256": "503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351"
+      },
+      "transformers": {
+        "ids": [
+          378,
+          7118,
+          314,
+          2382,
+          30,
+          49279
+        ],
+        "text": " The cup is red.",
+        "eos": true,
+        "question": "What color is the cup?"
+      }
+    }
+  },
+  "target_runs": {
+    "base-profile": {
+      "configuration": "Original row-major vision and original language matrices.",
+      "profiled": true,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "encode256",
+            "archive": "rows",
+            "firmware_sha256": "1b6534b1085d51d1f83993a238ab53abb8b274b558b2b97ef6c605f7b11250f9",
+            "elapsed_us": 429558366,
+            "peak_rust_heap": 5618688,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 19959,
+            "io_us": 17088687,
+            "phase_us": {
+              "input": 136283,
+              "vision.embed": 2890686,
+              "vision.norm": 673970,
+              "vision.qkv": 91619535,
+              "vision.attention": 25421330,
+              "vision.attn_out": 32934499,
+              "vision.ffn": 270258274,
+              "vision.connector": 5618512,
+              "cache.write": 5121
+            }
+          }
+        ]
+      }
+    },
+    "packed-profile": {
+      "configuration": "256-hidden-channel packed projection and balanced workers with the original language matrix loops and tiled four-query attention.",
+      "profiled": true,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "color_from_cache",
+            "archive": "rows",
+            "firmware_sha256": "dc668de18086866f2791fef4943450e1f54be418246c08fcc935abc845e6391b",
+            "elapsed_us": 315100607,
+            "peak_rust_heap": 3117000,
+            "model_read": 1617302168,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 20340,
+            "io_us": 145938459,
+            "phase_us": {
+              "input": 96886,
+              "cache.read": 8023,
+              "language.prefill": 128466314,
+              "language.decode": 186528343,
+              "tokenizer.output": 886
+            }
+          }
+        ]
+      }
+    }
+  },
+  "native_geometry": {
+    "check": "Byte-identical original and blocked connector cache at both 8 MiB and 32 MiB placements. The coffee input at each side was resized from the 512 fixture.",
+    "outputs": [
+      {
+        "side": 64,
+        "connector_output_bytes": 2340,
+        "cache_sha256": "3ec2ee2f4bfca5fe957da18c7dfd412a236a12d23056a23acd621a7edfb80736"
+      },
+      {
+        "side": 128,
+        "connector_output_bytes": 9252,
+        "cache_sha256": "d6939728b68fff798a9e4913c4320c7d3ee278a6c9d08acb1f25d110a3b39afc"
+      },
+      {
+        "side": 192,
+        "connector_output_bytes": 20772,
+        "cache_sha256": "edba7c7b1a2897b15182f0a365b6a5f5db96ff12d99ea0cd5834009584e34896"
+      },
+      {
+        "side": 256,
+        "connector_output_bytes": 36900,
+        "cache_sha256": "9d51fd34014a1f8a61530e8293434a0bb3ab50fb0d40b712c7de9cd5cbfbf44c"
+      },
+      {
+        "side": 320,
+        "connector_output_bytes": 57636,
+        "cache_sha256": "abc526c92fd21fb613d2dfedbccd52931355ef35d593bccf6abe72a8183d90dc"
+      },
+      {
+        "side": 384,
+        "connector_output_bytes": 82980,
+        "cache_sha256": "3605c7fcf3a3699c9f51544b518ea4e18a1dc459fd6364a03969af59cc8db453"
+      },
+      {
+        "side": 448,
+        "connector_output_bytes": 112932,
+        "cache_sha256": "7c8b1eeda22784162f3b3203245f0ffbc539d739e02c5656e2141992da874b84"
+      },
+      {
+        "side": 512,
+        "connector_output_bytes": 147492,
+        "cache_sha256": "3738145c7d136d887ea6421256173a3fa208b73895367f9f00b5a881f90170e9"
+      }
+    ]
+  }
+}
