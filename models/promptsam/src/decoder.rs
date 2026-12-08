@@ -1,6 +1,8 @@
 use super::{
-    ModelIo, Result, Vec, filled,
-    layers::{Features, Model, attend, cubic, cubic_axis},
+    Error, ModelIo, Result, Vec, filled,
+    layers::{Features, Model, attend},
+    masks::{Masks, mask_logits, shuffle_phases},
+    try_map,
 };
 
 #[derive(Clone, Copy)]
@@ -104,166 +106,266 @@ impl Prompts {
     }
 }
 
+// A singleton projection may serve every prompt until the first image-to-token
+// attention updates the shared image. Subsequent image states are query-specific.
+fn sample(inputs: &[Features], i: usize) -> &Features {
+    &inputs[if inputs.len() == 1 { 0 } else { i }]
+}
+
 fn project_attention(
     model: &mut Model<'_, impl ModelIo>,
-    q: &Features,
-    k: &Features,
-    v: &Features,
+    q: &[Features],
+    k: &[Features],
+    v: &[Features],
     width: usize,
-) -> Result<Features> {
-    let q = model.linear(q, width)?;
-    let k = model.linear(k, width)?;
-    let v = model.linear(v, width)?;
-    let out = attend(
-        model.io.planes(),
-        [&q.values, &k.values, &v.values],
-        q.positions,
-        k.positions,
-        width,
-        8,
-    )?;
+) -> Result<Vec<Features>> {
+    let q = model.linear_batch(q, width)?;
+    let k = model.linear_batch(k, width)?;
+    let v = model.linear_batch(v, width)?;
+    finish_attention(model, q, k, v, width)
+}
+
+fn finish_attention(
+    model: &mut Model<'_, impl ModelIo>,
+    q: Vec<Features>,
+    k: Vec<Features>,
+    v: Vec<Features>,
+    width: usize,
+) -> Result<Vec<Features>> {
+    let count = q.len().max(k.len());
+    let mut output = Vec::new();
+    output.try_reserve_exact(count).map_err(|_| Error::Memory)?;
+    for i in 0..count {
+        let (q, k, v) = (sample(&q, i), sample(&k, i), sample(&v, i));
+        output.push(attend(
+            model.io.planes(),
+            [&q.values, &k.values, &v.values],
+            q.positions,
+            k.positions,
+            width,
+            8,
+        )?);
+    }
     drop((q, k, v));
-    model.linear(&out, 256)
+    model.linear_batch(&output, 256)
+}
+
+// Materialize the position-adjusted source only while its matrix is read.
+// Image keys are otherwise retained in their original form for the residual.
+fn token_to_image(
+    model: &mut Model<'_, impl ModelIo>,
+    tokens: &[Features],
+    pe: &[Features],
+    images: &[Features],
+    dense: &Features,
+) -> Result<Vec<Features>> {
+    let q = model.linear_batch(&positioned(tokens, pe)?, 128)?;
+    let k = model.linear_batch(&try_map(images, &mut |image| image.plus(dense))?, 128)?;
+    let v = model.linear_batch(images, 128)?;
+    finish_attention(model, q, k, v, 128)
+}
+
+fn image_to_token(
+    model: &mut Model<'_, impl ModelIo>,
+    images: &[Features],
+    dense: &Features,
+    tokens: &[Features],
+    pe: &[Features],
+) -> Result<Vec<Features>> {
+    let q = model.linear_batch(&try_map(images, &mut |image| image.plus(dense))?, 128)?;
+    let k = model.linear_batch(&positioned(tokens, pe)?, 128)?;
+    let v = model.linear_batch(tokens, 128)?;
+    finish_attention(model, q, k, v, 128)
 }
 
 fn upscale(
     model: &mut Model<'_, impl ModelIo>,
-    x: &Features,
+    x: &[Features],
     grid: usize,
-    channels: usize,
-    norm: bool,
-) -> Result<Features> {
-    let mut out = model.linear(x, channels * 4)?;
+) -> Result<Vec<Features>> {
+    let channels = 64;
+    let mut outputs = model.linear_batch(x, channels * 4)?;
     let side = grid * 2;
-    out.channels = channels;
-    out.positions = side * side;
-    // The four output phases of each channel are consecutive. Permute one
-    // channel at a time and reuse the projection allocation for the result.
-    let mut phases = filled(out.positions, 0f32)?;
-    for dest in out.values.chunks_exact_mut(out.positions) {
-        phases.copy_from_slice(dest);
-        for (y, row) in dest.chunks_exact_mut(side).enumerate() {
-            for (x, pixel) in row.iter_mut().enumerate() {
-                let phase = (y % 2) * 2 + x % 2;
-                *pixel = phases[phase * grid * grid + (y / 2) * grid + x / 2];
-            }
+    // The four phases of each output channel are consecutive. The scratch
+    // stores one channel and is reused across all images in the batch.
+    let mut phases = filled(side * side, 0f32)?;
+    for out in &mut outputs {
+        out.channels = channels;
+        out.positions = side * side;
+        for dest in out.values.chunks_exact_mut(out.positions) {
+            shuffle_phases(dest, grid, &mut phases);
         }
     }
-    if norm {
-        model.group_norm(&mut out)?;
+    drop(phases);
+    model.group_norm_batch(&mut outputs)?;
+    outputs.iter_mut().for_each(Features::gelu);
+    Ok(outputs)
+}
+
+fn add_each(lhs: &mut [Features], rhs: impl AsRef<[Features]>) -> Result<()> {
+    let rhs = rhs.as_ref();
+    if lhs.len() != rhs.len() {
+        return Err(Error::Shape);
     }
-    out.gelu();
-    Ok(out)
+    for (a, b) in lhs.iter_mut().zip(rhs) {
+        a.add(b)?;
+    }
+    Ok(())
 }
 
-pub struct Masks {
-    pub scores: [f32; 3],
-    pub low: Features,
+fn positioned(inputs: &[Features], pe: &[Features]) -> Result<Vec<Features>> {
+    let mut features = try_map(inputs, &mut Features::copy)?;
+    add_each(&mut features, pe)?;
+    Ok(features)
 }
 
-pub fn decode(
+pub(super) fn decode(
     model: &mut Model<'_, impl ModelIo>,
     prompts: &Prompts,
     image: &Features,
-    points: &[Point; 6],
+    points: &[[Point; 6]],
     w: usize,
     h: usize,
-) -> Result<Masks> {
-    let pe = prompts.tokens(points, w, h)?;
-    let mut queries = pe.copy()?;
-    let mut keys = image.copy()?;
+) -> Result<Vec<Masks>> {
+    let pe = try_map(points, &mut |p| prompts.tokens(p, w, h))?;
+    let mut queries = try_map(&pe, &mut Features::copy)?;
+    let mut keys = Vec::new();
     for layer in 0..2 {
+        let image_states = if layer == 0 {
+            core::slice::from_ref(image)
+        } else {
+            &keys
+        };
         if layer != 0 {
-            queries.add(&pe)?;
+            add_each(&mut queries, &pe)?;
         }
-        queries.add(&project_attention(
-            model, &queries, &queries, &queries, 256,
-        )?)?;
-        model.norm(&mut queries, 1e-5)?;
-        let k = keys.plus(&prompts.dense)?;
-        queries.add(&project_attention(
-            model,
-            &queries.plus(&pe)?,
-            &k,
-            &keys,
-            128,
-        )?)?;
-        model.norm(&mut queries, 1e-5)?;
-        queries.add(&model.mlp(&queries, 2048, 256, 1)?)?;
-        model.norm(&mut queries, 1e-5)?;
-        keys.add(&project_attention(
-            model,
-            &k,
-            &queries.plus(&pe)?,
-            &queries,
-            128,
-        )?)?;
-        model.norm(&mut keys, 1e-5)?;
-    }
-    queries.add(&project_attention(
-        model,
-        &queries.plus(&pe)?,
-        &keys.plus(&prompts.dense)?,
-        &keys,
-        128,
-    )?)?;
-    model.norm(&mut queries, 1e-5)?;
-    let features = upscale(model, &keys, prompts.grid, 64, true)?;
-    drop(keys);
-    let pixels = upscale(model, &features, prompts.grid * 2, 32, false)?;
-    drop(features);
-    let mut low = Features::zeros(3, pixels.positions)?;
-    for i in 0..3 {
-        let vector = model.mlp(&queries.token(i + 2)?, 256, 32, 2)?;
-        let dest = &mut low.values[i * pixels.positions..(i + 1) * pixels.positions];
-        for (&weight, channel) in vector
-            .values
-            .iter()
-            .zip(pixels.values.chunks_exact(pixels.positions))
-        {
-            for (result, &v) in dest.iter_mut().zip(channel) {
-                *result += weight * v;
+        let update = project_attention(model, &queries, &queries, &queries, 256)?;
+        add_each(&mut queries, update)?;
+        model.norm_batch(&mut queries, 1e-5)?;
+        let update = token_to_image(model, &queries, &pe, image_states, &prompts.dense)?;
+        add_each(&mut queries, update)?;
+        model.norm_batch(&mut queries, 1e-5)?;
+        let update = model.mlp_batch(&queries, 2048, 256, 1)?;
+        add_each(&mut queries, update)?;
+        model.norm_batch(&mut queries, 1e-5)?;
+        let mut image_updates = image_to_token(model, image_states, &prompts.dense, &queries, &pe)?;
+        for (i, update) in image_updates.iter_mut().enumerate() {
+            for (dst, &old) in update
+                .values
+                .iter_mut()
+                .zip(sample(image_states, i).values.iter())
+            {
+                let delta = *dst;
+                *dst = old + delta;
             }
         }
+        model.norm_batch(&mut image_updates, 1e-5)?;
+        keys = image_updates;
     }
-    let iou = model.mlp(&queries.token(0)?, 256, 4, 2)?;
-    Ok(Masks {
-        scores: [iou.values[1], iou.values[2], iou.values[3]],
-        low,
-    })
+    let update = token_to_image(model, &queries, &pe, &keys, &prompts.dense)?;
+    add_each(&mut queries, update)?;
+    drop(pe);
+    model.norm_batch(&mut queries, 1e-5)?;
+    let features = upscale(model, &keys, prompts.grid)?;
+    drop(keys);
+    // The four-phase transpose filter precedes the three hypernetworks in
+    // the archive. Retain its 33,280 bytes so the stream remains sequential.
+    let bias = model.floats(32 * 4)?;
+    let weights = model.floats(32 * 4 * 64)?;
+    let mut vectors = Vec::new();
+    vectors.try_reserve_exact(3).map_err(|_| Error::Memory)?;
+    for i in 0..3 {
+        vectors.push(model.mlp_batch(&try_map(&queries, &mut |q| q.token(i + 2))?, 256, 32, 2)?);
+    }
+    let ious = model.mlp_batch(&try_map(&queries, &mut |q| q.token(0))?, 256, 4, 2)?;
+    drop(queries);
+    let mut masks = Vec::new();
+    masks
+        .try_reserve_exact(features.len())
+        .map_err(|_| Error::Memory)?;
+    for (i, (input, iou)) in features.into_iter().zip(ious).enumerate() {
+        let coefficients = [&vectors[0][i], &vectors[1][i], &vectors[2][i]];
+        let low = mask_logits(
+            model.io.planes(),
+            &input,
+            prompts.grid * 2,
+            &bias,
+            &weights,
+            coefficients,
+        )?;
+        masks.push(Masks {
+            low,
+            scores: [iou.values[1], iou.values[2], iou.values[3]],
+        });
+    }
+    Ok(masks)
 }
 
-impl Masks {
-    pub fn write(
-        &self,
-        io: &mut impl ModelIo,
-        offset: u64,
-        grid: usize,
-        w: usize,
-        h: usize,
-    ) -> Result<()> {
-        io.write(2, offset, bytemuck::cast_slice(&self.scores))?;
-        let bytes = (w * h).div_ceil(8);
-        let mut packed = filled(bytes, 0u8)?;
-        let low = grid * 4;
-        let mut xs = filled(w, [(0usize, 0f32); 4])?;
-        for (x, wx) in xs.iter_mut().enumerate() {
-            *wx = cubic_axis(x, low, w);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Position-dependent FP32 weights let us verify the entire stream is read
+    // exactly once, as well as whether distinct prompt activations stay isolated.
+    #[derive(Default)]
+    struct Weights {
+        bytes: usize,
+    }
+
+    impl ModelIo for Weights {
+        fn len(&mut self, _file: u32) -> Result<u64> {
+            Ok(u64::MAX)
         }
-        for (c, logits) in self.low.values.chunks_exact(low * low).enumerate() {
-            packed.fill(0);
-            for y in 0..h {
-                let wy = cubic_axis(y, low, h);
-                for (x, wx) in xs.iter().enumerate() {
-                    let v = cubic(wx, &wy, |iy, ix| logits[iy * low + ix]);
-                    if v >= 0. {
-                        let i = y * w + x;
-                        packed[i / 8] |= 1 << (i % 8);
-                    }
-                }
+        fn read(&mut self, file: u32, offset: u64, out: &mut [u8]) -> Result<()> {
+            assert_eq!(file, 0);
+            assert_eq!(self.bytes as u64, offset);
+            for (index, dest) in out.chunks_exact_mut(4).enumerate() {
+                let word = offset as usize / 4 + index;
+                let value = ((word * 17 % 53) as f32 - 26.) / 64.;
+                dest.copy_from_slice(&value.to_le_bytes());
             }
-            io.write(2, offset + 12 + c as u64 * bytes as u64, &packed)?;
+            self.bytes += out.len();
+            Ok(())
         }
-        Ok(())
+        fn write(&mut self, _file: u32, _offset: u64, _data: &[u8]) -> Result<()> {
+            Err(Error::Io)
+        }
+    }
+
+    #[test]
+    fn shared_and_conditioned_image_projections_match_separate_attention() {
+        let features = |positions, seed| {
+            let mut x = Features::zeros(16, positions).unwrap();
+            for (j, pixel) in x.values.iter_mut().enumerate() {
+                *pixel = (((j + seed) * 29 % 61) as f32 - 30.) / 32.;
+            }
+            x
+        };
+        let prompts = [features(11, 0), features(11, 7), features(11, 2)];
+        let shared = [features(5, 23)];
+        let conditioned = [features(5, 23), features(5, 8), features(5, 3)];
+        let verify = |q: &[Features], k: &[Features], v: &[Features]| {
+            let project = |q: &[Features], k: &[Features], v: &[Features]| {
+                let mut io = Weights::default();
+                let mut model = Model::new(&mut io, 0, u64::MAX).unwrap();
+                let features = project_attention(&mut model, q, k, v, 8).unwrap();
+                (features, io.bytes)
+            };
+            let (actual, bytes) = project(q, k, v);
+            for (i, result) in actual.iter().enumerate() {
+                let (single, single_bytes) = project(
+                    core::slice::from_ref(sample(q, i)),
+                    core::slice::from_ref(sample(k, i)),
+                    core::slice::from_ref(sample(v, i)),
+                );
+                assert_eq!(bytes, single_bytes);
+                assert_eq!(&*result.values, &*single[0].values);
+            }
+            assert_ne!(&*actual[0].values, &*actual[1].values);
+        };
+        verify(&prompts, &shared, &shared);
+        verify(&shared, &prompts, &prompts);
+        verify(&prompts, &conditioned, &conditioned);
+        verify(&conditioned, &prompts, &prompts);
     }
 }

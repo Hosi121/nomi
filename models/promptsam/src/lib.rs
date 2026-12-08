@@ -7,6 +7,7 @@ use nomi_model_io::{Error, ModelIo};
 mod decoder;
 mod encoder;
 mod layers;
+mod masks;
 mod session;
 pub use session::{EncodedImage, Point, Predictor};
 type Result<T> = core::result::Result<T, Error>;
@@ -15,6 +16,20 @@ fn filled<T: Clone>(size: usize, value: T) -> Result<Vec<T>> {
     let mut values = Vec::new();
     values.try_reserve_exact(size).map_err(|_| Error::Memory)?;
     values.resize(size, value);
+    Ok(values)
+}
+
+// The decoder maps the same small lists of feature tensors through many
+// operations. Keep allocation and error cleanup in one implementation.
+#[inline(never)]
+fn try_map<T, U>(items: &[T], map: &mut dyn FnMut(&T) -> Result<U>) -> Result<Vec<U>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(items.len())
+        .map_err(|_| Error::Memory)?;
+    for item in items {
+        values.push(map(item)?);
+    }
     Ok(values)
 }
 
@@ -62,6 +77,12 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     }
     let stride = image.dims.bytes_per_query() as u64;
     let mut predictor = Predictor::new(io, image)?;
+    let capacity = predictor.batch_capacity().min(queries);
+    let mut pending = Vec::new();
+    pending
+        .try_reserve_exact(capacity)
+        .map_err(|_| Error::Memory)?;
+    let mut offset = 0u64;
     for i in 0..queries {
         let mut count = [0u8; 4];
         predictor.io().read(1, position, &mut count)?;
@@ -82,7 +103,14 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
                 label: word(fields, 8) as i32,
             };
         }
-        predictor.predict(&points[..count], i as u64 * stride)?;
+        pending.push(predictor.pad(&points[..count])?);
+        if pending.len() == capacity || i + 1 == queries {
+            predictor.predict_padded(&pending, offset)?;
+            offset = offset
+                .checked_add(pending.len() as u64 * stride)
+                .ok_or(Error::Shape)?;
+            pending.clear();
+        }
     }
     if position != input_size {
         return Err(Error::Format);

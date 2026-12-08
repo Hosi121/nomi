@@ -1,9 +1,9 @@
 //! Image and prompt tokens use channel-major layout so linear maps can use the
 //! same tiled FP32 convolution kernel on the host and both ESP targets.
-use super::{Error, ModelIo, Result, Vec, filled};
+use super::{Error, ModelIo, Result, Vec, filled, try_map};
 use nomi::{
     Image, attention,
-    conv::{Conv2d, Layer},
+    conv::{Conv2d, Fp32, Layer, PlaneExecutor},
 };
 
 use nomi_model_io::FeatureValues;
@@ -64,6 +64,13 @@ impl Features {
         Ok(token)
     }
 }
+
+type FilterTileJob<'job> = dyn for<'tile> FnMut(
+        &Layer<'tile, Fp32<'tile>>,
+        core::ops::Range<usize>,
+        &dyn PlaneExecutor,
+    ) -> Result<()>
+    + 'job;
 
 pub struct Model<'a, I> {
     pub io: &'a mut I,
@@ -144,111 +151,196 @@ impl<'a, I: ModelIo> Model<'a, I> {
         if height * cols != input.positions || width * input.positions != output.len() {
             return Err(Error::Shape);
         }
-        let row = input.channels * k * k;
+        let image = Image {
+            channels: input.channels,
+            height,
+            width: cols,
+        };
+        self.filter_tiles(image, k, bias, &mut |layer, range, executor| {
+            layer
+                .run_scheduled(&input.values, &mut output[range], executor)
+                .map_err(|_| Error::Shape)
+        })
+    }
+
+    // A decoder batch has independent activations and identical learned filters.
+    // Apply each weight tile to every query before advancing the SD cursor.
+    pub fn linear_batch(&mut self, inputs: &[Features], width: usize) -> Result<Vec<Features>> {
+        let x = inputs.first().ok_or(Error::Shape)?;
+        if x.positions == 11 {
+            return self.linear_tokens(inputs, width);
+        }
+        let image = Image {
+            channels: x.channels,
+            height: 1,
+            width: x.positions,
+        };
+        let bias = self.floats(width)?;
+        let mut outputs = try_map(inputs, &mut |input| {
+            if input.channels != x.channels || input.positions != x.positions {
+                return Err(Error::Shape);
+            }
+            Features::zeros(width, x.positions)
+        })?;
+        self.filter_tiles(image, 1, &bias, &mut |layer, range, executor| {
+            for (input, output) in inputs.iter().zip(&mut outputs) {
+                layer
+                    .run_scheduled(&input.values, &mut output.values[range.clone()], executor)
+                    .map_err(|_| Error::Shape)?;
+            }
+            Ok(())
+        })?;
+        Ok(outputs)
+    }
+
+    // Each decoder query has eleven sparse tokens. Pack independent positions
+    // into complete pointwise strips, then discard the unused tail lanes before
+    // attention or normalization can access them.
+    fn linear_tokens(&mut self, inputs: &[Features], width: usize) -> Result<Vec<Features>> {
+        let first = &inputs[0];
+        let n = first.positions;
+        let stride =
+            (inputs.len() * n).next_multiple_of(if cfg!(target_arch = "xtensa") { 8 } else { 14 });
+        let mut packed = Features::zeros(first.channels, stride)?;
+        for (i, input) in inputs.iter().enumerate() {
+            if input.channels != first.channels || input.positions != n {
+                return Err(Error::Shape);
+            }
+            for (dst, src) in packed
+                .values
+                .chunks_exact_mut(stride)
+                .zip(input.values.chunks_exact(n))
+            {
+                dst[i * n..(i + 1) * n].copy_from_slice(src);
+            }
+        }
+        let projected = self.linear(&packed, width)?;
+        drop(packed);
+        let mut outputs = try_map(inputs, &mut |_| Features::zeros(width, n))?;
+        for (i, output) in outputs.iter_mut().enumerate() {
+            for (src, dest) in projected
+                .values
+                .chunks_exact(stride)
+                .zip(output.values.chunks_exact_mut(n))
+            {
+                dest.copy_from_slice(&src[i * n..(i + 1) * n]);
+            }
+        }
+        Ok(outputs)
+    }
+
+    #[inline(never)]
+    fn filter_tiles(
+        &mut self,
+        image: Image,
+        k: usize,
+        bias: &[f32],
+        apply: &mut FilterTileJob<'_>,
+    ) -> Result<()> {
+        let row = image.channels * k * k;
         let tile_rows = self.tile.len() / row;
+        let width = bias.len();
         if tile_rows == 0 || self.position + width as u64 * row as u64 * 4 > self.end {
             return Err(Error::Format);
         }
+        let plane = image.height * image.width;
         for first in (0..width).step_by(tile_rows) {
             let rows = (width - first).min(tile_rows);
             let weights = &mut self.tile[..rows * row];
             self.io
                 .read(0, self.position, bytemuck::cast_slice_mut(weights))?;
             self.position += (weights.len() * 4) as u64;
-            let shape = Conv2d::new(
-                Image {
-                    channels: input.channels,
-                    height,
-                    width: cols,
-                },
-                rows,
-                [k; 2],
-                [1; 2],
-                [k / 2; 2],
-                1,
-            )
-            .map_err(|_| Error::Shape)?;
-            Layer::fp32(shape, weights, &bias[first..first + rows], false)
-                .and_then(|layer| {
-                    layer.run_scheduled(
-                        &input.values,
-                        &mut output[first * input.positions..(first + rows) * input.positions],
-                        self.io.planes(),
-                    )
-                })
+            let shape = Conv2d::new(image, rows, [k; 2], [1; 2], [k / 2; 2], 1)
                 .map_err(|_| Error::Shape)?;
+            let layer = Layer::fp32(shape, weights, &bias[first..first + rows], false)
+                .map_err(|_| Error::Shape)?;
+            apply(
+                &layer,
+                first * plane..(first + rows) * plane,
+                self.io.planes(),
+            )?;
         }
         Ok(())
     }
 
     pub fn norm(&mut self, x: &mut Features, epsilon: f32) -> Result<()> {
-        let weights = self.floats(x.channels)?;
-        let bias = self.floats(x.channels)?;
-        let mut mean = filled(x.positions, 0f32)?;
-        let mut inv = filled(x.positions, 0f32)?;
-        for row in x.values.chunks_exact(x.positions) {
-            for (sum, &v) in mean.iter_mut().zip(row) {
-                *sum += v;
+        self.norm_batch(core::slice::from_mut(x), epsilon)
+    }
+
+    pub fn norm_batch(&mut self, inputs: &mut [Features], epsilon: f32) -> Result<()> {
+        let channels = inputs.first().ok_or(Error::Shape)?.channels;
+        let weights = self.floats(channels)?;
+        let bias = self.floats(channels)?;
+        for x in inputs {
+            let mut mean = filled(x.positions, 0f32)?;
+            let mut inv = filled(x.positions, 0f32)?;
+            for row in x.values.chunks_exact(x.positions) {
+                for (sum, &v) in mean.iter_mut().zip(row) {
+                    *sum += v;
+                }
             }
-        }
-        for m in &mut mean {
-            *m /= x.channels as f32;
-        }
-        for row in x.values.chunks_exact(x.positions) {
-            for ((var, &m), &v) in inv.iter_mut().zip(&mean).zip(row) {
-                *var += (v - m) * (v - m);
+            for m in &mut mean {
+                *m /= x.channels as f32;
             }
-        }
-        for v in &mut inv {
-            *v = 1. / libm::sqrtf(*v / x.channels as f32 + epsilon);
-        }
-        for (i, row) in x.values.chunks_exact_mut(x.positions).enumerate() {
-            for ((v, &m), &scale) in row.iter_mut().zip(&mean).zip(&inv) {
-                *v = ((*v - m) * scale) * weights[i] + bias[i];
+            for row in x.values.chunks_exact(x.positions) {
+                for ((var, &m), &v) in inv.iter_mut().zip(&mean).zip(row) {
+                    *var += (v - m) * (v - m);
+                }
+            }
+            for v in &mut inv {
+                *v = 1. / libm::sqrtf(*v / x.channels as f32 + epsilon);
+            }
+            for (i, row) in x.values.chunks_exact_mut(x.positions).enumerate() {
+                for ((v, &m), &scale) in row.iter_mut().zip(&mean).zip(&inv) {
+                    *v = ((*v - m) * scale) * weights[i] + bias[i];
+                }
             }
         }
         Ok(())
     }
 
-    pub fn group_norm(&mut self, x: &mut Features) -> Result<()> {
-        let scale = self.floats(x.channels)?;
-        let bias = self.floats(x.channels)?;
-        let n = x.values.len() as f32;
-        let mean = x
-            .values
-            .chunks(64)
-            .map(|b| b.iter().sum::<f32>())
-            .sum::<f32>()
-            / n;
-        let var = x
-            .values
-            .chunks(64)
-            .map(|b| b.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>())
-            .sum::<f32>()
-            / n;
-        let inv = 1. / libm::sqrtf(var + 1e-5);
-        for (c, row) in x.values.chunks_exact_mut(x.positions).enumerate() {
-            for v in row {
-                *v = (*v - mean) * inv * scale[c] + bias[c];
+    pub fn group_norm_batch(&mut self, inputs: &mut [Features]) -> Result<()> {
+        let channels = inputs.first().ok_or(Error::Shape)?.channels;
+        let scale = self.floats(channels)?;
+        let bias = self.floats(channels)?;
+        for x in inputs {
+            let n = x.values.len() as f32;
+            let mean = x
+                .values
+                .chunks(64)
+                .map(|b| b.iter().sum::<f32>())
+                .sum::<f32>()
+                / n;
+            let var = x
+                .values
+                .chunks(64)
+                .map(|b| b.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>())
+                .sum::<f32>()
+                / n;
+            let inv = 1. / libm::sqrtf(var + 1e-5);
+            for (c, row) in x.values.chunks_exact_mut(x.positions).enumerate() {
+                for v in row {
+                    *v = (*v - mean) * inv * scale[c] + bias[c];
+                }
             }
         }
         Ok(())
     }
 
-    pub fn mlp(
+    pub fn mlp_batch(
         &mut self,
-        x: &Features,
+        x: &[Features],
         hidden: usize,
         out: usize,
         layers: usize,
-    ) -> Result<Features> {
-        let mut y = self.linear(x, hidden)?;
-        y.gelu();
+    ) -> Result<Vec<Features>> {
+        let mut y = self.linear_batch(x, hidden)?;
         for _ in 1..layers {
-            y = self.linear(&y, hidden)?;
-            y.gelu();
+            y.iter_mut().for_each(Features::gelu);
+            y = self.linear_batch(&y, hidden)?;
         }
-        self.linear(&y, out)
+        y.iter_mut().for_each(Features::gelu);
+        self.linear_batch(&y, out)
     }
 }
 

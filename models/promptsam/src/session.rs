@@ -204,9 +204,35 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
         })
     }
 
-    /// Write three FP32 quality scores followed by three packed masks to file
-    /// two, at the requested offset. Each invocation accepts a fresh query.
+    /// Write the three scores and masks for a fresh query at the specified offset.
     pub fn predict(&mut self, points: &[Point], output_offset: u64) -> Result<()> {
+        self.predict_many(&[points], output_offset)
+    }
+
+    /// Evaluate independent prompts against this image, writing one ordinary
+    /// three-mask record per prompt in order. Each microbatch streams the
+    /// decoder's matrices once. A later call may use entirely new prompts.
+    pub fn predict_many(&mut self, queries: &[&[Point]], output_offset: u64) -> Result<()> {
+        if queries.is_empty() {
+            return Err(Error::Format);
+        }
+        let stride = self.image.dims.bytes_per_query() as u64;
+        (queries.len() as u64)
+            .checked_mul(stride)
+            .and_then(|bytes| output_offset.checked_add(bytes))
+            .ok_or(Error::Shape)?;
+        let mut offset = output_offset;
+        for group in queries.chunks(self.batch_capacity()) {
+            let padded = super::try_map(group, &mut |points| self.pad(points))?;
+            self.predict_padded(&padded, offset)?;
+            offset = offset
+                .checked_add(group.len() as u64 * stride)
+                .ok_or(Error::Shape)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn pad(&self, points: &[Point]) -> Result<[Point; 6]> {
         let shape = self.image.dims;
         if !(1..=6).contains(&points.len())
             || points.iter().any(|p| {
@@ -217,32 +243,73 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
         {
             return Err(Error::Format);
         }
-        output_offset
-            .checked_add(shape.bytes_per_query() as u64)
-            .ok_or(Error::Shape)?;
         let mut padded = [decoder::PAD; 6];
         padded[..points.len()].copy_from_slice(points);
-        self.model.position = self.start;
-        self.model.io.phase(c"decoder");
-        let masks = decoder::decode(
-            &mut self.model,
-            &self.prompts,
-            &self.image.features,
-            &padded,
-            shape.width,
-            shape.height,
-        )?;
-        if self.model.position != self.model.end {
-            return Err(Error::Format);
+        Ok(padded)
+    }
+
+    pub(super) fn batch_capacity(&self) -> usize {
+        let tokens = self.image.features.positions;
+        // Shared image features and position encoding have 256 channels each.
+        // Each prompt can also own an image state (256), positioned input or
+        // residual output (256), and attention projection (128) concurrently.
+        // The fixed margins cover the weight tile and sparse-token MLPs.
+        let shared = 2 * 256 * tokens * size_of::<f32>() + (256 << 10);
+        let per_query = 640 * tokens * size_of::<f32>() + (256 << 10);
+        // The largest supported board has 32 MiB. Also bound native callers
+        // that use the default, unspecified RAM budget.
+        let ram = self.model.io.external_ram_bytes().min(32 << 20);
+        (ram.saturating_sub(shared) / per_query).max(1)
+    }
+
+    pub(super) fn predict_padded(
+        &mut self,
+        mut queries: &[[Point; 6]],
+        mut offset: u64,
+    ) -> Result<()> {
+        let shape = self.image.dims;
+        let stride = shape.bytes_per_query() as u64;
+        offset
+            .checked_add(queries.len() as u64 * stride)
+            .ok_or(Error::Shape)?;
+        let mut batch = queries.len();
+        while !queries.is_empty() {
+            let n = batch.min(queries.len());
+            self.model.position = self.start;
+            self.model.io.phase(c"decoder");
+            let masks = match decoder::decode(
+                &mut self.model,
+                &self.prompts,
+                &self.image.features,
+                &queries[..n],
+                shape.width,
+                shape.height,
+            ) {
+                Err(Error::Memory) if n > 1 => {
+                    // No outputs were published. Retry from the first decoder
+                    // weight if another application allocation limits this run.
+                    batch = n.div_ceil(2);
+                    continue;
+                }
+                other => other?,
+            };
+            if self.model.position != self.model.end {
+                return Err(Error::Format);
+            }
+            self.model.io.phase(c"output");
+            for m in masks {
+                m.write(
+                    self.model.io,
+                    offset,
+                    shape.grid(),
+                    shape.width,
+                    shape.height,
+                )?;
+                offset += stride;
+            }
+            queries = &queries[n..];
         }
-        self.model.io.phase(c"output");
-        masks.write(
-            self.model.io,
-            output_offset,
-            shape.grid(),
-            shape.width,
-            shape.height,
-        )
+        Ok(())
     }
 
     pub(super) fn io(&mut self) -> &mut I {

@@ -55,7 +55,7 @@ cargo run --release --manifest-path models/runner/Cargo.toml --features promptsa
 python3 models/promptsam/verify.py target/promptsam-small-256/{input,reference,output}.bin
 ```
 
-At encoder side 256, both emulators returned all nine masks and scores byte for byte as computed by native Rust. All 129,600 mask decisions agreed with upstream PyTorch. The maximum absolute score error was 0.00000209. With two cores, the first S3 and P4 implementations used 83.069 and 47.920 guest seconds, with 2,862,784 bytes of peak Rust heap. The final release firmware used 83.144 and 47.934 seconds. Peak heap fell to 2,474,212 bytes on S3 and 2,474,176 on P4. At side 512 the P4 completed the full RGB request in 196.171 guest seconds using 11,120,320 bytes of peak live Rust allocations with the original resident implementation. The S3 completed the same full 512-side request using the head-by-head and token-strip plan in 597.154 guest seconds with 5,921,472 bytes of peak live Rust allocations. Both outputs matched native Rust and all nine PyTorch masks, with maximum score error 0.00000075. These comparisons use upstream inference at the same resolution. [Small checkpoint, input and device measurements](../../verification/promptsam_small.json)
+At encoder side 256, both emulators returned all nine masks and scores byte for byte as computed by native Rust. All 129,600 mask decisions agreed with upstream PyTorch. The maximum absolute score error was 0.00000209. With two cores, the first S3 and P4 implementations used 83.069 and 47.920 guest seconds, with 2,862,784 bytes of peak Rust heap. The release measured in that encoder comparison used 83.144 and 47.934 seconds. Peak heap fell to 2,474,212 bytes on S3 and 2,474,176 on P4. At side 512 the P4 completed the full RGB request in 196.171 guest seconds using 11,120,320 bytes of peak live Rust allocations with the original resident implementation. The S3 completed the same full 512-side request using the head-by-head and token-strip plan in 597.154 guest seconds with 5,921,472 bytes of peak live Rust allocations. Both outputs matched native Rust and all nine PyTorch masks, with maximum score error 0.00000075. These comparisons use upstream inference at the same resolution. [Small checkpoint, input and device measurements](../../verification/promptsam_small.json)
 
 At encoder side 384, both emulators completed the full RGB-to-mask request using 5,423,296 bytes of peak Rust heap. S3 took 279.724 guest seconds and P4 took 101.405. All nine masks matched the same-resolution PyTorch reference, with maximum score error 0.00000126. At side 256 with a 2 MiB placement budget, the head and token strips reduced peak Rust heap to 1,571,520 bytes on both emulators. These low-memory runs read 193,186,000 model bytes.
 
@@ -79,7 +79,9 @@ For later questions, both devices can encode the image at 256, save the Small em
 
 With the Rust API, call `EncodedImage::encode` with RGB888 and the source geometry.
 Construct a `Predictor` with that value and call `predict` each time new points
-or a box arrive. The predictor retains the image and its dense positional encoding.
+or a box arrive. Call `predict_many` with a slice of independent queries when several
+are available together. Each writes the same three-mask record at consecutive offsets.
+The predictor retains the image and its dense positional encoding.
 An application can call `EncodedImage::save` and later `EncodedImage::load` when
 the image and the first process have gone away.
 
@@ -254,3 +256,61 @@ covers 444 combinations of heads, queries, channels and keys. Run it with
 `quint test verification/attention_queries.qnt --backend typescript`.
 
 The machine-readable run record includes checksums, UART receipts, scopes and upstream comparisons. [EfficientSAM verification](../../verification/promptsam.json)
+
+## Decode several independent prompts in one weight pass
+
+Both `ESAMRGB1` and `ESAMDEC1` accept several queries about one image.
+For each group that fits in memory, the decoder reads a learned filter tile
+once and applies it to every query. Each two-way attention softmax sees only
+that query's tokens. The first token-to-image layer shares the projected
+image keys and values, and the first image-to-token layer shares its projected
+image queries. After the first image update every query has its own image state.
+The eleven sparse prompt and output tokens use complete projection strips.
+Padding lanes are discarded before the following attention or normalization.
+
+The layer scheduler reserves memory for the stored image, dense positional
+encoding and live decoder tensors. It releases the position-adjusted image
+after each projection. For the final 2× upsampling it keeps the 33,280-byte
+filter while reading the hypernetworks. Four output channels at a time
+contribute to the three mask logits in training order. The decoder rearranges
+only the three accumulated planes into image coordinates.
+
+At encoder side 256 the resulting group limit is eight for an 8 MiB S3 and
+35 for a 32 MiB P4. At side 512 those limits are two and ten. Longer
+requests continue with the remaining queries in order. If a decoder allocation
+fails, the predictor retries a smaller group before publishing its masks. The output scaler caches four horizontal
+bicubic rows in strips of up to 256 columns. The horizontal and vertical
+sums retain the original order at edges and between strips.
+
+The full-size output fixture uses the original 1072×603 dog photograph,
+a 256×256 image encoder and the same three prompts rescaled to the source
+coordinates. Use the pinned checkout and checkpoint from the first example
+to reproduce the independent reference and compare the native result.
+
+```sh
+qs='[[[522.6,335,1],[549.4,395.3,1]],[[616.4,381.9,1],[522.6,348.4,0]],[[569.5,234.5,2],[770.5,576.2,3]]]'
+dir=target/promptsam-photo
+mkdir -p "$dir"
+ln -sf ../promptsam-run/model.bin "$dir/model.bin"
+python3 models/promptsam/prepare.py "$src" "$src/weights/efficient_sam_vitt.pt" \
+  "$src/figs/examples/dogs.jpg" "$dir" --size 1072 603 --side 256 --queries "$qs" --input-only
+cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- "$dir"
+python3 models/promptsam/verify.py "$dir"/{input,reference,output}.bin
+```
+
+A decoder-only request uses the same `qs` with the encode/save/decode procedure
+above. The output file contains nine mask planes and nine FP32 quality scores.
+
+To collect a two-core result from either checkout, run the following with an
+ESP-IDF 5.5.2 environment. `dir` must contain `model.bin`, `input.bin` and
+its verified native `output.bin`. Use an independent build directory for each
+checkout and chip. The benchmark checks every extracted output byte.
+
+```sh
+chip=esp32s3
+build="$PWD/target/promptsam-profile-$chip"
+idf.py -C examples/model-sd -B "$build" -D IDF_TARGET="$chip" \
+  -D SDKCONFIG="$build/sdkconfig" -D NOMI_MODELS=promptsam \
+  -D NOMI_MODEL_IO_PROFILE=ON build merge-bin
+python3 tools/bench_model_sd.py promptsam "$dir" "$chip" "$build" --cores 2 --rounds 2
+```
