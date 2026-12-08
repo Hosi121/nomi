@@ -1,0 +1,202 @@
+{
+  "environment": {
+    "baseline_commit": "f363f274373f26da45ddf4b051476896575a4995",
+    "whisper_source": "235bcaab5eeebbbd8b178e9c209ddec1208252bc",
+    "esp_idf": "5.5.2",
+    "esp_emu": "1.5.0",
+    "esp32s3": "160 MHz, 8 MiB PSRAM, default FP register-load kernel on",
+    "esp32p4": "revision 3.1, 400 MHz, 32 MiB PSRAM",
+    "build": "Whisper-only release, default separate multiply/add, IO_PROFILE on. Same frozen ESP harness, worker scheduler and toolchain on both sides. Combined adds the shared projected attention and aligned scratch APIs.",
+    "timer": "One guest-time sample per core count / chip / variant, including model and scratch SD I/O through output write. Excludes file close and unmount. Each full run boots separately."
+  },
+  "fixtures": {
+    "ja": {
+      "model_sha256": "cf7a57b008d3ac530c81b1e33e3c04b659d8f6d24021bd6ba78cb21978bc18e4",
+      "pcm_sha256": "f6851b7462659b7fb118f4dd814efd2a5d28fc8a56e37a2be5a2820cdaaac1ab",
+      "reference_sha256": "f88731a4e3fbac22a1c8057eaccad66d744015fbb9efb6024b9d12e223c59e3b",
+      "greedy_ids": [
+        42,
+        5998,
+        24293,
+        22041,
+        22570,
+        50257
+      ],
+      "utf8": "Kを確認する"
+    },
+    "en": {
+      "model_sha256": "022832f579dfb43db9bc5ba9b683e04f4ba31457c32adf51261508ad12fdaa38",
+      "pcm_sha256": "a29462b8ebd467318000e683b9117ade46230d3255ed2024e7db894abd9b38c9",
+      "reference_sha256": "78f05fd397db50f03d902e9ea5fe27fed8ee6617a0ee1d6a8e4c870bc9730ecf",
+      "greedy_ids": [
+        843,
+        523,
+        616,
+        5891,
+        3399,
+        1265,
+        407,
+        644,
+        534,
+        1499,
+        460,
+        466,
+        329,
+        345,
+        11,
+        1265,
+        644,
+        345,
+        460,
+        466,
+        329,
+        534,
+        1499,
+        13,
+        50256
+      ],
+      "utf8": " And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+    }
+  },
+  "variants": {
+    "baseline": "December 9 frozen baseline with disjoint encoder phase markers.",
+    "combined": "Selected query projections, padded self-K, chip-specific token tiles, channel-major MLP / spool and batched prompt.",
+    "english-combined": "Same combined firmware with tiny.en/JFK.",
+    "english-baseline": "Same baseline firmware with tiny.en/JFK."
+  },
+  "native_state_parity": {
+    "scope": "Bitwise equality of all 1,500 x 384 values after convolution plus positional encoding, after each of four encoder blocks, after post-normalization, and every 384-dimensional final decoder state for each fixture.",
+    "ja": {
+      "bytes": 13837824,
+      "sha256": "2f4b6881859b0835ef458507e23e8ab4e88500d3d2f07ee4d348c1b41935852e",
+      "encoder_f32": 3456000,
+      "decoder_f32": 3456
+    },
+    "en": {
+      "bytes": 13863936,
+      "sha256": "5e84b16c35ae2e064b69ca1f33f46119c2a149e43397c97f206a4fae8609b326",
+      "encoder_f32": 3456000,
+      "decoder_f32": 9984
+    }
+  },
+  "attention_head": {
+    "fixture": "JSUT, first trained encoder layer/head from independent OpenAI PyTorch, 1,500 positions x 64 features. Candidate/canonical Rust output compared bitwise on the device. Q variants include preparation of a 1,512-position physical K stride.",
+    "input_sha256": "2222429d17e84135f127a97ffa026622bb55199eca17628b08f366b10c51c95d",
+    "output_sha256": "77c3f7ac2a79e1eedf83dbe4cbcef1939552cda86c78e3dde775e8dc0415cf3c",
+    "compared_f32": 96000,
+    "max_abs_vs_pytorch": 4.649162292480469e-06,
+    "methods": {
+      "legacy": "Generic shared four-query attention.",
+      "key56": "K as coefficients, tile 56; measured only on this head.",
+      "query16": "Q as coefficients, tile 16.",
+      "query56": "Q as coefficients, tile 56.",
+      "query112": "Q as coefficients, tile 112."
+    },
+    "runs": [
+      {
+        "chip": "esp32s3",
+        "cores": 1,
+        "guest_us": {
+          "legacy": 11949222,
+          "key56": 10688298,
+          "query16": 8933261,
+          "query56": 10597141,
+          "query112": 11033177
+        }
+      },
+      {
+        "chip": "esp32s3",
+        "cores": 2,
+        "guest_us": {
+          "legacy": 6000363,
+          "key56": 5579423,
+          "query16": 4546719,
+          "query56": 5339452,
+          "query112": 5604913
+        }
+      },
+      {
+        "chip": "esp32p4",
+        "cores": 1,
+        "guest_us": {
+          "legacy": 3763423,
+          "key56": 3334031,
+          "query16": 3846076,
+          "query56": 3269162,
+          "query112": 3389577
+        }
+      },
+      {
+        "chip": "esp32p4",
+        "cores": 2,
+        "guest_us": {
+          "legacy": 1891008,
+          "key56": 1718941,
+          "query16": 1968080,
+          "query56": 1654033,
+          "query112": 1719684
+        }
+      }
+    ]
+  },
+  "trained_mlp": {
+    "fixture": "112 post-attention rows from JSUT, first trained encoder block, 384 to 1,536 to 384 channels; each run reads the same packed weights. All variants matched the scalar-order reference bits.",
+    "input_sha256": "186be512ae81745a6d7308e77cf841f74c6edafd3c4bf08261ed9263c20f60c3",
+    "output_sha256": "60ed906fafa39a3c563714e6c5bbc6f51f4f264a72e454369400ed9e6268a7e6",
+    "compared_f32": 43008,
+    "max_abs_vs_pytorch": 6.198883056640625e-06,
+    "methods": "baseline uses 16-token tiles and inter-projection transposes; lean variants retain channel-major activations through GELU; suffix gives token width.",
+    "runs": [
+      {
+        "chip": "esp32s3",
+        "cores": 2,
+        "guest_us": {
+          "baseline": 1772926,
+          "lean14": 2490367,
+          "lean16": 1744065,
+          "lean28": 2490889,
+          "lean56": 2479123,
+          "lean112": 2478042
+        }
+      },
+      {
+        "chip": "esp32p4",
+        "cores": 2,
+        "guest_us": {
+          "baseline": 1241329,
+          "lean14": 954957,
+          "lean16": 1228677,
+          "lean28": 954123,
+          "lean56": 949670,
+          "lean112": 949066
+        }
+      }
+    ]
+  },
+  "firmware_sha256": {
+    "head": {
+      "esp32s3": "942d34fad97b4b0888876bfb3edd5218472a642983e0ec386c862ad48cc1bdd6",
+      "esp32p4": "ddc8cb42b69eeeab2250bccf82e85b108dfe5d8e45f9bda5e8c5dfda2c3b526f"
+    },
+    "mlp": {
+      "esp32s3": "c2f93052bf5a692cbd3cd6c0889cd25ea929b28fc2726acfa1f271f812d11a92",
+      "esp32p4": "a8c6a3751c832e90eee56bde9ae5240d2375ced42ebdf4a4e8c4ee255d54dbeb"
+    },
+    "baseline": {
+      "esp32s3": "4c86d0da54d7ed417463faf6e3cfd5c433a2b4b48e3c55e3ac33e7019f314359",
+      "esp32p4": "a2d333951e509d229d8816ca891effc9f302114341d979812e25834b829eb684"
+    },
+    "combined": {
+      "esp32s3": "1f3da0e1b7453049ae66b82e72dfe3fe0eb85860c007355d1d499753e2895d05",
+      "esp32p4": "131a7b43ee92409f579f7d7eb321711ae90f23d4601e0651a180676edfb6b828"
+    }
+  },
+  "full_runs": [
+    {"variant":"baseline","chip":"esp32s3","cores":1,"guest_us":621946477,"rust_heap_B":7288562,"model_read_B":289902308,"input_read_B":66538,"output_written_B":56,"scratch_read_B":194480640,"scratch_write_B":50798592,"scratch_calls":12844,"scratch_seeks":12177,"sd_read_us":58820699,"sd_write_us":9793549,"parallel_jobs":0,"phase_us":{"input":22013,"frontend":12646788,"encoder":212294,"encoder_projections":65277766,"encoder_attention":291879970,"encoder_mlp":131836695,"cross_projections":33893215,"decoder":66116364,"vocabulary":20059851,"output":1367}},
+    {"variant":"baseline","chip":"esp32s3","cores":2,"guest_us":373197186,"rust_heap_B":7288562,"model_read_B":289902308,"input_read_B":66538,"output_written_B":56,"scratch_read_B":194480640,"scratch_write_B":50798592,"scratch_calls":12844,"scratch_seeks":12177,"sd_read_us":58874707,"sd_write_us":9787524,"parallel_jobs":15740,"phase_us":{"input":22038,"frontend":7553636,"encoder":212295,"encoder_projections":37057296,"encoder_attention":149128366,"encoder_mlp":75639570,"cross_projections":19790504,"decoder":63731025,"vocabulary":20060941,"output":1359}},
+    {"variant":"baseline","chip":"esp32p4","cores":2,"guest_us":195866627,"rust_heap_B":7288562,"model_read_B":289902308,"input_read_B":66538,"output_written_B":56,"scratch_read_B":194480640,"scratch_write_B":50798592,"scratch_calls":12844,"scratch_seeks":12177,"sd_read_us":41086383,"sd_write_us":4974750,"parallel_jobs":15740,"phase_us":{"input":13268,"frontend":3007106,"encoder":123429,"encoder_projections":28080124,"encoder_attention":48079656,"encoder_mlp":53480288,"cross_projections":14570921,"decoder":34853760,"vocabulary":13656834,"output":1163}},
+    {"variant":"combined","chip":"esp32s3","cores":1,"guest_us":478172190,"rust_heap_B":7190258,"model_read_B":240205028,"input_read_B":66538,"output_written_B":56,"scratch_read_B":139258368,"scratch_write_B":50872320,"scratch_calls":1440,"scratch_seeks":911,"sd_read_us":45316184,"sd_write_us":4875878,"parallel_jobs":0,"phase_us":{"input":22011,"frontend":12646782,"encoder":212357,"encoder_projections":62417502,"encoder_attention":178260774,"encoder_mlp":130334556,"cross_projections":31016565,"decoder":43199373,"vocabulary":20060748,"output":1368}},
+    {"variant":"combined","chip":"esp32s3","cores":2,"guest_us":288355884,"rust_heap_B":7190258,"model_read_B":240205028,"input_read_B":66538,"output_written_B":56,"scratch_read_B":139258368,"scratch_write_B":50872320,"scratch_calls":1440,"scratch_seeks":911,"sd_read_us":45363607,"sd_write_us":4875569,"parallel_jobs":25812,"phase_us":{"input":22033,"frontend":7553647,"encoder":212336,"encoder_projections":34200502,"encoder_attention":94046046,"encoder_mlp":74137285,"cross_projections":16906269,"decoder":41215486,"vocabulary":20060758,"output":1365}},
+    {"variant":"combined","chip":"esp32p4","cores":2,"guest_us":149279725,"rust_heap_B":7171826,"model_read_B":240205028,"input_read_B":66538,"output_written_B":56,"scratch_read_B":139258368,"scratch_write_B":50872320,"scratch_calls":1440,"scratch_seeks":911,"sd_read_us":32107586,"sd_write_us":2980381,"parallel_jobs":21340,"phase_us":{"input":13268,"frontend":3007099,"encoder":123482,"encoder_projections":19600787,"encoder_attention":42530892,"encoder_mlp":38193452,"cross_projections":9837537,"decoder":22609424,"vocabulary":13362547,"output":1159}}
+  ]
+}
