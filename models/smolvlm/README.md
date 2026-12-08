@@ -16,7 +16,7 @@ cargo run --release --manifest-path models/runner/Cargo.toml --features smolvlm 
 python3 models/smolvlm/compare.py target/smolvlm-coffee
 ```
 
-For additional questions or images, pass `--input-only --model-dir target/smolvlm-cat` to create a fixture using the existing model archive and tokenizer. This mode skips the host generation and can run with the local tokenizer files after the original safetensors file has been removed.
+For additional questions or images, pass `--input-only --offline --model-dir target/smolvlm-cat` to create a fixture using the existing model archive and tokenizer. This mode skips the host generation and can run with the local tokenizer files after the original safetensors file has been removed.
 
 The default input is a 256×256 Chelsea cat photograph and the question “What is shown? Cat, coffee, or a person?” The same question produces “Cat” on the cat photograph and “Coffee” on the coffee photograph. Both responses finish with EOS. At the checkpoint's native 512×512 resolution the coffee photograph also supports an open-ended question.
 
@@ -38,7 +38,29 @@ python3 models/smolvlm/compare.py target/smolvlm-coffee --output target/smolvlm-
 - The decoder selects the largest prefill tile that fits its 7 MiB budget for the reader, KV and activations. The 84-token caption prompt fits in one tile. Its language-model reads fall from 2,102,345,920 bytes at 80 tokens per tile to 1,890,009,280 bytes, with identical generated results. The total prompt length plus the generation limit must fit 112 tokens. The generation limit is 1 to 32. An image occupies `(side / 64)²` prompt slots. The vision encoder processes every 16×16 patch and uses the checkpoint's 32×32 positional embedding grid. The runtime compares the full feedforward working set with the reported external RAM. At 512×512 the 8 MiB S3 plan spills one 3 MiB FP32 residual to scratch file 3 and processes up to 128 positions per feedforward tile. The 32 MiB P4 plan keeps the residual and full feedforward expansion in RAM.
 - `output.bin` starts with `SMGENER1` and two little-endian u32 values giving the number of generated tokens and decoded UTF-8 bytes. Each prediction is a u32 token ID and the best two FP32 logits in descending order. The UTF-8 answer follows, including any leading space. The comparator checks every generated token including any EOS, the exact text, and both logits at each step with an absolute tolerance of 0.0005.
 
+## Reuse one photograph for multiple questions
+
+The encode-only job writes the image's projected FP32 connector rows to `OUTPUT.BIN`. Keep this file as `CACHE.BIN` on the SD card. Every subsequent question supplies only prompt IDs and the cached image's identifier. The reader validates the cache before passing its contents to the language decoder. Each question starts a fresh language context.
+
+This example uses a cache generated on the S3 to answer a new question on that same target. The query preparation reads only the tokenizer and cache. It works after the original photograph and source safetensors are removed. To regenerate a Transformers reference, supply the source photograph using `--image` and omit `--input-only`. The host-side SD runner copies the feature file to the private card for each invocation.
+
+```sh
+python3 models/smolvlm/prepare.py target/smolvlm-encode --encode-only --model-dir target/smolvlm-cat --image target/coffee.png --offline
+python3 tools/run_model_sd.py smolvlm target/smolvlm-encode esp32s3 target/models/build-esp32s3 --cores 2
+python3 models/smolvlm/prepare.py target/smolvlm-ask --model-dir target/smolvlm-cat --cache target/smolvlm-encode/esp32s3-2c.bin --question 'What color is the cup?' --input-only --offline
+python3 tools/run_model_sd.py smolvlm target/smolvlm-ask esp32s3 target/models/build-esp32s3 --cores 2
+python3 models/smolvlm/compare.py target/smolvlm-ask --show --output target/smolvlm-ask/esp32s3-2c.bin
+```
+
+To reproduce the exact RGB comparison, prepare a second fixture with the same question, token limit and `--image target/coffee.png`, run it on the same chip and compare the two generated `esp32s3-2c.bin` files with `cmp`. This compares the token IDs and FP32 score bits as well as the text.
+
+The `SMFEAT01` cache version is defined for the pinned SmolVLM checkpoint and the `NSMOL001` archive whose SHA-256 is listed above. Preparation verifies the complete archive digest. Firmware checks the cache marker, model tag, geometry, RGB identifier and payload checksum. Supplying an image with `--cache` also checks its resized RGB identifier, including in `--input-only` mode.
+
+The encode-only input is `SMIMAGE1`, a little-endian u32 side and interleaved RGB8 pixels. The cache is `SMFEAT01`, the upstream checkpoint SHA-256's first eight bytes and five little-endian u32 values giving the image side, row count, row width, FNV-1a of the RGB and FNV-1a of the payload. The payload stores little-endian FP32 rows in image-token order. A 256×256 image uses 16 rows × 576 channels, or 36,900 bytes including the header. A cached query uses `SMQUERY1` with the same three length fields as a raw question, the RGB identifier as a u32, then prompt IDs. The 39-token example requires 180 bytes, and the 33-token color question requires 156 bytes.
+
 ## Reference comparisons
+
+Native cache reuse on the coffee photograph returned byte-identical outputs to the raw RGB mode for the default question (“Coffee”) and “What color is the cup?” (“The cup is red.”). Equality covers every token, both FP32 scores per token and the decoded answer including EOS handling.
 
 The native Rust runner matched Transformers on these photographs. A 128×128 probe returned “Cat” for both photos when asked to choose between a cat and a person. The 256×256 pair uses an identical prompt and gives distinct, correct answers.
 
@@ -53,7 +75,18 @@ The color question decodes to “The cup is red.” The final row decodes to “
 
 ## ESP emulator measurements
 
-The 128×128 Chelsea smoke test asked “Is this a cat or a person? Answer in one word.” Both targets generated token 9497 (“ Cat”) followed by EOS and matched the native Rust output byte for byte. These one-core runs read 725,797,356 model bytes and peaked at 2,418,272 bytes of requested Rust heap. Elapsed guest time was 501.689 s on the 8 MiB ESP32-S3 and 193.672 s on the 32 MiB ESP32-P4 using ESP-EMU 1.5.0.
+Per-input hashes, independent reference tokens, target timings, heap peaks and cache comparisons are recorded together. [Checked run receipt](../../verification/smolvlm.json)
+
+The 128×128 Chelsea smoke test asked “Is this a cat or a person? Answer in one word.” Both targets generated token 9497 (“ Cat”) followed by EOS and matched the native Rust output byte for byte. The initial compact archive used the same trained weights and an earlier tokenizer table. The recorded ordinary token and EOS decode identically with both tables. These one-core runs read 725,797,356 model bytes and peaked at 2,418,272 bytes of requested Rust heap. Elapsed guest time was 501.689 s on the 8 MiB ESP32-S3 and 193.672 s on the 32 MiB ESP32-P4 using ESP-EMU 1.5.0.
+
+Both emulators returned “Cat” and “Coffee” for the same 256×256 question on the two photographs. Their generation files matched the native files byte for byte. With vision projections scheduled over two cores and serial language matrices, the coffee run took 825.328 s on S3 and 302.177 s on P4.
+
+The following comparison uses the identical 256×256 cat input, two cores and the same BF16 model bytes. The scheduled language kernel expands complete BF16 row tiles into one read buffer, then dispatches independent rows or prompt positions to the two cores. Both code paths accumulate in the same FP32 order. The peak was 5,618,844 bytes in every row. I/O includes instrumented reads and writes.
+
+| Target | Serial language, guest s | Scheduled language, guest s | Serial I/O, s | Scheduled I/O, s | Elapsed reduction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ESP32-S3 | 825.324 | 700.365 | 122.337 | 122.052 | 15.14% |
+| ESP32-P4 | 302.176 | 257.753 | 59.433 | 59.288 | 14.70% |
 
 On the 512×512 caption, the 8 MiB and 32 MiB placement plans returned identical native output with SHA-256 `9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721`. Selecting the two-worker attention tile geometry gives the following host allocation and traffic measurements. The text decoder reads 1,890,009,280 bytes in both plans.
 
@@ -61,3 +94,5 @@ On the 512×512 caption, the 8 MiB and 32 MiB placement plans returned identical
 | --- | ---: | ---: | ---: | ---: |
 | 8 MiB | 7,216,720 | 980,390,424 | 75,497,472 | 75,497,472 |
 | 32 MiB | 22,158,672 | 187,021,848 | 0 | 0 |
+
+The native runner completed the 512×512 caption for both placements. The corresponding S3 and P4 emulator runs were stopped during vision block 4 and block 2 of 12, respectively, to prioritize the 256×256 photo questions and cache workflows within the session deadline.

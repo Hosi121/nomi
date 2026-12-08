@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 
+mod cache;
 mod vision;
 use alloc::vec::Vec;
 use core::{cell::Cell, ffi::CStr};
@@ -17,7 +18,6 @@ const VOCAB: usize = 49280;
 const EOS: u32 = 49279;
 const IMAGE: u32 = 49190;
 const DIM: usize = 576;
-const READ_BUFFER_WORDS: usize = 65536;
 const DECODER_WORDS: usize = 7 * 1024 * 1024 / 4;
 
 fn zeros<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
@@ -27,7 +27,12 @@ fn zeros<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
     Ok(v)
 }
 
+fn valid_side(side: usize) -> bool {
+    (64..=512).contains(&side) && side.is_multiple_of(64)
+}
+
 struct Input {
+    cache_key: Option<u32>,
     side: usize,
     ids: Vec<u32>,
     rgb: Vec<u8>,
@@ -36,29 +41,32 @@ struct Input {
 }
 
 impl Input {
-    fn open(io: &mut impl ModelIo) -> Result<Self> {
-        let mut header = [0; 20];
-        io.read(1, 0, &mut header)?;
-        if &header[..8] != b"SMINPUT1" {
-            return Err(Error::Format);
-        }
+    fn open(io: &mut impl ModelIo, tag: &[u8; 8]) -> Result<Self> {
+        let cached = match tag {
+            b"SMINPUT1" => false,
+            b"SMQUERY1" => true,
+            _ => return Err(Error::Format),
+        };
+        let mut header = [0; 12];
+        io.read(1, 8, &mut header)?;
         let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
-        let (side, n, limit) = (word(8), word(12), word(16));
-        if !(64..=512).contains(&side)
-            || !side.is_multiple_of(64)
-            || !(1..=32).contains(&limit)
-            || n == 0
-            || n > 112 - limit
-        {
+        let (side, n, limit) = (word(0), word(4), word(8));
+        if !valid_side(side) || !(1..=32).contains(&limit) || n == 0 || n > 112 - limit {
             return Err(Error::Shape);
         }
-        let pixels = 3 * side * side;
-        let off = 20 + 4 * n;
+        let (cache_key, ids_at, pixels) = if cached {
+            let mut key = [0; 4];
+            io.read(1, 20, &mut key)?;
+            (Some(u32::from_le_bytes(key)), 24, 0)
+        } else {
+            (None, 20, 3 * side * side)
+        };
+        let off = ids_at + 4 * n;
         if io.len(1)? != (off + pixels) as u64 {
             return Err(Error::Format);
         }
         let mut raw = zeros(n * 4)?;
-        io.read(1, 20, &mut raw)?;
+        io.read(1, ids_at as u64, &mut raw)?;
         let mut ids = zeros(n)?;
         for (id, &bytes) in ids.iter_mut().zip(raw.as_chunks::<4>().0) {
             *id = u32::from_le_bytes(bytes);
@@ -77,8 +85,11 @@ impl Input {
             return Err(Error::Format);
         }
         let mut rgb = zeros(pixels)?;
-        io.read(1, off as u64, &mut rgb)?;
+        if pixels > 0 {
+            io.read(1, off as u64, &mut rgb)?;
+        }
         Ok(Self {
+            cache_key,
             side,
             ids,
             rgb,
@@ -91,12 +102,13 @@ impl Input {
 struct Section<'a, I> {
     io: &'a mut I,
     pending_phase: &'a Cell<Option<&'static CStr>>,
+    parallel: bool,
     start: u64,
     end: u64,
 }
 impl<I: ModelIo> ReadAt for Section<'_, I> {
     fn projection_executor(&self) -> Option<&dyn nomi::conv::PlaneExecutor> {
-        Some(self.io.planes())
+        self.parallel.then(|| self.io.planes())
     }
 
     fn read_at(&mut self, off: u64, dst: &mut [u8]) -> core::result::Result<(), nomi::Error> {
@@ -131,14 +143,19 @@ fn generate(
     // The decoder owns the reader. Deliver the decode mark at the first I/O
     // of the next generated token without exposing its model or KV state.
     let pending_phase = Cell::new(None);
+    let parallel = io.planes().parallelism(2, DIM * 128) > 1;
+    // Two workers share expanded row tiles. Serial decoding can stream packed
+    // bytes directly with the original 64 KiB read buffer.
+    let read_words = if parallel { 65536 } else { 16384 };
     let section = Section {
         io,
         start,
         end,
         pending_phase: &pending_phase,
+        parallel,
     };
     let length = end - start;
-    let mut buffer: Vec<f32> = zeros(READ_BUFFER_WORDS)?;
+    let mut buffer: Vec<f32> = zeros(read_words)?;
     let model = StreamWeights::open(section, length, bytemuck::cast_slice_mut(&mut buffer))
         .map_err(|_| Error::Format)?;
     let c = model.config();
@@ -162,7 +179,7 @@ fn generate(
     // Fit the largest prompt tile in the decoder budget. A short final tile
     // would stream all thirty layers again for its remaining tokens.
     let available = DECODER_WORDS
-        .checked_sub(work + images.len() + READ_BUFFER_WORDS + input.ids.len())
+        .checked_sub(work + images.len() + read_words + input.ids.len())
         .ok_or(Error::Memory)?;
     let per_token = c.batch_elements(1).map_err(|_| Error::Shape)?;
     let batch = input.ids.len().min(available / per_token);
@@ -279,8 +296,18 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     if text < 24 || table < text || table > end {
         return Err(Error::Format);
     }
-    let mut input = Input::open(io)?;
-    let images = vision::run(io, core::mem::take(&mut input.rgb), input.side, text)?;
+
+    let mut input_tag = [0; 8];
+    io.read(1, 0, &mut input_tag)?;
+    if &input_tag == b"SMIMAGE1" {
+        return cache::encode(io, text);
+    }
+    let mut input = Input::open(io, &input_tag)?;
+    let images = if let Some(key) = input.cache_key {
+        cache::load(io, input.side, key)?
+    } else {
+        vision::run(io, core::mem::take(&mut input.rgb), input.side, text)?
+    };
     let generated = generate(io, text, table, &input, &images)?;
     io.phase(c"tokenizer.output");
     output(io, &generated, table, end)

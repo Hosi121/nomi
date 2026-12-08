@@ -41,13 +41,15 @@ def verify(path, expected):
             raise ValueError(f"SHA-256 mismatch for {path}")
 
 
-def checkpoint(folder, weights):
+def checkpoint(folder, weights, offline):
     folder.mkdir(parents=True, exist_ok=True)
     for name in FILES:
         if not weights and name == "model.safetensors":
             continue
         path = folder / name
         if not path.is_file():
+            if offline:
+                raise FileNotFoundError(f"missing cached checkpoint file {path}")
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 local = Path(tmp) / name
                 urllib.request.urlretrieve(
@@ -147,12 +149,51 @@ def pack(folder, path, tokenizer):
         f.write(struct.pack("<8sQQ", b"NSMOL001", text, table))
 
 
+def link_file(link, source):
+    if not os.path.lexists(link):
+        link.symlink_to(os.path.relpath(source, link.parent))
+    elif not link.exists() or not link.samefile(source):
+        raise ValueError(f"{link} points to a different file")
+
+
+def fingerprint(data):
+    value = 0x811C9DC5
+    for byte in data:
+        value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return value
+
+
+def read_cache(path):
+    with path.open("rb") as file:
+        header = file.read(36)
+        if len(header) != 36:
+            raise ValueError("incomplete feature cache header")
+        magic, model, side, rows, dim, key, checksum = struct.unpack("<8s8s5I", header)
+        if magic != b"SMFEAT01" or model != bytes.fromhex(MODEL_SHA256[:16]):
+            raise ValueError("cache has a different model or marker")
+        if side not in range(64, 513, 64) or rows != (side // 64) ** 2 or dim != 576:
+            raise ValueError("invalid feature cache dimensions")
+        data = file.read(4 * rows * dim)
+        if (
+            len(data) != 4 * rows * dim
+            or file.read(1)
+            or fingerprint(data) != checksum
+            or not np.isfinite(np.frombuffer(data, dtype="<f4")).all()
+        ):
+            raise ValueError("incomplete or corrupt features")
+    return side, key
+
+
 def prepare(args):
     folder = (args.model_dir or args.directory).resolve()
     args.directory.mkdir(parents=True, exist_ok=True)
     archive = folder / "model.bin"
     needs_pack = not archive.is_file() or args.repack
-    checkpoint(folder / "hf", weights=needs_pack or not args.input_only)
+    checkpoint(
+        folder / "hf",
+        weights=needs_pack or not (args.input_only or args.encode_only),
+        offline=args.offline,
+    )
     proc = AutoProcessor.from_pretrained(folder / "hf", local_files_only=True)
     if needs_pack:
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -163,19 +204,32 @@ def prepare(args):
     else:
         verify(archive, ARCHIVE_SHA256)
     if folder != args.directory.resolve():
-        link = args.directory / "model.bin"
-        if not link.exists():
-            link.symlink_to(os.path.relpath(archive, args.directory))
-        elif not link.samefile(archive):
-            raise ValueError(f"{link} points to a different model archive")
-    if args.image:
-        image = Image.open(args.image).convert("RGB")
-    else:
-        from skimage.data import chelsea
+        link_file(args.directory / "model.bin", archive)
+    side = args.side or 256
+    key = None
+    if args.cache:
+        cache = args.cache.resolve(strict=True)
+        side, key = read_cache(cache)
+        if args.side is not None and args.side != side:
+            raise ValueError("requested image side differs from feature cache")
+        link_file(args.directory / "cache.bin", cache)
+    rgb = None
+    if not args.cache or not args.input_only or args.image is not None:
+        if args.image:
+            image = Image.open(args.image).convert("RGB")
+        else:
+            from skimage.data import chelsea
 
-        image = Image.fromarray(chelsea())
-    side = args.side
-    rgb = np.array(image.resize((side, side), Image.Resampling.LANCZOS))
+            image = Image.fromarray(chelsea())
+        rgb = np.array(image.resize((side, side), Image.Resampling.LANCZOS))
+        if key is not None and key != fingerprint(rgb.tobytes()):
+            raise ValueError("reference RGB differs from the image named by the cache")
+    if args.encode_only:
+        with (args.directory / "input.bin").open("wb") as f:
+            f.write(struct.pack("<8sI", b"SMIMAGE1", side))
+            f.write(rgb.tobytes())
+        print(f"Prepared {side}×{side} RGB for connector caching")
+        return
     message = [
         {
             "role": "user",
@@ -195,11 +249,15 @@ def prepare(args):
     if ids.shape[1] + args.limit > 112:
         raise ValueError("prompt and generation limit must total at most 112 tokens")
     with (args.directory / "input.bin").open("wb") as f:
-        f.write(struct.pack("<8sIII", b"SMINPUT1", side, ids.shape[1], args.limit))
+        tag = b"SMQUERY1" if args.cache else b"SMINPUT1"
+        f.write(struct.pack("<8sIII", tag, side, ids.shape[1], args.limit))
+        if key is not None:
+            f.write(struct.pack("<I", key))
         ids[0].numpy().astype("<u4").tofile(f)
-        f.write(rgb.tobytes())
+        if not args.cache:
+            f.write(rgb.tobytes())
     if args.input_only:
-        print(f"Prepared {side}×{side} RGB and {ids.shape[1]} prompt tokens")
+        print(f"Prepared {ids.shape[1]} prompt tokens for a {side}×{side} image")
         return
     torch.set_num_threads(4)
     model = Idefics3ForConditionalGeneration.from_pretrained(
@@ -251,12 +309,31 @@ def main():
     parser.add_argument(
         "--image", type=Path, help="defaults to the scikit-image Chelsea cat photograph"
     )
-    parser.add_argument("--side", type=int, choices=range(64, 513, 64), default=256)
+    parser.add_argument(
+        "--side",
+        type=int,
+        choices=range(64, 513, 64),
+        help="default 256, or the side recorded in a feature cache",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--encode-only",
+        action="store_true",
+        help="prepare an RGB input whose output is a reusable connector feature cache",
+    )
+    mode.add_argument(
+        "--cache", type=Path, help="prepare a question for an existing connector output"
+    )
     parser.add_argument("--limit", type=int, default=8)
     parser.add_argument(
         "--input-only",
         action="store_true",
         help="prepare RGB and token IDs without running the host reference model",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="use only locally cached model and tokenizer files",
     )
     parser.add_argument("--repack", action="store_true")
     args = parser.parse_args()
