@@ -66,21 +66,20 @@ def main():
         p.error("choose positive --rounds and --timeout and distinct --cores")
     fixture = args.fixture.resolve()
     expected = fixture / "output.bin"
+    inputs = ["model.bin", "input.bin"]
+    if (fixture / "cache.bin").is_file():
+        inputs.append("cache.bin")
+    files = [*inputs, "output.bin"]
     report = {
         "model": args.model,
         "chip": args.chip,
-        "bytes": {
-            f: (fixture / f).stat().st_size
-            for f in ["model.bin", "input.bin", "output.bin"]
-        },
-        "sha256": {
-            f: digest(fixture / f) for f in ["model.bin", "input.bin", "output.bin"]
-        },
+        "bytes": {f: (fixture / f).stat().st_size for f in files},
+        "sha256": {f: digest(fixture / f) for f in files},
         "samples": [],
     }
     with tempfile.TemporaryDirectory(prefix=".nomi-bench-", dir=fixture) as temp:
         work = Path(temp)
-        for name in ["input.bin", "model.bin"]:
+        for name in inputs:
             (work / name).symlink_to(fixture / name)
         fw = work / "merged-binary.bin"
         shutil.copyfile(args.build / fw.name, fw)

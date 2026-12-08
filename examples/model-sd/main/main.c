@@ -18,16 +18,17 @@
 
 extern int32_t nomi_model_run(const char *name, size_t *peak, nomi_worker_t *worker);
 static const char *tag = "nomi";
-static FILE *files[8];
-static uint64_t reads[8], writes[8];
+enum { CACHE_FILE = 8, FILE_COUNT };
+static FILE *files[FILE_COUNT];
+static uint64_t reads[FILE_COUNT], writes[FILE_COUNT];
 enum access_mode { UNPOSITIONED, READING, WRITING };
 static struct {
     uint64_t next;
     enum access_mode mode;
-} cursor[8];
+} cursor[FILE_COUNT];
 #ifdef NOMI_MODEL_IO_PROFILE
-static int64_t read_us[8], write_us[8];
-static uint32_t seeks[8], calls[8];
+static int64_t read_us[FILE_COUNT], write_us[FILE_COUNT];
+static uint32_t seeks[FILE_COUNT], calls[FILE_COUNT];
 #endif
 
 #ifdef NOMI_MODEL_IO_PROFILE
@@ -82,6 +83,8 @@ static void file_path(unsigned id, char path[32]) {
     if (id < 3) {
         const char *names[] = {"MODEL", "INPUT", "OUTPUT"};
         snprintf(path, 32, "/sd/%s.BIN", names[id]);
+    } else if (id == CACHE_FILE) {
+        snprintf(path, 32, "/sd/CACHE.BIN");
     } else {
         snprintf(path, 32, "/sd/TMP%u.BIN", id);
     }
@@ -92,7 +95,7 @@ static FILE *open_file(unsigned id) {
     if (!files[id]) {
         char path[32];
         file_path(id, path);
-        files[id] = fopen(path, id < 2 ? "rb" : "w+b");
+        files[id] = fopen(path, (id < 2 || id == CACHE_FILE) ? "rb" : "w+b");
     }
     return files[id];
 }
@@ -142,7 +145,7 @@ int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
 }
 
 int32_t model_write(uint32_t id, uint64_t offset, const uint8_t *src, size_t size) {
-    if (id < 2) return -1;
+    if (id < 2 || id == CACHE_FILE) return -1;
 #ifdef NOMI_MODEL_IO_PROFILE
     int64_t start = esp_timer_get_time();
 #endif
@@ -221,7 +224,7 @@ void app_main(void) {
                  i, reads[i], writes[i], read_us[i], write_us[i], seeks[i], calls[i]);
 #endif
         if (fclose(files[i])) rc = -1;
-        if (i >= 3) {
+        if (i >= 3 && i != CACHE_FILE) {
             char path[32]; file_path(i, path);
             if (unlink(path)) rc = -1;
         }

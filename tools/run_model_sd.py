@@ -37,6 +37,8 @@ directory = args.directory.resolve()
 result_name = args.chip if args.cores == 1 else f"{args.chip}-2c"
 firmware = (args.build / "merged-binary.bin").resolve(strict=True)
 files = [directory / name for name in ("model.bin", "input.bin")]
+if (directory / "cache.bin").is_file():
+    files.append(directory / "cache.bin")
 # The card needs empty clusters for transient Q/K/V and for FatFS metadata.
 mib = 1 << 20
 needed = sum(path.stat().st_size for path in files) + 32 * mib

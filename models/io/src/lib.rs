@@ -1,7 +1,11 @@
 //! Random access to model, input, output and optional scratch files on an SD card.
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod bands;
 pub mod binary16;
+
+/// Optional read-only features produced by an earlier image encode.
+pub const CACHE_FILE: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -33,7 +37,7 @@ pub trait ModelIo {
 
 #[cfg(feature = "std")]
 pub mod host {
-    use super::{Error, ModelIo};
+    use super::{CACHE_FILE, Error, ModelIo};
     use std::{
         collections::BTreeMap,
         fs::{self, File, OpenOptions},
@@ -56,9 +60,11 @@ pub mod host {
                     0 => "model.bin".into(),
                     1 => "input.bin".into(),
                     2 => "output.bin".into(),
-                    n => format!("tmp{n}.bin"),
+                    CACHE_FILE => "cache.bin".into(),
+                    n @ 3..=7 => format!("tmp{n}.bin"),
+                    _ => return Err(Error::Io),
                 };
-                let writable = id >= 2;
+                let writable = (2..CACHE_FILE).contains(&id);
                 entry.insert(
                     OpenOptions::new()
                         .read(true)
@@ -93,7 +99,7 @@ pub mod host {
         }
 
         fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
-            if id < 2 {
+            if !(2..CACHE_FILE).contains(&id) {
                 return Err(Error::Io);
             }
             let file = self.open(id)?;
@@ -152,6 +158,24 @@ pub mod host {
         files.open(2)?.flush().map_err(|_| Error::Io)?;
         drop(files);
         fs::rename(temp.0.join("output.bin"), dir.join("output.bin")).map_err(|_| Error::Io)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cache_survives_success_and_failure() {
+        let root = RunDirectory::new(&std::env::temp_dir()).unwrap();
+        let path = root.0.join("cache.bin");
+        assert!(run(&root.0, |io| io.len(CACHE_FILE).map(|_| ())).is_err());
+        fs::write(&path, b"saved").unwrap();
+        run(&root.0, |io| {
+            let mut data = [0; 5];
+            io.read(CACHE_FILE, 0, &mut data)?;
+            assert_eq!(io.write(CACHE_FILE, 0, b"other"), Err(Error::Io));
+            io.write(2, 0, &data)
+        })
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"saved");
+        assert_eq!(fs::read(root.0.join("output.bin")).unwrap(), b"saved");
     }
 
     #[cfg(test)]
