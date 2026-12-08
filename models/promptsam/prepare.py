@@ -1,16 +1,20 @@
-"""Pack EfficientSAM-Ti's multimask path and run the independent upstream reference."""
+"""Pack the pretrained EfficientSAM multimask path and run the independent upstream reference."""
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import struct
 import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 
-CHECKPOINT_SHA = "dff858b19600a46461cbb7de98f796b23a7a888d9f5e34c0b033f7d6eb9e4e6a"
+# Both archives come from yformer/EfficientSAM at d525f622e6f640acf5a0fc37c7ca1f243da5bde0.
+CHECKPOINTS = {
+    "dff858b19600a46461cbb7de98f796b23a7a888d9f5e34c0b033f7d6eb9e4e6a": (192, b"EFFSAMT1"),
+    "339376940b92351ae26dd1162e2305a1cc6f5cde735105e91286251abd9a6b65": (384, b"EFFSAMS1"),
+}
 # Coordinates in a 160x90 view of the upstream two-dogs example.
 EXAMPLE = [[[78, 50, 1], [82, 59, 1]], [[92, 57, 1], [78, 52, 0]], [[85, 35, 2], [115, 86, 3]]]
 
@@ -96,9 +100,9 @@ class Pack:
         assert len(self.params) == 6 and all(x.startswith(d + "output_hypernetworks_mlps.0.") for x in self.params)
 
 
-def write_model(model, path):
+def write_model(model, path, magic):
     with path.open("wb") as file:
-        file.write(b"EFFSAMT1" + bytes(8))
+        file.write(magic + bytes(8))
         pack = Pack(model, file)
         pack.encoder()
         decoder_at = file.tell()
@@ -120,12 +124,20 @@ def main():
     p.add_argument("--queries", help='JSON list of queries, each a list of [x,y,label] triples')
     p.add_argument("--input-only", action="store_true")
     args = p.parse_args()
-    if hashlib.sha256(args.checkpoint.read_bytes()).hexdigest() != CHECKPOINT_SHA:
-        p.error("expected the upstream EfficientSAM-Ti checkpoint")
+    with args.checkpoint.open("rb") as checkpoint:
+        variant = CHECKPOINTS.get(hashlib.file_digest(checkpoint, "sha256").hexdigest())
+    if variant is None:
+        p.error("expected the pinned EfficientSAM-Ti or EfficientSAM-S checkpoint")
+    width, magic = variant
+    pack = args.out / "model.bin"
+    if pack.exists():
+        with pack.open("rb") as existing:
+            if existing.read(8) != magic:
+                p.error("this directory contains a different model pack")
     sys.path.insert(0, str(args.upstream.resolve()))
     from efficient_sam.efficient_sam import build_efficient_sam
     torch.set_num_threads(3)
-    model = build_efficient_sam(192, 3, str(args.checkpoint)).eval()
+    model = build_efficient_sam(width, width // 64, str(args.checkpoint)).eval()
     side = args.side
     model.image_encoder.img_size = side
     model.image_encoder.image_embedding_size = side // 16
@@ -147,7 +159,7 @@ def main():
     rgb = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)[:, :, ::-1].copy()
     args.out.mkdir(parents=True, exist_ok=True)
     if not args.input_only:
-        write_model(model, args.out / "model.bin")
+        write_model(model, pack, magic)
     with (args.out / "input.bin").open("wb") as file:
         file.write(b"ESAMRGB1" + struct.pack("<4I", w, h, side, len(qs)))
         file.write(rgb.tobytes())

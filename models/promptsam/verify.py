@@ -1,8 +1,8 @@
 """Compare all three mask planes and learned IoU scores per prompt to PyTorch."""
 import argparse
 import math
-from pathlib import Path
 import struct
+from pathlib import Path
 
 
 def main():
@@ -15,7 +15,7 @@ def main():
     data = args.input.read_bytes()
     if data[:8] == b"ESAMRGB1":
         w, h, _, count = struct.unpack_from("<4I", data, 8)
-    elif data[:8] == b"ESAMDEC1" and data[12:20] == b"ESAMEMB1":
+    elif data[:8] == b"ESAMDEC1" and data[12:20] in (b"ESAMEMB1", b"ESAMEMS1"):
         count, = struct.unpack_from("<I", data, 8)
         w, h = struct.unpack_from("<2I", data, 20)
     else:

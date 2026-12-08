@@ -1,0 +1,65 @@
+{
+  "checkpoint": "yformer/EfficientSAM at d525f622e6f640acf5a0fc37c7ca1f243da5bde0, weights/efficient_sam_vits.pt.zip",
+  "checkpoint_sha256": "339376940b92351ae26dd1162e2305a1cc6f5cde735105e91286251abd9a6b65",
+  "pack_bytes": 105093536,
+  "pack_sha256": "bb80fe088de1a62ec7fbcef2b243449833d57762f959dbdccd6b06cf7bfe500d",
+  "environment": "ESP-EMU 1.5.0, ESP-IDF 5.5.2, 2 cores; S3 at 160 MHz with 8 MiB PSRAM, P4 rev3 at 400 MHz with 32 MiB. Guest elapsed microseconds include model I/O and output writes. Peak Rust allocations exclude the ESP-IDF runtime.",
+  "image_width": 160,
+  "image_height": 90,
+  "queries": 3,
+  "cases": {
+    "256": {
+      "input_sha256": "a4225054a1ddc13d2938b2b3199e973658b98f31d1dab09e9fbde47c317a3d39",
+      "native_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d",
+      "pytorch_sha256": "79be54246c77f52f84c86476b899667be100e40b0999f18560360482f5173f56",
+      "pytorch_parity": {
+        "masks": 9,
+        "pixels": 129600,
+        "differing_bits": 0,
+        "max_score_abs": 2.0861626e-06
+      },
+      "devices": {
+        "esp32s3": {
+          "elapsed_us": 83068873,
+          "peak_rust_heap": 2862784,
+          "model_read": 136433872,
+          "input_read": 43308,
+          "output_written": 16236,
+          "parallel_jobs": 8365,
+          "firmware_sha256": "8d39283a8ac6b3a6b00b07398b55d09f82532830746443f6152a32a887590d82",
+          "uart_sha256": "42d8927e02ab90092b71b307bfe4e1b7bbe3315f53ecdd1f700b0798657c2c20"
+        },
+        "esp32p4": {
+          "elapsed_us": 47919531,
+          "peak_rust_heap": 2862784,
+          "model_read": 136433872,
+          "input_read": 43308,
+          "output_written": 16236,
+          "parallel_jobs": 8365,
+          "firmware_sha256": "6c55b9494779536c710dafb1bda64200d8e9bf0e149568995c51cd9cbd057bde",
+          "uart_sha256": "b97fc759a6874d309bb5f8d4905987658d864a893ed85a6dbd8d020bd4671d04"
+        }
+      }
+    },
+    "512": {
+      "input_sha256": "ba25b00f598fcf2835744f33a56628a1c394026b9a7c7553d32045d73c67b2ab",
+      "native_sha256": "8f985625fe0ef1affe95b328c685f7c5f57cc3ecd7ee359ebd4cc7fe0581d278",
+      "pytorch_sha256": "6f3621f42de379f3a390d4a4fa880dcd21e63e545c5cdc2fb74769fa9aabd30f",
+      "pytorch_parity": {
+        "masks": 9,
+        "pixels": 129600,
+        "differing_bits": 0,
+        "max_score_abs": 7.4505806e-07
+      },
+      "devices": {}
+    }
+  },
+  "saved_image": {
+    "bytes": 262168,
+    "sha256": "d19cf1aea98081dcb259bd0334e73232a0873293306005e54ffd7906cb746c2a",
+    "header_magic": "ESAMEMS1",
+    "three_query_input_sha256": "7f64fa67c62434f8850ce086e9b9b3ad88ed5592091f16080e2a0fe52a11ca0d",
+    "three_query_output_sha256": "2236d916a3f289e2b733d60df8ac4a0f6e23a514e04b2428ae423c45b227d91d",
+    "cross_checks": "Both the Tiny predictor with the Small embedding and the Small predictor with the Tiny embedding returned Error::Format on the host."
+  }
+}

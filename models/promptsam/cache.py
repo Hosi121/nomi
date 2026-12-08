@@ -1,8 +1,8 @@
 """Construct an encoder-only SD request, or a decoder request from a saved device cache."""
 import argparse
 import json
-from pathlib import Path
 import struct
+from pathlib import Path
 
 
 def main():
@@ -26,8 +26,8 @@ def main():
         args.output.write_bytes(b"ESAMENC1" + struct.pack("<4I", w, h, side, 0) + data[24:24 + 3 * w * h])
     else:
         data = args.embedding.read_bytes()
-        if data[:8] != b"ESAMEMB1":
-            parser.error("expected an ESAMEMB1 cache from the encoder")
+        if data[:8] not in (b"ESAMEMB1", b"ESAMEMS1"):
+            parser.error("expected an EfficientSAM image cache from the encoder")
         w, h, side, _ = struct.unpack_from("<4I", data, 8)
         if len(data) != 24 + (side // 16) ** 2 * 256 * 4:
             parser.error("incorrect cache size")

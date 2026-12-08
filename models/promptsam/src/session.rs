@@ -8,7 +8,29 @@ pub use decoder::Point;
 
 const CACHE_HEADER: usize = 24;
 
-fn model_bounds(io: &mut impl ModelIo) -> Result<(u64, u64)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backbone {
+    Tiny,
+    Small,
+}
+
+impl Backbone {
+    fn width(self) -> usize {
+        match self {
+            Self::Tiny => 192,
+            Self::Small => 384,
+        }
+    }
+
+    fn cache_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Tiny => b"ESAMEMB1",
+            Self::Small => b"ESAMEMS1",
+        }
+    }
+}
+
+fn model_bounds(io: &mut impl ModelIo) -> Result<(Backbone, u64, u64)> {
     if !cfg!(target_endian = "little") {
         return Err(Error::Format);
     }
@@ -16,13 +38,15 @@ fn model_bounds(io: &mut impl ModelIo) -> Result<(u64, u64)> {
     io.read(0, 0, &mut header)?;
     let decoder_at = word(&header, 8) as u64;
     let model_size = word(&header, 12) as u64;
-    if &header[..8] != b"EFFSAMT1"
-        || model_size != io.len(0)?
-        || !(16..model_size).contains(&decoder_at)
-    {
+    let backbone = match &header[..8] {
+        b"EFFSAMT1" => Backbone::Tiny,
+        b"EFFSAMS1" => Backbone::Small,
+        _ => return Err(Error::Format),
+    };
+    if model_size != io.len(0)? || !(16..model_size).contains(&decoder_at) {
         return Err(Error::Format);
     }
-    Ok((decoder_at, model_size))
+    Ok((backbone, decoder_at, model_size))
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +91,7 @@ fn checksum(bytes: &[u8]) -> u32 {
 pub struct EncodedImage {
     pub(super) dims: Dimensions,
     features: Features,
+    backbone: Backbone,
 }
 
 impl EncodedImage {
@@ -81,13 +106,17 @@ impl EncodedImage {
         if rgb888.len() != dims.pixels() * 3 {
             return Err(Error::Shape);
         }
-        let (decoder_at, _) = model_bounds(io)?;
+        let (backbone, decoder_at, _) = model_bounds(io)?;
         let mut model = Model::new(io, 16, decoder_at)?;
-        let features = encoder::encode(&mut model, rgb888, width, height, side)?;
+        let features = encoder::encode(&mut model, rgb888, width, height, side, backbone.width())?;
         if model.position != decoder_at {
             return Err(Error::Format);
         }
-        Ok(Self { dims, features })
+        Ok(Self {
+            dims,
+            features,
+            backbone,
+        })
     }
 
     /// Number of bytes written by save, including its versioned geometry header.
@@ -102,7 +131,7 @@ impl EncodedImage {
             .checked_add(self.serialized_size() as u64)
             .ok_or(Error::Shape)?;
         let mut header = [0u8; CACHE_HEADER];
-        header[..8].copy_from_slice(b"ESAMEMB1");
+        header[..8].copy_from_slice(self.backbone.cache_magic());
         for (word, field) in header[8..].chunks_exact_mut(4).zip([
             self.dims.width as u32,
             self.dims.height as u32,
@@ -122,9 +151,10 @@ impl EncodedImage {
         }
         let mut header = [0u8; CACHE_HEADER];
         io.read(file, offset, &mut header)?;
-        if &header[..8] != b"ESAMEMB1" {
-            return Err(Error::Format);
-        }
+        let backbone = [Backbone::Tiny, Backbone::Small]
+            .into_iter()
+            .find(|kind| header[..8] == *kind.cache_magic())
+            .ok_or(Error::Format)?;
         let dims = Dimensions::new(word(&header, 8), word(&header, 12), word(&header, 16))?;
         let grid = dims.grid();
         let end = offset
@@ -139,7 +169,11 @@ impl EncodedImage {
         if checksum(data) != word(&header, 20) as u32 {
             return Err(Error::Format);
         }
-        Ok(Self { dims, features })
+        Ok(Self {
+            dims,
+            features,
+            backbone,
+        })
     }
 }
 
@@ -154,7 +188,10 @@ pub struct Predictor<'a, I> {
 
 impl<'a, I: ModelIo> Predictor<'a, I> {
     pub fn new(io: &'a mut I, image: EncodedImage) -> Result<Self> {
-        let (start, end) = model_bounds(io)?;
+        let (backbone, start, end) = model_bounds(io)?;
+        if backbone != image.backbone {
+            return Err(Error::Format);
+        }
         let mut model = Model::new(io, start, end)?;
         model.io.phase(c"prompt_encoder");
         let prompts = decoder::Prompts::load(&mut model, image.dims.grid())?;

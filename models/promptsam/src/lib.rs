@@ -1,4 +1,4 @@
-//! EfficientSAM-Ti on streamed FP32 weights. One image embedding is reused by
+//! EfficientSAM-Ti and EfficientSAM-S on streamed FP32 weights. One image embedding is reused by
 //! every prompt in a request; each receives all three learned masks and scores.
 #![no_std]
 extern crate alloc;

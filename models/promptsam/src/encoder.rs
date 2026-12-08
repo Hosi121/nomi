@@ -38,18 +38,19 @@ pub fn encode(
     w: usize,
     h: usize,
     side: usize,
+    width: usize,
 ) -> Result<Features> {
     let grid = side / 16;
     model.io.phase(c"embedding");
-    let mut image = model.linear(&patches(rgb, w, h, side)?, 192)?;
-    let pos = model.floats(14 * 14 * 192)?;
+    let mut image = model.linear(&patches(rgb, w, h, side)?, width)?;
+    let pos = model.floats(14 * 14 * width)?;
     for y in 0..grid {
         let cy = cubic_axis(y, 14, grid);
         for x in 0..grid {
             let cx = cubic_axis(x, 14, grid);
-            for c in 0..192 {
+            for c in 0..width {
                 image.values[c * image.positions + y * grid + x] +=
-                    cubic(&cx, &cy, |iy, ix| pos[(iy * 14 + ix) * 192 + c]);
+                    cubic(&cx, &cy, |iy, ix| pos[(iy * 14 + ix) * width + c]);
             }
         }
     }
@@ -58,9 +59,9 @@ pub fn encode(
         model.io.phase(c"projection");
         let mut x = image.copy()?;
         model.norm(&mut x, 1e-6)?;
-        let fused = model.linear(&x, 3 * 192)?;
+        let fused = model.linear(&x, 3 * width)?;
         drop(x);
-        let chunk = 192 * image.positions;
+        let chunk = width * image.positions;
         let mut parts = fused.values.chunks_exact(chunk);
         let (q, k, v) = (
             parts.next().ok_or(Error::Shape)?,
@@ -73,17 +74,17 @@ pub fn encode(
             [q, k, v],
             image.positions,
             image.positions,
-            192,
-            3,
+            width,
+            width / 64,
         )?;
         drop(fused);
         model.io.phase(c"projection");
-        image.add(&model.linear(&attn, 192)?)?;
+        image.add(&model.linear(&attn, width)?)?;
         drop(attn);
         model.io.phase(c"feed_forward");
         let mut x = image.copy()?;
         model.norm(&mut x, 1e-6)?;
-        image.add(&model.mlp(&x, 768, 192, 1)?)?;
+        image.add(&model.mlp(&x, 4 * width, width, 1)?)?;
     }
     model.io.phase(c"neck");
     let mut neck = model.conv(&image, 256, None, false)?;

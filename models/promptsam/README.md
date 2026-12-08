@@ -1,10 +1,10 @@
-# EfficientSAM-Ti
+# EfficientSAM-Ti and EfficientSAM-S
 
 Predict three candidate masks and three learned mask-quality scores for each query
 on a photograph. The Rust runtime executes the 12-block ViT, the Fourier prompt
 encoder, and both layers of the two-way mask decoder. It keeps the image embedding
 across queries and can persist it for clicks supplied after the image was encoded.
-The upstream model is [EfficientSAM-Ti](https://github.com/yformer/EfficientSAM/tree/d525f622e6f640acf5a0fc37c7ca1f243da5bde0).
+Both checkpoints come from [EfficientSAM](https://github.com/yformer/EfficientSAM/tree/d525f622e6f640acf5a0fc37c7ca1f243da5bde0).
 
 ## Run the two-dogs example
 
@@ -39,6 +39,23 @@ unused entries. The example includes two positive points on the pale dog, a poin
 on the dark dog with label 0 on the pale dog, and a box on the dark dog. Supply
 `--queries` with a JSON array to change them. The highest score selects the
 preferred mask. All candidates are returned.
+
+## Use the Small checkpoint
+
+EfficientSAM-S has 384 channels and six attention heads in its image encoder. Ti uses 192 channels and three heads. The checkpoints each supply their own decoder weights. Both use the same prompt interface. The predictor checks the saved embedding's backbone before decoding.
+
+To run the Small checkpoint with the same photograph and queries, extend the sparse checkout above and use a separate output directory.
+
+```sh
+git -C "$src" sparse-checkout add --no-cone '/weights/efficient_sam_vits.pt.zip'
+unzip -p "$src/weights/efficient_sam_vits.pt.zip" '*efficient_sam_vits.pt' > target/efficient_sam_vits.pt
+python3 models/promptsam/prepare.py "$src" target/efficient_sam_vits.pt \
+  "$src/figs/examples/dogs.jpg" target/promptsam-small-256
+cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- target/promptsam-small-256
+python3 models/promptsam/verify.py target/promptsam-small-256/{input,reference,output}.bin
+```
+
+At encoder side 256, both emulators returned all nine masks and scores byte for byte as computed by native Rust. All 129,600 mask decisions agreed with upstream PyTorch. The maximum absolute score error was 0.00000209. With two cores, the S3 used 83.069 guest seconds and the P4 used 47.920. Peak Rust heap was 2,862,784 bytes on each. At side 512 the host matched all nine PyTorch masks with a maximum score error of 0.00000075. These comparisons use upstream inference at the same resolution. [Small checkpoint, input and device measurements](../../verification/promptsam_small.json)
 
 ## Ask a new question after encoding
 
@@ -106,7 +123,7 @@ sha256sum -c target/promptsam-encode/esp32s3.sha256
 
 ## Binary formats
 
-All scalars are little-endian. The model pack holds 40,335,008 bytes. It uses
+All scalars are little-endian. The Ti pack starts with `EFFSAMT1` and holds 40,335,008 bytes. The S pack starts with `EFFSAMS1` and holds 105,093,536 bytes. It uses
 the trained FP32 parameters, removes the unused class-position row and omits
 the discarded first mask's output-only hypernetwork. All four mask tokens
 participate in the transformer. Convolution weights stream in tiles of at most
@@ -116,7 +133,7 @@ participate in the transformer. Convolution weights stream in tiles of at most
 | --- | --- |
 | RGB inference | `ESAMRGB1`, four u32 values (width, height, encoder side, query count), interleaved RGB888 pixels, then each query |
 | Encode only | `ESAMENC1`, the same geometry with a query count of zero, RGB888 pixels |
-| Saved embedding | `ESAMEMB1`, u32 width, height, encoder side, FNV-1a checksum of payload, then 256 planar FP32 channels with (side/16)² positions each |
+| Saved embedding | `ESAMEMB1` for Ti or `ESAMEMS1` for S, u32 width, height, encoder side, FNV-1a checksum of payload, then 256 planar FP32 channels with (side/16)² positions each |
 | Decode saved embedding | `ESAMDEC1`, u32 query count, complete saved embedding, then each query |
 | Query | u32 entry count followed by that many (f32 x, f32 y, i32 label) triples |
 | Result per query | Three FP32 IoU predictions, then three masks in model order. Each mask contains ceil(width×height/8) bytes, least-significant bit first, in row-major order, with a foreground bit for logits ≥ 0 |
