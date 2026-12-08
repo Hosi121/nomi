@@ -47,6 +47,15 @@ NOMI_WHISPER_MODEL="$PWD/target/whisper-ja/model.bin" cargo test --locked --rele
   --manifest-path models/whisper/Cargo.toml --all-features -- --include-ignored
 ```
 
+On the JSUT fixture, both core counts used the same profiled Whisper firmware per chip. All four runs generated the same six IDs and UTF-8 transcript as OpenAI, read 289,902,308 model bytes, and peaked at 7,288,562 bytes of Rust heap. The earlier dense-convolution firmware took 129.613 s on S3 and 51.352 s on P4 in the single-core frontend stage. The table gives guest seconds for the padded frontend and scheduled attention. To reproduce the firmware settings, select `NOMI_MODELS=whisper` and `NOMI_MODEL_IO_PROFILE=ON`, with `NOMI_MODEL_S3_FP=OFF` on S3. [Measurement receipt](results.json) · [Firmware build](../../examples/model-sd/README.md)
+
+| Chip | Cores | Frontend | Encoder | Complete transcription |
+| --- | ---: | ---: | ---: | ---: |
+| ESP32-S3 | 1 | 12.696 s | 773.411 s | 872.300 s |
+| ESP32-S3 | 2 | 7.577 s | 406.990 s | 498.378 s |
+| ESP32-P4 | 1 | 5.062 s | 271.736 s | 326.280 s |
+| ESP32-P4 | 2 | 3.036 s | 144.336 s | 195.896 s |
+
 ## Vocabulary projection
 
 Tiny.en has 51,864 vocabulary rows. The split format groups them in tiles of 128 rows. It stores the high bytes of each tile by feature and the low bytes of the embedding by row. Together these reproduce every original binary16 bit. All other tensors retain the dense format.
