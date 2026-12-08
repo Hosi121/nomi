@@ -927,6 +927,23 @@
     },
     "method": "Mounted the private emulator FAT image read-only after the original UART monitor exited. Independently extracted all 121 output bytes with mtools and matched the complete RGB native and Transformers-checked caption reference. Verified model and input hashes directly on the same card. Guest time, peak heap and byte counters were unavailable for this run."
   },
+  "full_rgb_512_run_status": {
+    "fixture": "caption512",
+    "success_requires": "A complete byte-identical reference output. Timings require a completed monitor and its UART sample.",
+    "runs": {
+      "original": {
+        "esp32p4": "no_complete_output_by_cutoff",
+        "esp32s3": "complete_output_no_guest_timing"
+      },
+      "blocked_release": {
+        "esp32p4": "no_complete_output_by_cutoff",
+        "esp32s3": "complete_with_guest_timing"
+      },
+      "p4_register_tiles": {
+        "esp32p4": "no_complete_output_by_cutoff"
+      }
+    }
+  },
   "native_geometry": {
     "check": "Byte-identical original and blocked connector cache at both 8 MiB and 32 MiB placements. The coffee input at each side was resized from the 512 fixture.",
     "outputs": [
