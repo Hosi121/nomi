@@ -424,6 +424,31 @@
               "cache.write": 5113
             }
           }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "encode256",
+            "archive": "rows",
+            "firmware_sha256": "189518bb9de9d49a1ebbd2250a6f71fbb7a6d5b8fb04e2a4e487b5c043d616ba",
+            "elapsed_us": 157335321,
+            "peak_rust_heap": 5618688,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 19959,
+            "io_us": 15031336,
+            "phase_us": {
+              "input": 76971,
+              "vision.embed": 1077095,
+              "vision.norm": 220261,
+              "vision.qkv": 35883914,
+              "vision.attention": 8067118,
+              "vision.attn_out": 12008580,
+              "vision.ffn": 97218553,
+              "vision.connector": 2780061,
+              "cache.write": 2689
+            }
+          }
         ]
       }
     },
@@ -455,6 +480,31 @@
               "cache.write": 5108
             }
           }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "encode256",
+            "archive": "rows",
+            "firmware_sha256": "feecbb2be586bbf127f60a4ccc7f9bea8235198133fe56dcba52c10b0aeafe01",
+            "elapsed_us": 134037833,
+            "peak_rust_heap": 5590016,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 24960,
+            "io_us": 15032808,
+            "phase_us": {
+              "input": 76971,
+              "vision.embed": 907911,
+              "vision.norm": 220257,
+              "vision.qkv": 29836449,
+              "vision.attention": 8067088,
+              "vision.attn_out": 9974268,
+              "vision.ffn": 82172083,
+              "vision.connector": 2780038,
+              "cache.write": 2689
+            }
+          }
         ]
       }
     },
@@ -480,6 +530,29 @@
               "language.prefill": 128466314,
               "language.decode": 186528343,
               "tokenizer.output": 886
+            }
+          },
+          {
+            "fixture": "encode256",
+            "archive": "bands",
+            "firmware_sha256": "dc668de18086866f2791fef4943450e1f54be418246c08fcc935abc845e6391b",
+            "elapsed_us": 234554461,
+            "peak_rust_heap": 2785316,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 27264,
+            "io_us": 17116701,
+            "phase_us": {
+              "input": 136312,
+              "vision.embed": 1534331,
+              "vision.norm": 673946,
+              "vision.qkv": 48128465,
+              "vision.attention": 25421311,
+              "vision.attn_out": 16146545,
+              "vision.ffn": 139788167,
+              "vision.connector": 2720142,
+              "cache.write": 5086
             }
           }
         ],
@@ -582,6 +655,31 @@
               "cache.write": 5112
             }
           }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "encode256",
+            "archive": "bands",
+            "firmware_sha256": "2247d0b646711df72a558c68cf70b5ef7e6803cde98f9ed5183875dad42b7341",
+            "elapsed_us": 133501487,
+            "peak_rust_heap": 2793728,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 28272,
+            "io_us": 15062483,
+            "phase_us": {
+              "input": 76975,
+              "vision.embed": 907952,
+              "vision.norm": 221715,
+              "vision.qkv": 29836824,
+              "vision.attention": 7360539,
+              "vision.attn_out": 9974338,
+              "vision.ffn": 82340259,
+              "vision.connector": 2780115,
+              "cache.write": 2691
+            }
+          }
         ]
       }
     },
@@ -630,6 +728,25 @@
               "language.prefill": 46050829,
               "language.decode": 106620593,
               "tokenizer.output": 12175
+            }
+          },
+          {
+            "fixture": "color_from_cache",
+            "archive": "bands",
+            "firmware_sha256": "c67f30c06c09c1ef563ff2148b63107d4fe79ad5136a9108883202315fcd4718",
+            "elapsed_us": 166280672,
+            "peak_rust_heap": 3117000,
+            "model_read": 1617302168,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 10686,
+            "io_us": 129333808,
+            "phase_us": {
+              "input": 57110,
+              "cache.read": 4027,
+              "language.prefill": 48261876,
+              "language.decode": 117956633,
+              "tokenizer.output": 947
             }
           }
         ],
@@ -745,6 +862,28 @@
       }
     ],
     "cache_bytes": 147492
+  },
+  "full_rgb_512_output_check": {
+    "fixture": "caption512",
+    "archive": "rows",
+    "chip": "esp32s3",
+    "cores": 2,
+    "firmware_sha256": "cee07ece30e36c64f9d123f12fbf44b05c6070b4041b928222bb75921b763709",
+    "files_on_emulated_sd": {
+      "model.bin": {
+        "bytes": 513499218,
+        "sha256": "14c794a7db4084c3a6215b13e3007d10b395b06953d6bd17ab3aa382682232fc"
+      },
+      "input.bin": {
+        "bytes": 786788,
+        "sha256": "83d283452873905a34f14c0d65819c7292ac58cbbb33694a2d03467baa0ac81b"
+      },
+      "output.bin": {
+        "bytes": 121,
+        "sha256": "9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721"
+      }
+    },
+    "method": "Mounted the private emulator FAT image read-only after the original UART monitor exited. Independently extracted all 121 output bytes with mtools and matched the complete RGB native and Transformers-checked caption reference. Verified model and input hashes directly on the same card. Guest time, peak heap and byte counters were unavailable for this run."
   },
   "native_geometry": {
     "check": "Byte-identical original and blocked connector cache at both 8 MiB and 32 MiB placements. The coffee input at each side was resized from the 512 fixture.",
