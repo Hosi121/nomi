@@ -195,6 +195,80 @@
       "elapsed_excluding_io_us": 702991426
     },
     {
+      "case": "coffee256",
+      "chip": "esp32s3",
+      "variant": "persistent_cache_raw_control",
+      "cores": 2,
+      "parallel_jobs": 28499,
+      "elapsed_us": 618818114,
+      "peak_rust_heap": 5618844,
+      "model_read_bytes": 726851439,
+      "input_read_bytes": 196792,
+      "output_bytes": 47,
+      "output_sha256": "31da68c115fbe15d99914481cfe319801f30a071845ed968a527fcee09c2f89e",
+      "identical_to_native_bytes": true,
+      "top2_max_abs": 2.09808349609375e-05,
+      "io_us": 65898919,
+      "elapsed_excluding_io_us": 552919195,
+      "phase_timings_us": {
+        "input": {
+          "elapsed": 114869,
+          "read": 114448,
+          "write": 0
+        },
+        "vision.embed": {
+          "elapsed": 2887592,
+          "read": 163414,
+          "write": 0
+        },
+        "vision.norm": {
+          "elapsed": 673810,
+          "read": 3992,
+          "write": 0
+        },
+        "vision.qkv": {
+          "elapsed": 98299948,
+          "read": 3911861,
+          "write": 0
+        },
+        "vision.attention": {
+          "elapsed": 25421139,
+          "read": 0,
+          "write": 0
+        },
+        "vision.attn_out": {
+          "elapsed": 32930629,
+          "read": 1282307,
+          "write": 0
+        },
+        "vision.ffn": {
+          "elapsed": 270234069,
+          "read": 10259024,
+          "write": 0
+        },
+        "vision.connector": {
+          "elapsed": 5617040,
+          "read": 1287143,
+          "write": 0
+        },
+        "language.prefill": {
+          "elapsed": 145343298,
+          "read": 24656209,
+          "write": 0
+        },
+        "language.decode": {
+          "elapsed": 37295330,
+          "read": 24220301,
+          "write": 0
+        },
+        "tokenizer.output": {
+          "elapsed": 251,
+          "read": 207,
+          "write": 13
+        }
+      }
+    },
+    {
       "case": "cat256",
       "chip": "esp32s3",
       "variant": "parallel_vision_language",
@@ -294,6 +368,102 @@
       }
     },
     {
+      "case": "cached_coffee256",
+      "chip": "esp32s3",
+      "variant": "persistent_cache",
+      "cores": 2,
+      "parallel_jobs": 8540,
+      "elapsed_us": 182745371,
+      "peak_rust_heap": 3339704,
+      "model_read_bytes": 541009263,
+      "input_read_bytes": 188,
+      "output_bytes": 47,
+      "output_sha256": "31da68c115fbe15d99914481cfe319801f30a071845ed968a527fcee09c2f89e",
+      "identical_to_native_bytes": true,
+      "top2_max_abs": 2.09808349609375e-05,
+      "io_us": 48980899,
+      "elapsed_excluding_io_us": 133764472,
+      "identical_to_raw_target_bytes": true,
+      "cache_source_chip": "esp32s3",
+      "cache_read_bytes": 36900,
+      "device_cache_sha256": "503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351",
+      "phase_timings_us": {
+        "input": {
+          "elapsed": 96803,
+          "read": 96769,
+          "write": 0
+        },
+        "cache.read": {
+          "elapsed": 5337,
+          "read": 3528,
+          "write": 0
+        },
+        "language.prefill": {
+          "elapsed": 145347330,
+          "read": 24660096,
+          "write": 0
+        },
+        "language.decode": {
+          "elapsed": 37295512,
+          "read": 24220286,
+          "write": 0
+        },
+        "tokenizer.output": {
+          "elapsed": 250,
+          "read": 207,
+          "write": 13
+        }
+      }
+    },
+    {
+      "case": "cached_color256",
+      "chip": "esp32s3",
+      "variant": "persistent_cache",
+      "cores": 2,
+      "parallel_jobs": 20340,
+      "elapsed_us": 314955136,
+      "peak_rust_heap": 3117000,
+      "model_read_bytes": 1617302168,
+      "input_read_bytes": 164,
+      "output_bytes": 104,
+      "output_sha256": "609eb6df2b1e8babeb3b5c7a6a9cef06664a56484d7bd02d6070bf513446fb84",
+      "identical_to_native_bytes": true,
+      "top2_max_abs": 3.0517578125e-05,
+      "io_us": 145793803,
+      "elapsed_excluding_io_us": 169161333,
+      "identical_to_raw_target_bytes": true,
+      "cache_source_chip": "esp32s3",
+      "cache_read_bytes": 36900,
+      "device_cache_sha256": "503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351",
+      "phase_timings_us": {
+        "input": {
+          "elapsed": 96802,
+          "read": 96769,
+          "write": 0
+        },
+        "cache.read": {
+          "elapsed": 5354,
+          "read": 3544,
+          "write": 0
+        },
+        "language.prefill": {
+          "elapsed": 128421996,
+          "read": 24586773,
+          "write": 0
+        },
+        "language.decode": {
+          "elapsed": 186430082,
+          "read": 121106020,
+          "write": 0
+        },
+        "tokenizer.output": {
+          "elapsed": 763,
+          "read": 684,
+          "write": 13
+        }
+      }
+    },
+    {
       "case": "compact128",
       "chip": "esp32p4",
       "variant": "initial_serial",
@@ -358,6 +528,184 @@
       "top2_max_abs": 3.4332275390625e-05,
       "io_us": 59288102,
       "elapsed_excluding_io_us": 198464808
+    },
+    {
+      "case": "cup_color256",
+      "chip": "esp32p4",
+      "variant": "parallel_vision_language",
+      "cores": 2,
+      "parallel_jobs": 39147,
+      "elapsed_us": 360217559,
+      "peak_rust_heap": 5618820,
+      "model_read_bytes": 1803144344,
+      "input_read_bytes": 196760,
+      "output_bytes": 104,
+      "output_sha256": "609eb6df2b1e8babeb3b5c7a6a9cef06664a56484d7bd02d6070bf513446fb84",
+      "identical_to_native_bytes": true,
+      "top2_max_abs": 3.0517578125e-05,
+      "io_us": 146138234,
+      "elapsed_excluding_io_us": 214079325
+    },
+    {
+      "case": "encode_coffee256",
+      "chip": "esp32p4",
+      "variant": "persistent_cache",
+      "cores": 2,
+      "parallel_jobs": 19959,
+      "elapsed_us": 157313886,
+      "peak_rust_heap": 5618688,
+      "model_read_bytes": 185842200,
+      "input_read_bytes": 196620,
+      "output_bytes": 36900,
+      "output_sha256": "503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351",
+      "identical_to_native_bytes": true,
+      "feature_max_abs_vs_native": 0.0,
+      "feature_elements_different": 0,
+      "io_us": 15031118,
+      "elapsed_excluding_io_us": 142282768,
+      "phase_timings_us": {
+        "input": {
+          "elapsed": 76971,
+          "read": 74317,
+          "write": 0
+        },
+        "vision.embed": {
+          "elapsed": 1063307,
+          "read": 144347,
+          "write": 0
+        },
+        "vision.norm": {
+          "elapsed": 220243,
+          "read": 3084,
+          "write": 0
+        },
+        "vision.qkv": {
+          "elapsed": 35883687,
+          "read": 3465636,
+          "write": 0
+        },
+        "vision.attention": {
+          "elapsed": 8067095,
+          "read": 0,
+          "write": 0
+        },
+        "vision.attn_out": {
+          "elapsed": 12008558,
+          "read": 1134377,
+          "write": 0
+        },
+        "vision.ffn": {
+          "elapsed": 97218255,
+          "read": 9073731,
+          "write": 0
+        },
+        "vision.connector": {
+          "elapsed": 2773164,
+          "read": 1133562,
+          "write": 0
+        },
+        "cache.write": {
+          "elapsed": 2527,
+          "read": 0,
+          "write": 2064
+        }
+      }
+    },
+    {
+      "case": "cached_coffee256",
+      "chip": "esp32p4",
+      "variant": "persistent_cache",
+      "cores": 2,
+      "parallel_jobs": 8540,
+      "elapsed_us": 91722909,
+      "peak_rust_heap": 3339704,
+      "model_read_bytes": 541009263,
+      "input_read_bytes": 188,
+      "output_bytes": 47,
+      "output_sha256": "31da68c115fbe15d99914481cfe319801f30a071845ed968a527fcee09c2f89e",
+      "identical_to_native_bytes": true,
+      "top2_max_abs": 2.09808349609375e-05,
+      "io_us": 43435676,
+      "elapsed_excluding_io_us": 48287233,
+      "identical_to_raw_target_bytes": true,
+      "cache_source_chip": "esp32p4",
+      "cache_read_bytes": 36900,
+      "device_cache_sha256": "503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351",
+      "phase_timings_us": {
+        "input": {
+          "elapsed": 57109,
+          "read": 57088,
+          "write": 0
+        },
+        "cache.read": {
+          "elapsed": 3997,
+          "read": 3333,
+          "write": 0
+        },
+        "language.prefill": {
+          "elapsed": 64783612,
+          "read": 21877968,
+          "write": 0
+        },
+        "language.decode": {
+          "elapsed": 26877856,
+          "read": 21497044,
+          "write": 0
+        },
+        "tokenizer.output": {
+          "elapsed": 256,
+          "read": 230,
+          "write": 13
+        }
+      }
+    },
+    {
+      "case": "cached_color256",
+      "chip": "esp32p4",
+      "variant": "persistent_cache",
+      "cores": 2,
+      "parallel_jobs": 20340,
+      "elapsed_us": 193265398,
+      "peak_rust_heap": 3117000,
+      "model_read_bytes": 1617302168,
+      "input_read_bytes": 164,
+      "output_bytes": 104,
+      "output_sha256": "609eb6df2b1e8babeb3b5c7a6a9cef06664a56484d7bd02d6070bf513446fb84",
+      "identical_to_native_bytes": true,
+      "top2_max_abs": 3.0517578125e-05,
+      "io_us": 129364505,
+      "elapsed_excluding_io_us": 63900893,
+      "identical_to_raw_target_bytes": true,
+      "cache_source_chip": "esp32s3",
+      "cache_read_bytes": 36900,
+      "device_cache_sha256": "503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351",
+      "phase_timings_us": {
+        "input": {
+          "elapsed": 57109,
+          "read": 57088,
+          "write": 0
+        },
+        "cache.read": {
+          "elapsed": 4027,
+          "read": 3363,
+          "write": 0
+        },
+        "language.prefill": {
+          "elapsed": 58834726,
+          "read": 21817643,
+          "write": 0
+        },
+        "language.decode": {
+          "elapsed": 134368511,
+          "read": 107485496,
+          "write": 0
+        },
+        "tokenizer.output": {
+          "elapsed": 946,
+          "read": 901,
+          "write": 14
+        }
+      }
     }
   ],
   "incomplete_nominal_512_target_runs": {
@@ -372,6 +720,16 @@
       "status": "stopped before completion to prioritize the 256-pixel cache and question comparisons before deadline"
     }
   },
+  "incomplete_optional_raw_control": {
+    "chip": "esp32p4",
+    "case": "optional matched-firmware raw coffee 256 timing control",
+    "status": "stopped_incomplete",
+    "reason": "prioritized full RGB color and cached questions on both target emulators before the handoff deadline; earlier P4 raw coffee test already completed",
+    "stopped": "2026-12-08T23:07:38.162461+09:00",
+    "firmware_sha256": "9ec498512ac22f48d8c576100c67b8ca72c4c5d4e819d31b0be8df1106a96ee3",
+    "cpu_seconds": 370.25
+  },
+  "cross_chip_encoded_features_bit_identical": true,
   "compact_smoke_archive": {
     "sha256": "04f74016a1b7af52d996672ea84fce33e09ed221391439a1ccf33a777ce4d1bc",
     "bytes": 513502422,
@@ -423,6 +781,15 @@
       "model_read_bytes_saved": 0,
       "io_us_saved": 284476,
       "elapsed_excluding_io_us_saved": 124674546,
+      "identical_output_bytes": true
+    },
+    "esp32s3_cached_question": {
+      "baseline_us": 618818114,
+      "measured_us": 182745371,
+      "elapsed_reduction_percent": 70.46865,
+      "model_read_bytes_saved": 185842176,
+      "io_us_saved": 16918020,
+      "elapsed_excluding_io_us_saved": 419154723,
       "identical_output_bytes": true
     },
     "esp32p4_streamed_language": {

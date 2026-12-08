@@ -16,7 +16,7 @@ cargo run --release --manifest-path models/runner/Cargo.toml --features smolvlm 
 python3 models/smolvlm/compare.py target/smolvlm-coffee
 ```
 
-For additional questions or images, pass `--input-only --offline --model-dir target/smolvlm-cat` to create a fixture using the existing model archive and tokenizer. This mode skips the host generation and can run with the local tokenizer files after the original safetensors file has been removed.
+For additional questions or images, pass `--input-only --offline --model-dir target/smolvlm-cat` to create a fixture using the existing model archive and tokenizer. This mode skips host generation and works with the local tokenizer files after the original safetensors file has been removed. Repeating independent Transformers generation requires the upstream safetensors. Running preparation without `--input-only` or `--offline` fetches and verifies them again.
 
 The default input is a 256×256 Chelsea cat photograph and the question “What is shown? Cat, coffee, or a person?” The same question produces “Cat” on the cat photograph and “Coffee” on the coffee photograph. Both responses finish with EOS. At the checkpoint's native 512×512 resolution the coffee photograph also supports an open-ended question.
 
@@ -88,6 +88,8 @@ The following comparison uses the identical 256×256 cat input, two cores and th
 | ESP32-S3 | 825.324 | 700.365 | 122.337 | 122.052 | 15.14% |
 | ESP32-P4 | 302.176 | 257.753 | 59.433 | 59.288 | 14.70% |
 
+## 512×512 caption
+
 On the 512×512 caption, the 8 MiB and 32 MiB placement plans returned identical native output with SHA-256 `9792cca5e4a7d55667222144b916f2105b764116a7494f7574df02887de55721`. Selecting the two-worker attention tile geometry gives the following host allocation and traffic measurements. The text decoder reads 1,890,009,280 bytes in both plans.
 
 | 512×512 placement | Requested heap peak | Vision model bytes read | Scratch bytes written | Scratch bytes read |
@@ -96,3 +98,20 @@ On the 512×512 caption, the 8 MiB and 32 MiB placement plans returned identical
 | 32 MiB | 22,158,672 | 187,021,848 | 0 | 0 |
 
 The native runner completed the 512×512 caption for both placements. The corresponding S3 and P4 emulator runs were stopped during vision block 4 and block 2 of 12, respectively, to prioritize the 256×256 photo questions and cache workflows within the session deadline.
+
+## Repeated questions on the emulators
+
+Each target independently encoded the 256×256 coffee photograph. The S3, P4 and native feature files matched byte for byte across the header and all 9,216 FP32 values. Their SHA-256 is `503a31c2ef3dca4c51c693a81ddb027d5d84c411ebde37f543d967b6d12a9351`. Both target encoders read 185,842,200 model bytes and peaked at 5,618,688 bytes of requested Rust heap. The one-time encode took 436.195 guest seconds on S3 and 157.314 on P4.
+
+Feedforward layers used 270.235 s on S3 and 97.218 s on P4. The three attention input projections used 98.301 s and 35.884 s. The attention calculation itself used 25.421 s and 8.067 s. Cached questions skip these vision operations and read 36,900 bytes from `CACHE.BIN`.
+
+Both chips produced exactly the same token IDs, top-two FP32 score bits and decoded text in the raw and cached modes for both questions. The maximum absolute difference from the independent Transformers scores was 0.00002099 for “Coffee” and 0.00003052 for “The cup is red.” Each cached question used two cores. The P4 answered the object question from its own encoder output. For the color question, it used the S3-generated file. The S3 used its own encoder output for both questions.
+
+| Cached question on the coffee photograph | Generated answer | S3 guest s | P4 guest s | Peak requested heap on either chip |
+| --- | --- | ---: | ---: | ---: |
+| What is shown? Cat, coffee, or a person? | Coffee + EOS | 182.745 | 91.723 | 3,339,704 B |
+| What color is the cup? | The cup is red. + EOS | 314.955 | 193.265 | 3,117,000 B |
+
+For a repeat of the 39-token coffee question, the same S3 firmware took 618.818 s from RGB and 182.745 s from its stored features. The generated files were identical. Reusing the feature file removed 185,842,176 bytes of model reads and 436.073 s of elapsed time (70.47%). Instrumented file I/O accounted for 16.918 s of the saving, and execution outside file I/O for 419.155 s. These repeat-query timings exclude the one-time encode shown above.
+
+The full RGB color question took 914.737 s on S3 and 360.218 s on P4 with the earlier scheduled-language firmware. The matched-firmware timing control above was completed on S3.
