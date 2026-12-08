@@ -368,6 +368,7 @@ impl<'a> Encoder<'a> {
 pub struct StoredVocab {
     vocab: u32,
     limit: u32,
+    eos: u32,
     offsets: u64,
     pool: u64,
     bytes: u32,
@@ -407,6 +408,7 @@ impl StoredVocab {
             return Ok(Self {
                 vocab,
                 limit,
+                eos: word(16),
                 offsets,
                 pool,
                 bytes,
@@ -429,23 +431,27 @@ impl StoredVocab {
         Ok(Self {
             vocab: n,
             limit: n,
+            eos,
             offsets,
             pool,
             bytes,
         })
     }
 
-    pub fn read_piece(
+    pub fn eos(&self) -> u32 {
+        self.eos
+    }
+
+    fn piece_range(
         &self,
         r: &mut impl crate::stream::ReadAt,
         id: u32,
-        dest: &mut [u8],
-    ) -> Result<usize, Error> {
+    ) -> Result<(u64, usize), Error> {
         if id >= self.limit {
             return Err(Error::Length);
         }
         if id >= self.vocab {
-            return Ok(0);
+            return Ok((self.pool, 0));
         }
         let mut span = [0u8; 8];
         r.read_at(self.offsets + u64::from(id) * 4, &mut span)?;
@@ -454,11 +460,44 @@ impl StoredVocab {
         if end <= start || end > self.bytes {
             return Err(Error::InvalidModel);
         }
-        let n = (end - start) as usize;
+        Ok((self.pool + u64::from(start), (end - start) as usize))
+    }
+
+    pub fn read_piece(
+        &self,
+        r: &mut impl crate::stream::ReadAt,
+        id: u32,
+        dest: &mut [u8],
+    ) -> Result<usize, Error> {
+        let (offset, n) = self.piece_range(r, id)?;
         let out = dest
             .get_mut(..n)
             .ok_or(Error::ScratchTooSmall { required: n })?;
-        r.read_at(self.pool + u64::from(start), out)?;
+        if n != 0 {
+            r.read_at(offset, out)?;
+        }
         Ok(n)
+    }
+
+    /// Deliver a token as raw bytes, including pieces larger than scratch.
+    pub fn visit_piece(
+        &self,
+        r: &mut impl crate::stream::ReadAt,
+        id: u32,
+        scratch: &mut [u8],
+        mut write: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (mut offset, mut remaining) = self.piece_range(r, id)?;
+        if remaining > 0 && scratch.is_empty() {
+            return Err(Error::ScratchTooSmall { required: 1 });
+        }
+        while remaining > 0 {
+            let n = remaining.min(scratch.len());
+            r.read_at(offset, &mut scratch[..n])?;
+            write(&scratch[..n])?;
+            offset += n as u64;
+            remaining -= n;
+        }
+        Ok(())
     }
 }

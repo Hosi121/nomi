@@ -5,6 +5,7 @@ import selectors
 import os
 import signal
 import subprocess
+import sys
 import time
 
 p = argparse.ArgumentParser(description=__doc__)
@@ -17,6 +18,7 @@ p.add_argument("--chip", choices=["esp32s3","esp32p4"])
 p.add_argument("--rom", type=Path)
 p.add_argument("--efuse", type=Path)
 p.add_argument("--sd", type=Path, help="Mount a read-only raw SD card image in esp-emu")
+p.add_argument("--live-uart", action="store_true", help="Forward UART bytes immediately, including partial lines")
 args = p.parse_args()
 build = args.build.resolve()
 project = Path(__file__).resolve().parents[1] / "examples/esp-idf"
@@ -49,15 +51,19 @@ try:
                 raise SystemExit(f"QEMU exited before {args.marker!r}; see {log.name}")
             log.write(chunk)
             log.flush()
+            if args.live_uart:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
             pending += chunk
             lines = pending.split(b"\n")
             pending = lines.pop()
             for raw in lines:
                 line = raw.decode(errors="replace").strip()
                 if args.marker in line:
-                    print(line, flush=True)
+                    if not args.live_uart:
+                        print(line, flush=True)
                     raise SystemExit(0)
-                if "nomi:" in line:
+                if not args.live_uart and "nomi:" in line:
                     print(line, flush=True)
                 if (line.startswith("E (") and "nomi:" in line) or "nomi: FAIL" in line or "YOLO FAIL" in line or "LLM FAIL" in line or "Guru Meditation" in line:
                     raise SystemExit(f"verification failed, see {log.name}")

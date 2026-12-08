@@ -45,6 +45,8 @@ struct result {
     uint32_t expected_ids[CONFIG_NOMI_GENERATE_TOKENS];
     const nomi_lm_source_t *tokenizer;
     bool default_prompt;
+    bool stream, saw_eos;
+    int64_t first_byte_us;
     float max_error;
     uint8_t text[2048];
 };
@@ -96,7 +98,8 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
     size_t n = sizeof(example)-1;
     memcpy(prompt.text, example, n);
     FILE *raw = fopen("/sd/PROMPT.U32","rb");
-    if (raw) {
+    bool raw_prompt = raw != NULL;
+    if (raw_prompt) {
         struct stat data;
         bool ok=!stat("/sd/PROMPT.U32",&data) && data.st_size>0 && data.st_size%4==0 &&
                 data.st_size<=sizeof(prompt.ids) &&
@@ -107,19 +110,21 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
         prompt.custom=true;
         if (!stat("/sd/PROMPT.TXT",&data) || errno!=ENOENT) return false;
         ESP_LOGI("nomi", "prompt from SD: %u tokens", (unsigned)prompt.count);
-        return true;
-    } else if (errno!=ENOENT) return false;
-    FILE *input = fopen("/sd/PROMPT.TXT", "rb");
-    if (input) {
-        n = fread(prompt.text, 1, sizeof(prompt.text), input);
-        bool ok = !ferror(input) && n && fgetc(input)==EOF;
-        fclose(input);
-        if (!ok) return false;
-        prompt.custom = true;
-    } else if (errno != ENOENT) return false;
+        if (!result.stream) return true;
+    } else {
+        if (errno!=ENOENT) return false;
+        FILE *input = fopen("/sd/PROMPT.TXT", "rb");
+        if (input) {
+            n = fread(prompt.text, 1, sizeof(prompt.text), input);
+            bool ok = !ferror(input) && n && fgetc(input)==EOF;
+            fclose(input);
+            if (!ok) return false;
+            prompt.custom = true;
+        } else if (errno != ENOENT) return false;
+    }
     tok->storage.file = fopen("/sd/TOKEN.TOK", "rb");
     if (!tok->storage.file) {
-        if (errno != ENOENT || prompt.custom) return false;
+        if (errno != ENOENT || prompt.custom || result.stream) return false;
         memcpy(prompt.ids, default_ids, sizeof(default_ids));
         prompt.count = COUNT(default_ids);
         return true;
@@ -128,6 +133,9 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
     if (stat("/sd/TOKEN.TOK", &meta) || meta.st_size <= 0 || (uint64_t)meta.st_size > SIZE_MAX) return false;
     size_t size = (size_t)meta.st_size;
     tok->storage.size = size;
+    *vocab = (nomi_lm_source_t){ .file_bytes=size, .user=tok, .read_at=read_at };
+    result.tokenizer = vocab;
+    if (raw_prompt) return true;
     uint8_t *mapped = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!mapped) return false;
     // Canonical decomposition fits at most four Unicode scalars per input scalar.
@@ -139,8 +147,6 @@ static bool prepare_prompt(struct sd_reader *tok, nomi_lm_source_t *vocab) {
     free(mapped);
     if (!ok || !prompt.count) return false;
     if (!prompt.custom && (prompt.count != COUNT(default_ids) || memcmp(default_ids, prompt.ids, sizeof(default_ids)))) return false;
-    *vocab = (nomi_lm_source_t){ .file_bytes=size, .user=tok, .read_at=read_at };
-    result.tokenizer = vocab;
     ESP_LOGI("nomi", "UTF-8 prompt: %u bytes, %u tokens", (unsigned)n, (unsigned)prompt.count);
     return true;
 }
@@ -190,6 +196,27 @@ static int32_t emit(void *ctx, uint32_t token, const float *values, size_t vocab
     return 0;
 }
 
+#ifdef CONFIG_NOMI_STREAM_RESPONSE
+static int32_t write_uart(void *ctx, const uint8_t *bytes, size_t count) {
+    struct result *r = ctx;
+    if (fwrite(bytes, 1, count, stdout) != count || fflush(stdout)) return 1;
+    if (!r->first_byte_us) r->first_byte_us = esp_timer_get_time() - r->request_start;
+    return 0;
+}
+
+static int32_t emit_text(void *ctx, uint32_t token, const float *values, size_t vocab) {
+    (void)values;
+    (void)vocab;
+    struct result *r = ctx;
+    if (!r->step && fputs("Generated: ", stdout) == EOF) { ++r->mismatches; return 1; }
+    ++r->step;
+    int rc = nomi_bpe_stream_piece(r->tokenizer, token, r, write_uart);
+    if (rc < 0) ++r->mismatches;
+    r->saw_eos = rc == 1;
+    return rc != 0;
+}
+#endif
+
 void app_main(void) {
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
@@ -206,12 +233,14 @@ void app_main(void) {
     struct sd_reader source = {0};
     struct sd_reader tok = {0};
     nomi_lm_source_t vocab = {0};
-    result.reference = fopen("/sd/LOGITS.F32","rb");
     uint8_t header[64];
     nomi_lm_info_t info;
     nomi_lm_buffers_t b = {0};
     nomi_lm_batch_t batch = { .tokens=CONFIG_NOMI_PREFILL_BATCH };
+    nomi_logit_tiles_t tiles = {0};
     uint32_t scratch_floats=0;
+    result.reference = fopen("/sd/LOGITS.F32","rb");
+    if (!result.reference && errno != ENOENT) { ESP_LOGE("nomi", "cannot open LOGITS.F32"); goto done; }
     FILE *ids_file=fopen("/sd/TOKENS.U32","rb");
     if (ids_file) {
         result.has_ids=fread(result.expected_ids, sizeof(uint32_t), COUNT(result.expected_ids), ids_file)==COUNT(result.expected_ids)
@@ -219,6 +248,9 @@ void app_main(void) {
         fclose(ids_file);
         if (!result.has_ids) { ESP_LOGE("nomi", "invalid TOKENS.U32"); goto done; }
     } else if (errno!=ENOENT) { ESP_LOGE("nomi", "cannot open TOKENS.U32"); goto done; }
+#ifdef CONFIG_NOMI_STREAM_RESPONSE
+    result.stream = !result.reference && !result.has_ids;
+#endif
     if (!prepare_prompt(&tok,&vocab)) { ESP_LOGE("nomi", "invalid prompt or tokenizer on SD"); goto done; }
     result.default_prompt = !prompt.custom;
     if (batch.tokens > prompt.count) batch.tokens = prompt.count;
@@ -229,12 +261,20 @@ void app_main(void) {
 #endif
     const size_t context = prompt.count + CONFIG_NOMI_GENERATE_TOKENS - 1;
     if (!model_file_open(&source.storage, "/sd") ||
-        read_at(&source,0,header,sizeof(header)) || nomi_lm_info_kv(header,context,&info,kv) ||
+        read_at(&source,0,header,sizeof(header)) || nomi_lm_info_tiled(header,context,&info,kv,result.stream ? 1 : 0) ||
         source.storage.size != info.file_bytes || (!prompt.custom && info.vocab != 49152) ||
         info.arena_floats > SIZE_MAX/sizeof(float) || nomi_lm_prefill_space(header,batch.tokens,&scratch_floats) ||
         scratch_floats > SIZE_MAX/sizeof(float)) {
         ESP_LOGE("nomi", "invalid checkpoint: expected MODEL.LM or MODEL.000 onward");
         goto done;
+    }
+    if (result.stream) {
+        // Only the winning ID is delivered to UART. Bound the vocabulary workspace.
+        tiles.rows = info.vocab < 256 ? info.vocab : 256;
+        if (nomi_lm_info_tiled(header,context,&info,kv,tiles.rows) || info.arena_floats > SIZE_MAX/sizeof(float)) {
+            ESP_LOGE("nomi", "invalid vocabulary tile");
+            goto done;
+        }
     }
     b.arena_floats = info.arena_floats;
     b.arena = heap_caps_calloc(b.arena_floats,sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -246,6 +286,9 @@ void app_main(void) {
     nomi_lm_source_t file = { .file_bytes=info.file_bytes, .user=&source, .read_at=read_at };
     nomi_generation_t request = { .prompt=prompt.ids, .prompt_tokens=prompt.count,
         .new_tokens=CONFIG_NOMI_GENERATE_TOKENS, .user=&result, .emit=emit };
+#ifdef CONFIG_NOMI_STREAM_RESPONSE
+    if (result.stream) request.emit = emit_text;
+#endif
     ESP_LOGI("nomi", "LLM start model=%" PRIu64 " arena=%u io=%u prefill=%u setup_us=%" PRId64,
              info.file_bytes, (unsigned)(b.arena_floats*sizeof(float)), (unsigned)b.io_bytes,
              (unsigned)(scratch_floats*sizeof(float)), esp_timer_get_time() - result.request_start);
@@ -273,8 +316,12 @@ void app_main(void) {
     }
     ESP_LOGI("nomi", "resident weight bytes=%u", (unsigned)source.tail_bytes);
 #endif
-    int err = nomi_lm_generate_with_kv(&file,&b,&request,batch.tokens>1 ? &batch : NULL,kv);
-    if (result.tokenizer) {
+    int err = nomi_lm_generate_tiled(&file,&b,&request,batch.tokens>1 ? &batch : NULL,kv,result.stream ? &tiles : NULL);
+    if (result.stream) {
+        if (putchar('\n') == EOF || fflush(stdout)) ++result.mismatches;
+        ESP_LOGI("nomi", "response first_byte_us=%" PRId64 " end_us=%" PRId64 " eos=%d",
+                 result.first_byte_us, esp_timer_get_time() - result.request_start, result.saw_eos);
+    } else if (result.tokenizer) {
         fputs("Generated: ",stdout);
         fwrite(result.text,1,result.text_bytes,stdout);
         putchar('\n');
@@ -286,7 +333,7 @@ void app_main(void) {
              (unsigned)heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     ESP_LOGI("nomi", "LLM %s tokens=%u logits=%u mismatches=%u max_abs=%.7f status=%d bit_differences=%u",
-             err || result.step!=CONFIG_NOMI_GENERATE_TOKENS || result.mismatches ? "FAIL" : "PASS",
+             err || (!result.saw_eos && result.step!=CONFIG_NOMI_GENERATE_TOKENS) || result.mismatches ? "FAIL" : "PASS",
              (unsigned)result.step,(unsigned)result.checked,(unsigned)result.mismatches,result.max_error,
              err,(unsigned)result.bit_differences);
 done:

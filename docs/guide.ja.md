@@ -281,6 +281,10 @@ Qwen 用の辞書は `pack-tokenizer` で作れる。15万語彙を扱う BPE �
 
 P4 rev3 エミュレータでは、この辞書と W4 モデルを SD に置き、日本語の質問を UTF-8 から35トークンに変換して生成した。終了記号までの返答は「日本の首都は、東京です。」。検証用ファームはその後も指定した12ステップまで進め、全1,823,232 logits を量子化した PyTorch モデルと照合する。[カードの準備と計測値](../verification/README.md#llm-sd-profile)
 
+UART で回答を読みながら生成するには、`examples/llm-sd` で `CONFIG_NOMI_STREAM_RESPONSE=y` を指定する。カードには `MODEL.LM`、`TOKEN.TOK` と、チャットテンプレート適用済みの `PROMPT.TXT` または入力 ID の `PROMPT.U32` を置く。`Generated: ` に続いて回答のバイトが届き、辞書の EOS または `CONFIG_NOMI_GENERATE_TOKENS` の上限で終了する。UART の受信側は、トークン境界をまたぐ UTF-8 を連続したバイト列として読む。
+
+このモードは語彙を最大256行ずつ評価し、各トークンで最上位の ID を選ぶ。エミュレータでも `tools/check_qemu.py` に `--live-uart` を付けると、改行を待たず回答が表示される。終了時の `first_byte_us` はマウント後から最初の回答バイトを UART に flush するまで、`end_us` は最終改行を flush するまでの時間。先頭が EOS なら `first_byte_us=0` になる。`TOKENS.U32` または `LOGITS.F32` をカードに置くと、同じファームで固定ステップの照合とステップ別ログを使える。
+
 SD 推論の UART ログでは、`step=0` がプロンプトを処理して最初のトークンを返すまで、`step=1` 以降が各トークンの生成時間。`read_us` はモデルファイルの読み取り、`yield_us` は読み取りの合間にタスクを休ませた時間、`other_us` は残りの処理で、3つの合計が `elapsed_us` になる。`setup_us` は SD マウント後の辞書・プロンプト処理と推論バッファの準備にかかった時間。参照 logits の照合と生成済みテキストの出力は各ステップの外で行う。
 
 `CONFIG_NOMI_PREFILL_BATCH` は 1～128 で、実際のプロンプト長までの入力をまとめて処理する。`CONFIG_NOMI_SD_WEIGHT_CACHE_MIB` はモデル重みを常駐させる PSRAM の上限（MiB）で、既定は 0。正の値を設定すると、arena と prefill の作業領域を確保した後、チェックポイントの末尾を一度読み込む。その初期読み込みも `step=0` に含む。連続領域を確保できなければ `resident weight bytes=0` と表示して SD から生成を続ける。キャッシュは元の重みのバイト列を保持し、各ステップの `model_bytes` と `reads` はモデルファイルに実際に要求した量と回数を示す。[計測結果と再現手順](../verification/README.md#llm-sd-profile)

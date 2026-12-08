@@ -54,6 +54,7 @@ fn mapped_and_stored_vocab_agree_and_preserve_specials() {
     let tok = Tokenizer::load(&bytes).unwrap();
     let mut r = Media(&bytes);
     let v = StoredVocab::open(&mut r, bytes.len() as u64).unwrap();
+    assert_eq!(v.eos(), tok.eos());
     let mut out = [0; 16];
     let mut work = [0; 16];
     let n = tok.encode("ab  ab<EOS>a", &mut out, &mut work).unwrap();
@@ -63,7 +64,27 @@ fn mapped_and_stored_vocab_agree_and_preserve_specials() {
         let mut buf = [0; 10];
         let n = v.read_piece(&mut r, id, &mut buf).unwrap();
         assert_eq!(&buf[..n], tok.piece(id).unwrap());
+        let mut streamed = Vec::new();
+        v.visit_piece(&mut r, id, &mut [0; 1], |chunk| {
+            streamed.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(streamed, &buf[..n]);
     }
+    assert_eq!(
+        v.visit_piece(&mut r, 0, &mut [], |_| Ok(())),
+        Err(Error::ScratchTooSmall { required: 1 })
+    );
+    let mut calls = 0;
+    assert_eq!(
+        v.visit_piece(&mut r, 3, &mut [0; 1], |_| {
+            calls += 1;
+            Err(Error::ReadFailed)
+        }),
+        Err(Error::ReadFailed)
+    );
+    assert_eq!(calls, 1);
     assert_eq!(
         v.read_piece(&mut r, 3, &mut [0; 2]),
         Err(Error::ScratchTooSmall { required: 5 })
@@ -130,6 +151,10 @@ fn qwen_normalization_and_sparse_output_ids_are_reusable_on_streamed_media() {
     assert_eq!(&out[..n], expected);
     let mut file = Media(&raw);
     let stored = StoredVocab::open(&mut file, raw.len() as u64).unwrap();
+    assert_eq!(stored.eos(), enc.eos());
+    stored
+        .visit_piece(&mut file, 259, &mut [], |_| panic!("padded ID wrote bytes"))
+        .unwrap();
     for id in [0, 192, 256, 259] {
         let mut buf = [0; 8];
         let n = stored.read_piece(&mut file, id, &mut buf).unwrap();

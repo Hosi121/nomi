@@ -10,6 +10,13 @@ config NOMI_GENERATE_TOKENS
     int "Number of greedy generation steps"
     range 1 256
     default 5
+config NOMI_STREAM_RESPONSE
+    bool "Print response tokens immediately and stop at EOS"
+    default n
+    help
+        With TOKEN.TOK on the card, send the decoded response to UART as
+        tokens arrive. The generation step count is an upper bound.
+        TOKENS.U32 or LOGITS.F32 selects the fixed-length verification run.
 config NOMI_KV_BF16
     bool "Store attention keys and values in BF16"
     default n

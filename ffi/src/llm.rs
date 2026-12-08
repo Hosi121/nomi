@@ -570,6 +570,40 @@ pub unsafe extern "C" fn nomi_bpe_read_piece(
 }
 
 /// # Safety
+/// Source and its callback remain valid during this call. The writer may borrow
+/// each byte slice only until it returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_bpe_stream_piece(
+    source: *const LmSource,
+    token: u32,
+    user: *mut c_void,
+    write: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
+) -> i32 {
+    if source.is_null() || !source.is_aligned() {
+        return -1;
+    }
+    let Some(write) = write else { return -1 };
+    let mut source = unsafe { &*source };
+    let size = source.file_bytes;
+    let vocab = match nomi::tokenizer::StoredVocab::open(&mut source, size) {
+        Ok(vocab) => vocab,
+        Err(e) => return status(e),
+    };
+    if token == vocab.eos() {
+        return 1;
+    }
+    vocab
+        .visit_piece(&mut source, token, &mut [0; 128], |bytes| {
+            if unsafe { write(user, bytes.as_ptr(), bytes.len()) } == 0 {
+                Ok(())
+            } else {
+                Err(Error::ReadFailed)
+            }
+        })
+        .map_or_else(status, |_| 0)
+}
+
+/// # Safety
 /// mapping is readable and four-byte aligned. text is a readable UTF-8 buffer
 /// of text_len bytes. ids and scratch are initialized and writable to capacity
 /// elements each. All writable pointers are mutually disjoint from other inputs.

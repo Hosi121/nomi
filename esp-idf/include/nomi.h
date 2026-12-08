@@ -173,6 +173,10 @@ int32_t nomi_text_encode(const uint8_t *mapping, size_t bytes, const uint8_t *te
 // Decoded pieces are raw bytes. Concatenate them before interpreting as UTF-8.
 int32_t nomi_bpe_read_piece(const nomi_lm_source_t *source, uint32_t token,
                             uint8_t *dest, size_t capacity, size_t *written);
+// Emit raw bytes in order. Return 0 for a piece, 1 for EOS (no bytes written),
+// or a negative error. The writer borrows each slice and returns zero on success.
+int32_t nomi_bpe_stream_piece(const nomi_lm_source_t *source, uint32_t token, void *user,
+                              int32_t (*write)(void *user, const uint8_t *bytes, size_t count));
 int32_t nomi_v0_info(const uint8_t *model, size_t bytes, uint32_t context, nomi_lm_info_t *info);
 int32_t nomi_v0_generate(const uint8_t *model, size_t bytes, const nomi_lm_buffers_t *buffers,
                          const nomi_generation_t *request);
