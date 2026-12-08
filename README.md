@@ -18,22 +18,22 @@ On two emulated ESP32-P4 cores, Nomi runs INT8 MobileNetV2 224 in **47.5 ms** an
 
 ### Nomi and ESP-DL on two INT8 models
 
-Each pair runs the same Espressif model export, quantized photograph and core count. These are median guest inference times across three runs per mode in ESP-EMU 1.4.0 with ESP-IDF 5.5.2. The last column divides ESP-DL time by Nomi time. A value above 1 favors Nomi.
+Each pair runs the same Espressif model export, quantized photograph and core count. These are median guest inference times across three runs per mode in ESP-EMU 1.4.0 with ESP-IDF 5.5.2. The last column divides ESP-DL time by Nomi time. Across the two models, two targets and five inputs, Nomi finished sooner in 19 of 20 two-core comparisons.
 
 | Model | Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | ESP-DL / Nomi, 2 cores |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| YOLO11n 320 | S3 | 690.51 ms | 577.68 ms | 374.84 ms | **305.26 ms** | 1.23× |
-| YOLO11n 320 | P4 rev3 | 225.72 ms | 190.21 ms | 121.00 ms | **98.12 ms** | 1.23× |
-| MobileNetV2 224 | S3 | 275.85 ms | 239.12 ms | 143.84 ms | **135.52 ms** | 1.06× |
-| MobileNetV2 224 | P4 rev3 | 95.80 ms | 88.85 ms | 50.52 ms | **47.53 ms** | 1.06× |
+| YOLO11n 320 | S3 | 690.51 ms | 573.67 ms | 374.84 ms | **303.29 ms** | 1.24× |
+| YOLO11n 320 | P4 rev3 | 225.72 ms | 188.66 ms | 121.00 ms | **97.34 ms** | 1.24× |
+| MobileNetV2 224 | S3 | 275.85 ms | 236.41 ms | 143.84 ms | **134.17 ms** | 1.07× |
+| MobileNetV2 224 | P4 rev3 | 95.80 ms | 87.69 ms | 50.52 ms | **46.95 ms** | 1.08× |
 
-Every run checks all 302,400 detector output bytes or all 1,000 classifier output bytes. The timer excludes image preparation, class selection, NMS and output comparison. Nomi uses flash-mapped weights and a resident-input arena of 700 KiB for YOLO11n or 1,470 KiB for MobileNetV2. ESP-DL uses its default parameter placement. S3 timing depends on the input. With an all-zero classifier input, Nomi took 151.9 ms and ESP-DL took 143.8 ms. Physical-board latency and power remain unmeasured for Nomi. [YOLO11n inputs](verification/conv_three_rows.json) · [MobileNetV2 inputs](verification/mac_trials/results.json) · [Matched ESP-DL samples](verification/mobilenetv2_kernel_results.json) · [Reproduction](verification/README.md#mobilenetv2-benchmark)
+Every run checks all 302,400 detector output bytes or all 1,000 classifier output bytes. The timer excludes image preparation, class selection, NMS and output comparison. Nomi uses flash-mapped weights and a resident-input arena of 700 KiB for YOLO11n or 1,470 KiB for MobileNetV2. ESP-DL uses its default parameter placement. S3 timing depends on the input. With an all-zero classifier input, Nomi took 150.5 ms and ESP-DL took 143.8 ms. Physical-board latency and power remain unmeasured for Nomi. [Both models across five inputs](verification/conv_rgb_cursor.json) · [Matched ESP-DL samples](verification/mobilenetv2_kernel_results.json) · [Reproduction](verification/README.md#mobilenetv2-benchmark)
 
-MobileNetV2 took 256.43 ms on S3 and 68.10 ms on P4 at `ecd937e`. Direct output stores, depthwise filter reuse and a tighter bound on the S3 accumulator brought it to 138.01 and 48.47 ms. Moving the hardware loop across pixels in 16-input ReLU projections saved another **2.49 ms on S3 and 0.94 ms on P4**. The same change added 144 bytes to each verifier app. YOLO11n took 0.34 ms longer on S3 and 0.01 ms longer on P4. A 10× lead over ESP-DL on the classifier would require 14.38 ms and 5.05 ms, respectively. [Whole-model comparison and MAC reduction trials](verification/mac_trials/README.md)
+MobileNetV2 took 256.43 ms on S3 and 68.10 ms on P4 at `ecd937e`. Direct output stores, depthwise filter reuse and a tighter bound on the S3 accumulator brought it to 138.01 and 48.47 ms. Moving the hardware loop across pixels in 16-input ReLU projections saved another **2.49 ms on S3 and 0.94 ms on P4**. The updated kernels save a further **1.34 ms and 0.58 ms** on the classifier photo. A 10× lead over ESP-DL on the classifier would require 14.38 ms and 5.05 ms, respectively. [Whole-model comparison and MAC reduction trials](verification/mac_trials/README.md)
 
 ### YOLO11n image detection
 
-The 32 dense 3×3 convolutions account for 128.42 ms on S3 and 45.77 ms on P4 in the two-core photo profile. Unrolling the three filter rows saves 1.77 ms and 0.77 ms per detection. Copying filter blocks into 18 KiB of internal RAM took longer on both emulators. Halving the remaining dense 3×3 time would speed up the full detector by about 1.27× on S3 and 1.30× on P4 if other operators kept their measured times. [Kernel measurements and reproduction](verification/README.md#conv-three-rows) · [Standalone profiler](tools/esp-profile)
+The RGB input convolution now loads the next row’s weights during the current row’s multiply-adds. Dense 3×3 convolutions reuse the input pointer at the end of each window. Together these changes save **1.97 ms on S3 and 0.78 ms on P4** per two-core detection and add 96 bytes to each profiling app. The 32 dense 3×3 operators still take 127.94 and 45.60 ms. Halving that time alone would give a whole-model speedup of about 1.27× and 1.31×. [Kernel measurements and reproduction](verification/README.md#conv-rgb-cursor) · [Standalone profiler](tools/esp-profile)
 
 For applications with a tighter RAM budget, the compiler can tile the first two convolutions and accept the image a band at a time. The following input-plan comparison used Nomi at `8d5bae7`. Streaming saved 225 KiB and added 9.7 ms on S3 or 2.4 ms on P4 in that run.
 

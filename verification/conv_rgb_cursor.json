@@ -1,0 +1,314 @@
+{
+  "baseline": "f4ea30f30ba6e7c12c2c4d3c385a3d9ea04e8142",
+  "rgb": "7e129d9103f019c1c77701abc98dc0a40de34429",
+  "combined": "3aa26f9e3b44369529299888ec8a4bac35966892",
+  "dense_only": "Dense cursor commit applied to the baseline, without the RGB commit.",
+  "conditions": "ESP-EMU 1.4.0, ESP-IDF 5.5.2, release speed profile, resident input and mapped model, 32 MiB flash. S3 160 MHz/8 MiB PSRAM, P4 rev3 400 MHz/32 MiB PSRAM. Guest microseconds. A warm-up followed by three clean/profile pairs per core count. Each frame checks all outputs.",
+  "toolchains": "Xtensa Rust 1.97.0.0 and riscv32imafc-unknown-none-elf rustc 1.97.1.",
+  "esp_dl_reference": "mobilenetv2_kernel_results.json",
+  "patterns": [
+    "fixed pattern",
+    "signed xorshift32",
+    "signed extremes",
+    "all zeros",
+    "photo"
+  ],
+  "models": {
+    "mobilenetv2_224": {
+      "s3": {
+        "pack_sha256": "7d2d4e3c5042e36262e2cc43119c3c43364c15d76da0b37424cc2b4d1ce94d57",
+        "photo_input_sha256": "66d716b75804896c4c47a660f41db98c965af3e51ebfb7060b0fd35c96e86634",
+        "output_bytes": 1000,
+        "arena_bytes": 1505280,
+        "worker_heap_bytes": 4748,
+        "photo": {
+          "baseline": {
+            "clean_by_cores_us": {
+              "1": [239124, 239124, 239124],
+              "2": [135517, 135518, 135518]
+            },
+            "rgb_op0_2core_us": [7093, 7093, 7093],
+            "app_bytes": 251744,
+            "min_worker_stack_free_bytes": 1304
+          },
+          "combined": {
+            "clean_by_cores_us": {
+              "1": [236410, 236410, 236410],
+              "2": [134176, 134174, 134174]
+            },
+            "rgb_op0_2core_us": [5568, 5568, 5568],
+            "app_bytes": 251840,
+            "min_worker_stack_free_bytes": 1528,
+            "top_ops_2core_median_us": [
+              {
+                "index": 3,
+                "operator": "Conv 1x1",
+                "time": 6269
+              },
+              {
+                "index": 66,
+                "operator": "Conv 1x1",
+                "time": 6003
+              },
+              {
+                "index": 0,
+                "operator": "AlignedConv 3x3",
+                "time": 5568
+              }
+            ]
+          }
+        },
+        "combined_synthetic_by_pattern_us": {
+          "0": {
+            "1": [239543, 239543, 239543],
+            "2": [136465, 136465, 136465]
+          },
+          "1": {
+            "1": [236119, 236119, 236119],
+            "2": [133940, 133949, 133949]
+          },
+          "2": {
+            "1": [236389, 236389, 236389],
+            "2": [134156, 134160, 134160]
+          },
+          "3": {
+            "1": [257122, 257122, 257122],
+            "2": [150489, 150476, 150476]
+          }
+        }
+      },
+      "p4": {
+        "pack_sha256": "2a53ed23271d001a405dc7b658bb9c4a39d14c36393ce05022729fa3b1e1eefb",
+        "photo_input_sha256": "66d716b75804896c4c47a660f41db98c965af3e51ebfb7060b0fd35c96e86634",
+        "output_bytes": 1000,
+        "arena_bytes": 1505280,
+        "worker_heap_bytes": 4748,
+        "photo": {
+          "baseline": {
+            "clean_by_cores_us": {
+              "1": [88852, 88852, 88852],
+              "2": [47529, 47526, 47526]
+            },
+            "rgb_op0_2core_us": [2840, 2840, 2840],
+            "app_bytes": 254784,
+            "min_worker_stack_free_bytes": 2264
+          },
+          "combined": {
+            "clean_by_cores_us": {
+              "1": [87693, 87693, 87693],
+              "2": [46951, 46950, 46950]
+            },
+            "rgb_op0_2core_us": [2261, 2261, 2261],
+            "app_bytes": 254880,
+            "min_worker_stack_free_bytes": 2264,
+            "top_ops_2core_median_us": [
+              {
+                "index": 3,
+                "operator": "Conv 1x1",
+                "time": 2481
+              },
+              {
+                "index": 0,
+                "operator": "AlignedConv 3x3",
+                "time": 2261
+              },
+              {
+                "index": 65,
+                "operator": "Conv 1x1",
+                "time": 2092
+              }
+            ]
+          }
+        },
+        "combined_synthetic_by_pattern_us": {
+          "0": {
+            "1": [87695, 87695, 87695],
+            "2": [46954, 46953, 46953]
+          },
+          "1": {
+            "1": [87695, 87695, 87695],
+            "2": [46953, 46953, 46953]
+          },
+          "2": {
+            "1": [87695, 87695, 87695],
+            "2": [46953, 46953, 46953]
+          },
+          "3": {
+            "1": [87696, 87696, 87696],
+            "2": [46954, 46953, 46953]
+          }
+        }
+      }
+    },
+    "yolo11n_320": {
+      "s3": {
+        "pack_sha256": "9017626a5bfe2ac6e1461ad2a8521642fbd002be4d7b3646da7dd316cc8cc215",
+        "photo_input_sha256": "f2ab4a2c85d2818a77423698f3d5cae291e67b6889750130184368d41d5a2c22",
+        "output_bytes": 302400,
+        "arena_bytes": 716800,
+        "worker_heap_bytes": 4748,
+        "photo": {
+          "baseline": {
+            "clean_by_cores_us": {
+              "1": [577677, 577677, 577677],
+              "2": [305257, 305258, 305258]
+            },
+            "rgb_op0_2core_us": [12562, 12562, 12562],
+            "app_bytes": 251744,
+            "min_worker_stack_free_bytes": 1320,
+            "dense_3x3_2core_us": [128414, 128414, 128414]
+          },
+          "rgb": {
+            "clean_by_cores_us": {
+              "1": [574539, 574539, 574539],
+              "2": [303735, 303739, 303739]
+            },
+            "rgb_op0_2core_us": [10992, 10992, 10992],
+            "app_bytes": 251824,
+            "min_worker_stack_free_bytes": 1320,
+            "dense_3x3_2core_us": [128416, 128416, 128416]
+          },
+          "dense": {
+            "clean_by_cores_us": {
+              "1": [576811, 576811, 576811],
+              "2": [304827, 304828, 304828]
+            },
+            "rgb_op0_2core_us": [12560, 12560, 12560],
+            "app_bytes": 251760,
+            "min_worker_stack_free_bytes": 1464,
+            "dense_3x3_2core_us": [127958, 127958, 127958]
+          },
+          "combined": {
+            "clean_by_cores_us": {
+              "1": [573673, 573673, 573673],
+              "2": [303309, 303290, 303290]
+            },
+            "rgb_op0_2core_us": [10992, 10990, 10990],
+            "app_bytes": 251840,
+            "min_worker_stack_free_bytes": 1528,
+            "top_ops_2core_median_us": [
+              {
+                "index": 9,
+                "operator": "Conv 3x3",
+                "time": 14559
+              },
+              {
+                "index": 106,
+                "operator": "Conv 3x3",
+                "time": 14360
+              },
+              {
+                "index": 108,
+                "operator": "Conv 3x3",
+                "time": 14349
+              }
+            ],
+            "dense_3x3_2core_us": [127946, 127943, 127943]
+          }
+        },
+        "combined_synthetic_by_pattern_us": {
+          "0": {
+            "1": [573304, 573303, 573303],
+            "2": [302748, 302757, 302757]
+          },
+          "1": {
+            "1": [589970, 589968, 589968],
+            "2": [312594, 312633, 312633]
+          },
+          "2": {
+            "1": [582952, 582951, 582951],
+            "2": [308329, 308343, 308346]
+          },
+          "3": {
+            "1": [573394, 573393, 573393],
+            "2": [302816, 302818, 302818]
+          }
+        }
+      },
+      "p4": {
+        "pack_sha256": "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6",
+        "photo_input_sha256": "422bfcdd0d724e8d672cb5ac526ed7d060d05091885f267041ed66e88390dfa2",
+        "output_bytes": 302400,
+        "arena_bytes": 716800,
+        "worker_heap_bytes": 4748,
+        "photo": {
+          "baseline": {
+            "clean_by_cores_us": {
+              "1": [190207, 190207, 190207],
+              "2": [98118, 98120, 98120]
+            },
+            "rgb_op0_2core_us": [3523, 3523, 3523],
+            "app_bytes": 254784,
+            "min_worker_stack_free_bytes": 2264,
+            "dense_3x3_2core_us": [45766, 45766, 45766]
+          },
+          "rgb": {
+            "clean_by_cores_us": {
+              "1": [189013, 189013, 189013],
+              "2": [97536, 97531, 97531]
+            },
+            "rgb_op0_2core_us": [2927, 2927, 2927],
+            "app_bytes": 254880,
+            "min_worker_stack_free_bytes": 2264,
+            "dense_3x3_2core_us": [45768, 45768, 45768]
+          },
+          "dense": {
+            "clean_by_cores_us": {
+              "1": [189850, 189850, 189850],
+              "2": [97948, 97949, 97949]
+            },
+            "rgb_op0_2core_us": [3523, 3523, 3523],
+            "app_bytes": 254800,
+            "min_worker_stack_free_bytes": 2264,
+            "dense_3x3_2core_us": [45587, 45587, 45587]
+          },
+          "combined": {
+            "clean_by_cores_us": {
+              "1": [188656, 188656, 188656],
+              "2": [97353, 97343, 97343]
+            },
+            "rgb_op0_2core_us": [2927, 2927, 2927],
+            "app_bytes": 254880,
+            "min_worker_stack_free_bytes": 2264,
+            "top_ops_2core_median_us": [
+              {
+                "index": 9,
+                "operator": "Conv 3x3",
+                "time": 5387
+              },
+              {
+                "index": 106,
+                "operator": "Conv 3x3",
+                "time": 5316
+              },
+              {
+                "index": 108,
+                "operator": "Conv 3x3",
+                "time": 5307
+              }
+            ],
+            "dense_3x3_2core_us": [45599, 45599, 45599]
+          }
+        },
+        "combined_synthetic_by_pattern_us": {
+          "0": {
+            "1": [188623, 188623, 188623],
+            "2": [97326, 97332, 97332]
+          },
+          "1": {
+            "1": [188618, 188618, 188618],
+            "2": [97326, 97341, 97341]
+          },
+          "2": {
+            "1": [188624, 188624, 188624],
+            "2": [97332, 97333, 97333]
+          },
+          "3": {
+            "1": [188615, 188615, 188615],
+            "2": [97328, 97338, 97338]
+          }
+        }
+      }
+    }
+  }
+}
