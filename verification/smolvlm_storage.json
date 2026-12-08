@@ -260,6 +260,31 @@
               "cache.write": 5121
             }
           }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "encode256",
+            "archive": "rows",
+            "firmware_sha256": "5fda58cfbdfe3a5a9852caffbc3eee170addf24434176aeb6e2fcabcd4e9654a",
+            "elapsed_us": 157314399,
+            "peak_rust_heap": 5618688,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 19959,
+            "io_us": 15031374,
+            "phase_us": {
+              "input": 76971,
+              "vision.embed": 1063306,
+              "vision.norm": 220254,
+              "vision.qkv": 35883865,
+              "vision.attention": 8067023,
+              "vision.attn_out": 12008548,
+              "vision.ffn": 97218507,
+              "vision.connector": 2773157,
+              "cache.write": 2689
+            }
+          }
         ]
       }
     },
@@ -285,6 +310,81 @@
               "language.prefill": 128466314,
               "language.decode": 186528343,
               "tokenizer.output": 886
+            }
+          }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "color_from_cache",
+            "archive": "rows",
+            "firmware_sha256": "b71cf1b2e1abf8bba8d0776d15502167daee8473139d3e895e14d0d2e1c57562",
+            "elapsed_us": 193265474,
+            "peak_rust_heap": 3117000,
+            "model_read": 1617302168,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 20340,
+            "io_us": 129364472,
+            "phase_us": {
+              "input": 57106,
+              "cache.read": 4027,
+              "language.prefill": 58834750,
+              "language.decode": 134368566,
+              "tokenizer.output": 946
+            }
+          }
+        ]
+      }
+    },
+    "lm-profile": {
+      "configuration": "Same packed vision path with four-row prompt dots and direct packed BF16 single-token dots.",
+      "profiled": true,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "color_from_cache",
+            "archive": "rows",
+            "firmware_sha256": "8e6066ab989130b7c32eb70f1b2d9ca2801c262d7b5a6583923fb243afbd2381",
+            "elapsed_us": 246221974,
+            "peak_rust_heap": 3117000,
+            "model_read": 1617302168,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 10686,
+            "io_us": 145600595,
+            "phase_us": {
+              "input": 96906,
+              "cache.read": 8021,
+              "language.prefill": 96751497,
+              "language.decode": 149364502,
+              "tokenizer.output": 892
+            }
+          }
+        ]
+      }
+    },
+    "word-profile": {
+      "configuration": "Blocked vision with borrowed attention scratch and aligned word writes during lossless expansion. Direct BF16 dots and four-row prompt projections. P4 register tiles disabled.",
+      "profiled": true,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "color_from_cache",
+            "archive": "compact_bands",
+            "firmware_sha256": "88d42bd2ab86c9438c9a0113ee03a8493b633421006def8b944bb55b926bd67b",
+            "elapsed_us": 259503980,
+            "peak_rust_heap": 3134028,
+            "model_read": 1230733288,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 10686,
+            "io_us": 113560450,
+            "phase_us": {
+              "input": 75156,
+              "cache.read": 8016,
+              "language.prefill": 99004873,
+              "language.decode": 160401859,
+              "tokenizer.output": 13921
             }
           }
         ]

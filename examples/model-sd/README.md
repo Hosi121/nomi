@@ -44,3 +44,15 @@ Build the native runner with the additional Cargo feature `heap-profile` to prin
 The host runner accepts `--psram-mib 8` or `--psram-mib 32` before the model name to exercise the corresponding activation-placement policy. This selects a plan for native output comparisons. The emulator checks whether the allocations actually fit in the configured chip.
 
 On a board, `-D NOMI_MODEL_PLAN_MIB=2` lets the placement planner choose a path for a 2 MiB external working budget. The default value of zero reports the detected PSRAM capacity. The allocator can still use the whole physical heap, and the UART reports the actual peak live Rust allocation. FastSAM, Depth Anything and EfficientSAM use the reported capacity to choose their activation plans. For a portable S3 pointwise-kernel control, configure `-D NOMI_MODEL_S3_FP=OFF` in a separate build directory.
+
+### Find the phase that limits an SD request
+
+Save the benchmark output and inspect one core count at a time. A baseline comparison checks the chip, model name and byte hashes of the input, optional image cache and output. The report flags a change in the model archive.
+
+```sh
+python3 tools/bench_model_sd.py smolvlm target/smolvlm-ask esp32s3 target/models/build-esp32s3 --cores 2 > run.json
+python3 tools/profile_sd.py run.json --cores 2
+python3 tools/profile_sd.py run.json --cores 2 --baseline previous.json
+```
+
+The phase table uses the measured boot closest to the median and ranks phases by time outside file callbacks, including synchronization. Each projection halves just that component and keeps the rest of the measured inference interval fixed. For the S3 cached cup-color question, the updated decoder took 246.22 s. Halving its decode work outside file callbacks projects a 1.061× whole-request speedup. Halving all timed file callbacks projects 1.420×. The measured speedup over the previous language kernels was 1.280×. [Measurement conditions and outputs](../../verification/smolvlm_storage.json)
