@@ -6,6 +6,7 @@ pub(crate) use planes::Schedule;
 pub use planes::{PlaneExecutor, PlaneJob, SerialPlanes};
 
 use crate::{Error, Image, quant::Requant, silu};
+use core::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Conv2d {
@@ -78,6 +79,16 @@ impl Conv2d {
 
     fn is_pointwise(self) -> bool {
         self.kernel == [1, 1] && self.stride == [1, 1] && self.padding == [0, 0]
+    }
+
+    /// Input rows touched by a nonempty band of output rows, clipped at image edges.
+    pub fn input_rows(self, output: Range<usize>) -> Result<Range<usize>, Error> {
+        if output.is_empty() || output.end > self.output.height {
+            return Err(Error::InvalidShape);
+        }
+        let clip = |p: usize| p.saturating_sub(self.padding[0]).min(self.input.height);
+        Ok(clip(output.start * self.stride[0])
+            ..clip((output.end - 1) * self.stride[0] + self.kernel[0]))
     }
 
     pub fn input(self) -> Image {
@@ -516,12 +527,56 @@ impl<'a> Layer<'a, Fp32<'a>> {
         output: &mut [f32],
         schedule: &mut Schedule,
     ) -> Result<(), Error> {
+        self.run_window(
+            input,
+            0..self.shape.input.height,
+            output,
+            0..self.shape.output.height,
+            schedule,
+        )
+    }
+
+    /// Execute an output band using just its input rows. Both buffers are packed
+    /// CHW bands. Each channel of `input` covers exactly `shape().input_rows(rows)`.
+    pub fn run_band_scheduled(
+        &self,
+        input: &[f32],
+        rows: Range<usize>,
+        output: &mut [f32],
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
+        self.run_window(
+            input,
+            self.shape.input_rows(rows.clone())?,
+            output,
+            rows,
+            &mut Schedule {
+                executor,
+                checkpoint: &mut || {},
+            },
+        )
+    }
+
+    fn run_window(
+        &self,
+        input: &[f32],
+        input_rows: Range<usize>,
+        output: &mut [f32],
+        rows: Range<usize>,
+        schedule: &mut Schedule,
+    ) -> Result<(), Error> {
         let s = self.shape;
-        if input.len() != s.input.elements()? || output.len() != s.output.elements()? {
+        let ip = input_rows.len() * s.input.width;
+        let op = rows.len() * s.output.width;
+        if input.len() != ip * s.input.channels || output.len() != op * s.output.channels {
             return Err(Error::Length);
         }
-        let ip = s.input.height * s.input.width;
-        let op = s.output.height * s.output.width;
+        if ip == 0 {
+            for (dest, &bias) in output.chunks_exact_mut(op).zip(self.math.bias) {
+                dest.fill(if self.math.use_silu { silu(bias) } else { bias });
+            }
+            return Ok(());
+        }
         let ic = s.input.channels / s.groups;
         let oc = s.output.channels / s.groups;
         let [kh, kw] = s.kernel;
@@ -554,7 +609,14 @@ impl<'a> Layer<'a, Fp32<'a>> {
                 } else {
                     for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip))
                     {
-                        accumulate_spatial_plane(s, filter, plane, 0, out, 0);
+                        accumulate_spatial_plane(
+                            s,
+                            filter,
+                            plane,
+                            input_rows.start,
+                            out,
+                            rows.start,
+                        );
                     }
                 }
                 if self.math.use_silu {
@@ -1003,12 +1065,10 @@ fn pair_rows<'a, 'b>(
     let (ig2, og2) = (b.input.channels / b.groups, b.output.channels / b.groups);
     for y in (0..b.output.height).step_by(rows) {
         let end = y + rows.min(b.output.height - y);
-        let top = (y * b.stride[0])
-            .saturating_sub(b.padding[0])
-            .min(a.output.height);
-        let bottom = ((end - 1) * b.stride[0] + b.kernel[0])
-            .saturating_sub(b.padding[0])
-            .min(a.output.height);
+        let Range {
+            start: top,
+            end: bottom,
+        } = b.input_rows(y..end)?;
         if top == bottom {
             continue;
         }
@@ -1017,12 +1077,7 @@ fn pair_rows<'a, 'b>(
         let (sources, input_y, ip) = match &mut input {
             PairInput::Resident(sources) => (*sources, 0, a.input.height * a.input.width),
             PairInput::Reader { read, buffer } => {
-                let start = (top * a.stride[0])
-                    .saturating_sub(a.padding[0])
-                    .min(a.input.height);
-                let stop = ((bottom - 1) * a.stride[0] + a.kernel[0])
-                    .saturating_sub(a.padding[0])
-                    .min(a.input.height);
+                let Range { start, end: stop } = a.input_rows(top..bottom)?;
                 let plane = (stop - start) * a.input.width;
                 let slab = &mut buffer[..plane * a.input.channels];
                 if plane != 0 {
@@ -1087,6 +1142,59 @@ mod tests {
 
     use self::std::vec::Vec;
     use super::add_pointwise;
+
+    #[test]
+    fn packed_fp32_bands_match_a_whole_grouped_convolution() {
+        use super::{Conv2d, Image, Layer, SerialPlanes};
+        let input = Image {
+            channels: 4,
+            height: 5,
+            width: 7,
+        };
+        for (kernel, stride, pad) in [(3, 1, 1), (3, 2, 1), (1, 1, 0), (1, 1, 3)] {
+            let shape = Conv2d::new(input, 6, [kernel; 2], [stride; 2], [pad; 2], 2).unwrap();
+            let weights: Vec<_> = (0..shape.weight_elements())
+                .map(|i| (i % 11) as f32 * 0.125 - 0.7)
+                .collect();
+            let bias = [-1., -0.5, 0., 0.25, 0.75, 2.];
+            let layer = Layer::fp32(shape, &weights, &bias, true).unwrap();
+            let values: Vec<_> = (0..input.elements().unwrap())
+                .map(|i| (i % 13) as f32 - 4.)
+                .collect();
+            let dst = shape.output();
+            let mut whole = std::vec![0.; dst.elements().unwrap()];
+            layer.run(&values, &mut whole).unwrap();
+            for first in 0..dst.height {
+                for end in (first + 1)..=dst.height {
+                    let rows = first..end;
+                    let needed = shape.input_rows(rows.clone()).unwrap();
+                    let mut slab = Vec::new();
+                    for plane in values.chunks_exact(input.height * input.width) {
+                        slab.extend_from_slice(
+                            &plane[needed.start * input.width..needed.end * input.width],
+                        );
+                    }
+                    let mut band = std::vec![0.; dst.channels * rows.len() * dst.width];
+                    layer
+                        .run_band_scheduled(&slab, rows, &mut band, &SerialPlanes)
+                        .unwrap();
+                    for (plane, actual) in whole
+                        .chunks_exact(dst.height * dst.width)
+                        .zip(band.chunks_exact((end - first) * dst.width))
+                    {
+                        assert_eq!(actual, &plane[first * dst.width..end * dst.width]);
+                    }
+                }
+            }
+            assert!(shape.input_rows(dst.height..dst.height).is_err());
+            assert!(shape.input_rows(0..dst.height + 1).is_err());
+            assert!(
+                layer
+                    .run_band_scheduled(&values, 0..1, &mut [], &SerialPlanes)
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn one_output_pointwise_ranges_read_the_full_input_plane_stride() {

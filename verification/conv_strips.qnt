@@ -1,6 +1,23 @@
 // NHWC convolution clips each axis independently. An interior run can advance
 // the input by stride samples while keeping the filter and row count fixed.
 module conv_strips {
+  // The row-band API reads the smallest contiguous interval that contains
+  // every real input tap for overlapping or adjacent vertical receptive fields.
+  pure def clipBand(x, limit) = if (x < 0) 0 else if (x > limit) limit else x
+  run inputBandTest = assert(Set(1, 3, 8, 14).forall(height =>
+    Set(1, 3).forall(kernel => Set(1, 2).forall(stride => Set(0, 1, 3).forall(pad => {
+      val output = (height + 2 * pad - kernel) / stride + 1
+      if (height + 2 * pad < kernel or stride > kernel) true
+      else 0.to(output - 1).forall(first => 1.to(output - first).forall(count => {
+        val begin = clipBand(first * stride - pad, height)
+        val end = clipBand((first + count - 1) * stride - pad + kernel, height)
+        0.to(height - 1).forall(x =>
+          (begin <= x and x < end) ==
+            first.to(first + count - 1).exists(y =>
+              0.to(kernel - 1).exists(k => y * stride - pad + k == x)))
+      }))
+    })))))
+
   // A full 16-lane output can end midway through a larger NHWC pixel.
   // The counted hardware loop must stop at the same store as the end-pointer loop.
   run point16CountTest = assert(1.to(8).forall(pixels =>
