@@ -64,9 +64,45 @@ python3 models/promptsam/cache.py decode target/promptsam-encode/output.bin \
 cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- target/promptsam-click
 ```
 
-For ESP verification, use `python3 tools/run_model_sd.py promptsam DIR CHIP BUILD`.
-It extracts the firmware result as `DIR/CHIP.bin`. Use the chip's own extracted
-embedding when constructing that chip's later decode request.
+To reproduce the two-boot device cycle, prepare an independent RGB-to-mask
+reference for the new question, then run the example below for each chip.
+`build` points to the ESP-IDF directory containing its merged firmware.
+
+```sh
+query='[[[69,27,2],[89,85,3]]]'
+python3 models/promptsam/prepare.py "$src" "$src/weights/efficient_sam_vitt.pt" \
+  "$src/figs/examples/dogs.jpg" target/promptsam-click-full --input-only --queries "$query"
+test -e target/promptsam-click-full/model.bin || ln -s ../promptsam-run/model.bin target/promptsam-click-full/model.bin
+for chip in esp32s3 esp32p4; do
+  build="target/models/build-$chip"
+  later="target/promptsam-click-$chip"
+  mkdir -p "$later"
+  test -e "$later/model.bin" || ln -s ../promptsam-run/model.bin "$later/model.bin"
+  python3 tools/run_model_sd.py promptsam target/promptsam-encode "$chip" "$build"
+  python3 models/promptsam/cache.py decode "target/promptsam-encode/$chip.bin" "$query" "$later/input.bin"
+  python3 tools/run_model_sd.py promptsam "$later" "$chip" "$build"
+  python3 tools/run_model_sd.py promptsam target/promptsam-click-full "$chip" "$build"
+  cmp "$later/$chip.bin" "target/promptsam-click-full/$chip.bin"
+  python3 models/promptsam/verify.py "$later/input.bin" target/promptsam-click-full/reference.bin "$later/$chip.bin"
+done
+```
+
+The packer verifies the pinned upstream checkpoint SHA-256 before exporting.
+The version-one cache checksum covers its feature floats. Its geometry, source
+image and producer weights need an application-level association. For a stored
+image, index its cache by the SHA-256 of its encode request and the pinned
+model pack. The encode request covers the source RGB, width, height and selected
+encoder side. Keep the expected key with the image in the application and
+compare it on later cache selection. This allows future prompts without reading
+the original image again. For file-based verification, record the association
+at encoding time and check the saved manifest before decoding.
+
+```sh
+printf '%s  %s\n' dc9d94c3c23c672be63c92eb352840cc9e2171c8b5f469339e336592d643a1c3 target/promptsam-run/model.bin | sha256sum -c -
+sha256sum target/promptsam-run/model.bin target/promptsam-encode/input.bin \
+  target/promptsam-encode/esp32s3.bin > target/promptsam-encode/esp32s3.sha256
+sha256sum -c target/promptsam-encode/esp32s3.sha256
+```
 
 ## Binary formats
 
@@ -135,8 +171,51 @@ outside this test.
 
 Higher-resolution runs use the same source image and explicit pale-dog box. Pass
 `--side 512 --queries '[[[69,27,2],[89,85,3]]]'` to the packer for the 512
-fixture, or change the side to 1024 for native resolution. On ESP32-S3 the
-512-side RGB-to-mask call took 417.518902 guest seconds and peaked at 5,877,760
-bytes of live Rust allocations. All 43,200 mask pixels across the three
-candidates matched the upstream 512-side reference. The maximum absolute score
-error was 9.537×10⁻⁷.
+fixture, or change the side to 1024 for native resolution. The one-core
+512-side RGB-to-mask call took 417.518902 guest seconds on ESP32-S3 and
+142.480741 on ESP32-P4, peaking at 5,877,760 bytes of live Rust allocations
+on both. All 5,412 output bytes matched the Rust host. All 43,200 mask pixels
+across the three candidates matched upstream PyTorch. The maximum absolute
+score error was 9.537×10⁻⁷.
+
+At native 1024 resolution the Rust host ran the complete RGB-to-mask model
+and also saved the image encoder's 4,194,328-byte feature cache. The two-core
+P4 emulator loaded this cache, encoded the box prompt and decoded its three
+masks in 15.589703 guest seconds with 23,179,264 bytes of peak Rust allocations.
+Its 5,412 output bytes matched the full host run. All 43,200 mask pixels
+matched native PyTorch and the largest score error was 1.371×10⁻⁶. A separate
+full RGB-to-mask P4 run was stopped after the second global-attention block
+under the emulator time budget. End-to-end comparisons on both chips cover
+the 256 and 512 sides.
+
+## Two-core attention
+
+The two-core path gives each worker consecutive four-query tiles. Each worker
+accumulates scores and values in the single-core FP32 order. After the workers
+join, the caller copies their results to the output channels. For the 256-side
+encoder the two workers use 16 KiB of attention scratch. One core uses 4 KiB.
+
+The comparison below ran the 256-side pale-dog box twice on each profiled
+firmware, with both targets set to two cores and the SD DMA buffer disabled.
+Both firmwares split projection and convolution work across the two cores.
+The baseline processed attention serially. The second firmware also split
+attention query tiles. The table reports guest seconds for the encoder attention phase and the full RGB request.
+Both rounds gave the same timings. Every output byte matched the Rust host
+and peak live Rust allocations stayed at 1,552,384 bytes.
+
+| Target | Baseline encoder attention | Parallel encoder attention | Baseline full run | Parallel full run |
+| --- | ---: | ---: | ---: | ---: |
+| ESP32-S3 | 13.059283 s | 6.353586 s | 50.743868 s | 43.958866 s |
+| ESP32-P4 rev3 | 4.352177 s | 2.016947 s | 18.659858 s | 16.299402 s |
+
+The single-core control kept the same output and 1,552,384-byte peak on both
+chips. One baseline/final pair measured 72.533902/72.063901 seconds on S3 and
+26.226889/25.852700 seconds on P4.
+
+Run `tools/bench_model_sd.py` with `--cores 2 --rounds 2` for each firmware.
+The Rust test `parallel_attention_covers_partial_query_tiles_and_odd_work_groups`
+compares all FP32 output bits across real host threads. The bounded index check
+covers 444 combinations of heads, queries, channels and keys. Run it with
+`quint test verification/attention_queries.qnt --backend typescript`.
+
+The machine-readable run record includes checksums, UART receipts, scopes and upstream comparisons. [EfficientSAM verification](../../verification/promptsam.json)

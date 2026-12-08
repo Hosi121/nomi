@@ -1076,3 +1076,5 @@ python3 tools/verify_yolo.py "$out/yolo.onnx" --compact --input "$out/input.f32"
 写真・音声・質問を入力し、マスク、深度、文字列などの最終出力を SD カードから回収する。ESP-EMU 1.5.0 と ESP-IDF 5.5.2 を使い、S3 は 160 MHz・PSRAM 8 MiB、P4 rev3 は 400 MHz・PSRAM 32 MiB に設定した。タイマーにはモデル実行、重み読み込み、結果の書き込みが入る。ファイルのクローズとアンマウントは計測区間の後に実行する。[実行方法](../examples/model-sd/README.md)
 
 同一ファームウェアでの 1 コアと 2 コアの比較では、起動ごとの経過時間、ワーカーへの分担回数、モデル読み込み時間、ピーク Rust ヒープを記録する。各実行の出力をホストで照合し、入力、モデル、ファームウェア、出力の SHA-256 を残した。[各実行の測定値](sd_model_performance.json) · [比較スクリプト](../tools/bench_model_sd.py)
+
+EfficientSAM-Ti は、写真からの初回推論と、端末が保存した特徴を使う新しいプロンプトを別々に測った。512 の画像エンコーダは両機で最後まで検証した。1024 の P4 デコーダ測定にはホストで生成した画像特徴を使った。[入力別のマスク・スコア・時間](promptsam.json) · [再現方法](../models/promptsam/README.md)

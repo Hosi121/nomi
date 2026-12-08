@@ -14,6 +14,8 @@ On two emulated ESP32-P4 cores, Nomi runs INT8 MobileNetV2 224 in **47.5 ms** an
 
 **Run the detector at a higher resolution in FP32.** Keeping the same weights and raising the input resolution to 704×704 pushed the row-fed plan to 8,425,472 bytes. The largest available block on the 8 MiB S3 emulator was 8,257,536 bytes. Given an 8,200,000-byte budget, the compiler reordered independent detection heads and let three convolutions overwrite their final input after copying the pixels they still needed. The resulting **7,953,088-byte** plan ran on both one and two cores. All 1,463,616 raw outputs matched the ordered FP32 reference bit for bit and met the ONNX Runtime tolerance. The test uses 32 MiB of flash to hold the model and reference outputs. [Reproduce the memory limit](verification/README.md#fp32-budget-test)
 
+**Keep a large model on SD and reuse its image features.** Both chips ran the 513.5 MB SmolVLM-256M checkpoint from a card. The firmware loads weights as it evaluates each layer. With EfficientSAM-Ti you can save the image embedding and issue a new point or box prompt later. A new box on the same 256-pixel encoder input took **7.94 s on S3 and 3.37 s on P4**, down from 72.57 s and 26.25 s starting from RGB. Both paths returned identical masks and scores. [Interactive segmentation](models/promptsam/README.md) · [SD model runner](examples/model-sd/README.md)
+
 ## Benchmark
 
 ### Nomi and ESP-DL on two INT8 models
@@ -94,12 +96,12 @@ Nomi runs all 52 model files distributed for ESP32-S3 and ESP32-P4 in ESP-DL 3.3
 | TinyStories 15M | S3 and P4, W4 or W8 in mapped flash. Four generated tokens use 122,592 B of internal arena and no PSRAM | Independently quantized llama2.c, all vocabulary logits |
 | SmolLM2-135M | S3 and P4, BF16 or W8 weights streamed from SD | PyTorch reference. W8 firmware matches host logits bit for bit on both chips |
 | Qwen2.5-0.5B-Instruct | Host BF16 and W4. P4 rev3 emulator, W4 from SD, Japanese chat prompt tokenized on-device | All 12 P4 greedy tokens matched the host and quantized PyTorch. All 1,823,232 P4 logits passed the PyTorch tolerance |
-| FastSAM-s | Two prompts on a 64×64 photograph. Both masks match PyTorch on S3 and P4. Exact storage cuts the pack from 47.13 to 23.63 MB. Two-core inference takes 12.96 s on S3 and 5.17 s on P4 | [Mask selection and timings](models/sam/README.md) |
-| EfficientSAM-Ti | Three prompts on one 256×256 image embedding. All nine masks agree with PyTorch on both chips. A new box on a saved embedding takes 7.94 s on S3 or 3.37 s on P4 | [Mask quality, cache and timings](models/promptsam/README.md) |
-| Depth Anything V2 Small | Full DINOv2 and DPT at 140×98, output resized to 210×147. All 30,870 depths agree with PyTorch within 0.000025 on both chips | [Depth maps, peak memory and resolution limits](models/depth/README.md) |
+| FastSAM-s | Two prompts on a 320×320 photograph, all 204,800 mask bytes match PyTorch on S3 and P4. The same 23.63 MB pack works at multiple resolutions. The tiled prototype head fits the 320 input in 5.60 MB of live heap on S3 | [Mask selection and timings](models/sam/README.md) |
+| EfficientSAM-Ti | Full image-to-mask inference at encoder sides 256 and 512 on both chips. At 512 the three masks match all 43,200 PyTorch bits. P4 also ran the 1024-side decoder from a host-computed image embedding | [Mask quality, cache and timings](models/promptsam/README.md) |
+| Depth Anything V2 Small | Full DINOv2 and DPT at 224×224 on both chips. The 336×336 output matches the Rust host byte for byte and Transformers within 0.000088. Peak live Rust heap is 4.86 MB | [Depth maps, peak memory and resolution limits](models/depth/README.md) |
 | ViLT-B/32 VQA | At 192×128 both chips answer “cats” to “What animals are these?” All 3,129 answer scores agree with Transformers within 0.000058 | [Visual question answering](models/vilt/README.md) |
 | SmolVLM-256M-Instruct | The vision encoder, image connector and text decoder run from SD. Both chips generated “Cat” then EOS on a 128×128 photograph, matching the native token IDs and top-two scores | [Image-dependent answers, resolution and timings](models/smolvlm/README.md) |
-| Whisper tiny.en | Full 30-second encoder context, English greedy decoding, original FP16 checkpoint weights streamed from SD and widened exactly to FP32 | [Audio input, storage and transcription](models/whisper/README.md) |
+| Whisper tiny.en | Both chips transcribed 11 seconds of JFK audio with the original 30-second encoder context. All 25 greedy tokens through EOT matched OpenAI Whisper. Native binary16 storage halves the model reads to 1.45 GB | [Audio input, storage and transcription](models/whisper/README.md) |
 
 The six SD adapters share an optional Rust workspace. Select the families to link with `NOMI_MODELS`. The firmware reads weights and input from the card and writes the final mask, depth, answer or transcript back to it. [Build and run on S3 or P4](examples/model-sd/README.md)
 

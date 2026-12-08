@@ -1,0 +1,427 @@
+{
+  "model": "EfficientSAM-Ti multimask",
+  "upstream": {
+    "repository": "https://github.com/yformer/EfficientSAM",
+    "revision": "d525f622e6f640acf5a0fc37c7ca1f243da5bde0",
+    "checkpoint": "weights/efficient_sam_vitt.pt",
+    "checkpoint_sha256": "dff858b19600a46461cbb7de98f796b23a7a888d9f5e34c0b033f7d6eb9e4e6a",
+    "archive_bytes": 40335008,
+    "archive_sha256": "dc9d94c3c23c672be63c92eb352840cc9e2171c8b5f469339e336592d643a1c3",
+    "source_image": "figs/examples/dogs.jpg",
+    "jpeg_sha256": "49b29517d3a6457bf8bd0b83a80cbeb24c2466bf3e5804bd503ebe60e430d784",
+    "input_rgb888_wh": [
+      160,
+      90
+    ],
+    "rgb888_sha256": "3c3adfd91f6568955f20e88ea86c7dbf40a745145c1cb1d16d32e87741e7a192"
+  },
+  "method": {
+    "reference": "Upstream PyTorch eager, FP32, independently decode each prompt at the matching encoder side. Original side is 1024. Compare every mask bit after thresholding logits >= 0 and all three FP32 quality scores.",
+    "target": "ESP-EMU 1.5.0; ESP-IDF 5.5.2; ESP32-S3 8 MiB PSRAM or ESP32-P4 rev3 32 MiB PSRAM. Times measure whole guest model calls with SD I/O. Every successful listed target output matched its named Rust host output byte for byte.",
+    "receipt_paths": "Relative to the repository root. UART SHA-256 hashes preserve raw log bytes. ELF prefixes are ESP-IDF boot reports."
+  },
+  "rgb_to_masks": {
+    "run": {
+      "side": 256,
+      "input": "target/promptsam-run/input.bin",
+      "input_sha256": "a4225054a1ddc13d2938b2b3199e973658b98f31d1dab09e9fbde47c317a3d39",
+      "reference_sha256": "cf90b9e0f4316c38ccdb0bb338e11f74dd22bfeaacf9d0f8dca2c1b8337a923a",
+      "host_output_sha256": "28eb83217718829b240ecbef0c1e522758560b43f360af78cdc33492a0af9a5d",
+      "upstream_comparison": {
+        "mask_count": 9,
+        "compared_mask_pixels": 129600,
+        "differing_mask_bits": 0,
+        "max_abs_score_error": 2.9206275939941406e-06
+      },
+      "matching_target_receipts": [
+        {
+          "chip": "esp32s3",
+          "cores": 1,
+          "elapsed_us": 87488901,
+          "peak_rust_heap_bytes": 2195456,
+          "model_read_bytes": 71675328,
+          "input_read_bytes": 43308,
+          "output_bytes": 16236,
+          "elf_sha256_prefix": "fe7130902",
+          "uart": "target/promptsam-run/esp32s3.log",
+          "uart_sha256": "3403fa938f45cfa5cad20eea57fc70829155b8c32e4464e4d0ea2836bf1c906b"
+        },
+        {
+          "chip": "esp32p4",
+          "cores": 1,
+          "elapsed_us": 31922016,
+          "peak_rust_heap_bytes": 2195456,
+          "model_read_bytes": 71675328,
+          "input_read_bytes": 43308,
+          "output_bytes": 16236,
+          "elf_sha256_prefix": "e5dc35f65",
+          "uart": "target/promptsam-run/esp32p4.log",
+          "uart_sha256": "5a0eb3a4ed2f9d61648787b3211ff924b5a6692f3449fe374eae7e14cfcd3586"
+        }
+      ]
+    },
+    "click-full": {
+      "side": 256,
+      "input": "target/promptsam-click-full/input.bin",
+      "input_sha256": "4a4e10439f1bf8491db1aefc6394f3caec3398a35eed996a4bb7fd57a4ed62f7",
+      "reference_sha256": "439a1c0f99664d1f182ed4a22aedabd8e20a427e3e04e94ff3a70941745ce64a",
+      "host_output_sha256": "44cbdee0b8d5fc71dcdadefdfde8b8ecf033a7a41e75b94298d766bb9ab5d815",
+      "upstream_comparison": {
+        "mask_count": 3,
+        "compared_mask_pixels": 43200,
+        "differing_mask_bits": 0,
+        "max_abs_score_error": 1.3113021850585938e-06
+      },
+      "matching_target_receipts": [
+        {
+          "chip": "esp32s3",
+          "cores": 1,
+          "elapsed_us": 72573903,
+          "peak_rust_heap_bytes": 1552384,
+          "model_read_bytes": 40335024,
+          "input_read_bytes": 43252,
+          "output_bytes": 5412,
+          "elf_sha256_prefix": "752b98610",
+          "uart": "target/promptsam-click-full/esp32s3.log",
+          "uart_sha256": "a1a6200287464b0da2058bfdfdf38d16dfef5c8e0a9ad92a0d3674ef88122008"
+        },
+        {
+          "chip": "esp32p4",
+          "cores": 1,
+          "elapsed_us": 26251722,
+          "peak_rust_heap_bytes": 1552384,
+          "model_read_bytes": 40335024,
+          "input_read_bytes": 43252,
+          "output_bytes": 5412,
+          "elf_sha256_prefix": "56df19aee",
+          "uart": "target/promptsam-click-full/esp32p4.log",
+          "uart_sha256": "645074cdf90a364623b254dec08f128d4dd6df430ffd6746843edc9aca9885d2"
+        }
+      ]
+    },
+    "512": {
+      "side": 512,
+      "input": "target/promptsam-512/input.bin",
+      "input_sha256": "cf7ff53e4bfeefb4a5046b8999cf1ce1d75144cd4ab1ff75f7d40ae2fcd1f2c3",
+      "reference_sha256": "82702d8d8e2b91ef41a471c6671b1eaae20572363365dffbebdfe9643338ff67",
+      "host_output_sha256": "5c0346ca9e05d72aa77d47bd010810301fa9bd02dd8e629dd7f20c2b532f62ab",
+      "upstream_comparison": {
+        "mask_count": 3,
+        "compared_mask_pixels": 43200,
+        "differing_mask_bits": 0,
+        "max_abs_score_error": 9.5367431640625e-07
+      },
+      "matching_target_receipts": [
+        {
+          "chip": "esp32s3",
+          "cores": 1,
+          "elapsed_us": 417518902,
+          "peak_rust_heap_bytes": 5877760,
+          "model_read_bytes": 40335024,
+          "input_read_bytes": 43252,
+          "output_bytes": 5412,
+          "elf_sha256_prefix": "752b98610",
+          "uart": "target/promptsam-512/esp32s3.log",
+          "uart_sha256": "c74fe96e2da74c782b7a97e23b9734fe68f6ed202157fba8138fc7c6cf2aa96f"
+        },
+        {
+          "chip": "esp32p4",
+          "cores": 1,
+          "elapsed_us": 142480741,
+          "peak_rust_heap_bytes": 5877760,
+          "model_read_bytes": 40335024,
+          "input_read_bytes": 43252,
+          "output_bytes": 5412,
+          "elf_sha256_prefix": "56df19aee",
+          "uart": "target/promptsam-512/esp32p4.log",
+          "uart_sha256": "9915445cc1fb4c61345476b0534d9c676017574e3ed84bd1157c4d7bcd3be4e4"
+        }
+      ]
+    },
+    "1024": {
+      "side": 1024,
+      "input": "target/promptsam-1024/input.bin",
+      "input_sha256": "e48d7dc0c27501cdf3eb1188cddfb53cb88ee6fbb7d5f9fa9f5e88c41546a027",
+      "reference_sha256": "acf9e532e11d9ab28714b41c12ade1c6cdbd097cffa46327e76c860ec5f6e688",
+      "host_output_sha256": "e9e7a6aab7407095921eac4991100cfa18780d47e0bb11755e7bad6d850e7520",
+      "upstream_comparison": {
+        "mask_count": 3,
+        "compared_mask_pixels": 43200,
+        "differing_mask_bits": 0,
+        "max_abs_score_error": 1.3709068298339844e-06
+      },
+      "matching_target_receipts": []
+    }
+  },
+  "queries": {
+    "run": [
+      [
+        [
+          78,
+          50,
+          1
+        ],
+        [
+          82,
+          59,
+          1
+        ]
+      ],
+      [
+        [
+          92,
+          57,
+          1
+        ],
+        [
+          78,
+          52,
+          0
+        ]
+      ],
+      [
+        [
+          85,
+          35,
+          2
+        ],
+        [
+          115,
+          86,
+          3
+        ]
+      ]
+    ],
+    "other_cases": [
+      [
+        [
+          69,
+          27,
+          2
+        ],
+        [
+          89,
+          85,
+          3
+        ]
+      ]
+    ]
+  },
+  "shared_image_256": {
+    "esp32s3": {
+      "separate_rgb_elapsed_us": [
+        72478901,
+        72488901,
+        72493897
+      ],
+      "separate_receipts_sha256": [
+        "307f8d9bfdcf7a2cd2c23aab7ceec6689fc95d7aae020ada050e95297b5c7b8d",
+        "0fcd472c178a6b310f2d42dd3398c63350e60b36a656f53e39ed15fec8c649ed",
+        "f1308a8840eb4940e51763197c26dab6c595d68e6680b980a4ac2004ca33f301"
+      ],
+      "receipt_paths": "target/promptsam-single-{1,2,3}/esp32s3.log",
+      "concatenated_output_sha256": "28eb83217718829b240ecbef0c1e522758560b43f360af78cdc33492a0af9a5d"
+    },
+    "esp32p4": {
+      "separate_rgb_elapsed_us": [
+        25909764,
+        25909820,
+        25910376
+      ],
+      "separate_receipts_sha256": [
+        "b0ae6db470246e8a91f2cbb0ca9319b0bb5487ceafbf72018cea3a90401d05f2",
+        "ce6dab06b18d9efea4f332100dc5c90b41c2b3878265e7aec0e25826aee8042e",
+        "18b4539219527d963be4c59e6acc056388b55be3f3ba3280aced7f442d5980bc"
+      ],
+      "receipt_paths": "target/promptsam-single-{1,2,3}/esp32p4.log",
+      "concatenated_output_sha256": "28eb83217718829b240ecbef0c1e522758560b43f360af78cdc33492a0af9a5d"
+    }
+  },
+  "cached_prompt_256": {
+    "scope": "Each target encoded the RGB without a prompt, rebooted, then decoded the new box from its own saved output. The result equaled rgb_to_masks.click-full.",
+    "encode_input_sha256": "54120242d53d0da927de706f888ad9dfb5752222a8b9900787e48384634512ed",
+    "cache_bytes": 262168,
+    "host_and_both_cache_sha256": "3b8ff4aa50646440bf915b9236b765f3400010d04c18c8a023b54411de02612f",
+    "encode_receipts": [
+      {
+        "chip": "esp32s3",
+        "cores": 1,
+        "elapsed_us": 64738682,
+        "peak_rust_heap_bytes": 1485760,
+        "model_read_bytes": 24654608,
+        "input_read_bytes": 43224,
+        "output_bytes": 262168,
+        "elf_sha256_prefix": "752b98610",
+        "uart": "target/promptsam-encode/esp32s3.log",
+        "uart_sha256": "0acdee25a032e0b84a97ef8ddbbcc55ea416c634776dec92c8a3162eea9766af"
+      },
+      {
+        "chip": "esp32p4",
+        "cores": 1,
+        "elapsed_us": 22937894,
+        "peak_rust_heap_bytes": 1485760,
+        "model_read_bytes": 24654608,
+        "input_read_bytes": 43224,
+        "output_bytes": 262168,
+        "elf_sha256_prefix": "56df19aee",
+        "uart": "target/promptsam-encode/esp32p4.log",
+        "uart_sha256": "d62dfcb54fe7fd3837375a70b5f2400eb8b995e18cd904f71696598c6ade164c"
+      }
+    ],
+    "cached_box_request_sha256": "94193f72893bc5cae04a11d762a25fd43712ac8fec382e852c800f82a8ad8fe6",
+    "decode_receipts": [
+      {
+        "chip": "esp32s3",
+        "cores": 1,
+        "elapsed_us": 7943903,
+        "peak_rust_heap_bytes": 1552384,
+        "model_read_bytes": 15680416,
+        "input_read_bytes": 262208,
+        "output_bytes": 5412,
+        "elf_sha256_prefix": "752b98610",
+        "uart": "target/promptsam-click-esp32s3/esp32s3.log",
+        "uart_sha256": "d34aaa4a857621a2d1f7ab84b02e5875a8d917d05781cec73cb9bd48b8a2a506"
+      },
+      {
+        "chip": "esp32p4",
+        "cores": 1,
+        "elapsed_us": 3368640,
+        "peak_rust_heap_bytes": 1552384,
+        "model_read_bytes": 15680416,
+        "input_read_bytes": 262208,
+        "output_bytes": 5412,
+        "elf_sha256_prefix": "56df19aee",
+        "uart": "target/promptsam-click-esp32p4/esp32p4.log",
+        "uart_sha256": "53ba8a3383277d23e37cdc0b6e65b1430fc3464e9242fbd04be09c6d47208829"
+      }
+    ]
+  },
+  "cached_prompt_1024": {
+    "scope": "Rust host encoded the real RGB image. P4 loaded the resulting features and ran the prompt encoder and mask decoder. Compare to the full native upstream reference and full Rust host output.",
+    "cache_bytes": 4194328,
+    "host_embedding_sha256": "16224da2a4a33ad869694d98e864e445e75471e230bacbf85526d70a2bc01f85",
+    "cached_box_request_sha256": "c73ba0a1532198f66c1c5e59899e8431dc4383ad6af3f9895414789072ccc75d",
+    "p4_decoder": {
+      "chip": "esp32p4",
+      "cores": 2,
+      "elapsed_us": 15589703,
+      "peak_rust_heap_bytes": 23179264,
+      "model_read_bytes": 15680416,
+      "input_read_bytes": 4194368,
+      "output_bytes": 5412,
+      "elf_sha256_prefix": "289dc3733",
+      "uart": "target/promptsam-1024-click/esp32p4-2c.log",
+      "uart_sha256": "adad01440a5d5b9751eb1b9467ec210e2a415173b5dbfd20d55aa10d97e426cc"
+    },
+    "upstream_comparison": {
+      "mask_count": 3,
+      "compared_mask_pixels": 43200,
+      "differing_mask_bits": 0,
+      "max_abs_score_error": 1.3709068298339844e-06
+    }
+  },
+  "incomplete_rgb_1024_p4": {
+    "status": "stopped without a device output or whole-model time",
+    "cores": 2,
+    "start_local": "2026-12-08T21:26:56+09:00",
+    "stop_local": "2026-12-08T22:11:44.016131+09:00",
+    "progress": "Host process SD-read counters advanced past the first two of twelve global-attention operations. About 42 wall minutes and 22.4 host CPU minutes had elapsed at the second transition. The full case was stopped under the time budget.",
+    "firmware_sha256": "cdda18f6f499913b0464efbecd0211ee70c5b3c918b7d67b556ee81ab8c2d333",
+    "uart": "target/promptsam-1024/native-partial-uart.log",
+    "uart_sha256": "ab493ac7625cde02f909c8ec547ef707f585808ddbc64902a61d5050fa515569",
+    "counter_trace": "target/promptsam-1024/progress-native.log",
+    "counter_trace_sha256": "95bb18855e6e6ab7606d2c066b4e92962af52f1f929ea906d3104a5e31ae43c6"
+  },
+  "attention_256_two_cores": {
+    "esp32s3": {
+      "baseline": {
+        "guest_elapsed_us": [
+          50743868,
+          50743868
+        ],
+        "encoder_attention_us": [
+          13059283,
+          13059283
+        ],
+        "firmware_sha256": "446f1e2a04046abb92511b06ed69ef80d1931dc0833b1d9183d885b33dc477d0",
+        "benchmark": "target/promptsam-click-full/attention-base-esp32s3.json",
+        "benchmark_sha256": "98cae11e7bc28f7ea184c68d3cea33c8542418186d9d3378b6c547beed5e1344"
+      },
+      "scheduled": {
+        "guest_elapsed_us": [
+          43958866,
+          43958866
+        ],
+        "encoder_attention_us": [
+          6353586,
+          6353586
+        ],
+        "firmware_sha256": "7628d936d5f45f119e0fe8707363b4b7f6638a9b8b8a0713cb5064fdad3ef9bc",
+        "benchmark": "target/promptsam-click-full/attention-shared-esp32s3.json",
+        "benchmark_sha256": "c3b00245bd2f798b01c1f424403de0feb5c36bfeddbc1461d8c85f544f92c4d1"
+      }
+    },
+    "esp32p4": {
+      "baseline": {
+        "guest_elapsed_us": [
+          18659858,
+          18659858
+        ],
+        "encoder_attention_us": [
+          4352177,
+          4352177
+        ],
+        "firmware_sha256": "238bc0bb430c3dc2a948a50fe66b7015dccb1780c0d60cc07e7ffca07b44fd73",
+        "benchmark": "target/promptsam-click-full/attention-base-esp32p4.json",
+        "benchmark_sha256": "d0208b67b7f64ca99feacf52294ce749c4ed5d4755f8d75a27e637721426320b"
+      },
+      "scheduled": {
+        "guest_elapsed_us": [
+          16299402,
+          16299402
+        ],
+        "encoder_attention_us": [
+          2016947,
+          2016947
+        ],
+        "firmware_sha256": "b5393ffb97c066349f8eab9737981d2394936d740e9f64bb402110f61f6ea801",
+        "benchmark": "target/promptsam-click-full/attention-shared-esp32p4.json",
+        "benchmark_sha256": "c7d4da65b2359042552c9976c5dbb5ab89b10af3f5363cd6c5762824b30aa055"
+      }
+    }
+  },
+  "attention_256_single_core_control": {
+    "esp32s3": {
+      "baseline": {
+        "guest_elapsed_us": 72533902,
+        "encoder_attention_us": 13059283,
+        "peak_rust_heap": 1552384,
+        "benchmark_sha256": "7ec0e1a27a2f4134f3be120ce9bfa2472552303c5e0a0ee89fcb62347e84bd45",
+        "benchmark": "target/promptsam-click-full/attention-base-esp32s3-1c.json"
+      },
+      "scheduled": {
+        "guest_elapsed_us": 72063901,
+        "encoder_attention_us": 12594602,
+        "peak_rust_heap": 1552384,
+        "benchmark_sha256": "93fe5b14196991f4954fe2bc39d21d2af532132645829b53a1db133c82682a19",
+        "benchmark": "target/promptsam-click-full/attention-shared-esp32s3-1c.json"
+      }
+    },
+    "esp32p4": {
+      "baseline": {
+        "guest_elapsed_us": 26226889,
+        "encoder_attention_us": 4352178,
+        "peak_rust_heap": 1552384,
+        "benchmark_sha256": "b669a41a7163ba2e07fd508732a2afaafd92e8bb740685cbba98d224711e80ab",
+        "benchmark": "target/promptsam-click-full/attention-base-esp32p4-1c.json"
+      },
+      "scheduled": {
+        "guest_elapsed_us": 25852700,
+        "encoder_attention_us": 3982022,
+        "peak_rust_heap": 1552384,
+        "benchmark_sha256": "476ae094eeb6ea5b59e7815c12974207de18258087b5d3004d8537b372dc454c",
+        "benchmark": "target/promptsam-click-full/attention-shared-esp32p4-1c.json"
+      }
+    }
+  }
+}

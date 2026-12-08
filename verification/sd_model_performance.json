@@ -185,6 +185,168 @@
         }
       }
     },
+    "depth-resident-140": {
+      "family": "depth",
+      "model_bytes": 98847436,
+      "model_sha256": "fb3da3c4fcf49940a0e86a740a991556b91075421078453c39516183f54eaa9c",
+      "input_sha256": "504ea4e0e2f84d66ed9513fde761d4ca560e792f9e8056b7cc2e85d65b476c93",
+      "output_sha256": "d8d981461a002ee95b8f7f0d80391b70ed89c93a2337b987777abe91c3da8072",
+      "esp32s3": {
+        "firmware_sha256": "afc245431278825c73427525d3fa32d74e537e06b1303f6432e2f60bfe2d5fbb",
+        "cores": {
+          "1": {
+            "parallel_jobs": 0,
+            "peak_rust_heap": 3717120,
+            "model_read": 98335948,
+            "input_read": 92634,
+            "output_written": 123480,
+            "elapsed_us": [
+              86801000,
+              86801000,
+              86801000
+            ],
+            "median_elapsed_us": 86801000,
+            "model_read_us": [
+              16436356,
+              16436356,
+              16436356
+            ]
+          },
+          "2": {
+            "parallel_jobs": 2763,
+            "peak_rust_heap": 3717120,
+            "model_read": 98335948,
+            "input_read": 92634,
+            "output_written": 123480,
+            "elapsed_us": [
+              55302553,
+              55302553,
+              55302553
+            ],
+            "median_elapsed_us": 55302553,
+            "model_read_us": [
+              16437836,
+              16437836,
+              16437836
+            ]
+          }
+        }
+      },
+      "esp32p4": {
+        "firmware_sha256": "48ba42d10be0a937380f02c8fd78d1cef99fff7b8127f8a0bc482da0a603f271",
+        "cores": {
+          "1": {
+            "parallel_jobs": 0,
+            "peak_rust_heap": 3717120,
+            "model_read": 98335948,
+            "input_read": 92634,
+            "output_written": 123480,
+            "elapsed_us": [
+              33634402,
+              33634402,
+              33634402
+            ],
+            "median_elapsed_us": 33634402,
+            "model_read_us": [
+              8750603,
+              8750603,
+              8750603
+            ]
+          },
+          "2": {
+            "parallel_jobs": 2763,
+            "peak_rust_heap": 3717120,
+            "model_read": 98335948,
+            "input_read": 92634,
+            "output_written": 123480,
+            "elapsed_us": [
+              22416541,
+              22416541,
+              22416541
+            ],
+            "median_elapsed_us": 22416541,
+            "model_read_us": [
+              8750934,
+              8750934,
+              8750934
+            ]
+          }
+        }
+      }
+    },
+    "depth-band-224": {
+      "family": "depth",
+      "model_bytes": 98847436,
+      "model_sha256": "fb3da3c4fcf49940a0e86a740a991556b91075421078453c39516183f54eaa9c",
+      "input_sha256": "9ef2419aac893554ce79cf887754532be2dbdc95dc19da00cf7d03a27698eacd",
+      "output_sha256": "86404175361e0afb4a7e72455863ca941559da440f05fcb657bb33bbae061952",
+      "esp32s3": {
+        "firmware_sha256": "dc5d8ea87ce352560ed84c5f00959f48d2abf05d5163783a402e7c576a1d3962",
+        "cores": {
+          "1": {
+            "parallel_jobs": 0,
+            "peak_rust_heap": 4864352,
+            "model_read": 100381900,
+            "input_read": 338712,
+            "output_written": 451584,
+            "elapsed_us": [
+              286369697
+            ],
+            "median_elapsed_us": 286369697,
+            "model_read_us": [
+              16776774
+            ]
+          },
+          "2": {
+            "parallel_jobs": 8235,
+            "peak_rust_heap": 4864352,
+            "model_read": 100381900,
+            "input_read": 338712,
+            "output_written": 451584,
+            "elapsed_us": [
+              169084657
+            ],
+            "median_elapsed_us": 169084657,
+            "model_read_us": [
+              16776877
+            ]
+          }
+        }
+      },
+      "esp32p4": {
+        "firmware_sha256": "504f30de220e3a2d77b7af80d1ac1f0dcc7a463c07f62f01e22bc9003f7d0be0",
+        "cores": {
+          "1": {
+            "parallel_jobs": 0,
+            "peak_rust_heap": 4864352,
+            "model_read": 100381900,
+            "input_read": 338712,
+            "output_written": 451584,
+            "elapsed_us": [
+              102428927
+            ],
+            "median_elapsed_us": 102428927,
+            "model_read_us": [
+              8932451
+            ]
+          },
+          "2": {
+            "parallel_jobs": 8235,
+            "peak_rust_heap": 4864352,
+            "model_read": 100381900,
+            "input_read": 338712,
+            "output_written": 451584,
+            "elapsed_us": [
+              61150582
+            ],
+            "median_elapsed_us": 61150582,
+            "model_read_us": [
+              8933851
+            ]
+          }
+        }
+      }
+    },
     "sam-always-seek": {
       "family": "sam",
       "model_bytes": 23629476,
@@ -364,6 +526,95 @@
               1887923,
               1887923,
               1887923
+            ],
+            "model_seeks": 1,
+            "model_read_calls": 932
+          }
+        }
+      }
+    },
+    "sam-pair-unpack": {
+      "family": "sam",
+      "model_bytes": 23629476,
+      "model_sha256": "3581b0d38f3ead8be5038a1e4e97678f802972ac0198872fc68da5ffe45a7fd7",
+      "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+      "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+      "esp32s3": {
+        "firmware_sha256": "59a0c37021606eb8e63aad20e2a63b6d5a41efd4ccee6dca318ce28f341d386c",
+        "cores": {
+          "1": {
+            "parallel_jobs": 0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "output_written": 8192,
+            "elapsed_us": [
+              18136858,
+              18136858
+            ],
+            "median_elapsed_us": 18136858.0,
+            "model_read_us": [
+              3823944,
+              3823944
+            ],
+            "model_seeks": 1,
+            "model_read_calls": 932
+          },
+          "2": {
+            "parallel_jobs": 815,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "output_written": 8192,
+            "elapsed_us": [
+              12673400,
+              12673400
+            ],
+            "median_elapsed_us": 12673400.0,
+            "model_read_us": [
+              3825053,
+              3825053
+            ],
+            "model_seeks": 1,
+            "model_read_calls": 932
+          }
+        }
+      },
+      "esp32p4": {
+        "firmware_sha256": "b0a4ec5e41a7a23539833a7f602562fcf252532a239199555a2617ff2d23e41e",
+        "cores": {
+          "1": {
+            "parallel_jobs": 0,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "output_written": 8192,
+            "elapsed_us": [
+              7089836,
+              7089836
+            ],
+            "median_elapsed_us": 7089836.0,
+            "model_read_us": [
+              1888071,
+              1888071
+            ],
+            "model_seeks": 1,
+            "model_read_calls": 932
+          },
+          "2": {
+            "parallel_jobs": 815,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "input_read": 12320,
+            "output_written": 8192,
+            "elapsed_us": [
+              5062838,
+              5062838
+            ],
+            "median_elapsed_us": 5062838.0,
+            "model_read_us": [
+              1887935,
+              1887935
             ],
             "model_seeks": 1,
             "model_read_calls": 932
