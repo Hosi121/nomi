@@ -55,6 +55,81 @@ cc -std=c11 -Wall -Wextra -Werror -Iexamples/llm-sd/main \
 /tmp/check-nomi-sd
 ```
 
+<a id="llm-sd-profile"></a>
+
+### SD からの言語モデル生成
+
+`examples/llm-sd` を ESP-IDF 5.5.2 と ESP-EMU 1.4.0 で実行する。Rust は release、生成は1コア、KV は FP32、DMA バッファは 8,192 B。各起動で空のキャッシュから開始し、最初のトークンと以降の各トークンについて、SD 読み取り・明示的なタスク待機・残りの処理を計時する。時刻はゲストの `esp_timer`。各ステップの内訳とモデルのハッシュは [数値記録](llm_sd_profile.json) にある。
+
+`heap since boot` は、起動後の PSRAM と内部8ビット RAM のヒープ総量・最小空きをバイト単位で記録する。ESP-IDF は同じ種類のヒープが複数あると各領域の最小空きを合算するため、総量との差は使用量の上界になる。SD のマウント、FAT、辞書、推論・検証に伴うヒープ使用を含む。
+
+チェックポイントの末尾には最終層の重み、または入力埋め込みと共有していない語彙射影があり、毎トークン使う重みを連続領域として PSRAM に置ける。下表の初回はキャッシュの読み込みを含む生成開始から最初のコールバックまで。2トークン目以降は各起動内で中央値を取り、さらに3回の起動の中央値を使う。P4 の比較アプリは変更前の 367,408 B、計測付き・キャッシュ無効で 368,272 B、16 MiB 設定で 369,072 B。モデルは SD に別置きする。
+
+| ESP-EMU | 常駐重み | 初回 | 2トークン目以降 | デコード時のモデル読取 B/token | PSRAM 使用上界 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S3・8 MiB | 0 | 66.97 s | 33.64 s | 143,026,020 | 0.61 MiB |
+| S3・8 MiB | 4 MiB | 66.89 s | 32.96 s | 138,831,716 | 4.61 MiB |
+| P4 rev3・32 MiB | 0 | 28.91 s | 16.29 s | 143,026,020 | 0.74 MiB |
+| P4 rev3・32 MiB | 16 MiB | 28.71 s | 14.85 s | 126,248,804 | 16.74 MiB |
+
+P4 の逐次生成では、キャッシュ無効時の約16.29秒のうち12.58秒が SD 読み取り。16 MiB を常駐させると読み取り量が11.7%減り、生成時間は8.8%短くなった。S3 の4 MiB 設定では生成時間が2.0%短くなった。全ロジットは両設定でホストとビット一致した。16 MiB を指定して空き PSRAM が不足した P4 も、通常の SD 読み取りで全245,760値が一致した。285,216 B の TinyStories チェックポイントが全量収まる場合、初期読み込み後のモデルファイルアクセスは0回だった。
+
+SmolLM2 の入力は `The capital of France is` の5トークン。重みは W8、prefill のタイル幅は5。P4 の5生成ステップと S3 の2ステップでは、同じホストの FP32 logits を参照する。P4 用の参照を再現するには、下の手順をリポジトリのルートから実行する。モデルの取得には Hugging Face CLI を使う。
+
+```sh
+out="$PWD/target/llm-sd-check"
+mkdir -p "$out"
+cargo build --locked --release -p nomi-host
+hf download HuggingFaceTB/SmolLM2-135M-Instruct --revision 12fd25f77366fa6b3b4b768ec3050bf629380bac --local-dir "$out/smol"
+target/release/nomi-host pack-llm "$out/smol" "$out/MODEL.LM" w8
+target/release/nomi-host stream-logits "$out/MODEL.LM" 504,3575,282,4649,314,7042,30,7042,314 "$out/sequence.f32"
+tail -c 983040 "$out/sequence.f32" > "$out/LOGITS.F32"
+truncate -s 160M "$out/smol.img"
+mkfs.fat -F 16 "$out/smol.img"
+mcopy -i "$out/smol.img" "$out/MODEL.LM" "$out/LOGITS.F32" ::
+```
+
+Qwen2.5-0.5B-Instruct は W4、UTF-8 の質問を公式チャットテンプレートに渡す。辞書、入力テキスト、PyTorch で作った参照 ID と各ステップの全 logits を同じカードに置く。35入力を1タイルにまとめ、EOS を含む固定12ステップを照合する。
+
+```sh
+mkdir -p "$out/jp"
+hf download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775 --local-dir "$out/qwen"
+target/release/nomi-host pack-llm "$out/qwen" "$out/jp/MODEL.LM" w4
+target/release/nomi-host pack-tokenizer "$out/qwen" "$out/jp/TOKEN.TOK"
+python3 - "$out" <<'PY'
+from pathlib import Path
+from sys import argv
+from transformers import AutoTokenizer
+root = Path(argv[1])
+t = AutoTokenizer.from_pretrained(root / "qwen", local_files_only=True)
+prompt = t.apply_chat_template([{"role": "user", "content": "日本の首都はどこですか？"}],
+                               tokenize=False, add_generation_prompt=True)
+(root / "jp/PROMPT.TXT").write_bytes(prompt.encode("utf-8"))
+PY
+python3 tools/verify_stream_llm.py "$out/qwen" "$out/jp/MODEL.LM" --quant w4 --prefill-batch 64 --new-tokens 12 \
+    --prompt-file "$out/jp/PROMPT.TXT" --emit-reference "$out/jp/LOGITS.F32" --emit-tokens "$out/jp/TOKENS.U32"
+truncate -s 320M "$out/jp.img"
+mkfs.fat -F 16 "$out/jp.img"
+mcopy -i "$out/jp.img" "$out/jp/"* ::
+```
+
+P4 rev3 の Qwen を実行する例。SmolLM2 の P4 比較では `CONFIG_NOMI_GENERATE_TOKENS=5`、`CONFIG_NOMI_PREFILL_BATCH=5`、キャッシュを 0 または 16 MiB にして `smol.img` を使う。条件ごとに別のビルドディレクトリと sdkconfig を指定する。S3 では rev3 用の設定を外し、8 MiB の Octal PSRAM、生成2ステップ、キャッシュ 0 または 4 MiB にする。S3 用カードには SmolLM2 参照の先頭 393,216 B を置く。
+
+```sh
+cat examples/llm-sd/sdkconfig.defaults verification/catalog/sdkconfig.defaults.esp32p4 > "$out/jp.defaults"
+cat >> "$out/jp.defaults" <<'CONFIG'
+CONFIG_NOMI_GENERATE_TOKENS=12
+CONFIG_NOMI_PREFILL_BATCH=64
+CONFIG_NOMI_SD_WEIGHT_CACHE_MIB=16
+CONFIG
+idf.py -C examples/llm-sd -B "$out/p4-jp" -D IDF_TARGET=esp32p4 \
+    -D SDKCONFIG="$out/p4-jp/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/jp.defaults" build merge-bin
+python3 tools/check_qemu.py "$out/p4-jp" --esp-emu esp-emu --chip esp32p4 --psram-mib 32 \
+    --sd "$out/jp.img" --timeout 14400 --marker 'nomi: LLM PASS'
+```
+
+`quint test verification/weight_cache.qnt --backend typescript` は、0～12バイトの全ファイル長・キャッシュ容量・読み取り範囲について、元の順序で各バイトを取り出し、常駐済みのバイトをストレージに要求しないことを検査する。4 GiB 境界をまたぐ例も検査し、常駐部分を1バイト余分に読む変種を棄却する。Rust の境界テストは同じ分割と実際の読み取り回数を照合する。
+
 ## 比較条件と再現
 
 モデル・arena・予測対象の数、ゲストサイクル、評価したデータ範囲は [results.json](results.json) に保存している。FP32 の 640×640 は固定版 320 の学習済み重みを維持し、サイズと注意層の空間形状を変換したもの。比較用ファイルの内容は SHA-256 で識別する。ホストでは同じ入力と二つのプランで検出行を比較し、COCO 全 5,000 枚のクラス・スコア・座標・順序が一致した。対象のファームはモデルの 6 個の出力テンソルも独立の参照と比較する。
