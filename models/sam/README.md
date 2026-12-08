@@ -163,6 +163,8 @@ python3 tools/verify_arena.py target/sam-640/plan.json
 
 The final command checks the actual allocation bounds and live-range overlaps with Quint. For a board run, use the same pack and input and select two cores with `tools/run_model_sd.py --cores 2`.
 
+The scratch planner inserts tensor IDs in descending size and last-use order. The graph permits at most 513 slots including the input. This avoids linking a general sorting network. In matched six-family release builds the change saved 26,608 bytes of application flash on S3 and 28,160 bytes on P4. All 114 lifetime and address records matched the previous planner at input sides 64, 320, 448 and 640. At side 640 the verified peak and scratch extent both equal 17,203,200 bytes. [Firmware sizes and plan hashes](../../verification/sd_planner_size.json)
+
 On the native 8 MiB placement path, the complete 640×640 inference read the original 1,228,832-byte input and the 23,629,476-byte model once in each case. Scratch transfers below come from the file callbacks during the inference.
 
 | 640×640 SD plan | Scratch capacity | Scratch read | Scratch written |

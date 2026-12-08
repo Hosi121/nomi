@@ -1,0 +1,57 @@
+{
+  "change": "Insert at the upper bound of (descending byte size, descending last use) in ascending tensor-ID order. The previous generic unstable sort added the ID as an explicit third key. Both induce the same total order.",
+  "build": "ESP-IDF v5.5.2, Rust release, two cores, NOMI_MODELS=sam,depth,whisper,vilt,promptsam,smolvlm, NOMI_MODEL_IO_PROFILE=OFF. A frozen source tree differed only in the FastSAM scratch order function. Weights are on SD.",
+  "emulator": "ESP-EMU 1.5.0; S3 160 MHz with 8 MiB PSRAM and P4 rev3 400 MHz with 32 MiB",
+  "plans": {
+    "64": {
+      "bindings": 114,
+      "arena_bytes": 172032,
+      "peak_live_bytes": 172032,
+      "plan_sha256": "5e380c9f3c0205bb93a137470492d5bfba3ffcfad406c6aad85f90e109d84fe4"
+    },
+    "320": {
+      "bindings": 114,
+      "arena_bytes": 4300800,
+      "peak_live_bytes": 4300800,
+      "plan_sha256": "6ee18828ed8cbc367b4eb223195f4a4e072c0a5ea5fe06db73220845b9eaddd7"
+    },
+    "448": {
+      "bindings": 114,
+      "arena_bytes": 8429568,
+      "peak_live_bytes": 8429568,
+      "plan_sha256": "3dfdffe268498f571e8fa48a6e2ee11109fd163a4259d2e626240f01a1051fec"
+    },
+    "640": {
+      "bindings": 114,
+      "arena_bytes": 17203200,
+      "peak_live_bytes": 17203200,
+      "plan_sha256": "ed9a0e142570528abf84fc90b8ff56c779b8f1dce5113f649e50104dcbc14893"
+    }
+  },
+  "targets": {
+    "esp32s3": {
+      "sort": {
+        "application_bytes": 616720,
+        "application_sha256": "bb67fb8b1b01ba5fcc54cd434d1d1467017543a58379d15d3e6ca6a91e4d9eb2",
+        "merged_sha256": "7e686afa9fef16fbf551b76838e7573352699986acd4ce95e81300e7584e7944"
+      },
+      "insert": {
+        "application_bytes": 590112,
+        "application_sha256": "2c557a9a38cb5a631d8ee9b4dd1bc367f7cb415d37a7871c5e246587c4c21654",
+        "merged_sha256": "28ec93c7cb511c8c7ffdb9f395cdc349b8a2aa84e47b5350554c89f95ea86c9c"
+      }
+    },
+    "esp32p4": {
+      "sort": {
+        "application_bytes": 612576,
+        "application_sha256": "e98c2c8bdc6df3335dfbd955e64aaf17b9e57c5f5a3e4ca20178a3a26b7da4cd",
+        "merged_sha256": "b36125b733b198dd98de790149cb7fc4f25c6c8af3667823e3aa6a520037b1b6"
+      },
+      "insert": {
+        "application_bytes": 584416,
+        "application_sha256": "66ae57264663fc36984555786691ed911f89aea5348afb5c705e285f778206b0",
+        "merged_sha256": "25be534e69cc60dbb01b1027081853e4e09efbcf915564859783c2ddbd97a620"
+      }
+    }
+  }
+}

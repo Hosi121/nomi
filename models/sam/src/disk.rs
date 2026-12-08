@@ -81,13 +81,17 @@ fn shape(op: Record, maps: &[Slot]) -> Result<Image, Error> {
 // the chronological placement when it has the smaller high-water mark.
 fn compact(maps: &mut [Slot]) -> Result<(), Error> {
     let mut order = filled(maps.len(), 0usize)?;
-    for (i, slot) in order.iter_mut().enumerate() {
-        *slot = i;
-    }
     let size = |i: usize| maps[i].end - maps[i].disk.base;
     // For equally large branches the later release is placed first, matching
-    // the host compiler's tie-break. This keeps longer free spans contiguous.
-    order.sort_unstable_by_key(|&i| (Reverse(size(i)), Reverse(maps[i].last_use), i));
+    // the host compiler's tie-break. The graph has at most 513 slots. Inserting
+    // their indices avoids linking a sorting network for the compound key.
+    let key = |i: usize| (Reverse(size(i)), Reverse(maps[i].last_use));
+    for i in 0..order.len() {
+        let next = key(i);
+        let at = order[..i].partition_point(|&j| key(j) <= next);
+        order.copy_within(at..i, at + 1);
+        order[at] = i;
+    }
     let mut starts = filled(maps.len(), 0u64)?;
     let mut peak = 0;
     for (placed, &i) in order.iter().enumerate() {
