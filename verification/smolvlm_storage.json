@@ -270,6 +270,38 @@
     }
   },
   "target_runs": {
+    "release-rc": {
+      "configuration": "Integrated unprofiled pre-release with the new BF16 decoder, blocked vision and compact archive.",
+      "profiled": false,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "cached_caption512",
+            "archive": "compact_bands",
+            "firmware_sha256": "5e439da672751f6f2a95e2b1f8c1f0aae8b4aa7215f07c6ae33bffb337516322",
+            "elapsed_us": 391716752,
+            "peak_rust_heap": 7165828,
+            "model_read": 1441550388,
+            "input_read": 360,
+            "output_written": 121,
+            "parallel_jobs": 16747
+          }
+        ],
+        "esp32p4": [
+          {
+            "fixture": "cached_caption512",
+            "archive": "compact_bands",
+            "firmware_sha256": "bb47c9898dd570ee2bbd67cdac247a3d4f3329c3d019b63cab950daa069a4b14",
+            "elapsed_us": 203491774,
+            "peak_rust_heap": 7165828,
+            "model_read": 1441550388,
+            "input_read": 360,
+            "output_written": 121,
+            "parallel_jobs": 16747
+          }
+        ]
+      }
+    },
     "final-all": {
       "configuration": "Probe with P4 four-row register tiles; current balanced rows are split evenly between workers.",
       "profiled": false,
@@ -390,6 +422,37 @@
               "vision.ffn": 164427730,
               "vision.connector": 2720558,
               "cache.write": 5113
+            }
+          }
+        ]
+      }
+    },
+    "balanced-profile": {
+      "configuration": "Aligned activations, balanced worker waves and even projection output tiles. Ordinary 256-side archive uses the full resident feedforward layer.",
+      "profiled": true,
+      "chips": {
+        "esp32s3": [
+          {
+            "fixture": "encode256",
+            "archive": "rows",
+            "firmware_sha256": "18cfa51c2d486bedec4e093f3ef5fbe72170c7612a66cc8f8e7234028054c13d",
+            "elapsed_us": 234327686,
+            "peak_rust_heap": 5590052,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 24960,
+            "io_us": 17097513,
+            "phase_us": {
+              "input": 136274,
+              "vision.embed": 1534503,
+              "vision.norm": 674029,
+              "vision.qkv": 48129057,
+              "vision.attention": 25421490,
+              "vision.attn_out": 16146934,
+              "vision.ffn": 139559037,
+              "vision.connector": 2721098,
+              "cache.write": 5108
             }
           }
         ]
@@ -526,6 +589,50 @@
       "configuration": "Blocked vision with borrowed attention scratch and aligned word writes during lossless expansion. Direct BF16 dots and four-row prompt projections. P4 register tiles disabled.",
       "profiled": true,
       "chips": {
+        "esp32p4": [
+          {
+            "fixture": "encode256",
+            "archive": "bands",
+            "firmware_sha256": "c67f30c06c09c1ef563ff2148b63107d4fe79ad5136a9108883202315fcd4718",
+            "elapsed_us": 133808418,
+            "peak_rust_heap": 2785280,
+            "model_read": 185842200,
+            "input_read": 196620,
+            "output_written": 36900,
+            "parallel_jobs": 28488,
+            "io_us": 15062383,
+            "phase_us": {
+              "input": 76975,
+              "vision.embed": 907746,
+              "vision.norm": 220076,
+              "vision.qkv": 29836718,
+              "vision.attention": 7669535,
+              "vision.attn_out": 9974316,
+              "vision.ffn": 82340202,
+              "vision.connector": 2780082,
+              "cache.write": 2689
+            }
+          },
+          {
+            "fixture": "color_from_cache",
+            "archive": "compact_bands",
+            "firmware_sha256": "c67f30c06c09c1ef563ff2148b63107d4fe79ad5136a9108883202315fcd4718",
+            "elapsed_us": 152732348,
+            "peak_rust_heap": 3134028,
+            "model_read": 1230733288,
+            "input_read": 156,
+            "output_written": 104,
+            "parallel_jobs": 10686,
+            "io_us": 98739878,
+            "phase_us": {
+              "input": 44634,
+              "cache.read": 4038,
+              "language.prefill": 46050829,
+              "language.decode": 106620593,
+              "tokenizer.output": 12175
+            }
+          }
+        ],
         "esp32s3": [
           {
             "fixture": "color_from_cache",
@@ -563,27 +670,6 @@
               "language.prefill": 96752435,
               "language.decode": 149362020,
               "tokenizer.output": 900
-            }
-          }
-        ],
-        "esp32p4": [
-          {
-            "fixture": "color_from_cache",
-            "archive": "compact_bands",
-            "firmware_sha256": "c67f30c06c09c1ef563ff2148b63107d4fe79ad5136a9108883202315fcd4718",
-            "elapsed_us": 152732348,
-            "peak_rust_heap": 3134028,
-            "model_read": 1230733288,
-            "input_read": 156,
-            "output_written": 104,
-            "parallel_jobs": 10686,
-            "io_us": 98739878,
-            "phase_us": {
-              "input": 44634,
-              "cache.read": 4038,
-              "language.prefill": 46050829,
-              "language.decode": 106620593,
-              "tokenizer.output": 12175
             }
           }
         ]
