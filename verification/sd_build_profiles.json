@@ -1,0 +1,224 @@
+{
+  "scope": "ESP-IDF 5.5.2 with GCC, identical Rust release sources and model selection, two workers, no timing instrumentation. Only the ESP-IDF application C/C++ optimization choice varies. One fresh ESP-EMU 1.5.0 boot per fixture and configuration. Includes SD input and output. Times are guest microseconds.",
+  "fixtures": {
+    "sam": "64x64 FastSAM-s, bus, two clicks",
+    "depth": "42x28 Depth Anything V2 Small relative; bicubic output",
+    "prompt512": "512-side EfficientSAM-S cached embedding, three prompts"
+  },
+  "chips": {
+    "esp32s3": {
+      "-Og": {
+        "application_bytes": 624832,
+        "application_sha256": "8df6f3c1a5bf9a775802a83638c367b0e07e33c69ac460edf23421c487e1aab0",
+        "merged_flash_bytes": 690368,
+        "merged_flash_sha256": "fee061d50fde0c1643884cf459836c447b460df2e38be39d69c4247ad277b590",
+        "requests": {
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 10228459,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "parallel_jobs": 833
+          },
+          "depth": {
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "elapsed_us": 13990132,
+            "peak_rust_heap": 335180,
+            "model_read": 97199308,
+            "output_written": 10584,
+            "parallel_jobs": 1457
+          },
+          "prompt512": {
+            "input_sha256": "482bcc0858a39d3d24f0267e83d67a63b333536edb363a1b1810b1225256f33f",
+            "output_sha256": "8f985625fe0ef1affe95b328c685f7c5f57cc3ecd7ee359ebd4cc7fe0581d278",
+            "elapsed_us": 17583882,
+            "peak_rust_heap": 7514808,
+            "model_read": 15680416,
+            "output_written": 16236,
+            "parallel_jobs": 1269
+          }
+        }
+      },
+      "-Os": {
+        "application_bytes": 598496,
+        "application_sha256": "da65116c330c13d5c1cfdfe2ced1f8578625208a64f16623bfcc1c938b19dead",
+        "merged_flash_bytes": 664032,
+        "merged_flash_sha256": "23981e37d4cffe39093f05f6d61a7e53a1c227293a2d06f63b1553bce081bfdd",
+        "requests": {
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 10205568,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "parallel_jobs": 833
+          },
+          "depth": {
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "elapsed_us": 13960835,
+            "peak_rust_heap": 335180,
+            "model_read": 97199308,
+            "output_written": 10584,
+            "parallel_jobs": 1457
+          },
+          "prompt512": {
+            "input_sha256": "482bcc0858a39d3d24f0267e83d67a63b333536edb363a1b1810b1225256f33f",
+            "output_sha256": "8f985625fe0ef1affe95b328c685f7c5f57cc3ecd7ee359ebd4cc7fe0581d278",
+            "elapsed_us": 17573909,
+            "peak_rust_heap": 7514808,
+            "model_read": 15680416,
+            "output_written": 16236,
+            "parallel_jobs": 1269
+          }
+        }
+      },
+      "-O2": {
+        "application_bytes": 616032,
+        "application_sha256": "6606dd4783cf56e6825457ad92febcc75d99c6d73d448ba304188a075f28147a",
+        "merged_flash_bytes": 681568,
+        "merged_flash_sha256": "7c0e56c70ffd416b605879ce607f814d1bc484c3127d1758850a7a7e68331e58",
+        "requests": {
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 10176929,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "parallel_jobs": 833
+          },
+          "depth": {
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "elapsed_us": 13752616,
+            "peak_rust_heap": 335180,
+            "model_read": 97199308,
+            "output_written": 10584,
+            "parallel_jobs": 1457
+          },
+          "prompt512": {
+            "input_sha256": "482bcc0858a39d3d24f0267e83d67a63b333536edb363a1b1810b1225256f33f",
+            "output_sha256": "8f985625fe0ef1affe95b328c685f7c5f57cc3ecd7ee359ebd4cc7fe0581d278",
+            "elapsed_us": 17538955,
+            "peak_rust_heap": 7514808,
+            "model_read": 15680416,
+            "output_written": 16236,
+            "parallel_jobs": 1269
+          }
+        }
+      }
+    },
+    "esp32p4": {
+      "-Og": {
+        "application_bytes": 616000,
+        "application_sha256": "e778a119a60217682cc3bd0bbe03a94510037cb1b518abea6e48e3292000c74f",
+        "merged_flash_bytes": 681536,
+        "merged_flash_sha256": "ba709de5dae486d1bb524696ab4a2e626067a54f5746a81e429ad4dc1a0e01bd",
+        "requests": {
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 4782535,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "parallel_jobs": 833
+          },
+          "depth": {
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "elapsed_us": 10345920,
+            "peak_rust_heap": 315344,
+            "model_read": 97199308,
+            "output_written": 10584,
+            "parallel_jobs": 1460
+          },
+          "prompt512": {
+            "input_sha256": "482bcc0858a39d3d24f0267e83d67a63b333536edb363a1b1810b1225256f33f",
+            "output_sha256": "8f985625fe0ef1affe95b328c685f7c5f57cc3ecd7ee359ebd4cc7fe0581d278",
+            "elapsed_us": 8340828,
+            "peak_rust_heap": 10122888,
+            "model_read": 15680416,
+            "output_written": 16236,
+            "parallel_jobs": 831
+          }
+        }
+      },
+      "-Os": {
+        "application_bytes": 583728,
+        "application_sha256": "3c29eede56589b6ab58d2fe0c25ab8e8f754389ca87afaea7619c438525e7cb4",
+        "merged_flash_bytes": 649264,
+        "merged_flash_sha256": "cacad16c152ef5b7b357eb6604ef841f28defb1a1f76477112fb291b9626d063",
+        "requests": {
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 4662484,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "parallel_jobs": 833
+          },
+          "depth": {
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "elapsed_us": 9784084,
+            "peak_rust_heap": 315344,
+            "model_read": 97199308,
+            "output_written": 10584,
+            "parallel_jobs": 1460
+          },
+          "prompt512": {
+            "input_sha256": "482bcc0858a39d3d24f0267e83d67a63b333536edb363a1b1810b1225256f33f",
+            "output_sha256": "8f985625fe0ef1affe95b328c685f7c5f57cc3ecd7ee359ebd4cc7fe0581d278",
+            "elapsed_us": 8245843,
+            "peak_rust_heap": 10122888,
+            "model_read": 15680416,
+            "output_written": 16236,
+            "parallel_jobs": 831
+          }
+        }
+      },
+      "-O2": {
+        "application_bytes": 609568,
+        "application_sha256": "42cd29772495b514cdcfbe25ee7177a7a77f3587ab2ad6f7cb4ca6a23f63c3e8",
+        "merged_flash_bytes": 675104,
+        "merged_flash_sha256": "30456e2b6cb9033a72b56d01c3aeae8102ec604ed58092fe266a28d97a16852b",
+        "requests": {
+          "sam": {
+            "input_sha256": "b96b3cd52305fdc66eb3d2a291957106d01d10dac6b24cd019d74efa23a2bd78",
+            "output_sha256": "7e35d579f08d5477b8e48a0f0a16b546b6f4118875e67c813d655e15430bb1e8",
+            "elapsed_us": 4590249,
+            "peak_rust_heap": 393052,
+            "model_read": 23629476,
+            "output_written": 8192,
+            "parallel_jobs": 833
+          },
+          "depth": {
+            "input_sha256": "3d2b746a47ae6b813de0cd81d47f14224e22330ad250949d6832ca4c8b66f16a",
+            "output_sha256": "d4b4a000817c262b13d2fd66d4a62cfd8a8d3c0f576440b1f99aca2cec4a2b7f",
+            "elapsed_us": 9452641,
+            "peak_rust_heap": 315344,
+            "model_read": 97199308,
+            "output_written": 10584,
+            "parallel_jobs": 1460
+          },
+          "prompt512": {
+            "input_sha256": "482bcc0858a39d3d24f0267e83d67a63b333536edb363a1b1810b1225256f33f",
+            "output_sha256": "8f985625fe0ef1affe95b328c685f7c5f57cc3ecd7ee359ebd4cc7fe0581d278",
+            "elapsed_us": 8185854,
+            "peak_rust_heap": 10122888,
+            "model_read": 15680416,
+            "output_written": 16236,
+            "parallel_jobs": 831
+          }
+        }
+      }
+    }
+  }
+}

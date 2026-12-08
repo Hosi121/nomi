@@ -16,7 +16,7 @@ for chip in esp32s3 esp32p4; do
 done
 ```
 
-The release application sizes below come from ESP-IDF 5.5.2 with profiling disabled. The merged flash image includes the bootloader and partition table. The model weights stay on the SD card.
+The example builds the ESP-IDF C code with `-Os` and the Rust kernels with `opt-level=3`. A three-way build comparison on the same six-adapter source reduced the application by 26,336 bytes on S3 and 32,272 bytes on P4 compared with IDF’s default `-Og`. All three requests on both targets reproduced the same output bytes. The sizes below use ESP-IDF 5.5.2 with profiling disabled. [Compiler flags, firmware hashes, elapsed times and heap peaks](../../verification/sd_build_profiles.json) The merged flash image includes the bootloader and partition table. The model weights stay on the SD card.
 
 | Target | Depth only, application | Six families, application | Six families, merged flash image |
 | --- | ---: | ---: | ---: |
