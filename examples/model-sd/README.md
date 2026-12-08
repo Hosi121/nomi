@@ -39,7 +39,7 @@ python3 tools/bench_model_sd.py sam target/sam-run esp32s3 target/models/build-e
 
 On S3 the runner reads the model file through the FatFS file descriptor. Depth Anything at 42×28 fell from 20.822 to 14.116 guest seconds across three two-core runs. FastSAM at 64×64 fell from 12.674 to 11.098 s across two runs. Both comparisons produced identical output bytes and peak Rust heap on each path. P4 uses buffered reads. [Individual samples and firmware hashes](../../verification/sd_io.json)
 
-The native runner accepts `--profile-io` to print each file’s read/write byte and call counts and its highest written byte offset plus one. This includes the private scratch files used during inference. For example, `nomi-model-runner --profile-io --psram-mib 8 sam target/sam-640` reports the SD traffic and scratch capacity of the S3 placement policy.
+Build the native runner with the additional Cargo feature `heap-profile` to print peak live Rust bytes above the pre-inference baseline. This counter uses the native system allocator and excludes runtime allocations already live when inference starts. The native runner accepts `--profile-io` to print each file’s read/write byte and call counts and its highest written byte offset plus one. This includes the private scratch files used during inference. For example, `nomi-model-runner --profile-io --psram-mib 8 sam target/sam-640` reports the SD traffic and scratch capacity of the S3 placement policy.
 
 The host runner accepts `--psram-mib 8` or `--psram-mib 32` before the model name to exercise the corresponding activation-placement policy. This selects a plan for native output comparisons. The emulator checks whether the allocations actually fit in the configured chip.
 

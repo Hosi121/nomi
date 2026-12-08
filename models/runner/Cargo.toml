@@ -8,6 +8,7 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [features]
+heap-profile = []
 s3-fp = ["nomi/esp32s3-fp"]
 sam = ["dep:nomi-sam"]
 depth = ["dep:nomi-depth"]
