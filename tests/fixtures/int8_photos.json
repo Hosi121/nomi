@@ -1,0 +1,35 @@
+{
+  "mobilenetv2_224": {
+    "s3": {
+      "photo_input_sha256": "66d716b75804896c4c47a660f41db98c965af3e51ebfb7060b0fd35c96e86634",
+      "output_sha256": "70bb4144c6206dd38a358d99c8b8924361f5674c52de31cec6fe0546ce3dbaf7",
+      "pack_sha256": [
+        "7d2d4e3c5042e36262e2cc43119c3c43364c15d76da0b37424cc2b4d1ce94d57"
+      ]
+    },
+    "p4": {
+      "photo_input_sha256": "66d716b75804896c4c47a660f41db98c965af3e51ebfb7060b0fd35c96e86634",
+      "output_sha256": "9d3f28840fe15e3540b1bbe97ae03689ad97c5ae7a2180482ed4c260a73baa1a",
+      "pack_sha256": [
+        "2a53ed23271d001a405dc7b658bb9c4a39d14c36393ce05022729fa3b1e1eefb"
+      ]
+    }
+  },
+  "yolo11n_320": {
+    "s3": {
+      "photo_input_sha256": "f2ab4a2c85d2818a77423698f3d5cae291e67b6889750130184368d41d5a2c22",
+      "output_sha256": "86991ea42ee84611b51288db1885db7aeeff48bdbf0d0f98bf3ac1a984ea77b2",
+      "pack_sha256": [
+        "9017626a5bfe2ac6e1461ad2a8521642fbd002be4d7b3646da7dd316cc8cc215",
+        "03883f415ec5fafdef354269a9c0b9e308d6feadba260699509d14231202844d"
+      ]
+    },
+    "p4": {
+      "photo_input_sha256": "422bfcdd0d724e8d672cb5ac526ed7d060d05091885f267041ed66e88390dfa2",
+      "output_sha256": "978084f153acebee27e4fdf0036d4289008f261c56dbcaa237372a801763b625",
+      "pack_sha256": [
+        "8783553edb5d7d4bb469131291909378cd998c7574962c4706733820e1f508b6"
+      ]
+    }
+  }
+}

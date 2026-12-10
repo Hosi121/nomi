@@ -1,13 +1,6 @@
 # ESP32-S3・P4 で Nomi を使う
 
-Nomi は PC で変換したモデルを ESP の Rust ランタイムで実行する。小さい検出器は Flash に置き、PSRAM を超える重みは SD から読む。対応範囲と機種別の速度は [README](../README.md)、測定条件は [検証ガイド](../verification/README.md) を参照。
-
-| 用途 | モデルの選び方 |
-| --- | --- |
-| 物体検出・画像分類 | YOLO11n は検出枠、MobileNetV2 は分類スコアを返す。ESP-DL の整数出力との照合には INT8、元の ONNX との比較には FP32 を使う。 |
-| マスク・距離 | [FastSAM](../models/sam/README.md) は画像からマスク候補を作る。[EfficientSAM](../models/promptsam/README.md) は同じ画像への追加の点指定に埋め込みを再利用できる。[Depth Anything](../models/depth/README.md) は相対深度または学習済みの屋内・屋外尺度を選べる。 |
-| 音声・画像への質問 | [Whisper](../models/whisper/README.md) は英語・多言語の音声を転記する。[ViLT](../models/vilt/README.md) は学習済みの回答候補から選ぶ。[SmolVLM](../models/smolvlm/README.md) は画像と質問からテキストを生成する。 |
-| 文章生成 | TinyStories、SmolLM2、Qwen2.5 は文脈長に応じた KV キャッシュを必要とする。SD 読取量と生成速度は[言語モデルの実行記録](../verification/README.md#llm-sd-profile)にある。 |
+PC で変換したモデルを Flash に置き、ESP の Rust ランタイムで実行する。PSRAM を超える重みは SD から逐次読む。[機種別ベンチマーク](../README.md#benchmark) · [SD モデルの準備](../models/README.md) · [SD ファームのビルド](../examples/model-sd/README.md)
 
 ## PC で検出器の出力を照合する
 
@@ -22,17 +15,49 @@ curl -fL "$url/yolo11n_320.onnx" -o target/fixtures/yolo11n_320.onnx
 python3 tools/verify_yolo.py target/fixtures/yolo11n_320.onnx
 ```
 
-アプリに組み込む場合は `nomi-host compile MODEL.onnx MODEL.nomi` で変換する。ESP-IDF に `esp-idf/` を追加し、4 バイト境界のモデルをマップする。`nomi_model_info` の示す arena に入力を書き、`nomi_run`、`nomi_output_span` の順に呼ぶ。大きい画像には帯ごとに読む計画もある。INT8 YOLO11n 320 は 475 KiB の arena で各入力バイトを一度読み、5 入力の全ヘッドが ESP-DL と一致した。[測定と再現](../verification/README.md#int8-stream)
+アプリに組み込む場合は `nomi-host compile MODEL.onnx MODEL.nomi` で変換する。ESP-IDF に `esp-idf/` を追加し、4 バイト境界のモデルをマップする。`nomi_model_info` の示す arena に入力を書き、`nomi_run`、`nomi_output_span` の順に呼ぶ。大きい画像には帯ごとに読む計画もある。INT8 YOLO11n 320 は 475 KiB の arena で各入力バイトを一度読み、5 入力の全ヘッドが ESP-DL と一致した。[入力方式ごとの時間とメモリ](../README.md#yolo11n-memory-versus-latency)
 
-## SD モデルを動かす
+配置を検査するには、コンパイル時の `--arena-report target/placement.json` で割り当て表を保存し、`python3 tools/verify_arena.py target/placement.json` を実行する。Quint 0.35.0 が各バッファの寿命と予約範囲を照合する。[配置仕様](../tests/quint/arena_certificate.qnt)
 
-各モデルの手順で重み・入力・ホスト出力を用意する。ESP-IDF 5.5.2、S3 用の Espressif Rust ツールチェーン `esp` と `rust-src`、P4 用の `riscv32imafc-unknown-none-elf` を使う。例は Whisper を S3 の 8 MiB PSRAM で照合する。
+## MobileNetV2 と ESP-DL を比較する
+
+ESP-IDF 5.5.2、対象チップの Rust ツールチェーン、ESP-EMU 1.4.0、Pillow 12.1.1 を使う。`espdl` に ESP-DL のチェックアウトを指定する。同じ写真と重みで両ランタイムを実行し、ログの `elapsed_us` をコア数ごとに比較する。
 
 ```sh
-b="$PWD/target/whisper-s3"
-idf.py -C examples/model-sd -B "$b" -D IDF_TARGET=esp32s3 \
-  -D SDKCONFIG="$b/sdkconfig" -D NOMI_MODELS=whisper build merge-bin
-python3 tools/bench_model_sd.py whisper target/whisper-ja esp32s3 "$b" --rounds 1
+chip=s3                            # P4 は chip=p4
+espdl=/absolute/path/to/esp-dl
+test "$(git -C "$espdl" rev-parse HEAD)" = 1fedcc4a67ce1dcedb7132526df2e089d2d6f798 || exit 1
+out="$PWD/target/mobilenet-$chip"
+mkdir -p "$out"
+cargo build --release --locked -p nomi-host
+python3 tools/prepare_mobilenet_bench.py "$chip" "$espdl" "$out"
+cp examples/esp-idf/sdkconfig.yolo32 "$out/nomi.defaults"
+cat >> "$out/nomi.defaults" <<'CONFIG'
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_NOMI_DUAL_CORE=y
+CONFIG_NOMI_PROFILE_OPS=y
+CONFIG_NOMI_INT8_TEST_PATTERN=4
+CONFIG_NOMI_BENCHMARK_FRAMES=3
+CONFIG
+sed -e 's/0x380000/6M/' -e 's/0x270000/2M/' tests/espdl/partitions.csv > "$out/benchmark.csv"
+sed -e 's/8MB/32MB/' -e "s@partitions.csv@$out/benchmark.csv@" tests/espdl/sdkconfig.defaults > "$out/official.defaults"
+psram=8
+if [ "$chip" = p4 ]; then psram=32; fi
+for cfg in "$out/nomi.defaults" "$out/official.defaults"; do
+    echo 'CONFIG_COMPILER_OPTIMIZATION_PERF=y' >> "$cfg"
+    if [ "$chip" = p4 ]; then echo 'CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n' >> "$cfg"; fi
+done
+idf.py -C examples/esp-idf -B "$out/nomi" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$out/nomi/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/nomi.defaults" \
+  -D NOMI_YOLO_PACK="$out/model.q8" -D NOMI_YOLO_REFERENCE="$out/photo.bin" build merge-bin
+idf.py -C tests/espdl -B "$out/official" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$out/official/sdkconfig" -D SDKCONFIG_DEFAULTS="$out/official.defaults" \
+  -D EXTRA_COMPONENT_DIRS="$espdl/esp-dl" -D NOMI_COMPARE_CORES=ON \
+  -D MODEL_PACK="$espdl/models/imagenet_cls/models/$chip/imagenet_cls_mobilenetv2_s8_v1.espdl" \
+  -D REF_PACK="$out/official.bin" build merge-bin
+python3 tools/check_qemu.py "$out/nomi" --esp-emu esp-emu --chip "esp32$chip" \
+  --psram-mib "$psram" --marker 'nomi: YOLO PASS' > "$out/nomi.log"
+python3 tools/check_qemu.py "$out/official" --esp-emu esp-emu --chip "esp32$chip" \
+  --psram-mib "$psram" --marker 'nomi: official PASS' > "$out/official.log"
+python3 tools/profile_int8.py "$out/model.q8" "$out/nomi.log" "$out/profile.json" --cores 2
 ```
-
-P4 は別のビルド先と `esp32p4` を指定する。ESP-EMU のゲスト時間を計測する。実機の SD 帯域や消費電力は未測定。[SD のビルド・カードの配置・計測](../examples/model-sd/README.md)

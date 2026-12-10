@@ -28,6 +28,7 @@ EXTRA = {
     ),
 }
 
+PHOTO_RGB_SHA256 = "8739ae2c34b8713bcc185201414014011b601159d5ec717275e4a2625f9fbded"
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("chip", choices=GOLD)
@@ -69,17 +70,17 @@ if args.bench_photo:
     from PIL import Image
     from letterbox import letterbox
 
-    record = Path(__file__).resolve().parents[1] / "verification/kernel_results.json"
-    reference = json.loads(record.read_text())["int8"]
+    records = Path(__file__).resolve().parents[1] / "tests/fixtures/int8_photos.json"
+    reference = json.loads(records.read_text())["yolo11n_320"][args.chip]
     with Image.open(args.bench_photo) as image:
         rgb = np.asarray(image.convert("RGB"))
-    if sha256(rgb.tobytes()).hexdigest() != reference["photo_rgb_sha256"]:
+    if sha256(rgb.tobytes()).hexdigest() != PHOTO_RGB_SHA256:
         parser.error("decoded image differs from the pinned bus photograph")
     chw, _ = letterbox(rgb, 320)
     scaled = chw[0].transpose(1, 2, 0) * 64
     photo = (np.rint(scaled) if args.chip == "p4" else np.floor(scaled + .5)).clip(-128, 127).astype(np.int8).tobytes()
     outputs = [check(i, input_bytes(i, 320 * 320 * 3), digest) for i, digest in enumerate(digests)]
-    outputs.append(check(4, photo, reference["chips"][args.chip]["official_output_sha256"][4]))
+    outputs.append(check(4, photo, reference["output_sha256"]))
     (args.output / f"{args.chip}-photo.bin").write_bytes(outputs[4] + photo)
     (args.output / f"{args.chip}-official.bin").write_bytes(b"".join(outputs) + photo)
 else:

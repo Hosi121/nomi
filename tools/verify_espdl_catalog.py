@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CATALOG = ROOT / "verification/espdl_catalog.json"
+CATALOG = ROOT / "tests/fixtures/espdl_catalog.json"
 
 
 def execute(*args):

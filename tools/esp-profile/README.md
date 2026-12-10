@@ -11,4 +11,4 @@ $p pcs crc.json crc32_update
 $p wall request.json 1 1 name
 ```
 
-Use your app's matching ELF and UART completion marker. `functions` ranks retained PC samples from boot to marker. `pcs` shows their distribution within one function. For latency, `wall` reads a Chrome Trace Event JSON lane (PID, TID), subtracts nested spans and estimates whole-request speedup from self time. Choose a lane that waits for the complete request. [CRC example](examples/crc.c) · [YOLO operator profile](../../verification/README.md#yolo-operator-profile)
+Use your app's matching ELF and UART completion marker. `functions` ranks retained PC samples from boot to marker. `pcs` shows their distribution within one function. For latency, `wall` reads a Chrome Trace Event JSON lane (PID, TID), subtracts nested spans and estimates whole-request speedup from self time. Choose a lane that waits for the complete request. [CRC example](examples/crc.c) · [Export a YOLO operator trace](../profile_int8.py)

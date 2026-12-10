@@ -82,7 +82,7 @@ def run(build, card, dest, expected, emu, timeout):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cases", type=Path, default=ROOT / "verification/qwen_qa.json")
+    p.add_argument("--cases", type=Path, default=ROOT / "tests/fixtures/qwen_qa.json")
     p.add_argument("--baseline", type=Path, required=True, help="Baseline merged firmware binary")
     p.add_argument("--candidate", type=Path, required=True, help="Candidate merged firmware binary")
     p.add_argument("--cards", type=Path, required=True, nargs="+", help="One SD image per question, in manifest order")

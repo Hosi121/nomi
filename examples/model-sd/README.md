@@ -1,10 +1,10 @@
 # Stream models from SD
 
-Build one ESP-IDF app for FastSAM (`sam`), Depth Anything (`depth`), Whisper (`whisper`), ViLT (`vilt`), EfficientSAM (`promptsam`) or SmolVLM (`smolvlm`). Follow the [model guides](../../models) to prepare weights, input and a host reference. Each FAT file must be smaller than 2 GiB.
+Build one ESP-IDF app for FastSAM (`sam`), Depth Anything (`depth`), Whisper (`whisper`), ViLT (`vilt`), EfficientSAM (`promptsam`) or SmolVLM (`smolvlm`). Follow the [model recipes](../../models/README.md) to prepare weights, input and a host reference. Each FAT file must be smaller than 2 GiB.
 
 ## Build and run
 
-Activate ESP-IDF 5.5.2. S3 needs the `esp` Rust toolchain with Rust sources. P4 rev3 uses `riscv32imafc-unknown-none-elf`. From the repository root:
+Activate ESP-IDF 5.5.2. S3 needs the `esp` Rust toolchain with Rust sources. P4 rev3 uses `riscv32imafc-unknown-none-elf`. From the repository root, after preparing the depth fixture in `target/depth`, run
 
 ```sh
 for chip in esp32s3 esp32p4; do
@@ -20,11 +20,11 @@ done
 
 ## Profile
 
-Build with `-D NOMI_MODEL_IO_PROFILE=ON` and prepare a host `output.bin`:
+Build with `-D NOMI_MODEL_IO_PROFILE=ON` and prepare a host `output.bin`.
 
 ```sh
-python3 tools/bench_model_sd.py depth target/depth esp32s3 target/models/build-esp32s3 --cores 2 > run.json
-python3 tools/profile_sd.py run.json --cores 2
+python3 tools/bench_model_sd.py depth target/depth esp32s3 target/models/build-esp32s3 --cores 2 > target/run.json
+python3 tools/profile_sd.py target/run.json --cores 2
 ```
 
-Add `--baseline previous.json` to compare matched requests. Results include guest time, file traffic and peak live Rust heap (excludes RTOS stacks). [Firmware sizes and boots](../../verification/sd_firmware.json) · [Compiler flags](../../verification/sd_build_profiles.json)
+Add `--baseline previous.json` to compare matched requests. Results include guest time, file traffic and peak live Rust heap (excludes RTOS stacks).

@@ -1,21 +1,5 @@
 {
   "revision": "1fedcc4a67ce1dcedb7132526df2e089d2d6f798",
-  "nomi_revision": "03fbccccfe3be3868dc56b874da9f6a224899b9d",
-  "baseline_nomi": "0a33904",
-  "target_verification": {
-    "esp_idf": "5.5.2",
-    "esp_emu": "1.4.0",
-    "psram_mib": {
-      "s3": 8,
-      "p4_rev3": 32
-    },
-    "app_bytes": {
-      "s3": 272224,
-      "p4_base": 285056,
-      "p4_transformer": 316704
-    }
-  },
-  "input_pattern": "scalar[i] = (37 * i) % 65, signed INT8 or little-endian INT16",
   "models": [
     {
       "path": "models/cat_detect/models/p4/espdet_pico_224_224_cat.espdl",
@@ -24,15 +8,11 @@
       "output_bytes": 5145,
       "output_sha256": "b533ddcacdfbd846012daec78afbcb1e4723463925c02c3513712fec6fdc8bd8",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "runtime_error",
-      "arena_bytes": 351232,
-      "pack_bytes": 381825
+      ]
     },
     {
       "path": "models/cat_detect/models/p4/espdet_pico_416_416_cat.espdl",
@@ -41,15 +21,11 @@
       "output_bytes": 17745,
       "output_sha256": "6ae7855b4cf3038c9001b5094725d9a74d7f8eedc9c7cddfa99752f0b4dc5979",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 1211392,
-      "pack_bytes": 378129
+      ]
     },
     {
       "path": "models/cat_detect/models/s3/espdet_pico_224_224_cat.espdl",
@@ -58,15 +34,11 @@
       "output_bytes": 5145,
       "output_sha256": "0b0b398fb515481f674a799a26c6f4f2132f5bb2dc52d690fe8bc8ceb7df4e70",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 351232,
-      "pack_bytes": 377665
+      ]
     },
     {
       "path": "models/cat_detect/models/s3/espdet_pico_416_416_cat.espdl",
@@ -75,15 +47,11 @@
       "output_bytes": 17745,
       "output_sha256": "186dcf8928d308c64bfe0a906991df215c0f7e594d1104a0960a63374a044239",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 1211392,
-      "pack_bytes": 377680
+      ]
     },
     {
       "path": "models/coco_detect/models/p4/coco_detect_yolo11n_320_s8_v1.espdl",
@@ -92,15 +60,11 @@
       "output_bytes": 302400,
       "output_sha256": "208d4a39e8288325c8c37bcd435374561d2131c28c0e6f83356fe7a727ab2bf3",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 716800,
-      "pack_bytes": 2661408
+      ]
     },
     {
       "path": "models/coco_detect/models/p4/coco_detect_yolo11n_s8_v1.espdl",
@@ -109,15 +73,11 @@
       "output_bytes": 1209600,
       "output_sha256": "6c8fe804055f67b5ab13f29d90860e16acf06f5f392547862901b8dc447cf7f2",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2662432
+      ]
     },
     {
       "path": "models/coco_detect/models/s3/coco_detect_yolo11n_320_s8_v1.espdl",
@@ -126,15 +86,11 @@
       "output_bytes": 302400,
       "output_sha256": "94699dc1f7a3b5cf195ffc21b7431852269a6708e22cfe203b197cc3172de226",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 716800,
-      "pack_bytes": 2656832
+      ]
     },
     {
       "path": "models/coco_detect/models/s3/coco_detect_yolo11n_s8_v1.espdl",
@@ -143,15 +99,11 @@
       "output_bytes": 1209600,
       "output_sha256": "4b03b61b410d06453725bfb9e3801fd8431aaf15f446d3d2928f14183792344f",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2656688
+      ]
     },
     {
       "path": "models/coco_pose/models/p4/coco_pose_yolo11n_pose_s8_v1.espdl",
@@ -160,15 +112,11 @@
       "output_bytes": 974400,
       "output_sha256": "ca9b0241ac1bf1f61c8c26797a4fa61a1f56fd10fefee782fdd4ad832f0ac3f5",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2915296
+      ]
     },
     {
       "path": "models/coco_pose/models/p4/coco_pose_yolo11n_pose_s8_v2.espdl",
@@ -177,15 +125,11 @@
       "output_bytes": 974400,
       "output_sha256": "78f65a717165f8acdb6a53e2a21e4343a229cfe222ffa5f90ea9001defc68330",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2909841
+      ]
     },
     {
       "path": "models/coco_pose/models/s3/coco_pose_yolo11n_pose_s8_v1.espdl",
@@ -194,15 +138,11 @@
       "output_bytes": 974400,
       "output_sha256": "fba0293d4cc0ee6be8485a2eac0407f429e9271ed467e990eb59e01ccde57629",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2910177
+      ]
     },
     {
       "path": "models/coco_pose/models/s3/coco_pose_yolo11n_pose_s8_v2.espdl",
@@ -211,15 +151,11 @@
       "output_bytes": 974400,
       "output_sha256": "b2cd172214e69b195c80283a2cff26e368bdeea32b15679499e474757592b2c8",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2910433
+      ]
     },
     {
       "path": "models/coco_seg/models/p4/coco_seg_yolo11n_seg_s8_v1.espdl",
@@ -228,15 +164,11 @@
       "output_bytes": 2297600,
       "output_sha256": "d0e1dd6ff830b36586d84437559a03a5495a3b6bd626cfdaf532cb4444c17063",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 4710400,
-      "pack_bytes": 2923824
+      ]
     },
     {
       "path": "models/coco_seg/models/s3/coco_seg_yolo11n_seg_s8_v1.espdl",
@@ -245,15 +177,11 @@
       "output_bytes": 2297600,
       "output_sha256": "6f6c45f41292eb092407e0ccd39bca162357326c02fff1a9d5dbdcf261c6ef3b",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 4710400,
-      "pack_bytes": 2918192
+      ]
     },
     {
       "path": "models/dog_detect/models/p4/espdet_pico_224_224_dog.espdl",
@@ -262,15 +190,11 @@
       "output_bytes": 5145,
       "output_sha256": "7c7117bd5d72a1de6ea73d0b46b836a3aecf56762b95a23403effa883346acfe",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "runtime_error",
-      "arena_bytes": 351232,
-      "pack_bytes": 381680
+      ]
     },
     {
       "path": "models/dog_detect/models/p4/espdet_pico_416_416_dog.espdl",
@@ -279,15 +203,11 @@
       "output_bytes": 17745,
       "output_sha256": "bb99a443710f525773887c9447341cf0700d9aa0b1dcf22b1eaec07e3985ffe7",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "runtime_error",
-      "arena_bytes": 1211392,
-      "pack_bytes": 381905
+      ]
     },
     {
       "path": "models/dog_detect/models/s3/espdet_pico_224_224_dog.espdl",
@@ -296,15 +216,11 @@
       "output_bytes": 5145,
       "output_sha256": "a759573b55591a0d1fcc702f40ab8814aaba12d24f187a0fb847d25ea1698fd7",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 351232,
-      "pack_bytes": 377824
+      ]
     },
     {
       "path": "models/dog_detect/models/s3/espdet_pico_416_416_dog.espdl",
@@ -313,15 +229,11 @@
       "output_bytes": 17745,
       "output_sha256": "1dbfb5533e2a5dc6fb90ce7abb61c9177042b81ce96a8f76fc14bfdd3fb000e1",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 1211392,
-      "pack_bytes": 377504
+      ]
     },
     {
       "path": "models/hand_detect/models/p4/espdet_pico_224_224_hand.espdl",
@@ -330,15 +242,11 @@
       "output_bytes": 5145,
       "output_sha256": "e13cef83e189e42e924733d3937a477e48a3b535a05908c70e6d43c75bbb74a8",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 351232,
-      "pack_bytes": 381856
+      ]
     },
     {
       "path": "models/hand_detect/models/s3/espdet_pico_224_224_hand.espdl",
@@ -347,15 +255,11 @@
       "output_bytes": 5145,
       "output_sha256": "0bd9cb8a28ca4b8b95b56ccbd407751b2df4d59cbb7ffc21e6f03a7a01f255e7",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 351232,
-      "pack_bytes": 377680
+      ]
     },
     {
       "path": "models/hand_gesture_recognition/models/p4/mobilenetv2_0_5_128_128_gesture.espdl",
@@ -364,14 +268,10 @@
       "output_bytes": 11,
       "output_sha256": "485edc2287ef9a43e213f8044593e07e36160da9b63b7e399a3d5d28d333c9ea",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 262144,
-      "pack_bytes": 733099
+      ]
     },
     {
       "path": "models/hand_gesture_recognition/models/s3/mobilenetv2_0_5_128_128_gesture.espdl",
@@ -380,14 +280,10 @@
       "output_bytes": 11,
       "output_sha256": "00fb9457ef1f75c6b731e8d9246e2987e4c0b895be81c1566aca14fa9584d78c",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 262144,
-      "pack_bytes": 728875
+      ]
     },
     {
       "path": "models/human_face_detect/models/p4/espdet_pico_224_224_face.espdl",
@@ -396,15 +292,11 @@
       "output_bytes": 5145,
       "output_sha256": "971da722440b3b549929e0b54cf8c207a6fc1aacba4f6aa9dcf45c19bb34c7b4",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 351232,
-      "pack_bytes": 359873
+      ]
     },
     {
       "path": "models/human_face_detect/models/p4/espdet_pico_416_416_face.espdl",
@@ -413,15 +305,11 @@
       "output_bytes": 17745,
       "output_sha256": "ee633e9d5e24b0e42f2d31dd0b9bc6fcde09993e2daa9284b04752352af4c7c6",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 1211392,
-      "pack_bytes": 381984
+      ]
     },
     {
       "path": "models/human_face_detect/models/p4/human_face_detect_mnp_s8_v1.espdl",
@@ -430,14 +318,10 @@
       "output_bytes": 16,
       "output_sha256": "f18dfcb162a07011fb42cbb4b9318b1dcc63cc2e4609332584e225df64c2938d",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 50784,
-      "pack_bytes": 117322
+      ]
     },
     {
       "path": "models/human_face_detect/models/p4/human_face_detect_msr_s8_v1.espdl",
@@ -446,14 +330,10 @@
       "output_bytes": 8910,
       "output_sha256": "579d10b6477a1d919d0af4d7124e4c45b5c92b7ae1133d931b3067d0c9ff68f3",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 144800,
-      "pack_bytes": 33252
+      ]
     },
     {
       "path": "models/human_face_detect/models/s3/espdet_pico_224_224_face.espdl",
@@ -462,15 +342,11 @@
       "output_bytes": 5145,
       "output_sha256": "bbf9106f5e17cdbac0b81f12c6264124bec8e53ced2f71a76931e881443679e7",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 351232,
-      "pack_bytes": 355905
+      ]
     },
     {
       "path": "models/human_face_detect/models/s3/espdet_pico_416_416_face.espdl",
@@ -479,15 +355,11 @@
       "output_bytes": 17745,
       "output_sha256": "730bfd54984923048279f96411e4922c6473d9d2ec79cb8919112acd003e6c32",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "match",
-      "arena_bytes": 1211392,
-      "pack_bytes": 377472
+      ]
     },
     {
       "path": "models/human_face_detect/models/s3/human_face_detect_mnp_s8_v1.espdl",
@@ -496,14 +368,10 @@
       "output_bytes": 16,
       "output_sha256": "461f1c918227713b31fc5049f26bd997b9ac94af67f2e5abd865010bdeb805cc",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 50784,
-      "pack_bytes": 117322
+      ]
     },
     {
       "path": "models/human_face_detect/models/s3/human_face_detect_msr_s8_v1.espdl",
@@ -512,14 +380,10 @@
       "output_bytes": 8910,
       "output_sha256": "78c85037c74d4c7e2779c4fc96f8d3348df519dd4f20302b36c574efbd2a4119",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 144800,
-      "pack_bytes": 32484
+      ]
     },
     {
       "path": "models/human_face_recognition/models/p4/human_face_feat_mbf_s8_v1.espdl",
@@ -528,14 +392,10 @@
       "output_bytes": 512,
       "output_sha256": "99a06c8f26c35791a422cee36cf2368456b03f60bbe62e3458bdbd27f90c6006",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 802816,
-      "pack_bytes": 3437440
+      ]
     },
     {
       "path": "models/human_face_recognition/models/p4/human_face_feat_mfn_s8_v1.espdl",
@@ -544,14 +404,10 @@
       "output_bytes": 512,
       "output_sha256": "02c5243d67437739ba5b8f6f34969c161c8ed9db45dddaef68efc9cda43b73ba",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 802816,
-      "pack_bytes": 1227040
+      ]
     },
     {
       "path": "models/human_face_recognition/models/s3/human_face_feat_mbf_s8_v1.espdl",
@@ -560,14 +416,10 @@
       "output_bytes": 512,
       "output_sha256": "5c4cd4a6d4b08711141b3ecaf8a6957d908493f7472a71329a269bd8146155da",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 802816,
-      "pack_bytes": 3437440
+      ]
     },
     {
       "path": "models/human_face_recognition/models/s3/human_face_feat_mfn_s8_v1.espdl",
@@ -576,14 +428,10 @@
       "output_bytes": 512,
       "output_sha256": "4b2c5b067f5668411cdb6478d4a72ce6b2ca58a9dc3fb35ce5563216df6689da",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 802816,
-      "pack_bytes": 1227040
+      ]
     },
     {
       "path": "models/imagenet_cls/models/p4/imagenet_cls_mobilenetv2_s8_v1.espdl",
@@ -592,14 +440,10 @@
       "output_bytes": 1000,
       "output_sha256": "295f307b402ca241b55700ed71b1f451e50024783d314ad6dafb22eff079af35",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 1505280,
-      "pack_bytes": 3563496
+      ]
     },
     {
       "path": "models/imagenet_cls/models/s3/imagenet_cls_mobilenetv2_s8_v1.espdl",
@@ -608,14 +452,10 @@
       "output_bytes": 1000,
       "output_sha256": "38c6b80d9673ad66b4946e3ae169c0c3bbb15a2cab3ce1f42c70861358aed2e7",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 1505280,
-      "pack_bytes": 3558520
+      ]
     },
     {
       "path": "models/ltdetrv2/models/p4/ltdetrv2_s_512.espdl",
@@ -624,15 +464,11 @@
       "output_bytes": 50400,
       "output_sha256": "dadf629402b8492775471e5d453e7ecab6665ea721f76f342a759c568b0aac6f",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 3391488,
-      "pack_bytes": 14065993
+      ]
     },
     {
       "path": "models/ltdetrv2/models/p4/ltdetrv2_s_640.espdl",
@@ -641,15 +477,11 @@
       "output_bytes": 50400,
       "output_sha256": "1eb1d2f08c8eca4eb9010f1be888aff5ee2dac6a2bfeffe9e710f0226b5c6944",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 5299200,
-      "pack_bytes": 15891625
+      ]
     },
     {
       "path": "models/pedestrian_detect/models/p4/pedestrian_detect_pico_s8_v1.espdl",
@@ -658,14 +490,10 @@
       "output_bytes": 33957,
       "output_sha256": "a2f453083813fe840c79a0014503f73cb9e1d0407feacfd411b0b9ce75ebe62d",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 401408,
-      "pack_bytes": 351680
+      ]
     },
     {
       "path": "models/pedestrian_detect/models/s3/pedestrian_detect_pico_s8_v1.espdl",
@@ -674,14 +502,10 @@
       "output_bytes": 33957,
       "output_sha256": "8850a60702f45620756986ef62d8c3e29cbb6b082ea9d6d55afb8adb5732748b",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 401408,
-      "pack_bytes": 351424
+      ]
     },
     {
       "path": "models/person_reid/models/p4/person_reid_feat_osn_s8_v1.espdl",
@@ -690,14 +514,10 @@
       "output_bytes": 512,
       "output_sha256": "27f4855598e051c7a8ebecd7a80ab19a9959ba314a90b4966a4b7655527a2d65",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 221184,
-      "pack_bytes": 225232
+      ]
     },
     {
       "path": "models/person_reid/models/s3/person_reid_feat_osn_s8_v1.espdl",
@@ -706,14 +526,10 @@
       "output_bytes": 512,
       "output_sha256": "a6b857346d26412a78340e66b2bd7c4c1f446b75f42546fe307fcf3c2ef67876",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 221184,
-      "pack_bytes": 222288
+      ]
     },
     {
       "path": "models/pp_ocr_v6/models/p4/pp_ocr_v6_det_s8.espdl",
@@ -722,14 +538,10 @@
       "output_bytes": 541696,
       "output_sha256": "380412a6b57dc865f387b9f313ca419c8b4c9c92ee44747809e75ed4bfc86845",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 10810384,
-      "pack_bytes": 462850
+      ]
     },
     {
       "path": "models/pp_ocr_v6/models/p4/pp_ocr_v6_rec_s16.espdl",
@@ -738,14 +550,10 @@
       "output_bytes": 552480,
       "output_sha256": "bb9fa265fd6e798441fe496efcdd683ba398ff4fbeec403b6520e840760ad8a3",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 1104960,
-      "pack_bytes": 2365406
+      ]
     },
     {
       "path": "models/pp_ocr_v6/models/p4/pp_ocr_v6_rec_s16_w640.espdl",
@@ -754,14 +562,10 @@
       "output_bytes": 1104960,
       "output_sha256": "5bb752942cdfc4c9afa3661e3bf512a7aa69f429376b83a901e03b0da4c33a5a",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 2209920,
-      "pack_bytes": 2365502
+      ]
     },
     {
       "path": "models/pp_ocr_v6/models/p4/pp_ocr_v6_rec_s8.espdl",
@@ -770,14 +574,10 @@
       "output_bytes": 276240,
       "output_sha256": "e535604533d6ecfce1b7c79ade9f2e66574313ee2d24b5a22ecb222fba2587b9",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 552480,
-      "pack_bytes": 1162820
+      ]
     },
     {
       "path": "models/speaker_verification/models/p4/sv_tdnn_tiny_3s.espdl",
@@ -786,14 +586,10 @@
       "output_bytes": 512,
       "output_sha256": "02c404572c5936f6d668b6cfa34e0ad115cc201de0105a61a87077b0409f4357",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 1601600,
-      "pack_bytes": 2790496
+      ]
     },
     {
       "path": "models/speaker_verification/models/p4/sv_tdnn_tiny_6s.espdl",
@@ -802,14 +598,10 @@
       "output_bytes": 512,
       "output_sha256": "fc3949a3d98c65afbd81ff7d434fcc56769e90e7adff69df967344942cf65465",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 3281600,
-      "pack_bytes": 2790496
+      ]
     },
     {
       "path": "models/yolo26/models/p4/yolo26n_512_s8_p4.espdl",
@@ -818,15 +610,11 @@
       "output_bytes": 903168,
       "output_sha256": "46d5218ae45e3c419f40cf6d62013f0e9223cf963fcf62960eee2c7630316537",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 1835008,
-      "pack_bytes": 2831856
+      ]
     },
     {
       "path": "models/yolo26/models/p4/yolo26n_640_s8_p4.espdl",
@@ -835,15 +623,11 @@
       "output_bytes": 1411200,
       "output_sha256": "99365d4008d7ef8189cf00c4e8ca45e0548fcb2e07987b2f0ac47437c90a8055",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2830928
+      ]
     },
     {
       "path": "models/yolo26/models/s3/yolo26n_512_s8_s3.espdl",
@@ -852,15 +636,11 @@
       "output_bytes": 903168,
       "output_sha256": "e5d682ef8ee96897bc7b4185d3d6b5855b8233f080846a46180492da0d859e4d",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 1835008,
-      "pack_bytes": 2831472
+      ]
     },
     {
       "path": "models/yolo26/models/s3/yolo26n_640_s8_s3.espdl",
@@ -869,15 +649,11 @@
       "output_bytes": 1411200,
       "output_sha256": "fb063edf0cf748f1e3e04d229b7fa6edeedeae1610db3915e23224d185f22e8a",
       "native": true,
-      "target_verified": true,
       "host_plans": [
         "full",
         "small",
         "stream"
-      ],
-      "baseline_host": "unsupported",
-      "arena_bytes": 2867200,
-      "pack_bytes": 2831504
+      ]
     }
   ]
 }

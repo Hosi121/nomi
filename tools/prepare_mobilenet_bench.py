@@ -17,7 +17,7 @@ parser.add_argument("upstream", type=Path, help="ESP-DL checkout at the revision
 parser.add_argument("output", type=Path)
 parser.add_argument("--binary", type=Path, default=Path("target/release/nomi-host"))
 args = parser.parse_args()
-catalog = Path(__file__).resolve().parents[1] / "verification/espdl_catalog.json"
+catalog = Path(__file__).resolve().parents[1] / "tests/fixtures/espdl_catalog.json"
 model_path = f"models/imagenet_cls/models/{args.chip}/imagenet_cls_mobilenetv2_s8_v1.espdl"
 record = next(row for row in json.loads(catalog.read_text())["models"] if row["path"] == model_path)
 model = args.upstream / model_path

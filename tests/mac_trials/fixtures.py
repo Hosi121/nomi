@@ -33,11 +33,8 @@ mode.add_argument(
 )
 args = parser.parse_args()
 chip = args.chip
-records = json.loads(
-    (
-        Path(__file__).resolve().parents[1] / "mobilenetv2_kernel_results.json"
-    ).read_text()
-)
+fixtures = Path(__file__).resolve().parents[1] / "fixtures/int8_photos.json"
+records = json.loads(fixtures.read_text())
 bank = bytearray()
 # 2G has integer entries. Undo its factor of four after both inverse transforms.
 G2 = np.array([[2, 0, 0], [1, 1, 1], [1, -1, 1], [0, 0, 2]], dtype=np.int64)
@@ -115,15 +112,15 @@ with tempfile.TemporaryDirectory() as scratch:
             if name != "mobilenetv2_224":
                 continue
             ops = [40]
-        row = records["models"][name][chip]
-        for source, key in [(pack, "nomi_pack_sha256"), (inp, "photo_input_sha256")]:
-            assert hashlib.sha256(source.read_bytes()).hexdigest() == row[key]
+        row = records[name][chip]
+        assert hashlib.sha256(pack.read_bytes()).hexdigest() in row["pack_sha256"]
+        assert hashlib.sha256(inp.read_bytes()).hexdigest() == row["photo_input_sha256"]
         lines = subprocess.check_output(
             [args.extract, pack, inp, out, *map(str, ops)], text=True
         )
         assert (
             hashlib.sha256((out / "output.i8").read_bytes()).hexdigest()
-            == row["pattern_output_sha256"][4]
+            == row["output_sha256"]
         )
         for line in lines.splitlines():
             index, h, w, ci, co, kh = map(int, line.split())

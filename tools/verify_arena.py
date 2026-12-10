@@ -32,7 +32,7 @@ if shuffles:
               "  run shuffleTest = assert(shuffles.indices().forall(i => safeShuffle(rows,shuffles[i])))\n")
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
-    shutil.copy(Path(__file__).resolve().parents[1] / "verification/arena_certificate.qnt", directory)
+    shutil.copy(Path(__file__).resolve().parents[1] / "tests/quint/arena_certificate.qnt", directory)
     spec = directory / "plan.qnt"
     spec.write_text("module plan {\n  import arena_certificate.* from \"./arena_certificate\"\n"
                     + f"  pure val rows = [{data}]\n"

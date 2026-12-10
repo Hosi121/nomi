@@ -55,11 +55,11 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    cases = json.loads((ROOT/"verification/qwen_qa.json").read_text())
+    cases = json.loads((ROOT/"tests/fixtures/qwen_qa.json").read_text())
     with args.pack.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     if digest != cases["pack_sha256"]:
-        parser.error("checkpoint differs from verification/qwen_qa.json")
+        parser.error("checkpoint differs from tests/fixtures/qwen_qa.json")
     report = dict(pack_sha256=digest, draft_limit=3, prefill_batch=64, generation_cap=16, questions=[])
     for case in cases["questions"]:
         ids, expected = case["prompt_ids"], case["expected_ids"]
