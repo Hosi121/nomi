@@ -299,6 +299,48 @@ def run_guest(work, log, chip, emulator, timeout, marker, reject):
     )
 
 
+def sweep_operator(args):
+    """Keep deliberately modified operator inputs out of ordinary timing reports."""
+    from profile_sweep import check_sweep, sweep_data
+
+    require(args.timeout > 0, "expected a positive timeout")
+    with tempfile.TemporaryDirectory(prefix="nomi-sweep-") as tmp:
+        work = Path(tmp)
+        report, pack, original = prepare(args, work)
+        graph = report["graph"]
+        mode = graph["rounding"]
+        require(mode == ("HalfUp" if args.chip == "s3" else "HalfEven"), "rounding mode does not match chip")
+        info, values, expected = sweep_data(graph["ops"][0], mode, pack.read_bytes(), original)
+        args.output.mkdir(parents=True, exist_ok=True)
+        require(not any(args.output.iterdir()), f"choose an empty output directory: {args.output}")
+        report.update(
+            format="nomi-operator-sweep-v1", input="signed-domain", sweep=info, checks=[],
+            original_arena_sha256=sha(original), input_sha256=sha(values),
+            output_bytes=len(expected), output_sha256=sha(expected), op_sha256=[sha(expected)],
+        )
+        stage = "host"
+        try:
+            src, dst = work / "domains.bin", work / "expected-host.bin"
+            src.write_bytes(values)
+            execute(args.host, "run-quant", pack, src, dst)
+            require(sha(args.host.read_bytes()) == report["host_sha256"], "host binary changed during sweep")
+            check_sweep(info, expected, dst.read_bytes())
+            report["checks"].append("host")
+            stage = "nomi"
+            run_engine(args, work, report, "nomi", pack, values, args.image)
+            require(not report["nomi"]["watchdogs"], "watchdog during sweep")
+            report["checks"].append("ESP-EMU")
+        except ERRORS as exc:
+            failure = {"stage": stage, "error": error_message(exc), "capture": report}
+            (args.output / "failure.json").write_text(json.dumps(failure, separators=(",", ":")) + "\n")
+            raise
+        (args.output / "sweep.json").write_text(json.dumps(report, separators=(",", ":")) + "\n")
+        print(
+            f"verified #{args.op} {info['op']} | all {info['domain']} signed inputs | "
+            f"{mode} | integer reference, host and ESP-EMU {args.chip} {args.cores} core modes"
+        )
+
+
 def capture(args):
     with tempfile.TemporaryDirectory(prefix="nomi-profile-") as tmp:
         work = Path(tmp)
@@ -519,6 +561,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="compile, verify and time one model")
+    sweep = commands.add_parser("sweep", help="verify every signed input of one isolated unary operator")
+    sweep.add_argument("--op", type=int, required=True, help="zero-based operator to check")
+    sweep.set_defaults(input=None, expected=None, pattern="fixed", rounds=1, reference_image=None, check_ops=True)
     batch = commands.add_parser("catalog", help="profile a pinned catalog and save results including failures")
     batch.add_argument(
         "--reuse-from", type=Path, help="copy compatible verified captures from a previous or interrupted catalog"
@@ -526,7 +571,7 @@ def main():
     batch.add_argument("--jobs", type=int, default=1, help="parallel simulators (default 1)")
     batch.add_argument("--filter", default="", help="substring in catalog paths")
     batch.set_defaults(input=None, expected=None, pattern="fixed", op=None)
-    for command in (run, batch):
+    for command in (run, batch, sweep):
         command.add_argument("chip", choices=["s3", "p4"])
         if command == batch:
             command.add_argument("upstream", type=Path, help="pinned ESP-DL checkout")
@@ -534,6 +579,13 @@ def main():
             command.add_argument("model", type=Path, help="single-input .espdl model")
         command.add_argument("image", type=Path, help="tests/catalog Nomi merged-binary.bin")
         command.add_argument("output", type=Path, help="new or empty report directory")
+        command.add_argument("--plan", choices=["full", "small", "stream"], default="full")
+        command.add_argument("--cores", choices=["1", "2", "both"], default="both")
+        command.add_argument("--esp-emu", default="esp-emu")
+        command.add_argument("--timeout", type=int, default=1800, help="wall seconds per firmware")
+        command.add_argument("--host", type=Path, default=ROOT / "target/release/nomi-host")
+        if command == sweep:
+            continue
         command.add_argument("--reference-image", type=Path, help="also verify and time an ESP-DL catalog image")
         command.add_argument(
             "--reference-ops",
@@ -543,14 +595,9 @@ def main():
         command.add_argument(
             "--check-ops", action="store_true", help="check every operator against the host in a separate replay"
         )
-        command.add_argument("--plan", choices=["full", "small", "stream"], default="full")
-        command.add_argument("--cores", choices=["1", "2", "both"], default="both")
         command.add_argument(
             "--rounds", type=int, default=3, help="clean and instrumented repetitions per mode, 1..100"
         )
-        command.add_argument("--esp-emu", default="esp-emu")
-        command.add_argument("--timeout", type=int, default=1800, help="wall seconds per firmware")
-        command.add_argument("--host", type=Path, default=ROOT / "target/release/nomi-host")
     inputs = run.add_mutually_exclusive_group()
     inputs.add_argument("--pattern", choices=["fixed", "random", "edges", "zeros"], default="fixed")
     inputs.add_argument("--input", type=Path, help="raw quantized input, little-endian for INT16")
@@ -619,6 +666,9 @@ def main():
     try:
         if hasattr(args, "top"):
             require(args.top >= 0, "--top must be nonnegative")
+        if args.command == "sweep":
+            sweep_operator(args)
+            return
         if args.command == "html":
             from profile_report import export_html
 

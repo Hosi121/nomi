@@ -1,0 +1,83 @@
+import struct
+import unittest
+
+from profile_sweep import check_sweep, lookup_table, round_shift, sweep_data
+
+
+class SweepTests(unittest.TestCase):
+    def test_signed_rounding_and_saturation(self):
+        self.assertEqual([round_shift(x, 1, "HalfEven") for x in [-5, -3, -1, 1, 3]], [-2, -2, 0, 0, 2])
+        self.assertEqual([round_shift(x, 1, "HalfUp") for x in [-5, -3, -1, 1, 3]], [-2, -1, 0, 1, 2])
+        op = {
+            "Wide": {
+                "Requant": {
+                    "src": {"start": 2, "len": 257},
+                    "dst": {"start": 259, "len": 514},
+                    "input16": False,
+                    "output16": True,
+                    "shift": -8,
+                }
+            }
+        }
+        meta, snapshot, expected = sweep_data(op, "HalfUp", b"", bytes([1]) * 773)
+        self.assertEqual((meta["domain"], meta["samples"]), (256, 257))
+        self.assertEqual(snapshot[:4], b"\x01\x01\x80\x81")
+        self.assertEqual(snapshot[258:260], b"\x80\x01")
+        self.assertEqual(expected[510:], b"\x00\x7f\x00\x80")
+        with self.assertRaisesRegex(ValueError, "sample 256 with x=-128"):
+            check_sweep(meta, expected, expected[:-1] + b"\x00")
+        with self.assertRaisesRegex(ValueError, "output bytes"):
+            check_sweep(meta, expected, expected[:-2])
+
+    def test_full_square_recovers_values_lost_by_float32(self):
+        src = {"start": 0, "len": 131072}
+        op = {
+            "Wide": {
+                "Binary": {
+                    "left": src,
+                    "right": {"Tensor": src},
+                    "dst": {"start": src["len"], "len": src["len"]},
+                    "kind": "Mul",
+                    "factor": 1 / 65536,
+                }
+            }
+        }
+        meta, _, expected = sweep_data(op, "HalfEven", b"", bytes(262144))
+        self.assertEqual(meta["domain"], 65536)
+        for x in [-8194, 8194]:
+            self.assertEqual(struct.unpack_from("<h", expected, (x + 32768) * 2)[0], 1025)
+        op["Wide"]["Binary"]["right"] = {"Constant": src}
+        with self.assertRaisesRegex(ValueError, "identical operands"):
+            sweep_data(op, "HalfEven", b"", bytes(262144))
+
+    def test_lookup_ties_endpoints_and_parameter_bounds(self):
+        data = struct.pack("<8s4x12xIII", b"NOMIQ801", 1, 1, 6).ljust(64, b"\0") + struct.pack("<3h", -9, 0, 19)
+        table = {"start": 0, "len": 6}
+        op = {
+            "Wide": {
+                "Lookup": {
+                    "src": {"start": 0, "len": 131072},
+                    "dst": {"start": 131072, "len": 131072},
+                    "table": table,
+                }
+            }
+        }
+        for mode, first_tie in [("HalfEven", -9), ("HalfUp", 0)]:
+            _, _, output = sweep_data(op, mode, data, bytes(262144))
+            values = struct.unpack("<65536h", output)
+            self.assertEqual((values[0], values[16384], values[49152], values[-1]), (-9, first_tie, 19, 19))
+        with self.assertRaisesRegex(ValueError, "parameter bank"):
+            lookup_table(data[:-1], table)
+        with self.assertRaisesRegex(ValueError, "lookup bounds"):
+            lookup_table(data, {"start": 2, "len": 6})
+        invalid = op["Wide"]["Lookup"]
+        invalid["dst"]["start"] -= 1
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            sweep_data(op, "HalfUp", data, bytes(262144))
+        invalid["dst"]["len"] = invalid["src"]["len"] = 131070
+        with self.assertRaisesRegex(ValueError, "need 65536"):
+            sweep_data(op, "HalfUp", data, bytes(262144))
+
+
+if __name__ == "__main__":
+    unittest.main()
