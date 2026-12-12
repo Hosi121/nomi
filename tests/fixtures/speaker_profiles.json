@@ -1,0 +1,50 @@
+[
+  {
+    "seconds": 3,
+    "wav": "audio_a.wav",
+    "wav_sha256": "9ca9b083aa23840f3d693fb317756008cff514363d7d826aba4ea64fec283ff4",
+    "model_sha256": "736ca24bc3430db65b063ce4af7341904d1970d8505aa2eaab0d7be9e760c42e",
+    "input_sha256": "041970a46a5873c13f7c6aa7592e11407cd09c02cc126423586b200410ec4bb9",
+    "output_sha256": "9df3bb37a9ab58c31427cd763a88e9864566f6641c5e921a4c8b0dc13bc827a5"
+  },
+  {
+    "seconds": 3,
+    "wav": "audio_b.wav",
+    "wav_sha256": "1eb76616646a50a430a89309bbc3b1985be7faf33900f3ed2997e2f184787d93",
+    "model_sha256": "736ca24bc3430db65b063ce4af7341904d1970d8505aa2eaab0d7be9e760c42e",
+    "input_sha256": "cc3f75e8610f1aeb762036081a3dcdad86c415012e18923722b33fb1b52aca01",
+    "output_sha256": "ea62a002cf4b2d7687de6b8eaf75044b3acef2d1cd7df27c78662deb93b897a6"
+  },
+  {
+    "seconds": 3,
+    "wav": "audio_c.wav",
+    "wav_sha256": "c8a43bcfb69787561d8dff8ec443f828c79b2b73f59b93bf49ab777f5b9e3903",
+    "model_sha256": "736ca24bc3430db65b063ce4af7341904d1970d8505aa2eaab0d7be9e760c42e",
+    "input_sha256": "f6a0e8c92e337e56e118884ebce9d4ef99926451514d5efcc492a091f122138a",
+    "output_sha256": "dfdac56af746aabafd6270f4ce9f823a613113ac61e5669be18fca874ad56a52"
+  },
+  {
+    "seconds": 6,
+    "wav": "audio_a.wav",
+    "wav_sha256": "9ca9b083aa23840f3d693fb317756008cff514363d7d826aba4ea64fec283ff4",
+    "model_sha256": "fbd48ce8e110a23a0dd91d935a082f04a84958c9c58653b567cca19e0d296242",
+    "input_sha256": "32812e3cb836700a5282761fbe1406e97e06de2cc593a3806c9e3087164a6adf",
+    "output_sha256": "30b8f20eff7e479783209b6ccea563ecd4de410ebe27464cd7887586017ef691"
+  },
+  {
+    "seconds": 6,
+    "wav": "audio_b.wav",
+    "wav_sha256": "1eb76616646a50a430a89309bbc3b1985be7faf33900f3ed2997e2f184787d93",
+    "model_sha256": "fbd48ce8e110a23a0dd91d935a082f04a84958c9c58653b567cca19e0d296242",
+    "input_sha256": "c33ebb54f0dd597d10b4eeced1f504872725e0c8463bc664af8338c0b1834778",
+    "output_sha256": "cc55fb6cb70390178c1bb1754cacc32dbb42b5034f44e0fc41bcdce417ae9113"
+  },
+  {
+    "seconds": 6,
+    "wav": "audio_c.wav",
+    "wav_sha256": "c8a43bcfb69787561d8dff8ec443f828c79b2b73f59b93bf49ab777f5b9e3903",
+    "model_sha256": "fbd48ce8e110a23a0dd91d935a082f04a84958c9c58653b567cca19e0d296242",
+    "input_sha256": "35ad74591426edfe94a6e69f7f75a86dda471b2466e5c7e98905a2124a37998f",
+    "output_sha256": "257f54b220cec1fa54fb0f57d3b6e743395c44ea5891d01f932dcfc7aff6e88f"
+  }
+]

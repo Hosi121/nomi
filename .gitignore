@@ -14,6 +14,11 @@ __pycache__/
 /tests/catalog/sdkconfig.old
 /tests/catalog/dependencies.lock
 /tests/catalog/managed_components/
+/tests/speaker_input/build/
+/tests/speaker_input/sdkconfig
+/tests/speaker_input/sdkconfig.old
+/tests/speaker_input/dependencies.lock
+/tests/speaker_input/managed_components/
 /examples/model-sd/build/
 /examples/model-sd/sdkconfig
 /examples/model-sd/sdkconfig.old
