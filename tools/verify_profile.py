@@ -1,0 +1,695 @@
+"""Profile quantized ESP-DL models on ESP-EMU, check every output and compare verified runs."""
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from statistics import geometric_mean, median
+
+from inference_profile import (
+    check_engine,
+    check_matches,
+    choose,
+    compare,
+    compare_catalog,
+    compare_inputs,
+    describe,
+    durations,
+    groups,
+    load,
+    module_csv,
+    operator_csv,
+    parse_uart,
+    placement_info,
+    rank,
+    reference_diagnostic,
+    reference_us,
+    require,
+    stack_free,
+    staged,
+    summary,
+    trace,
+    validate,
+)
+from int8_inputs import input_bytes
+from verify_espdl_catalog import CATALOG, ROOT, execute
+
+MODEL = 0x310000
+PROFILE = MODEL + 16 * 1024**2
+REQUEST = struct.Struct("<4s6I4x")
+SPEAKER = CATALOG.parent / "speaker_profiles.json"
+ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, subprocess.CalledProcessError)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def pattern_bytes(pattern, size, width):
+    require(width in (1, 2) and size > 0 and size % width == 0, "invalid input size")
+    if pattern == "fixed":
+        block = b"".join((i * 37 % 65).to_bytes(width, "little") for i in range(65))
+        return (block * (size // len(block) + 1))[:size]
+    if pattern == "edges" and width == 2:
+        block = b"\0\x80" * 33 + b"\xff\x7f" * 33
+        return (block * (size // len(block) + 1))[:size]
+    return input_bytes({"random": 1, "edges": 2, "zeros": 3}[pattern], size)
+
+
+def verify_host(args, report, output):
+    catalog = json.loads(CATALOG.read_text())
+    checks = ["host"]
+    for row in catalog["models"]:
+        if row["model_sha256"] != report["model_sha256"]:
+            continue
+        require(Path(row["path"]).parent.name == args.chip, "catalog model belongs to another chip")
+        if "isolated" in report:
+            break
+        require(
+            row["input_element_bytes"] == report["graph"]["input_element_bytes"]
+            and row["output_bytes"] == len(output),
+            "catalog I/O layout mismatch",
+        )
+        if not args.input and args.pattern == "fixed":
+            require(row["output_sha256"] == sha(output), "host differs from fixed ESP-DL catalog output")
+            checks.append("catalog@" + catalog["revision"][:12])
+        break
+    if "isolated" in report:
+        return ["host", "host prefix"]
+    if args.input:
+        photos = json.loads((CATALOG.parent / "int8_photos.json").read_text())
+        for model, chips in photos.items():
+            row = chips.get(args.chip)
+            # A different storage plan must still reproduce the same output.
+            if (
+                row
+                and row["model_sha256"] == report["model_sha256"]
+                and row["photo_input_sha256"] == report["input_sha256"]
+            ):
+                require(row["output_sha256"] == sha(output), "host differs from pinned photo output")
+                checks.append("photo/" + model)
+        if args.chip == "p4":
+            for row in json.loads(SPEAKER.read_text()):
+                if all(row[k] == report[k] for k in ("model_sha256", "input_sha256")):
+                    require(row["output_sha256"] == sha(output), "host differs from pinned speaker embedding")
+                    checks.append(f"speaker/{row['seconds']}s/{row['wav']}")
+    if args.expected:
+        golden = args.expected.read_bytes()
+        if output != golden:
+            index = next(
+                (i for i, (a, b) in enumerate(zip(output, golden)) if a != b), min(len(output), len(golden))
+            )
+            raise ValueError(
+                f"host differs from expected output at byte {index} ({len(output)} vs {len(golden)} bytes)"
+            )
+        checks.append("expected")
+    return checks
+
+
+def host_probes(command, ops):
+    """Hash one host destination at a time. Keep intermediate tensors out of reports."""
+    lengths = [describe(op)[2]["dst"]["len"] for op in ops]
+    with (
+        tempfile.TemporaryFile() as errors,
+        subprocess.Popen([*command, "--emit-ops"], stdout=subprocess.PIPE, stderr=errors) as child,
+    ):
+        hashes = []
+        for length in lengths:
+            chunk = child.stdout.read(length)
+            if len(chunk) != length:
+                break
+            hashes.append(sha(chunk))
+        require(not child.stdout.read(1), "unexpected extra host output bytes")
+        if child.wait():
+            errors.seek(0)
+            raise ValueError(f"host replay failed: {errors.read().decode(errors='replace').strip()}")
+    require(len(hashes) == len(ops), "incomplete host replay")
+    return hashes
+
+
+def prepare(args, work):
+    host_digest = sha(args.host.read_bytes())
+    source_digest = sha(args.model.read_bytes())
+    pack, src, dst = (work / f for f in ("model.q8", "input.bin", "output.bin"))
+    command = "compile-espdl" if args.plan == "full" else f"compile-espdl-{args.plan}"
+    layout = work / "arena.json"
+    execute(args.host, command, args.chip, args.model, pack, "--arena-report", layout)
+    meta = json.loads(execute(args.host, "inspect", pack, "--json"))
+    require(meta["format"] == "nomi-quant-v1", "unsupported host inspection format")
+    placement = json.loads(layout.read_text())
+    placement_info(placement, meta)
+    require(0 < len(meta["ops"]) <= 65535, "unsupported operator count")
+    values = (
+        args.input.read_bytes()
+        if args.input
+        else pattern_bytes(args.pattern, meta["input_bytes"], meta["input_element_bytes"])
+    )
+    require(len(values) == meta["input_bytes"], f"expected {meta['input_bytes']} input bytes, got {len(values)}")
+    src.write_bytes(values)
+    isolated = None
+    if args.op is not None:
+        require(0 <= args.op < len(meta["ops"]), "operator index outside the compiled graph")
+        require(
+            not args.reference_image and not args.expected,
+            "--op replays one destination, omit whole-model --reference-image and --expected",
+        )
+        original = meta["ops"][args.op]
+        single = work / "single"
+        execute(args.host, "isolate-quant", pack, src, str(args.op), single)
+        isolated = {
+            "index": args.op,
+            "source_pack_sha256": sha(pack.read_bytes()),
+            "source_input_sha256": sha(values),
+        }
+        pack, src = single / "model.q8", single / "input.bin"
+        meta = json.loads(execute(args.host, "inspect", pack, "--json"))
+        require(meta["ops"] == [original], "isolated operator does not match source")
+        values = src.read_bytes()
+        require(len(values) == meta["input_bytes"] == meta["arena_bytes"], "invalid operator snapshot")
+    command = [args.host, "run-quant", pack, src, dst]
+    if args.check_ops:
+        hashes = host_probes(command, meta["ops"])
+    else:
+        execute(*command)
+    output = dst.read_bytes()
+    require(sha(args.host.read_bytes()) == host_digest, "host binary changed during conversion or replay")
+    require(sha(args.model.read_bytes()) == source_digest, "source model changed during conversion")
+    emulator = shutil.which(args.esp_emu)
+    require(emulator, f"cannot find esp-emu: {args.esp_emu}")
+    version = re.search(r"esp-emu\s+(\S+)", execute(emulator, "--version"))
+    require(version, "unknown esp-emu version")
+    report = {
+        "format": "nomi-profile-v2",
+        "chip": args.chip,
+        "plan": args.plan,
+        "model": args.model.name,
+        "model_sha256": source_digest,
+        "pack_sha256": sha(pack.read_bytes()),
+        "input": args.input.name if args.input else args.pattern,
+        "input_sha256": sha(values),
+        "output_bytes": len(output),
+        "output_sha256": sha(output),
+        "graph": meta,
+        "cores": [1, 2] if args.cores == "both" else [int(args.cores)],
+        "rounds": args.rounds,
+        "host_sha256": host_digest,
+        "emulator": version[1],
+        "emulator_sha256": sha(Path(emulator).read_bytes()),
+    }
+    if isolated:
+        require(output == (single / "output.bin").read_bytes(), "host replay differs from original operator")
+        report["isolated"] = isolated
+    else:
+        report["placement"] = placement
+    report["checks"] = verify_host(args, report, output)
+    if args.check_ops:
+        report["op_sha256"] = hashes
+    return report, pack, values
+
+
+def run_engine(args, work, report, name, source, values, image):
+    data = source.read_bytes()
+    require(
+        sha(data) == report["pack_sha256" if name == "nomi" else "model_sha256"],
+        "model or pack changed after host verification",
+    )
+    prefix = struct.pack("<I12x", len(data)) if name == "nomi" else b""
+    # A rebuild can replace the original image while the simulator is running.
+    # Hash exactly the snapshot that is about to receive this request.
+    with image.open("rb") as file:
+        snapshot = file.read(MODEL + 1)
+    require(0 < len(snapshot) <= MODEL, "use a merged catalog image without an embedded model")
+    require(len(prefix) + len(data) <= PROFILE - MODEL, "model exceeds 16 MiB partition")
+    require(REQUEST.size + len(values) <= 12 * 1024**2, "input exceeds profile partition")
+    firmware = work / "merged-binary.bin"
+    with firmware.open("wb") as f:
+        f.write(snapshot)
+        f.seek(MODEL)
+        f.write(prefix)
+        f.write(data)
+        f.seek(PROFILE)
+        f.write(
+            REQUEST.pack(
+                b"NPR2",
+                len(data),
+                len(values),
+                len(report["graph"]["ops"]),
+                report["rounds"],
+                sum(report["cores"]),
+                int(args.check_ops if name == "nomi" else getattr(args, "reference_ops", False)),
+            )
+        )
+        f.write(values)
+    log = args.output / (name + ".log")
+    run_guest(work, log, args.chip, args.esp_emu, args.timeout, "nomi: profile done", "nomi: catalog bytes=")
+    report[name] = parse_uart(log.read_text(errors="replace"))
+    report[name]["firmware_sha256"] = sha(snapshot)
+    check_engine(report, name)
+    if name == "espdl":
+        require(
+            ("modules" in report[name]) == getattr(args, "reference_ops", False),
+            "reference module request mismatch, rebuild the ESP-DL catalog firmware",
+        )
+
+
+def run_guest(work, log, chip, emulator, timeout, marker, reject):
+    raw = work / "verification.log"
+    raw.unlink(missing_ok=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            ROOT / "tools/check_qemu.py",
+            work,
+            "--chip",
+            "esp32" + chip,
+            "--psram-mib",
+            "8" if chip == "s3" else "32",
+            "--esp-emu",
+            emulator,
+            "--marker",
+            marker,
+            "--fail-on-reset",
+            "--reject-marker",
+            reject,
+            "--timeout",
+            str(timeout),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if raw.exists():
+        shutil.move(raw, log)
+    require(
+        not proc.returncode,
+        f"{log.stem} simulator failed, see {log}\n"
+        + proc.stderr.strip().replace(str(raw), str(log))
+        + "\n"
+        + "\n".join(proc.stdout.splitlines()[-3:]),
+    )
+
+
+def capture(args):
+    with tempfile.TemporaryDirectory(prefix="nomi-profile-") as tmp:
+        work = Path(tmp)
+        report, pack, values = prepare(args, work)
+        args.output.mkdir(parents=True, exist_ok=True)
+        require(not any(args.output.iterdir()), f"choose an empty output directory: {args.output}")
+        stage = "nomi"
+        try:
+            run_engine(args, work, report, "nomi", pack, values, args.image)
+            if args.reference_image:
+                stage = "espdl"
+                run_engine(args, work, report, "espdl", args.model, values, args.reference_image)
+                report["checks"].append("ESP-DL flash")
+                if pairs := getattr(args, "require_match", None):
+                    report["required_matches"] = pairs
+                    check_matches(report, pairs)
+            stage = "timing"
+            watchdogs = sum(report[engine]["watchdogs"] for engine in ("nomi", "espdl") if engine in report)
+            require(not watchdogs, f"{watchdogs} task watchdog warnings, timing invalid")
+            validate(report)
+        except ERRORS as exc:
+            # A valid Nomi replay can still help diagnose an interrupted
+            # timing or a diverging reference. Never publish it as a pass.
+            reason = error_message(exc)
+            failure = {"stage": stage, "error": reason, "capture": report}
+            (args.output / "failure.json").write_text(json.dumps(failure, separators=(",", ":")) + "\n")
+            if stage != "nomi":
+                for core in report["cores"]:
+                    trace(report, core, args.output / f"diagnostic-{core}c.json", reason)
+                operator_csv(report, args.output / "diagnostic.csv")
+            hint = reference_diagnostic(report, args.output / "diagnostic-reference.csv") if stage == "espdl" else ""
+            raise ValueError(f"{reason}{hint} (see {args.output}/failure.json)") from exc
+        save_report(report, args.output)
+        return report
+
+
+def reuse(args, directory, row):
+    """Revalidate both UART logs and the exact workload before reusing a completed capture."""
+    r = load(directory)
+    emulator = shutil.which(args.esp_emu)
+    require(emulator, f"cannot find esp-emu: {args.esp_emu}")
+    expected = {
+        "chip": args.chip,
+        "plan": args.plan,
+        "rounds": args.rounds,
+        "cores": [1, 2] if args.cores == "both" else [int(args.cores)],
+        "model": args.model.name,
+        "model_sha256": row["model_sha256"],
+        "output_sha256": row["output_sha256"],
+        "output_bytes": row["output_bytes"],
+        "input": "fixed",
+        "host_sha256": sha(args.host.read_bytes()),
+        "emulator_sha256": sha(Path(emulator).read_bytes()),
+    }
+    for key, value in expected.items():
+        require(r[key] == value, f"cannot reuse a different {key}")
+    require(
+        "isolated" not in r
+        and args.check_ops == ("op_sha256" in r)
+        and getattr(args, "reference_ops", False) == ("modules" in r.get("espdl", {}))
+        and bool(args.reference_image) == ("espdl" in r),
+        "cannot reuse different verification settings",
+    )
+    values = pattern_bytes("fixed", r["graph"]["input_bytes"], row["input_element_bytes"])
+    require(sha(values) == r["input_sha256"], "cannot reuse a different input")
+    for name, path in (("nomi", args.image), ("espdl", args.reference_image)):
+        if path:
+            require(
+                r[name]["firmware_sha256"] == sha(path.read_bytes()), f"cannot reuse different {name} firmware"
+            )
+    args.output.mkdir()
+    for log in ("nomi.log", "espdl.log") if args.reference_image else ("nomi.log",):
+        shutil.copyfile(directory / log, args.output / log)
+    save_report(r, args.output)
+    return r
+
+
+def save_report(report, output):
+    for core in report["cores"]:
+        trace(report, core, output / f"trace-{core}c.json")
+    operator_csv(report, output / "operators.csv")
+    module_csv(report, output / "reference.csv")
+    # Completion is visible only after the entire report has been written.
+    pending = output / "report.tmp"
+    pending.write_text(json.dumps(report, separators=(",", ":")) + "\n")
+    pending.replace(output / "report.json")
+
+
+def check_budget(args, report):
+    if args.max_arena_bytes is not None:
+        require(report["graph"]["arena_bytes"] <= args.max_arena_bytes, f"arena exceeds {args.max_arena_bytes} B")
+    if args.min_worker_stack_bytes is not None and 2 in report["cores"]:
+        require(
+            stack_free(report) >= args.min_worker_stack_bytes,
+            f"unused worker stack below {args.min_worker_stack_bytes} B",
+        )
+
+
+def error_message(exc):
+    return (getattr(exc, "stderr", None) or str(exc)).strip()
+
+
+def catalog_rows(args, row):
+    """One independent model per directory. Keep failures in the denominator."""
+    model = args.upstream / row["path"]
+    base = {"model": row["path"], "directory": model.stem}
+    if not row["native"] or args.plan not in row["host_plans"]:
+        return [{**base, "status": "pending"}]
+    try:
+        require(sha(model.read_bytes()) == row["model_sha256"], "source differs from the pinned catalog")
+        task = argparse.Namespace(**vars(args))
+        task.model, task.output = model, args.output / model.stem
+        previous = args.reuse_from / model.stem if args.reuse_from else None
+        if previous and (previous / "report.json").is_file():
+            report = reuse(task, previous, row)
+            base["reused"] = "yes"
+        else:
+            report = capture(task)
+            base["reused"] = "no"
+        check_budget(args, report)
+        results = []
+        for core in report["cores"]:
+            elapsed = median(durations(report, core))
+            costs = groups(report, core)
+            hot = max(costs, key=costs.get)
+            result = {
+                **base,
+                "status": "pass",
+                "cores": core,
+                "clean_us": elapsed,
+                "incl_input_us": staged(report, core),
+                "arena_bytes": report["graph"]["arena_bytes"],
+                "pack_bytes": report["graph"]["file_bytes"],
+                "worker_free_bytes": stack_free(report) if core == 2 else "",
+                "op_count": len(report["graph"]["ops"]),
+                "top_category": hot,
+                "top_us": costs[hot],
+            }
+            if "espdl" in report:
+                ref = median(durations(report, core, engine="espdl"))
+                result.update(
+                    espdl_us=ref,
+                    espdl_over_nomi=reference_us(report, core) / elapsed,
+                    espdl_incl_input_us=staged(report, core, "espdl"),
+                )
+            results.append(result)
+        return results
+    except ERRORS as exc:
+        failure = args.output / model.stem / "failure.json"
+        stage = json.loads(failure.read_text())["stage"] if failure.exists() else "host"
+        if (args.output / model.stem / "report.json").exists():
+            stage = "budget"
+        return [{**base, "status": "fail", "stage": stage, "error": error_message(exc)}]
+
+
+def catalog(args):
+    require(args.jobs > 0, "--jobs must be positive")
+    require(not args.reuse_from or args.reuse_from.is_dir(), "--reuse-from requires an existing catalog directory")
+    rows = [
+        row
+        for row in json.loads(CATALOG.read_text())["models"]
+        if Path(row["path"]).parent.name == args.chip and args.filter in row["path"]
+    ]
+    require(rows, "no matching catalog models")
+    require(len({Path(r["path"]).stem for r in rows}) == len(rows), "duplicate model name")
+    args.output.mkdir(parents=True, exist_ok=True)
+    require(not any(args.output.iterdir()), f"choose an empty output directory: {args.output}")
+    (args.output / "inventory.json").write_text(json.dumps([row["path"] for row in rows]) + "\n")
+    counts, ratios = defaultdict(int), defaultdict(list)
+    columns = [
+        "model",
+        "directory",
+        "status",
+        "reused",
+        "cores",
+        "clean_us",
+        "espdl_us",
+        "espdl_over_nomi",
+        "incl_input_us",
+        "espdl_incl_input_us",
+        "arena_bytes",
+        "pack_bytes",
+        "worker_free_bytes",
+        "op_count",
+        "top_category",
+        "top_us",
+        "stage",
+        "error",
+    ]
+    with (args.output / "summary.csv").open("x", newline="") as out, ThreadPoolExecutor(args.jobs) as pool:
+        writer = csv.DictWriter(out, columns)
+        writer.writeheader()
+        tasks = [pool.submit(catalog_rows, args, row) for row in rows]
+        for task in as_completed(tasks):
+            results = task.result()
+            writer.writerows(results)
+            out.flush()
+            first = results[0]
+            counts[first["status"]] += 1
+            print(f"{first['status']:7} {first['model']} {first.get('error', '')}".rstrip(), flush=True)
+            for record in results:
+                if "espdl_us" in record:
+                    ratios[record["cores"]].append(record["espdl_over_nomi"])
+    print(
+        f"{counts['pass']}/{len(rows)} passed, {counts['fail']} failed, {counts['pending']} pending | "
+        f"n={args.rounds} per mode | {args.output}/summary.csv"
+    )
+    for core, values in ratios.items():
+        mode = "clean incl. input" if args.plan == "stream" else "clean"
+        print(
+            f"{core}c paired {mode} medians only: {sum(v > 1 for v in values)}/{len(values)} faster, "
+            f"geometric mean ESP-DL/Nomi {geometric_mean(values):.3f}x"
+        )
+    require(not counts["fail"], "catalog contains failures, see summary.csv")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="compile, verify and time one model")
+    batch = commands.add_parser("catalog", help="profile a pinned catalog and save results including failures")
+    batch.add_argument(
+        "--reuse-from", type=Path, help="copy compatible verified captures from a previous or interrupted catalog"
+    )
+    batch.add_argument("--jobs", type=int, default=1, help="parallel simulators (default 1)")
+    batch.add_argument("--filter", default="", help="substring in catalog paths")
+    batch.set_defaults(input=None, expected=None, pattern="fixed", op=None)
+    for command in (run, batch):
+        command.add_argument("chip", choices=["s3", "p4"])
+        if command == batch:
+            command.add_argument("upstream", type=Path, help="pinned ESP-DL checkout")
+        else:
+            command.add_argument("model", type=Path, help="single-input .espdl model")
+        command.add_argument("image", type=Path, help="tests/catalog Nomi merged-binary.bin")
+        command.add_argument("output", type=Path, help="new or empty report directory")
+        command.add_argument("--reference-image", type=Path, help="also verify and time an ESP-DL catalog image")
+        command.add_argument(
+            "--reference-ops",
+            action="store_true",
+            help="time ESP-DL modules separately and match their outputs to Nomi (implies --check-ops)",
+        )
+        command.add_argument(
+            "--check-ops", action="store_true", help="check every operator against the host in a separate replay"
+        )
+        command.add_argument("--plan", choices=["full", "small", "stream"], default="full")
+        command.add_argument("--cores", choices=["1", "2", "both"], default="both")
+        command.add_argument(
+            "--rounds", type=int, default=3, help="clean and instrumented repetitions per mode, 1..100"
+        )
+        command.add_argument("--esp-emu", default="esp-emu")
+        command.add_argument("--timeout", type=int, default=1800, help="wall seconds per firmware")
+        command.add_argument("--host", type=Path, default=ROOT / "target/release/nomi-host")
+    inputs = run.add_mutually_exclusive_group()
+    inputs.add_argument("--pattern", choices=["fixed", "random", "edges", "zeros"], default="fixed")
+    inputs.add_argument("--input", type=Path, help="raw quantized input, little-endian for INT16")
+    run.add_argument("--expected", type=Path, help="additional trusted concatenated raw outputs")
+    run.add_argument("--op", type=int, help="replay only this zero-based operator on its host arena snapshot")
+    show = commands.add_parser("show", help="recheck and display a saved measurement")
+    show.add_argument("report", type=Path)
+    for command in (run, show):
+        command.add_argument(
+            "--require-match",
+            action="append",
+            nargs=2,
+            type=int,
+            metavar=("NOMI_OP", "ESPDL_MODULE"),
+            help="require equal bytes at these zero-based operator outputs, repeatable (run implies --reference-ops)",
+        )
+    diff = commands.add_parser("compare", help="compare two verified measurements or two complete catalogs")
+    diff.add_argument("baseline", type=Path)
+    diff.add_argument("candidate", type=Path)
+    diff.add_argument("--allow-plan-change", action="store_true", help="compare different packs of the same model")
+    diff.add_argument(
+        "--require-new-firmware", action="store_true", help="fail if both Nomi firmware images have the same SHA-256"
+    )
+    diff.add_argument(
+        "--max-regression-pct", type=float, help="fail if any clean median regresses beyond this percent"
+    )
+    pick = commands.add_parser("choose", help="choose the fastest measured plan and core count within budget")
+    pick.add_argument("reports", nargs="+", type=Path, help="comparable reports from the same firmware and host")
+    pick.add_argument(
+        "--cores", type=int, choices=(1, 2), help="restrict all candidates and holdouts to this core count"
+    )
+    pick.add_argument(
+        "--holdout",
+        nargs="+",
+        type=Path,
+        help="evaluate the chosen plan on other inputs, one report per plan per input",
+    )
+    pick.add_argument(
+        "--max-regret-pct",
+        type=float,
+        help="fail if the selection trails the fastest eligible holdout plan by more than this percent",
+    )
+    vary = commands.add_parser("inputs", help="find input-sensitive operators in one firmware and pack")
+    vary.add_argument("reports", nargs="+", type=Path, help="reports for different inputs")
+    html = commands.add_parser(
+        "html", help="build a standalone interactive report from verified captures or catalogs"
+    )
+    html.add_argument("sources", nargs="+", type=Path)
+    html.add_argument("--output", type=Path, required=True, help="new HTML file")
+    html.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    html.add_argument(
+        "--baseline", nargs="+", type=Path, help="compare sources in order with these earlier measurements"
+    )
+    html.add_argument("--allow-plan-change", action="store_true", help="compare different packs of the same model")
+    priority = commands.add_parser("rank", help="rank operator costs across a verified fixed-input catalog")
+    priority.add_argument("catalog", type=Path)
+    priority.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    for command in (run, batch, show, diff, pick):
+        command.add_argument("--max-arena-bytes", type=int, help="fail above this Nomi activation arena budget")
+        command.add_argument(
+            "--min-worker-stack-bytes", type=int, help="require this much unused stack in dual-core mode"
+        )
+    for command in (run, show, diff, vary, priority):
+        command.add_argument("--top", type=int, default=5)
+    args = parser.parse_args()
+    try:
+        if hasattr(args, "top"):
+            require(args.top >= 0, "--top must be nonnegative")
+        if args.command == "html":
+            from profile_report import export_html
+
+            export_html(args.sources, args.cores, args.output, args.baseline, args.allow_plan_change)
+            return
+        if args.command == "rank":
+            rank(args.catalog, args.cores, args.top)
+            return
+        if args.command == "inputs":
+            compare_inputs([load(path) for path in args.reports], args.top)
+            return
+        for budget in (args.max_arena_bytes, args.min_worker_stack_bytes):
+            require(budget is None or budget >= 0, "memory limits must be nonnegative")
+        if args.command == "choose":
+            limit = args.max_regret_pct
+            require(
+                limit is None or (math.isfinite(limit) and limit >= 0),
+                "--max-regret-pct must be finite and nonnegative",
+            )
+            choose(
+                [load(path) for path in args.reports],
+                args.max_arena_bytes,
+                args.min_worker_stack_bytes,
+                [load(path) for path in (args.holdout or [])],
+                limit,
+                args.cores,
+            )
+            return
+        if args.command in ("run", "catalog"):
+            if args.command == "run" and args.require_match:
+                require(all(min(pair) >= 0 for pair in args.require_match), "negative operator index")
+                args.reference_ops = True
+            if args.reference_ops:
+                require(args.reference_image, "--reference-ops needs --reference-image")
+                args.check_ops = True
+            require(1 <= args.rounds <= 100 and args.timeout > 0, "expected 1..100 rounds and positive timeout")
+        if args.command == "catalog":
+            catalog(args)
+            return
+        if args.command == "run":
+            report = capture(args)
+        elif args.command == "show":
+            report = load(args.report)
+            if args.require_match:
+                check_matches(report, args.require_match)
+        else:
+            limit = args.max_regression_pct
+            require(
+                limit is None or (math.isfinite(limit) and limit >= 0),
+                "--max-regression-pct must be finite and nonnegative",
+            )
+            catalogs = [(p / "summary.csv").is_file() for p in (args.baseline, args.candidate)]
+            if any(catalogs):
+                require(all(catalogs), "compare needs two catalogs or two individual captures")
+                reports = compare_catalog(
+                    args.baseline, args.candidate, args.top, args.allow_plan_change, limit, args.require_new_firmware
+                )
+                for entry in reports:
+                    check_budget(args, entry)
+                return
+            report = load(args.candidate)
+            compare(load(args.baseline), report, args.top, args.allow_plan_change, limit, args.require_new_firmware)
+        if args.command != "compare":
+            summary(report, args.top)
+            pairs = report.get("required_matches", []) + (args.require_match or [])
+            for n, e in sorted({tuple(p) for p in pairs}):
+                print(f"verified Nomi #{n} = ESP-DL #{e} in every measured core mode")
+        check_budget(args, report)
+    except ERRORS as exc:
+        parser.error(error_message(exc))
+
+
+if __name__ == "__main__":
+    main()

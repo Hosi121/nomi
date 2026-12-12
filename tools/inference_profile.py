@@ -1,0 +1,1203 @@
+"""Check and summarize ESP-EMU inference profiles. All durations are guest microseconds."""
+
+import csv
+import json
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+from statistics import geometric_mean, median
+
+from profile_int8 import trace_events
+from verify_arena import verify as verify_arena
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def integer(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+
+def op_index(report, index):
+    return report["isolated"]["index"] if "isolated" in report else index
+
+
+def parse_uart(log):
+    """Accept one complete request. Op records belong to the preceding ops frame."""
+    watchdogs = log.count("task_wdt: Task watchdog got triggered")
+    lines = [line.split("nomi: ", 1)[1].strip() for line in log.splitlines() if "nomi: " in line]
+    require(len(lines) >= 4 and lines[-1] == "profile done", "missing profile completion marker")
+    header = re.fullmatch(
+        r"profile v=2 engine=(nomi|espdl) chip=esp32(s3|p4) rev=(\d+) "
+        r"cpu_mhz=(\d+) psram_mhz=(\d+) psram_bytes=(\d+) idf=(\S+) "
+        r"flash=(\S+) tick_hz=(\d+) opt=(\w+)(?: ltdetr_fp_contract=(off))?",
+        lines[0],
+    )
+    require(header, "invalid profile header (wrong firmware or protocol)")
+    target = {
+        "chip": header[2],
+        "revision": int(header[3]),
+        "cpu_mhz": int(header[4]),
+        "psram_mhz": int(header[5]),
+        "psram_bytes": int(header[6]),
+        "idf": header[7],
+        "flash": header[8],
+        "tick_hz": int(header[9]),
+        "opt": header[10],
+    }
+    extra = {}
+    if header[11]:
+        require(header[1] == "espdl" and header[2] == "p4", "unexpected reference compiler option")
+        extra["ltdetr_fp_contract"] = header[11]
+    data = re.fullmatch(
+        r"payload model=([0-9a-f]{64}) input=([0-9a-f]{64}) arena=(\d+) "
+        r"mode=(resident|stream)",
+        lines[1],
+    )
+    require(data, "missing model/input identity")
+    samples = []
+    probes = {}
+    for line in lines[2:-1]:
+        module = re.fullmatch(r"module=(\d+) type=([a-zA-Z0-9_.:/+-]+)", line)
+        if module:
+            require(header[1] == "espdl" and not samples, "unexpected reference module")
+            modules = extra.setdefault("modules", [])
+            require(int(module[1]) == len(modules), "missing or duplicate reference module")
+            modules.append(module[2])
+            continue
+        probe = re.fullmatch(r"probe cores=([12]) op=(\d+) bytes=(\d+) hash=([0-9a-f]{64})", line)
+        if probe:
+            require(
+                samples and samples[-1]["kind"] == "ops" and samples[-1]["cores"] == int(probe[1]),
+                "probe outside diagnostic replay",
+            )
+            rows = probes.setdefault(probe[1], [])
+            require(len(rows) == int(probe[2]), f"expected probe {len(rows)}, got {probe[2]}")
+            rows.append({"bytes": int(probe[3]), "sha256": probe[4]})
+            continue
+        op = re.fullmatch(r"op=(\d+) us=(\d+)", line)
+        if op:
+            require(samples and samples[-1]["kind"] == "ops", "op outside instrumented frame")
+            require(str(samples[-1]["cores"]) not in probes, "op after diagnostic replay started")
+            times = samples[-1]["ops_us"]
+            require(int(op[1]) == len(times), f"expected op {len(times)}, got {op[1]}")
+            times.append(int(op[2]))
+            continue
+        m = re.fullmatch(
+            r"sample cores=([12]) trial=(\d+) kind=(warmup|clean|ops) us=(\d+) "
+            r"input_us=(\d+) jobs=(\d+) stack=(\d+) bytes=(\d+) hash=([0-9a-f]{64})",
+            line,
+        )
+        require(m, f"unexpected profile record: {line[:160]}")
+        require(m[1] not in probes, "sample after diagnostic replay for the same core mode")
+        samples.append(
+            {
+                "cores": int(m[1]),
+                "trial": int(m[2]),
+                "kind": m[3],
+                "us": int(m[4]),
+                "input_us": int(m[5]),
+                "jobs": int(m[6]),
+                "stack": int(m[7]),
+                "output_bytes": int(m[8]),
+                "output_sha256": m[9],
+                "ops_us": [],
+            }
+        )
+    return {
+        **extra,
+        "engine": header[1],
+        "target": target,
+        "model_sha256": data[1],
+        "input_sha256": data[2],
+        "arena_bytes": int(data[3]),
+        "mode": data[4],
+        "samples": samples,
+        "probes": probes,
+        "watchdogs": watchdogs,
+    }
+
+
+def check_probes(report, name):
+    probes = report[name]["probes"]
+    require(isinstance(probes, dict), "invalid diagnostic replay")
+    if name == "espdl" and "modules" in report[name]:
+        require("op_sha256" in report, "reference replay requires Nomi destination checks")
+        modules = report[name]["modules"]
+        require(
+            isinstance(modules, list)
+            and 0 < len(modules) <= 46340
+            and all(isinstance(m, str) and re.fullmatch(r"[a-zA-Z0-9_.:/+-]+", m) for m in modules),
+            "invalid reference module list",
+        )
+        require(set(probes) == set(map(str, report["cores"])), "missing reference replay")
+        first = None
+        for core, results in probes.items():
+            require(
+                isinstance(results, list)
+                and len(results) == len(modules)
+                and all(
+                    isinstance(r, dict) and integer(r.get("bytes"), 1) and digest(r.get("sha256")) for r in results
+                ),
+                f"{core}c incomplete reference module replay",
+            )
+            if first is None:
+                first = results
+            else:
+                for i, (a, b) in enumerate(zip(first, results, strict=True)):
+                    require(a == b, f"ESP-DL module #{i} {modules[i]} output differs between core modes")
+        return
+    if name == "espdl" or "op_sha256" not in report:
+        require(not probes, "unexpected diagnostic replay")
+        return
+    ops = report["graph"]["ops"]
+    hashes = report["op_sha256"]
+    require(
+        isinstance(hashes, list) and len(hashes) == len(ops) and all(digest(h) for h in hashes),
+        "missing host operator hashes",
+    )
+    require(set(probes) == set(map(str, report["cores"])), "missing diagnostic replay")
+    for core, results in probes.items():
+        require(isinstance(results, list) and len(results) == len(ops), f"{core}c incomplete diagnostic replay")
+        for i, (record, expected, actual) in enumerate(zip(ops, hashes, results)):
+            _, category, attrs = describe(record)
+            count = attrs["dst"]["len"]
+            require(
+                isinstance(actual, dict) and integer(actual.get("bytes")) and digest(actual.get("sha256")),
+                f"{core}c invalid probe for operator #{op_index(report, i)}",
+            )
+            if actual["bytes"] != count or actual["sha256"] != expected:
+                raise ValueError(
+                    f"{core}c first divergent operator #{op_index(report, i)} {category} {shape(attrs)}: "
+                    f"destination starts at arena offset {attrs['dst']['start']}, "
+                    f"expected {count} B {expected}, got {actual['bytes']} B {actual['sha256']}"
+                )
+
+
+def sequence(cores, rounds, instrument):
+    for core in cores:
+        yield core, 0, "warmup"
+        for kind in ("clean", "ops") if instrument else ("clean",):
+            for trial in range(1, rounds + 1):
+                yield core, trial, kind
+
+
+def check_engine(report, name):
+    engine = report[name]
+    require(engine["engine"] == name, f"expected {name} firmware")
+    if "ltdetr_fp_contract" in engine:
+        require(
+            name == "espdl" and report["chip"] == "p4" and engine["ltdetr_fp_contract"] == "off",
+            "unexpected reference compiler option",
+        )
+    require(integer(engine.get("watchdogs", 0)), "invalid watchdog counter")
+    require(digest(engine["firmware_sha256"]), "invalid firmware hash")
+    target = engine["target"]
+    require(
+        target["chip"] == report["chip"]
+        and target["psram_bytes"] == (8 if report["chip"] == "s3" else 32) * 1024**2,
+        "target or PSRAM mismatch",
+    )
+    require(
+        integer(target["revision"])
+        and integer(target["cpu_mhz"], 1)
+        and integer(target["psram_mhz"], 1)
+        and integer(target["tick_hz"], 1)
+        and all(isinstance(target[k], str) and target[k] for k in ("idf", "flash", "opt")),
+        "invalid target metadata",
+    )
+    require(engine["input_sha256"] == report["input_sha256"], f"{name} input mismatch")
+    key = "pack_sha256" if name == "nomi" else "model_sha256"
+    require(engine["model_sha256"] == report[key], f"{name} model mismatch")
+    meta = report["graph"]
+    mode = "stream" if name == "nomi" and meta["streams_input"] else "resident"
+    require(engine["mode"] == mode, f"{name} input mode mismatch")
+    require(
+        integer(engine["arena_bytes"]) and engine["arena_bytes"] == (meta["arena_bytes"] if name == "nomi" else 0),
+        f"{name} arena size mismatch",
+    )
+    check_probes(report, name)
+    modules = engine.get("modules")
+    require(modules is None or name == "espdl", "unexpected module list for nomi")
+    expected = list(sequence(report["cores"], report["rounds"], name == "nomi" or bool(modules)))
+    op_count = len(modules or meta["ops"])
+    require(
+        isinstance(engine["samples"], list) and len(engine["samples"]) == len(expected),
+        f"{name} incomplete or duplicate sample series",
+    )
+    for row, (core, trial, kind) in zip(engine["samples"], expected):
+        where = f"{name} {core}c {kind} #{trial}"
+        require(
+            integer(row["cores"])
+            and integer(row["trial"])
+            and (row["cores"], row["trial"], row["kind"]) == (core, trial, kind),
+            f"expected {where}, samples missing, duplicated or out of order",
+        )
+        require(
+            integer(row["output_bytes"])
+            and row["output_bytes"] == report["output_bytes"]
+            and row["output_sha256"] == report["output_sha256"],
+            f"{where} output mismatch: expected {report['output_bytes']} bytes {report['output_sha256']}, "
+            f"got {row['output_bytes']} bytes {row['output_sha256']}",
+        )
+        require(
+            integer(row["us"], 1) and integer(row["input_us"]) and integer(row["jobs"]) and integer(row["stack"]),
+            f"{where} invalid time or worker counters",
+        )
+        require(mode != "stream" or row["input_us"] == 0, f"{where} unexpected resident copy")
+        if core == 1 or name == "espdl":
+            require(row["jobs"] == row["stack"] == 0, f"{where} unexpected worker counters")
+        times = row["ops_us"]
+        require(
+            isinstance(times, list) and len(times) == (op_count if kind == "ops" else 0),
+            f"{where} operator count mismatch",
+        )
+        require(
+            all(integer(t) for t in times) and sum(times) <= row["us"],
+            f"{where} operator intervals exceed measured duration",
+        )
+
+
+def check_matches(report, pairs):
+    """Enforce only boundaries selected by the caller, independently of the final output."""
+    require(isinstance(pairs, list), "invalid match list")
+    if not pairs:
+        return
+    ref = report.get("espdl", {})
+    require("modules" in ref and "op_sha256" in report, "operator matches need a --reference-ops capture")
+    for pair in pairs:
+        require(
+            isinstance(pair, list) and len(pair) == 2 and all(integer(v) for v in pair),
+            "expected two nonnegative operator indices per match",
+        )
+        n, e = pair
+        require(
+            n < len(report["graph"]["ops"]) and e < len(ref["modules"]),
+            f"operator pair #{n}, #{e} outside the measured graphs",
+        )
+        for core in report["cores"]:
+            got = report["nomi"]["probes"][str(core)][n]
+            expected = ref["probes"][str(core)][e]
+            require(
+                got == expected,
+                f"{core}c Nomi #{n} {describe(report['graph']['ops'][n])[1]} differs from "
+                f"ESP-DL #{e} {ref['modules'][e]}: got {got['bytes']} B {got['sha256']}, "
+                f"expected {expected['bytes']} B {expected['sha256']}",
+            )
+
+
+def placement_info(placement, meta):
+    info = verify_arena(placement)
+    require(
+        placement["unit"] == "i8" and info["arena"] == meta["arena_bytes"],
+        "placement disagrees with quantized graph arena",
+    )
+    return info
+
+
+def validate(report):
+    require(report["format"] == "nomi-profile-v2", "unknown profile version")
+    require(
+        report["chip"] in ("s3", "p4")
+        and report["cores"] in ([1], [2], [1, 2])
+        and all(integer(core) for core in report["cores"]),
+        "invalid chip or core selection",
+    )
+    require(
+        all(isinstance(report[k], str) and report[k] for k in ("model", "input", "emulator")),
+        "invalid profile label",
+    )
+    require(integer(report["rounds"], 1) and report["rounds"] <= 100, "invalid repetition count")
+    for key in ("model_sha256", "pack_sha256", "input_sha256", "output_sha256", "host_sha256", "emulator_sha256"):
+        require(digest(report[key]), f"invalid {key}")
+    meta = report["graph"]
+    if "placement" in report:
+        placement_info(report["placement"], meta)
+    require(
+        meta["format"] == "nomi-quant-v1" and isinstance(meta["ops"], list) and meta["ops"],
+        "expected a nonempty quantized graph",
+    )
+    isolated = "isolated" in report
+    if isolated:
+        scope = report["isolated"]
+        require(
+            integer(scope["index"])
+            and digest(scope["source_pack_sha256"])
+            and digest(scope["source_input_sha256"])
+            and len(meta["ops"]) == 1
+            and "espdl" not in report
+            and meta["input_bytes"] == meta["arena_bytes"]
+            and report["checks"] == ["host", "host prefix"],
+            "invalid isolated operator report",
+        )
+    require(
+        report["plan"] in ("full", "small", "stream")
+        and meta["streams_input"] is (report["plan"] == "stream" and not isolated),
+        "plan/input mode mismatch",
+    )
+    require(
+        meta["rounding"] == ("HalfUp" if report["chip"] == "s3" else "HalfEven"),
+        "rounding mode does not match chip",
+    )
+    require(
+        integer(meta["file_bytes"], 1)
+        and integer(meta["arena_bytes"], 1)
+        and integer(meta["input_bytes"], 1)
+        and integer(meta["input_element_bytes"])
+        and meta["input_element_bytes"] in (1, 2)
+        and meta["input_bytes"] % meta["input_element_bytes"] == 0,
+        "invalid arena or input size",
+    )
+    require(
+        integer(report["output_bytes"], 1)
+        and isinstance(meta["outputs"], list)
+        and all(
+            integer(x["bytes"], 1)
+            and integer(x["element_bytes"], 1)
+            and x["element_bytes"] in (1, 2)
+            and x["bytes"] % x["element_bytes"] == 0
+            and type(x["exponent"]) is int
+            for x in meta["outputs"]
+        )
+        and sum(x["bytes"] for x in meta["outputs"]) == report["output_bytes"],
+        "output layout mismatch",
+    )
+    for index, op in enumerate(meta["ops"]):
+        _, _, attrs = describe(op)
+        dst = attrs["dst"]
+        require(
+            integer(dst["start"]) and integer(dst["len"]) and dst["start"] + dst["len"] <= meta["arena_bytes"],
+            f"op {op_index(report, index)} destination exceeds the arena",
+        )
+        if isolated:
+            require(
+                dst["len"] == report["output_bytes"]
+                and len(meta["outputs"]) == 1
+                and ("op_sha256" not in report or report["op_sha256"] == [report["output_sha256"]]),
+                "isolated output differs from operator destination",
+            )
+    require(
+        isinstance(report["checks"], list)
+        and all(isinstance(c, str) for c in report["checks"])
+        and "host" in report["checks"]
+        and ("ESP-DL flash" in report["checks"]) == ("espdl" in report),
+        "inconsistent output checks",
+    )
+    check_engine(report, "nomi")
+    require(report["nomi"].get("watchdogs", 0) == 0, "nomi watchdog interrupted the profile")
+    if "espdl" in report:
+        check_engine(report, "espdl")
+        require(report["espdl"].get("watchdogs", 0) == 0, "espdl watchdog interrupted the profile")
+        require(report["espdl"]["target"] == report["nomi"]["target"], "ESP-DL/Nomi target mismatch")
+    check_matches(report, report.get("required_matches", []))
+    return report
+
+
+def load(path):
+    path = Path(path)
+    if path.is_dir() and not (path / "report.json").exists() and (path / "failure.json").is_file():
+        failure = json.loads((path / "failure.json").read_text())
+        detail = reference_diagnostic(failure["capture"]) if failure["stage"] == "espdl" else ""
+        raise ValueError(f"failed {failure['stage']} capture, timing invalid: {failure['error']}{detail}")
+    report = validate(json.loads((path / "report.json" if path.is_dir() else path).read_text()))
+    if path.is_dir():
+        for name in ("nomi", "espdl"):
+            if name in report:
+                logged = parse_uart((path / f"{name}.log").read_text(errors="replace"))
+                recorded = {k: v for k, v in report[name].items() if k != "firmware_sha256"}
+                recorded.setdefault("watchdogs", 0)
+                require(recorded == logged, f"{name} UART and report.json disagree")
+    return report
+
+
+def isolated_operation(report):
+    """Normalize storage-only differences for a single replayed convolution."""
+    op, _, attrs = describe(report["graph"]["ops"][0])
+    if op in {"Wide.PackedConv", "Wide.PackedConv3x3"}:
+        return "Wide.Conv", {
+            "stride": [1, 1],
+            "pad": [0, 0],
+            "groups": 1,
+            "activation8": False,
+            "weight8": False,
+            "dilation": 1,
+            **attrs,
+        }
+    return op, attrs
+
+
+def comparable(base, candidate, allow_plan_change=False):
+    """Refuse to attribute a change in workload or measurement protocol to a kernel."""
+    if base.get("isolated") != candidate.get("isolated") or (
+        "isolated" in base and base["pack_sha256"] != candidate["pack_sha256"]
+    ):
+        # Repacking a filter changes the parent pack. The model, original
+        # input, operator, entire pre-op arena and output must still match.
+        require(
+            allow_plan_change
+            and "isolated" in base
+            and "isolated" in candidate
+            and all(base["isolated"][k] == candidate["isolated"][k] for k in ("index", "source_input_sha256"))
+            and isolated_operation(base) == isolated_operation(candidate),
+            "incomparable operator scope",
+        )
+    for key in (
+        "format",
+        "chip",
+        "cores",
+        "rounds",
+        "model_sha256",
+        "input_sha256",
+        "output_sha256",
+        "output_bytes",
+        "emulator_sha256",
+    ):
+        require(base[key] == candidate[key], f"incomparable {key}")
+    require(base["nomi"]["target"] == candidate["nomi"]["target"], "incomparable IDF, clock or device")
+    for key in ("rounding", "input_bytes", "input_element_bytes", "outputs"):
+        require(base["graph"][key] == candidate["graph"][key], f"incomparable graph {key}")
+    same = base["pack_sha256"] == candidate["pack_sha256"]
+    require(not same or base["graph"] == candidate["graph"], "conflicting metadata for the same pack")
+    if same and "op_sha256" in base and "op_sha256" in candidate:
+        require(base["op_sha256"] == candidate["op_sha256"], "host operator hashes differ for the same pack")
+    require(
+        allow_plan_change or (same and base["plan"] == candidate["plan"]),
+        "pack or plan changed (use --allow-plan-change to compare the same model across plans)",
+    )
+    return same
+
+
+def describe(record):
+    """Return the opcode, a timing bucket, and the full decoded attributes."""
+    require(isinstance(record, dict) and len(record) == 1, "invalid operation")
+    ((op, attrs),) = record.items()
+    if op in ("Wide", "Transformer", "Tensor", "Detector"):
+        require(isinstance(attrs, dict) and len(attrs) == 1, "invalid nested operation")
+        ((name, attrs),) = attrs.items()
+        op += "." + name
+    require(isinstance(attrs, dict), "invalid operator attributes")
+    if op == "Wide.PackedConv3x3":
+        attrs = {**attrs, "kernel": [3, 3], "stride": [attrs["stride"]] * 2, "pad": [1, 1], "groups": 1}
+    category = op
+    if "kernel" in attrs:
+        kh, kw = attrs["kernel"]
+        category += f" {kh}x{kw}"
+        if attrs.get("groups", 1) > 1:
+            category += " depthwise" if attrs["hwc"][-1] == attrs["groups"] else " grouped"
+    return op, category, attrs
+
+
+def convolution_macs(op, attrs):
+    """Count valid input/filter products, irrespective of storage padding or SIMD width."""
+    if op == "JoinedPointwise":
+        return attrs["dst"]["len"] * sum(attrs["channels"])
+    if op not in {"Conv", "AlignedConv", "Wide.Conv", "Wide.PackedConv", "Wide.PackedConv3x3"} or "shifts" not in attrs:
+        return None
+
+    def taps(size, kernel, stride, pad, dilation):
+        extent = 1 + (kernel - 1) * dilation
+        require(stride > 0 and 0 < extent <= size + 2 * pad, "invalid convolution geometry")
+        count = (size + 2 * pad - extent) // stride + 1
+        # For each kernel offset, count positions in which it hits a real input.
+        total = 0
+        for tap in range(kernel):
+            offset = pad - tap * dilation
+            first = max(0, -(-offset // stride))
+            end = min(count, (size + offset - 1) // stride + 1)
+            total += max(0, end - first)
+        return total
+
+    h, w, c = attrs["hwc"]
+    kh, kw = attrs["kernel"]
+    if op == "Wide.PackedConv":
+        sy, sx, py, px, groups = 1, 1, 0, 0, 1
+    else:
+        sy, sx = attrs["stride"]
+        py, px = attrs["pad"]
+        groups = attrs["groups"]
+    require(groups > 0 and c % groups == 0, "invalid convolution groups")
+    # Wide.Conv uses dilation along the sequence (width) only.
+    return (
+        taps(h, kh, sy, py, 1)
+        * taps(w, kw, sx, px, attrs.get("dilation", 1))
+        * (c // groups)
+        * attrs["shifts"]["len"]
+    )
+
+
+def mac_rate(report, op, attrs, us):
+    macs = convolution_macs(op, attrs)
+    if not us or macs is None:
+        return macs, None
+    return macs, macs / (us * report["nomi"]["target"]["cpu_mhz"])
+
+
+def shape(attrs):
+    if "hwc" in attrs:
+        value = "x".join(map(str, attrs["hwc"]))
+        if "shifts" in attrs:
+            value += f"->{attrs['shifts']['len']}"
+        if "stride" in attrs:
+            value += " s" + "x".join(map(str, attrs["stride"]))
+        return value
+    if "heads" in attrs and "width" in attrs and "wide" in attrs:
+        heads, width = attrs["heads"], attrs["width"]
+        tokens = attrs["dst"]["len"] // (heads * width * (2 if attrs["wide"] else 1))
+        return f"{heads} heads x {tokens} tokens x {width} INT{16 if attrs['wide'] else 8}"
+    if "channels" in attrs and "spatial" in attrs:
+        return "x".join(map(str, attrs["spatial"])) + " c" + "+".join(str(c) for c in attrs["channels"] if c)
+    if all(k in attrs for k in ("m", "k", "n")):
+        return "x".join(str(attrs[k]) for k in ("m", "k", "n"))
+    if "dst" in attrs and isinstance(attrs["dst"], dict):
+        return f"{attrs['dst']['len']} B"
+    return ""
+
+
+def samples(report, cores, kind, engine="nomi"):
+    return [row for row in report[engine]["samples"] if row["kind"] == kind and row["cores"] == cores]
+
+
+def durations(report, cores, kind="clean", engine="nomi"):
+    return [row["us"] for row in samples(report, cores, kind, engine)]
+
+
+def staged(report, cores, engine="nomi"):
+    """Time from quantized bytes in flash to inference completion."""
+    return median(row["input_us"] + row["us"] for row in samples(report, cores, "clean", engine))
+
+
+def reference_us(report, cores):
+    """Match Nomi's clean interval. A streamed graph already reads its input in that interval."""
+    if report["graph"]["streams_input"]:
+        return staged(report, cores, "espdl")
+    return median(durations(report, cores, engine="espdl"))
+
+
+def stack_free(report):
+    return min(row["stack"] for row in report["nomi"]["samples"] if row["cores"] == 2)
+
+
+def profile(report, cores, engine="nomi"):
+    # Per-frame totals keep the times additive. The sum of independent medians
+    # need not match any measured total. Use the real frame nearest the median.
+    frames = samples(report, cores, "ops", engine)
+    mid = median(row["us"] for row in frames)
+    return min(frames, key=lambda row: abs(row["us"] - mid))
+
+
+def trace(report, cores, output, diagnostic=None):
+    frame = profile(report, cores)
+    meta = {"frame": frame["trial"], "cores": cores, "control_us": median(durations(report, cores))}
+    if diagnostic:
+        meta["invalid_timing"] = diagnostic
+    if "isolated" in report:
+        meta["isolated_operator"] = report["isolated"]["index"]
+    events = trace_events([describe(op) for op in report["graph"]["ops"]], frame["us"], frame["ops_us"], meta)
+    output.write_text(json.dumps({"traceEvents": events}, separators=(",", ":")) + "\n")
+
+
+def groups(report, cores):
+    result = defaultdict(int)
+    for op, t in zip(report["graph"]["ops"], profile(report, cores)["ops_us"]):
+        result[describe(op)[1]] += t
+    return result
+
+
+def operator_samples(report, cores):
+    """Per-op distributions are useful for ranking, but do not sum their medians."""
+    return list(zip(*(frame["ops_us"] for frame in samples(report, cores, "ops")), strict=True))
+
+
+def module_boundaries(report, cores):
+    """Match values without consulting or publishing timings, including on failure."""
+    ref = report.get("espdl", {})
+    if "modules" not in ref:
+        return []
+
+    def key(row):
+        return row["bytes"], row["sha256"]
+
+    nomi = defaultdict(list)
+    for index, probe in enumerate(report["nomi"]["probes"][str(cores)]):
+        nomi[key(probe)].append(index)
+    probes = ref["probes"][str(cores)]
+    counts = Counter(map(key, probes))
+    rows = []
+    for i, (name, probe) in enumerate(zip(ref["modules"], probes, strict=True)):
+        candidates = nomi[key(probe)]
+        unique = len(candidates) == counts[key(probe)] == 1
+        status = "unique" if unique else "ambiguous" if candidates else "unmatched"
+        rows.append(
+            {
+                "cores": cores,
+                "module": i,
+                "type": name,
+                **probe,
+                "match": status,
+                "candidates": " ".join(map(str, candidates)),
+                "nomi_op": candidates[0] if unique else None,
+            }
+        )
+    return rows
+
+
+def reference_diagnostic(report, output=None):
+    """Give a starting point for investigation. Fused or split layers can be unmatched too."""
+    ref = report.get("espdl", {})
+    if not ref or ref.get("model_sha256") != report["model_sha256"] or ref.get("input_sha256") != report["input_sha256"]:
+        return ""
+    if "modules" not in ref:
+        return "\nrerun with --reference-ops to locate unmatched intermediate outputs"
+    try:
+        check_probes(report, "nomi")
+        check_probes(report, "espdl")
+        rows = [row for core in report["cores"] for row in module_boundaries(report, core)]
+    except (ValueError, IndexError, TypeError, KeyError):
+        return ""  # Never obscure an incomplete or malformed capture.
+    if output is not None and rows:
+        with output.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    previous = None
+    for row in rows:
+        if row["match"] == "unique":
+            previous = row
+        elif row["match"] == "unmatched":
+            note = f"\nfirst unmatched ESP-DL #{row['module']} {row['type']} ({row['bytes']} B)"
+            if previous is not None:
+                note += f" after ESP-DL #{previous['module']} = Nomi #{previous['nomi_op']}"
+            return note + " (check split/fused layers before attributing the mismatch)"
+    return ""
+
+
+def module_rows(report, cores):
+    """An equal tensor is a possible boundary, not proof of identical work."""
+    rows = module_boundaries(report, cores)
+    if not rows:
+        return []
+    nomi_frame = profile(report, cores)
+    ref_frame = profile(report, cores, "espdl")
+    for row, t in zip(rows, ref_frame["ops_us"], strict=True):
+        index = row["nomi_op"]
+        unique = index is not None
+        elapsed = nomi_frame["ops_us"][index] if unique else None
+        row.update(
+            espdl_trial=ref_frame["trial"],
+            espdl_us=t,
+            nomi_category=describe(report["graph"]["ops"][index])[1] if unique else None,
+            nomi_trial=nomi_frame["trial"],
+            nomi_us=elapsed,
+            nomi_minus_espdl_us=elapsed - t if unique else None,
+        )
+    return rows
+
+
+def module_csv(report, output):
+    rows = [row for core in report["cores"] for row in module_rows(report, core)]
+    if rows:
+        with output.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=[
+                "cores", "module", "type", "bytes", "sha256", "espdl_trial", "espdl_us",
+                "match", "candidates", "nomi_op", "nomi_category", "nomi_trial", "nomi_us", "nomi_minus_espdl_us",
+            ])
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def core_timings(report):
+    """Corresponding medians within one instrumented run, including dispatch costs."""
+    if report["cores"] != [1, 2]:
+        return None
+    return [
+        (median(a), median(b))
+        for a, b in zip(operator_samples(report, 1), operator_samples(report, 2), strict=True)
+    ]
+
+
+def operator_csv(report, output):
+    paired = core_timings(report)
+    with output.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(
+            [
+                "cores",
+                "index",
+                "category",
+                "shape",
+                "dst_start",
+                "dst_bytes",
+                "trial",
+                "trial_us",
+                "trial_share_pct",
+                "median_us",
+                "min_us",
+                "max_us",
+                "valid_macs",
+                "macs_per_guest_cycle",
+                "one_core_over_two_cores",
+                "two_minus_one_core_us",
+            ]
+        )
+        for cores in report["cores"]:
+            frame = profile(report, cores)
+            for i, values in enumerate(operator_samples(report, cores)):
+                op, category, attrs = describe(report["graph"]["ops"][i])
+                elapsed = frame["ops_us"][i]
+                macs, rate = mac_rate(report, op, attrs, elapsed)
+                one, two = paired[i] if paired else (0, 0)
+                writer.writerow(
+                    [
+                        cores,
+                        op_index(report, i),
+                        category,
+                        shape(attrs),
+                        attrs["dst"]["start"],
+                        attrs["dst"]["len"],
+                        frame["trial"],
+                        elapsed,
+                        round(100 * elapsed / frame["us"], 5),
+                        median(values),
+                        min(values),
+                        max(values),
+                        macs,
+                        round(rate, 6) if rate is not None else None,
+                        round(one / two, 6) if two else None,
+                        two - one if paired else None,
+                    ]
+                )
+
+
+def same_plan(first, r, core=None):
+    """Only the input/output data may vary between these captures."""
+    for key in ("index", "source_pack_sha256"):
+        require(
+            first.get("isolated", {}).get(key) == r.get("isolated", {}).get(key), "incomparable operator scope"
+        )
+    if core is None:
+        require(first["cores"] == r["cores"], "incomparable cores")
+    else:
+        require(core in first["cores"] and core in r["cores"], f"missing {core}c measurement")
+    for key in (
+        "format",
+        "chip",
+        "rounds",
+        "model_sha256",
+        "plan",
+        "pack_sha256",
+        "graph",
+        "emulator_sha256",
+        "host_sha256",
+    ):
+        require(first[key] == r[key], f"incomparable {key}")
+    for key in ("firmware_sha256", "target"):
+        require(first["nomi"][key] == r["nomi"][key], f"incomparable {key}")
+
+
+def compare_inputs(reports, top):
+    """This is a diagnostic, never a speedup claim."""
+    require(len(reports) >= 2, "provide at least two inputs")
+    require(len({r["input_sha256"] for r in reports}) == len(reports), "duplicate input")
+    first = reports[0]
+    for r in reports[1:]:
+        same_plan(first, r)
+    names = []
+    for r in reports:
+        digest = r.get("isolated", {}).get("source_input_sha256", r["input_sha256"])
+        names.append(f"{r['input']}@{digest[:8]}")
+    print(f"{first['model']} {first['chip']} | same firmware and pack, varying input | n={first['rounds']}")
+    for cores in first["cores"]:
+        print(f"{cores}c clean medians")
+        for name, r in zip(names, reports):
+            print(f"   {median(durations(r, cores)) / 1000:9.3f} ms  {name}")
+        rows = []
+        times = [operator_samples(r, cores) for r in reports]
+        for i, records in enumerate(zip(*times, strict=True)):
+            low, *_, high = sorted((median(v), name, v) for name, v in zip(names, records))
+            if high[0] > low[0]:
+                rows.append((high[0] - low[0], i, low, high))
+        print("   Largest instrumented median ranges")
+        for delta, i, low, high in sorted(rows, key=lambda row: -row[0])[:top]:
+            _, category, attrs = describe(first["graph"]["ops"][i])
+            note = " (ranges overlap)" if min(high[2]) <= max(low[2]) else ""
+            print(
+                f"   {delta / 1000:8.3f} ms  #{op_index(first, i)} {category} {shape(attrs)} "
+                f"{low[1]} {low[0]:g} -> {high[1]} {high[0]:g} us{note}"
+            )
+        if not rows:
+            print("   no difference at timer resolution")
+
+
+def summary(report, top):
+    target = report["nomi"]["target"]
+    meta = report["graph"]
+    print(
+        f"{report['model']} | {report['plan']} | {report['input']} | ESP-EMU {report['emulator']} "
+        f"{report['chip']} rev{target['revision']} {target['cpu_mhz']} MHz"
+    )
+    print(f"Nomi firmware SHA-256 {report['nomi']['firmware_sha256'][:12]} | pack {report['pack_sha256'][:12]}")
+    if "isolated" in report:
+        print(
+            f"isolated operator #{op_index(report, 0)} including dispatch | input staging restores the entire arena"
+        )
+    print(f"verified {report['output_bytes']} B {report['output_sha256']} ({', '.join(report['checks'])})")
+    if report.get("espdl", {}).get("ltdetr_fp_contract") and "ltdetr" in report["model"].lower():
+        print("ESP-DL LT-DETRv2 private operators: -ffp-contract=off")
+    if "op_sha256" in report:
+        print(f"verified all {len(meta['ops'])} destinations against host in a separate replay per core mode")
+    print(
+        f"arena {meta['arena_bytes']:,} B | pack {meta['file_bytes']:,} B | {len(meta['ops'])} ops | "
+        f"n={report['rounds']} after 1 warmup, clean median [min..max]"
+    )
+    if "placement" in report:
+        info = placement_info(report["placement"], meta)
+        print(
+            f"verified {info['bindings']} arena bindings | live peak {info['peak']:,} B "
+            f"at planner step {info['at']} | {info['arena'] - info['peak']:,} B above live peak"
+        )
+        for b in info["largest"][:top]:
+            print(f"  {b.reserved:>10,} B  steps {b.first}..{b.last}  {b}")
+    for cores in report["cores"]:
+        clean = durations(report, cores)
+        middle = median(clean)
+        frame = profile(report, cores)
+        total = frame["us"]
+        print(
+            f"{cores}c {middle / 1000:.3f} ms [{min(clean) / 1000:.3f}..{max(clean) / 1000:.3f}]"
+            f" | incl. input {staged(report, cores) / 1000:.3f} ms"
+            f" | instrumented #{frame['trial']} {total / 1000:.3f} ms ({100 * (total / middle - 1):+.1f}%)"
+            f" | outside ops {total - sum(frame['ops_us'])} us"
+        )
+        if "espdl" in report:
+            other = reference_us(report, cores)
+            note = (
+                " (both incl. input)"
+                if meta["streams_input"]
+                else (f" | incl. input {staged(report, cores, 'espdl') / staged(report, cores):.3f}x")
+            )
+            print(f"   ESP-DL {other / 1000:.3f} ms | ESP-DL/Nomi {other / middle:.3f}x{note}")
+        if cores == 2:
+            rows = samples(report, cores, "clean")
+            ratio = f"1c/2c {median(durations(report, 1)) / middle:.3f}x | " if 1 in report["cores"] else ""
+            print(
+                f"   {ratio}worker jobs {median(row['jobs'] for row in rows):g} | "
+                f"min free worker stack {stack_free(report)} B"
+            )
+        for name, us in sorted(groups(report, cores).items(), key=lambda pair: -pair[1])[:top]:
+            print(
+                f"   {us / 1000:8.3f} ms {100 * us / total:5.1f}%  {name:<28} "
+                f"if 2x: -{50 * us / total:.1f}% total time"
+            )
+        for i, us in sorted(enumerate(frame["ops_us"]), key=lambda pair: -pair[1])[:top]:
+            op, category, attrs = describe(meta["ops"][i])
+            _, rate = mac_rate(report, op, attrs, us)
+            suffix = f" | {rate:.2f} MAC/guest cycle" if rate is not None else ""
+            print(
+                f"   {us / 1000:8.3f} ms {100 * us / total:5.1f}%  #{op_index(report, i)} {category} {shape(attrs)}{suffix}"
+            )
+        if rows := module_rows(report, cores):
+            matches = [row for row in rows if row["match"] == "unique"]
+            print(
+                f"   ESP-DL modules: {len(matches)}/{len(rows)} unique output matches "
+                "(timed separately, fusion may differ)"
+            )
+            for item in sorted(matches, key=lambda r: -r["nomi_minus_espdl_us"])[:top]:
+                print(
+                    f"   {item['nomi_minus_espdl_us'] / 1000:+8.3f} ms  Nomi #{item['nomi_op']} "
+                    f"{item['nomi_category']} {item['nomi_us'] / 1000:.3f} ms vs "
+                    f"ESP-DL #{item['module']} {item['type']} {item['espdl_us'] / 1000:.3f} ms"
+                )
+    if top and (paired := core_timings(report)):
+        slower = sorted(((b - a, i, a, b) for i, (a, b) in enumerate(paired) if b > a), reverse=True)
+        if slower:
+            print(f"{len(slower)} ops slower in dual-core mode (instrumented medians including dispatch)")
+            for delta, i, one, two in slower[:top]:
+                _, category, attrs = describe(meta["ops"][i])
+                print(f"   +{delta:g} us ({one:g} -> {two:g})  #{op_index(report, i)} {category} {shape(attrs)}")
+
+
+def compare_firmware(base, candidate, require_new):
+    before, after = (r["nomi"]["firmware_sha256"] for r in (base, candidate))
+    if before == after:
+        require(not require_new, f"same Nomi firmware {before}, check build and merge-bin")
+        print(f"same Nomi firmware {before[:12]}")
+    else:
+        print(f"Nomi firmware {before[:12]} -> {after[:12]}")
+
+
+def compare(base, candidate, top, allow_plan_change=False, max_regression=None, require_new_firmware=False):
+    same = comparable(base, candidate, allow_plan_change)
+    compare_firmware(base, candidate, require_new_firmware)
+    if "isolated" in base:
+        print(f"isolated operator #{op_index(base, 0)} including dispatch")
+    before, after = (r["graph"]["arena_bytes"] for r in (base, candidate))
+    print(
+        f"{base['model']} {base['chip']} | {base['plan']} -> {candidate['plan']} | "
+        f"arena {before:,} -> {after:,} B ({after - before:+,})"
+    )
+    include_input = not same and "isolated" not in base
+    if include_input:
+        print("different packs: only whole-model and category totals are comparable")
+    elif not same:
+        print("repacked operator, identical arena snapshot (restore time excluded)")
+    if 2 in base["cores"]:
+        print(f"min free worker stack {stack_free(base)} -> {stack_free(candidate)} B")
+    failures = []
+    for cores in base["cores"]:
+        a, b, change = comparison_times(base, candidate, cores, include_input)
+        boundary = "clean incl. input" if include_input else "clean"
+        print(f"{cores}c {boundary} {a / 1000:.3f} -> {b / 1000:.3f} ms ({change:+.2f}%, {a / b:.3f}x)")
+        if max_regression is not None and change > max_regression:
+            failures.append(f"{cores}c regression {change:.3f}% exceeds {max_regression:g}%")
+        old, new = (groups(r, cores) for r in (base, candidate))
+        deltas = [(new.get(k, 0) - old.get(k, 0), k) for k in sorted(old.keys() | new.keys())]
+        for delta, key in sorted(deltas, key=lambda pair: -abs(pair[0]))[:top]:
+            print(f"   {delta / 1000:+8.3f} ms  {key} (instrumented)")
+        if same:
+            left, right = (profile(r, cores)["ops_us"] for r in (base, candidate))
+            diffs = [(y - x, i) for i, (x, y) in enumerate(zip(left, right))]
+            for label, sign in (("slower", 1), ("faster", -1)):
+                for delta, i in sorted(diffs, key=lambda pair: -pair[0] * sign)[:top]:
+                    if delta * sign <= 0:
+                        continue
+                    _, category, attrs = describe(base["graph"]["ops"][i])
+                    print(f"   {delta / 1000:+8.3f} ms  {label} #{op_index(base, i)} {category} {shape(attrs)}")
+    require(not failures, ", ".join(failures))
+
+
+def plan_times(reports, max_arena, min_stack, core):
+    choices = []
+    first = reports[0]
+    require("isolated" not in first, "choose requires complete model reports")
+    require(len({r["plan"] for r in reports}) == len(reports), "duplicate plan for the same input")
+    for report in reports:
+        comparable(first, report, allow_plan_change=True)
+        require(
+            first["nomi"]["firmware_sha256"] == report["nomi"]["firmware_sha256"]
+            and first["host_sha256"] == report["host_sha256"],
+            "select plans from the same firmware and host",
+        )
+        arena = report["graph"]["arena_bytes"]
+        for cores in report["cores"]:
+            if core is not None and core != cores:
+                continue
+            why = ""
+            if max_arena is not None and arena > max_arena:
+                why = "arena over budget"
+            elif cores == 2 and min_stack is not None and stack_free(report) < min_stack:
+                why = "worker stack below minimum"
+            choices.append((staged(report, cores), arena, cores, report["plan"], why))
+    require(choices, f"missing {core}c measurement")
+    return sorted(choices)
+
+
+def choose(reports, max_arena, min_stack, holdout=(), max_regret=None, core=None):
+    """Select once, then compare against the fastest feasible plan on each unseen input."""
+    require(max_regret is None or holdout, "--max-regret-pct requires --holdout")
+    choices = plan_times(reports, max_arena, min_stack, core)
+    first = reports[0]
+    best = None
+    print(f"{first['model']} {first['chip']} | median incl. input | activation arena")
+    for elapsed, arena, cores, plan, why in choices:
+        if not why and best is None:
+            best = (plan, cores)
+            why = "fastest measured within budget"
+        print(f"   {plan:6} {cores}c {elapsed / 1000:9.3f} ms {arena:10,} B  {why}".rstrip())
+    require(best, "no measured configuration fits the budget")
+    if holdout:
+        training = {r["plan"]: r for r in reports}
+        groups = defaultdict(list)
+        for r in holdout:
+            require(r["input_sha256"] != first["input_sha256"], "holdout repeats the selection input")
+            require(r["plan"] in training, "unexpected holdout plan")
+            same_plan(training[r["plan"]], r, core)
+            groups[r["input_sha256"]].append(r)
+        print(f"fixed selection {best[0]} {best[1]}c | held-out inputs, same budget")
+        regrets = []
+        for key, runs in groups.items():
+            require({r["plan"] for r in runs} == training.keys(), f"{key[:8]}: incomplete holdout plan set")
+            times = plan_times(runs, max_arena, min_stack, core)
+            eligible = {(p, c): t for t, _, c, p, why in times if not why}
+            require(best in eligible, f"{key[:8]}: selected plan exceeds budget on held-out input")
+            fastest = min(eligible, key=eligible.get)
+            measured, optimum = eligible[best], eligible[fastest]
+            regret = 100 * (measured - optimum) / optimum
+            regrets.append(regret)
+            print(
+                f"   {runs[0]['input']}@{key[:8]}  {measured / 1000:.3f} ms | "
+                f"best {fastest[0]} {fastest[1]}c {optimum / 1000:.3f} ms | +{regret:.3f}%"
+            )
+        print(f"{len(groups)} held-out inputs | worst regret {max(regrets):.3f}%")
+        require(max_regret is None or max(regrets) <= max_regret, f"held-out regret above {max_regret}%")
+    return best
+
+
+def catalog_reports(catalog, core=None):
+    """CSV is only the inventory. Recover every measurement from its original logs."""
+    with (catalog / "summary.csv").open(newline="") as file:
+        rows = list(csv.DictReader(file))
+    by_model = defaultdict(list)
+    for row in rows:
+        require(row["status"] in ("pass", "fail", "pending"), "unexpected catalog status")
+        by_model[row["model"]].append(row)
+    inventory = catalog / "inventory.json"
+    if inventory.is_file():
+        paths = json.loads(inventory.read_text())
+        require(
+            isinstance(paths, list)
+            and all(isinstance(p, str) for p in paths)
+            and len(paths) == len(set(paths))
+            and by_model.keys() <= set(paths),
+            "invalid catalog inventory",
+        )
+        for path in paths:
+            if path not in by_model:
+                by_model[path].append({"model": path, "status": "pending", "error": "capture incomplete"})
+    reports = []
+    excluded = []
+    seen = set()
+    for path, entries in by_model.items():
+        row = entries[0]
+        if row["status"] != "pass":
+            require(len(entries) == 1, f"duplicate model: {path}")
+            excluded.append(row)
+            continue
+        directory = row["directory"]
+        require(
+            directory == Path(path).stem
+            and Path(directory).name == directory
+            and directory not in ("", ".", ".."),
+            "invalid catalog directory",
+        )
+        report = load(catalog / directory)
+        require(
+            all(r["directory"] == directory and r["status"] == "pass" for r in entries)
+            and sorted(r["cores"] for r in entries) == list(map(str, report["cores"])),
+            f"{path}: incomplete or duplicate core rows",
+        )
+        require(
+            report["input"] == "fixed" and "isolated" not in report and Path(report["model"]).stem == directory,
+            "expected a whole fixed-input catalog capture",
+        )
+        require(core is None or core in report["cores"], f"no verified {core}c measurement for {path}")
+        require(report["model_sha256"] not in seen, "duplicate model")
+        seen.add(report["model_sha256"])
+        if reports:
+            first = reports[0]
+            for key in ("format", "chip", "cores", "plan", "rounds", "emulator_sha256", "host_sha256"):
+                require(report[key] == first[key], f"incomparable {key}")
+            for engine in ("nomi", "espdl"):
+                require((engine in first) == (engine in report), "incomparable reference coverage")
+                if engine in report:
+                    for key in ("target", "firmware_sha256"):
+                        require(report[engine][key] == first[engine][key], f"incomparable {engine} {key}")
+            require(("op_sha256" in report) == ("op_sha256" in first), "incomparable replay coverage")
+            require(
+                ("modules" in report.get("espdl", {})) == ("modules" in first.get("espdl", {})),
+                "incomparable reference module coverage",
+            )
+        reports.append(report)
+    require(reports, "no verified reports in catalog")
+    return reports, excluded
+
+
+def pair_catalogs(baseline, candidate, allow_plan_change=False):
+    """No survivor bias. Compare the same set of verified models in both builds."""
+    left, skipped_a = catalog_reports(baseline)
+    right, skipped_b = catalog_reports(candidate)
+    for skip in (skipped_a, skipped_b):
+        require(
+            all(r["status"] == "pending" and not r.get("error") for r in skip),
+            "cannot compare failed or incomplete catalogs",
+        )
+    require(
+        {r["model"] for r in skipped_a} == {r["model"] for r in skipped_b},
+        "catalogs have different pending models",
+    )
+    a = {r["model_sha256"]: r for r in left}
+    b = {r["model_sha256"]: r for r in right}
+    require(a.keys() == b.keys(), "catalogs have different verified models")
+    pairs = []
+    for key in sorted(a, key=lambda k: a[k]["model"]):
+        try:
+            comparable(a[key], b[key], allow_plan_change)
+        except ValueError as exc:
+            raise ValueError(f"{a[key]['model']}: {exc}") from exc
+        pairs.append((a[key], b[key]))
+    return pairs, skipped_b
+
+
+def comparison_times(base, candidate, core, include_input):
+    a, b = (staged(r, core) if include_input else median(durations(r, core)) for r in (base, candidate))
+    return a, b, (b - a) * 100 / a
+
+
+def compare_catalog(baseline, candidate, top, allow_plan_change=False, max_regression=None, require_new_firmware=False):
+    pairs, skipped = pair_catalogs(baseline, candidate, allow_plan_change)
+    # catalog_reports already requires one firmware hash throughout each catalog.
+    compare_firmware(*pairs[0], require_new_firmware)
+    include_input = any(a["pack_sha256"] != b["pack_sha256"] for a, b in pairs)
+    first = pairs[0][0]
+    boundary = "clean incl. input" if include_input else "clean"
+    print(
+        f"{first['chip']} | {len(pairs)} verified pairs | {len(skipped)} pending | {boundary} | n={first['rounds']}"
+    )
+    failures = []
+    for core in first["cores"]:
+        rows = [(*comparison_times(a, b, core, include_input), b["model"]) for a, b in pairs]
+        wins = sum(b < a for a, b, _, _ in rows)
+        losses = sum(b > a for a, b, _, _ in rows)
+        ratio = geometric_mean(a / b for a, b, _, _ in rows)
+        print(
+            f"{core}c {wins} faster, {losses} slower, {len(rows) - wins - losses} tied | geometric mean before/after {ratio:.3f}x"
+        )
+        for label, sign in (("slower", 1), ("faster", -1)):
+            for a, b, change, model in sorted(rows, key=lambda r: -r[2] * sign)[:top]:
+                if sign * change > 0:
+                    print(f"   {label} {change:+7.2f}% {a / 1000:10.3f} -> {b / 1000:10.3f} ms  {model}")
+        if max_regression is not None:
+            failures.extend(
+                f"{model} {core}c +{change:.3f}%" for _, _, change, model in rows if change > max_regression
+            )
+    require(not failures, f"regression above {max_regression}%: " + ", ".join(failures))
+    return [b for _, b in pairs]
+
+
+def rank(catalog, core, top):
+    """Weight every verified model equally, including zero cost for absent operators."""
+    reports, excluded = catalog_reports(catalog, core)
+    failed = sum(r["status"] == "fail" for r in excluded)
+    n = len(reports)
+    print(f"{reports[0]['chip']} {core}c | {n} verified | {failed} failed | {len(excluded) - failed} pending")
+    print("Mean time share across verified models. Halving each category in isolation gives the estimated saving.")
+    ranked = priorities(reports, core)
+    for share, category, count, high, model, index in ranked[:top]:
+        print(
+            f"   {share:5.1f}%  {category:<28} {count:2d}/{n} models | "
+            f"if 2x: -{share / 2:.1f}% | {model} --op {index} ({100 * high:.1f}%)"
+        )
+    return ranked
+
+
+def priorities(reports, core):
+    costs = defaultdict(list)
+    examples = {}
+    for r in reports:
+        frame = profile(r, core)
+        for category, us in groups(r, core).items():
+            costs[category].append(us / frame["us"])
+        for i, (op, us) in enumerate(zip(r["graph"]["ops"], frame["ops_us"], strict=True)):
+            category = describe(op)[1]
+            example = (us / frame["us"], r["model"], op_index(r, i))
+            examples[category] = max(examples.get(category, example), example)
+    ranked = sorted(
+        ((100 * sum(shares) / len(reports), category) for category, shares in costs.items()),
+        key=lambda item: (-item[0], item[1]),
+    )
+    return [(share, category, len(costs[category]), *examples[category]) for share, category in ranked]

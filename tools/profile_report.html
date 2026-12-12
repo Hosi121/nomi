@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Nomi 推論プロファイル</title>
+<style>
+:root {
+  --ink: #0f172a; --muted: #475569; --line: #e2e8f0; --pale: #f8fafc;
+  --accent: #0f766e; --tint: #f0fdfa;
+  color: var(--ink); background: var(--pale);
+  font: 14px/1.6 system-ui, "Noto Sans CJK JP", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, h3, p, dl, dd { margin: 0 }
+h1, h2, h3 { text-wrap: balance }
+p { text-wrap: pretty }
+header, article, aside { background: white }
+header { border-bottom: 1px solid var(--line) }
+main, header>div { width: min(100% - 48px, 1440px); margin: auto }
+header>div, .line { display: flex; flex-wrap: wrap; align-items: center; gap: 12px }
+header>div { padding: 16px 0 }
+h1 { font-size: 18px; display: flex; gap: 12px; align-items: center }
+h1 b { font-size: 24px; color: var(--accent) }
+h2 { font-size: 22px; overflow-wrap: anywhere }
+h3 { font-size: 16px }
+button,input,select { color: inherit; font: inherit; min-width: 0; accent-color: var(--accent) }
+button,select,summary,input[type=range] { cursor: pointer }
+input[type=search],select { border: 1px solid #cbd5e1; background: #fff; padding: 6px 10px; border-radius: 6px }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: -2px }
+#sets { margin-left: auto; max-width: 100% }
+.note, dt { font-size: 13px; color: var(--muted) }
+#overview { padding: 16px 0; justify-content: space-between }
+#overview b { font-size: 15px }
+#overview .line { gap: 24px }
+.workspace { display: grid; grid-template-columns: minmax(320px, 28%) minmax(0,1fr); gap: 20px; align-items: start }
+.workspace.single { grid-template-columns: 100% }
+.workspace.single aside { display: none }
+article, aside { border: 1px solid var(--line); border-radius: 10px; overflow: hidden }
+aside>div:first-child { padding: 16px; border-bottom: 1px solid var(--line) }
+#sort { margin-left: auto; font-size: 13px }
+#search { width: 100%; margin-top: 12px }
+#models { overflow-y: auto; max-height: max(360px, calc(100dvh - 288px)); padding-bottom: 4px }
+#models button {
+  background: white; padding: 12px 16px; width: 100%; text-align: left; border: 0;
+  border-bottom: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere;
+}
+#models p { padding: 16px; color: var(--muted) }
+#models button:hover, tbody tr:hover { background: var(--pale) }
+#models button[aria-current=true] { background: var(--tint); border-left: 4px solid var(--accent); padding-left: 12px }
+#models b { display: block; font-size: 14px; margin-bottom: 2px }
+#models span { display: flex; justify-content: space-between; gap: 12px; color: var(--muted) }
+#models i[data-slower=true] { color: var(--ink) }
+#models i { font-style: normal; font-weight: 600; color: var(--accent) }
+article>section { padding: 20px 24px; border-bottom: 1px solid var(--line) }
+#scope { margin-top: 4px; color: var(--accent) }
+#metrics { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 20px 0 12px }
+#metrics dd { font-size: 20px; font-weight: 650 }
+#metrics>div:first-child dd { color: var(--accent) }
+#difference { margin-top: 14px; border-top: 1px solid var(--line); padding: 12px 0 0 }
+#difference summary { font-size: 14px }
+#difference div { margin-top: 8px }
+#difference p, #totals b { overflow-wrap: anywhere }
+[data-change=faster] { color: #0f766e }
+[data-change=slower] { color: #9a3412 }
+#delta { display: flex; flex-wrap: wrap; gap: 4px 20px }
+#opSort { font-size: 13px }
+#groups { margin: 12px 0 }
+#groups button {
+  border: none; display: grid; grid-template-columns: minmax(190px, 28%) 1fr 90px 64px;
+  width: 100%; background: transparent; padding: 6px 8px; border-radius: 4px; gap: 12px; align-items: center;
+  text-align: right; font-size: 13px;
+}
+#groups button:hover { background: var(--pale) }
+#groups button[aria-pressed=true] { background: var(--tint); color: #115e59 }
+#groups button>span:first-child { text-align: left; font-weight: 600; overflow-wrap: anywhere }
+.track { display: block; background: #f1f5f9; height: 12px; border-radius: 2px }
+.track b { display: block; height: 100%; background: #64748b; border-radius: 2px }
+[aria-pressed=true] .track b { background: var(--accent) }
+#estimate { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px }
+#estimate b { color: var(--accent) }
+#factor { width: 130px }
+#category { max-width: 100%; margin-left: auto; font-size: 13px }
+#all { border: 0; padding: 4px; background: transparent; font-weight: 600; color: var(--accent); font-size: 13px }
+.scroll { overflow-x: auto; margin-top: 12px; max-height: 480px }
+table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; text-align: right }
+td,th { border-bottom: 1px solid var(--line); padding: 8px }
+th { position: sticky; top: 0; background: var(--pale); color: var(--muted); font-weight: 500 }
+:is(td,th):nth-child(-n+2) { text-align: left }
+td small { display: block; color: var(--muted); font-size: 12px }
+code { font-variant-numeric: tabular-nums; color: var(--accent); user-select: all }
+details { font-size: 13px; overflow-wrap: anywhere; color: var(--muted); padding: 16px 24px }
+summary { font-weight: 600; color: var(--ink) }
+details p { margin-top: 8px }
+#reference, #placement { border-top: 1px solid var(--line) }
+#placement table { color: var(--ink) }
+#placement td:first-child { max-width: 42ch; white-space: normal }
+#placement .track { width: 95px }
+#reference .line { margin-top: 12px }
+#reference table { color: var(--ink) }
+#reference #refSort { max-width: 100% }
+#priorities { border: 1px solid var(--line); border-radius: 8px; background: white; padding: 12px 18px; margin-bottom: 16px }
+#priorities button { background: none; color: var(--accent); border: 0; padding: 0; text-decoration: underline }
+#priorities th:first-child, #priorities td:first-child { text-align: left }
+#issues { border-left: 4px solid #64748b; background: white; margin-bottom: 16px }
+footer { padding: 16px 0 24px }
+@media(min-width: 961px) {
+  aside { position: sticky; top: 12px }
+}
+@media(max-width: 960px) {
+  main, header>div { width: min(100% - 24px, 768px) }
+  .workspace { grid-template-columns: 100% }
+  #models { max-height: 196px }
+  #groups button { grid-template-columns: 1fr 80px 56px; gap: 4px }
+  #groups .track { grid-row: 2; grid-column: 1 / -1; height: 6px }
+  article>section, details { padding: 16px }
+  #metrics { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)) }
+  #metrics dd { font-size: 17px }
+  h2 { font-size: 18px }
+  #sets { margin-left: 0 }
+}
+</style>
+<header><div><h1><b>Nomi</b> 推論プロファイル</h1>
+  <select id="sets" aria-label="計測データ"></select>
+</div></header>
+<main>
+  <div id="overview" class="line"><span id="target" class="note"></span><div id="totals" class="line"></div></div>
+  <details id="issues" hidden><summary></summary><div></div></details>
+  <details id="priorities">
+    <summary>モデル全体で効果の大きい改善候補を見る</summary>
+    <p>各モデルを同じ重みで集計しています。使わない演算の割合は 0% とし、ほかの処理にかかる時間は一定と仮定しています。</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="全体の改善候補">
+      <table><thead><tr><th>演算の種類</th><th>使用モデル数</th><th>平均時間割合</th><th>2 倍速なら短縮</th><th>単体の割合が最大の例</th></tr></thead><tbody id="priorityRows"></tbody></table>
+    </div>
+  </details>
+  <div class="workspace">
+    <aside aria-label="モデルを選択">
+      <div><div class="line"><h3 id="count">モデル</h3>
+        <select id="sort" aria-label="モデルの並び順">
+          <option value="slow">実行時間が長い順</option>
+          <option value="ratio">速度比が低い順</option>
+          <option id="worse" value="more">遅くなった順</option>
+          <option id="better" value="less">速くなった順</option>
+          <option value="name">モデル名順</option>
+        </select>
+      </div>
+      <input id="search" type="search" placeholder="モデル名で絞り込む" aria-label="モデル名で絞り込む"></div>
+      <div id="models"></div>
+    </aside>
+    <article>
+      <section aria-live="polite">
+        <h2 id="title"></h2><p id="scope" class="note"></p>
+        <dl id="metrics"></dl><p id="range" class="note"></p>
+        <details id="difference" hidden>
+          <summary></summary>
+          <p id="memory"></p>
+          <p id="basis"></p>
+          <div id="delta"></div>
+        </details>
+      </section>
+      <details id="reference" hidden>
+        <summary></summary>
+        <p id="refTrial"></p>
+        <p id="required"></p>
+        <p>同じ入力で出力のバイト数と SHA-256 が一致する箇所を探し、両側で一意のときだけ差を示します。演算の結合・分割によって、同じ出力でも処理範囲が異なる場合があります。</p>
+        <div class="line">
+          <label for="refSort">表示順</label>
+          <select id="refSort">
+            <option value="delta">時間差が大きい順</option>
+            <option value="cost">Nomi が遅い順</option>
+            <option value="index">ESP-DL の実行順</option>
+            <option value="uncertain">候補が複数・一致なしを先頭に</option>
+          </select>
+        </div>
+        <div class="scroll">
+          <table><thead><tr><th>ESP-DL の層</th><th>Nomi の演算</th><th>出力 (B)</th>
+            <th>ESP-DL (ms)</th><th>Nomi (ms)</th><th>Nomi − ESP-DL (ms)</th>
+          </tr></thead><tbody id="refRows"></tbody></table>
+        </div>
+      </details>
+      <details id="placement" hidden>
+        <summary></summary>
+        <p id="livePeak"></p>
+        <p>表示は配置計画のステップ番号です。分割や結合によって、実行時の演算番号と異なる場合があります。共有する領域は所有者にまとめ、予約量の大きい順に示します。</p>
+        <div class="scroll">
+          <table><thead><tr><th>バッファ</th><th>使用ステップ</th><th>開始位置 (B)</th><th>予約量 (B)</th><th>ピークに占める割合</th></tr></thead>
+            <tbody id="liveRows"></tbody>
+          </table>
+        </div>
+      </details>
+      <section>
+        <div class="line"><h3>演算の種類別にかかった時間</h3><button type="button" id="all"></button></div>
+        <p id="trial" class="note"></p>
+        <div id="groups"></div>
+        <div class="line" id="estimate"><label for="factor">選択した種類の処理速度を仮に</label>
+          <input type="range" value="2" min="1" max="8" step=".5" id="factor">
+          <output for="factor" id="saving"></output>
+        </div>
+      </section>
+      <section>
+        <div class="line"><h3 id="opCount">演算の内訳</h3>
+          <select id="category" aria-label="演算の種類"></select>
+          <select id="opSort" aria-label="演算の並び順">
+            <option value="slow">時間が長い順</option>
+            <option id="opWorse" value="more">変更後に遅くなった順</option>
+            <option id="opBetter" value="less">変更後に速くなった順</option>
+            <option id="coreWorse" value="dual">2 コアで時間が増えた順</option>
+          </select>
+        </div>
+        <div class="scroll" tabindex="0" role="region" aria-label="演算別の計測値">
+          <table><thead><tr><th>単体再生</th><th>演算と形状</th><th>時間 (ms)</th><th id="opDelta">増減 (ms)</th><th id="coreDelta">1 → 2 コア (µs)</th><th>最小〜最大 (ms)</th><th>MAC / 周期</th><th>出力 (B)</th></tr></thead>
+          <tbody id="ops"></tbody></table>
+        </div>
+      </section>
+      <details><summary>検証条件とハッシュ値</summary><div id="proof"></div></details>
+    </article>
+  </div>
+  <footer class="note">ESP-EMU のゲスト時間。速度比は ESP-DL ÷ Nomi で、1 より大きいほど Nomi が高速です。単体再生では入力準備にアリーナ全体の復元を含みます。実機の性能は未測定です。</footer>
+</main>
+<script id="captures" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("captures").textContent);
+const ms = us => (us/1000).toFixed(3);
+const signed = (x, format) => (x > 0 ? "+" : "") + format(x);
+const direction = n => n < 0 ? "faster" : n > 0 ? "slower" : "same";
+const bytes = b => b.toLocaleString("ja-JP");
+const speed = m => m.espdl === null ? "参照なし" : (m.espdl/m.clean).toFixed(3) + "×";
+const node = (parent, tag, text) => {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  parent.append(el);
+  return el;
+};
+const current = () => data[$("sets").selectedIndex];
+let model;
+let expanded;
+function showSet() {
+  const d = current(), t = d.target;
+  $("target").textContent = `ESP-EMU ${d.emu}　 ESP32-${d.chip.toUpperCase()}　 ${t.cpu_mhz} MHz　 ${t.psram_bytes/1048576} MiB　 ${d.core} コア　 ${d.plan}　 各 ${d.rounds} 回`;
+  $("totals").replaceChildren();
+  node($("totals"), "b", `検証通過 ${d.models.length} / ${d.models.length+d.excluded.length}`);
+  if (d.pairs > 0) {
+    node($("totals"), "b", `ESP-DL より高速 ${d.wins} / ${d.pairs}`);
+    node($("totals"), "b", "速度比の幾何平均 " + d.ratio.toFixed(3) + "×");
+  }
+  $("worse").hidden = $("better").hidden = !d.baseline;
+  if (d.baseline) {
+    const faster = d.models.filter(m => m.comparison.percent < 0).length;
+    const slower = d.models.filter(m => m.comparison.percent > 0).length;
+    node($("totals"), "b", `変更前に比べて短縮 ${faster} 件・増加 ${slower} 件`);
+  } else if (["more","less"].includes($("sort").value)) {
+    $("sort").value = "slow";
+  }
+  $("issues").hidden = d.excluded.length === 0;
+  $("issues").querySelector("summary").textContent = `比較に含めなかった ${d.excluded.length} 件`;
+  const list = $("issues").querySelector("div");
+  list.replaceChildren();
+  for (const [name,status,reason] of d.excluded) node(list, "p", `${name}　${status}　${reason}`);
+  $("priorities").hidden = d.models.length < 2;
+  document.querySelector(".workspace").classList.toggle("single", d.models.length === 1);
+  $("priorityRows").replaceChildren();
+  for (const [percent,category,count,share,name,index] of d.priorities) {
+    const tr = node($("priorityRows"),"tr");
+    for (const v of [category, count, percent.toFixed(1)+"%", (percent/2).toFixed(1)+"%"]) node(tr,"td",v);
+    const example = node(node(tr,"td"),"button",name+"　#"+index+"　"+(100*share).toFixed(1)+"%");
+    example.onclick = () => {
+      $("search").value = name;
+      $("priorities").open = false;
+      showList();
+      const b = Array.from($("models").children).find(el => el.firstChild.textContent === name);
+      b.click();
+      $("category").value = category;
+      showGroups();
+      showOps();
+      $("category").focus();
+    };
+  }
+  $("search").value = "";
+  model = null;
+  showList();
+}
+function showList() {
+  const query = $("search").value.toLowerCase();
+  const rows = current().models.filter(m => m.name.toLowerCase().includes(query));
+  const order = $("sort").value;
+  if (order === "slow") rows.sort((a,b) => b.clean-a.clean);
+  if (order === "ratio") rows.sort((a,b) => (a.espdl/a.clean || Infinity) - (b.espdl/b.clean || Infinity));
+  if (order === "more" || order === "less") rows.sort((a,b) => (order === "more" ? -1 : 1)*(a.comparison.percent-b.comparison.percent));
+  $("count").textContent = `モデル　${rows.length} 件`;
+  $("models").replaceChildren();
+  document.querySelector("article").hidden = !rows.length;
+  if (!rows.length) node($("models"), "p", "一致するモデルがありません。検索語を短くしてください。");
+  for (const m of rows) {
+    const button = node($("models"), "button");
+    node(button, "b", m.name);
+    const line = node(button, "span");
+    node(line, "span", ms(m.clean)+" ms");
+    if (m.comparison) {
+      const n = m.comparison.percent;
+      node(line, "strong", signed(n,x=>x.toFixed(2))+"%").dataset.change = direction(n);
+    }
+    const slower = m.espdl && m.espdl < m.clean;
+    node(line, "i", (slower ? "ESP-DL が高速　" : "") + speed(m)).dataset.slower = !!slower;
+    button.setAttribute("aria-current", m === model);
+    button.onclick = () => showModel(m, button);
+  }
+  if (rows.length && !rows.includes(model)) showModel(rows[0], $("models").firstChild);
+}
+function showModel(m, button) {
+  model = m;
+  expanded = false;
+  for (const b of $("models").children) b.setAttribute("aria-current", b === button);
+  $("title").textContent = m.name + (m.isolated === null ? "" : "　単体 #" + m.isolated);
+  const agreement = m.checked ? `全 ${m.ops.length} 演算の出力がホストと一致` : "最終出力がホストと一致";
+  $("scope").textContent = `${m.input}　 ${agreement}` + (m.espdl ? "　 最終出力が ESP-DL と一致" : "");
+  if (current().plan === "stream" && m.espdl) $("scope").textContent += "　 両方とも入力準備を含む時間で比較";
+  $("metrics").replaceChildren();
+  for (const [name,value] of [["Nomi",ms(m.clean)+" ms"], ["ESP-DL",m.espdl ? ms(m.espdl)+" ms" : "未計測"],
+                              ["速度比",speed(m)], ["アリーナ",bytes(m.arena)+" B"],
+                              ["ワーカーの空きスタック",m.stack === null ? "対象外" : bytes(m.stack)+" B"]]) {
+    const div = node($("metrics"), "div");
+    node(div, "dt", name);
+    node(div, "dd", value);
+  }
+  $("range").textContent = current().rounds === 1
+    ? `各 1 回の探索値です。入力準備を含む時間は ${ms(m.staged)} ms です。`
+    : `通常実行の中央値　 範囲 ${ms(m.low)}〜${ms(m.high)} ms　 入力準備を含む中央値 ${ms(m.staged)} ms`;
+  if (m.core_times) {
+    const [a,b] = m.core_times;
+    $("range").textContent += `　1 → 2 コア　${ms(a)} → ${ms(b)} ms（${(a/b).toFixed(3)}×）`;
+  }
+  showComparison(m);
+  showReference();
+  showPlacement(m);
+  $("trial").textContent = `記録付き実行の ${m.trial} 回目（${ms(m.profile)} ms）を表示。行を選ぶと、下の表を絞り込めます。`;
+  if (m.core_times) $("trial").textContent += " コア数の比較欄には、同期処理を含む各演算の中央値を示します。";
+  $("proof").replaceChildren();
+  const t = current().target;
+  for (const note of [
+    `ESP-IDF ${t.idf}　 rev${t.revision}　 PSRAM ${t.psram_mhz} MHz　 Flash ${t.flash}　 ${t.opt}`,
+    "照合先　" + m.checks.join(" / "), "パック　" + bytes(m.pack) + " B",
+    "モデル SHA-256　" + m.model_sha, "パック SHA-256　" + m.pack_sha,
+    "ファーム SHA-256　" + m.firmware, "元の入力 SHA-256　" + m.source, "出力 SHA-256　" + m.output,
+    "MAC / 周期は全使用コアを合わせた有効な畳み込みの積和回数を、記録時間とゲスト周波数の積で割った推定値です。",
+  ]) node($("proof"), "p", note);
+  if (m.comparison) node($("proof"), "p", "変更前のファーム SHA-256　" + m.comparison.firmware);
+  if (m.ref_firmware) node($("proof"), "p", "ESP-DL ファーム SHA-256　" + m.ref_firmware);
+  if (m.contract && /ltdetr/i.test(m.name)) node($("proof"), "p", "ESP-DL 専用演算の設定　-ffp-contract=off");
+  $("category").replaceChildren(new Option("すべての演算", ""));
+  for (const [name] of m.groups) $("category").add(new Option(name,name));
+  $("category").value = m.groups[0][0];
+  showGroups();
+  showOps();
+}
+function showPlacement(m) {
+  const info = m.memory;
+  $("placement").hidden = !info;
+  $("liveRows").replaceChildren();
+  if (!info) return;
+  $("placement").querySelector("summary").textContent =
+    `メモリ配置　同時に必要な予約量のピークは ${bytes(info.peak)} B（ステップ ${info.step}）`;
+  $("livePeak").textContent = `配置を ${info.bindings} 件検証しました。アリーナの容量とピークの差は ${bytes(m.arena-info.peak)} B です。アラインメントや配置の制約があるため、差の全量を削れるとは限りません。`;
+  $("liveRows").parentNode.parentNode.scrollTop = 0;
+  for (const [name,first,last,start,size] of info.live) {
+    const tr = node($("liveRows"),"tr");
+    for (const v of [name,first+"〜"+last,bytes(start),bytes(size)]) node(tr,"td",v);
+    const pct = 100*size/info.peak;
+    const td = node(tr,"td",pct.toFixed(1)+"%");
+    const bar = node(td,"span");
+    bar.className = "track";
+    node(bar,"b").style.width = pct+"%";
+  }
+}
+function showReference() {
+  const ref = model.reference;
+  $("reference").hidden = !ref;
+  $("refRows").replaceChildren();
+  if (!ref) return;
+  const rows = ref.rows.slice();
+  const unique = rows.filter(r => r[3] === "unique").length;
+  const missing = rows.filter(r => r[3] === "unmatched").length;
+  $("reference").querySelector("summary").textContent =
+    `ESP-DL の層と照合　${rows.length} 層中 ${unique} 層が一意、${rows.length-unique-missing} 層が複数候補、${missing} 層が一致なし`;
+  $("refTrial").textContent = `記録付き実行　Nomi ${model.trial} 回目（${ms(model.profile)} ms）と ESP-DL ${ref.trial} 回目（${ms(ref.us)} ms）。上の通常実行とは別に計測しています。`;
+  $("required").hidden = !ref.required.length;
+  $("required").textContent = `指定した ${ref.required.length} 組の出力はすべて一致しました。自動で見つけた候補とは分けて検証しています。`;
+  const order = $("refSort").value;
+  if (order === "uncertain") rows.sort((a,b) => Number(b[8] === null) - Number(a[8] === null));
+  if (order === "delta" || order === "cost") {
+    const score = r => r[8] === null ? -Infinity : order === "delta" ? Math.abs(r[8]) : r[8];
+    rows.sort((a,b) => score(b) - score(a));
+  }
+  $("refRows").parentNode.parentNode.scrollTop = 0;
+  for (const [i,name,us,status,candidates,index,category,elapsed,delta,size] of rows) {
+    const tr = node($("refRows"), "tr");
+    node(tr,"td","#"+i+" "+name);
+    const label = status === "unique" ? "#"+index+" "+category
+      : status === "ambiguous" ? "候補 #"+candidates.split(" ").join(", #") : "一致なし";
+    node(tr,"td",label);
+    node(tr,"td",bytes(size));
+    node(tr,"td",ms(us));
+    node(tr,"td",elapsed === null ? "—" : ms(elapsed));
+    const cell = node(tr,"td",delta === null ? "—" : signed(delta,ms));
+    if (delta !== null) cell.dataset.change = direction(delta);
+  }
+}
+function showComparison(m) {
+  const c = m.comparison;
+  $("difference").hidden = !c;
+  $("opWorse").hidden = $("opBetter").hidden = $("opDelta").hidden = !c?.same;
+  $("coreWorse").hidden = $("coreDelta").hidden = !m.core_times;
+  $("opSort").hidden = !c?.same && !m.core_times;
+  $("opSort").value = "slow";
+  if (!c) return;
+  const title = $("difference").querySelector("summary");
+  const bound = c.staged ? "入力込み" : "推論のみ";
+  title.textContent = `変更前との比較（${bound}）　${ms(c.before)} → ${ms(c.after)} ms　${signed(c.percent,x=>x.toFixed(2))}%`;
+  title.dataset.change = direction(c.percent);
+  const sizes = [["アリーナ",c.arena,m.arena], ["パック",c.pack,m.pack]];
+  if (c.stack !== null) sizes.push(["ワーカーの空きスタック",c.stack,m.stack]);
+  $("memory").textContent = sizes.map(([k,a,b]) => k+" "+bytes(a)+" → "+bytes(b)+" B").join("　");
+  $("basis").textContent = "比較元　" + current().baseline + "　" + (c.same ? "同じパックの演算ごとに増減を表示します。" : "パックが異なるため、演算番号の対応付けを省きました。")
+    + " 記録付き実行で増減の大きかった種類を示します。";
+  $("delta").replaceChildren();
+  for (const [name,n] of c.changes) {
+    if (n) node($("delta"),"span",name+" "+signed(n,ms)+" ms").dataset.change = direction(n);
+  }
+}
+function showGroups() {
+  const selected = $("category").value;
+  $("groups").replaceChildren();
+  const groups = model.groups;
+  $("all").hidden = groups.length <= 5;
+  $("all").textContent = expanded ? "上位 5 種類" : `全 ${groups.length} 種類`;
+  groups.forEach(([name,us],i) => {
+    if (!expanded && i>=5 && name!==selected) return;
+    const b = node($("groups"), "button");
+    b.setAttribute("aria-pressed", selected === name);
+    node(b, "span", name);
+    const track = node(b, "span");
+    track.className = "track";
+    const share = us/model.profile*100;
+    node(track, "b").style.width = share+"%";
+    node(b, "span", ms(us)+" ms");
+    node(b, "span", share.toFixed(1)+"%");
+    b.onclick = () => {
+      $("category").value = name === $("category").value ? "" : name;
+      for (const row of $("groups").children) row.setAttribute("aria-pressed", row.firstChild.textContent === $("category").value);
+      showOps();
+    };
+  });
+}
+function showEstimate() {
+  const selected = model.groups.find(g => g[0] === $("category").value);
+  $("estimate").hidden = !selected;
+  if (!selected) return;
+  const factor = Number($("factor").value);
+  const saved = selected[1] / model.profile * (1 - 1/factor);
+  $("saving").replaceChildren();
+  const scope = model.isolated === null ? "推論全体" : "演算単体";
+  node($("saving"),"b",`${factor} 倍にすると、${scope}は約 ${ms(model.clean * (1-saved))} ms（${(100*saved).toFixed(1)}% 短縮）`);
+}
+function showOps() {
+  showEstimate();
+  const category = $("category").value;
+  const ops = model.ops.filter(op => !category || op[1] === category);
+  if ($("opSort").value === "dual") {
+    const increase = op => op[9][1] - op[9][0];
+    ops.sort((a,b)=>increase(b)-increase(a));
+  } else if ($("opSort").value !== "slow") {
+    ops.sort((a,b)=>($("opSort").value === "more" ? -1 : 1)*(a[10]-b[10]));
+  }
+  $("opCount").textContent = `演算の内訳　${ops.length} 件`;
+  $("ops").replaceChildren();
+  $("ops").parentNode.parentNode.scrollTop = 0;
+  for (const [i,name,shape,us,lo,hi,rate,offset,size,paired,delta] of ops) {
+    const tr = node($("ops"),"tr");
+    node(node(tr,"td"),"code",name === "ReadInput" ? "#"+i : "--op "+i);
+    const td = node(tr,"td",name);
+    node(td,"small",shape);
+    node(tr,"td",ms(us));
+    if (delta !== null) node(tr,"td",signed(delta,ms)).dataset.change = direction(delta);
+    if (paired) node(tr,"td",paired.join(" → ")).dataset.change = direction(paired[1]-paired[0]);
+    node(tr,"td",current().rounds === 1 ? "—" : ms(lo)+"〜"+ms(hi));
+    node(tr,"td",rate === null ? "—" : rate.toFixed(2));
+    node(tr,"td",bytes(size)).title = "開始位置　"+bytes(offset)+" B";
+  }
+}
+for (const d of data) {
+  const shared = data.some(other => other !== d && other.chip === d.chip && other.name === d.name);
+  const origin = shared && d.baseline ? "　比較元 " + d.baseline : "";
+  $("sets").add(new Option("ESP32-"+d.chip.toUpperCase()+"　"+d.name+origin));
+}
+$("sets").onchange = showSet;
+$("search").oninput = showList;
+$("sort").onchange = showList;
+$("category").onchange = () => { showGroups(); showOps(); };
+$("opSort").onchange = showOps;
+$("refSort").onchange = showReference;
+$("all").onclick = () => { expanded = !expanded; showGroups(); };
+$("factor").oninput = showEstimate;
+showSet();
+</script>
+</html>
