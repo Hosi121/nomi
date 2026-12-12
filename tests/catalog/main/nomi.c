@@ -1,12 +1,156 @@
 #include "nomi.h"
-#include "digest.h"
-#include "esp_heap_caps.h"
-#include "esp_partition.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include <stdint.h>
+#include "profile.h"
 
-// The host verifier writes the pack length followed by the aligned pack.
+static int64_t *ends;
+static unsigned capacity, recorded;
+
+static void after_op(void) {
+    if (recorded < capacity) ends[recorded] = esp_timer_get_time();
+    ++recorded;
+}
+
+#ifdef CONFIG_NOMI_DUAL_CORE
+static unsigned probe_cores;
+
+static void observe(const int8_t *data, size_t bytes) {
+    char hex[65];
+    hash_bytes(data, bytes, hex);
+    ESP_LOGI("nomi", "probe cores=%u op=%u bytes=%u hash=%s", probe_cores, recorded, (unsigned)bytes, hex);
+    ++recorded;
+    if (recorded % 32 == 0) vTaskDelay(1);
+}
+#endif
+
+static int32_t read_input(void *user, size_t offset, int8_t *dest, size_t count) {
+    profile_t *p = user;
+    if (offset > p->req.input_bytes || count > p->req.input_bytes - offset) return -1;
+    memcpy(dest, (const uint8_t *)p->input + offset, count);
+    return 0;
+}
+
+static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *info,
+                   int8_t *arena, profile_t *p, nomi_worker_t *worker, unsigned trial, bool trace) {
+    const nomi_i8_reader_t reader = {p, read_input};
+    recorded = 0;
+    void (*hook)(void) = trace ? after_op : NULL;
+    int err;
+    const int64_t prepare = esp_timer_get_time();
+    if (p && info->input_bytes) {
+        memcpy(arena + info->input_offset, p->input, info->input_bytes);
+    }
+    const int64_t start = esp_timer_get_time();
+#ifdef CONFIG_NOMI_DUAL_CORE
+    if (worker) {
+        err = info->input_bytes
+            ? nomi_i8_run_dual(worker, model, bytes, arena, info->arena_bytes, hook)
+            : nomi_i8_run_dual_from_reader(worker, model, bytes, arena, info->arena_bytes, &reader, hook);
+    } else
+#endif
+    {
+        err = info->input_bytes
+            ? nomi_i8_run(model, bytes, arena, info->arena_bytes, hook)
+            : nomi_i8_run_from_reader(model, bytes, arena, info->arena_bytes, &reader, hook);
+    }
+    const int64_t elapsed = esp_timer_get_time() - start;
+    if (err || (trace && recorded != capacity)) {
+        ESP_LOGE("nomi", "inference failed (%d), recorded %u/%u ops", err, recorded, capacity);
+        return false;
+    }
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    ESP_ERROR_CHECK(mbedtls_sha256_starts(&ctx, 0));
+    size_t total = 0;
+    for (uint32_t i = 0; i < info->outputs; ++i) {
+        uint32_t offset, count;
+        int32_t exponent;
+        if (nomi_i8_output(model, bytes, i, &offset, &count, &exponent)) {
+            ESP_LOGE("nomi", "invalid output %u", (unsigned)i);
+            mbedtls_sha256_free(&ctx);
+            return false;
+        }
+        ESP_ERROR_CHECK(mbedtls_sha256_update(&ctx, (uint8_t *)arena + offset, count));
+        total += count;
+    }
+    if (!p) {
+        print_digest(&ctx, total);
+        return true;
+    }
+    uint32_t jobs = 0, stack = 0;
+#ifdef CONFIG_NOMI_DUAL_CORE
+    if (worker) nomi_worker_stats(worker, &jobs, &stack);
+#endif
+    log_frame(worker ? 2 : 1, trial, trace ? "ops" : trial ? "clean" : "warmup",
+              elapsed, info->input_bytes ? start - prepare : 0, jobs, stack, &ctx, total);
+    if (trace) {
+        int64_t prev = start;
+        for (unsigned i = 0; i < recorded; ++i) {
+            ESP_LOGI("nomi", "op=%u us=%" PRId64, i, ends[i] - prev);
+            prev = ends[i];
+        }
+    }
+    return true;
+}
+
+static bool profile(const uint8_t *model, size_t bytes, const nomi_i8_info_t *info,
+                    int8_t *arena, profile_t *p) {
+    uint32_t count;
+    if (bytes != p->req.model_bytes || nomi_i8_input_bytes(model, bytes, &count) ||
+        count != p->req.input_bytes) {
+        ESP_LOGE("nomi", "profile model/input length mismatch");
+        return false;
+    }
+    capacity = p->req.ops;
+    ends = heap_caps_malloc(capacity * sizeof(*ends), MALLOC_CAP_8BIT);
+    if (!ends) {
+        ESP_LOGE("nomi", "cannot allocate timestamps for %u ops", capacity);
+        return false;
+    }
+    log_profile(p, "nomi", model, info->arena_bytes, info->input_bytes ? "resident" : "stream");
+    for (unsigned cores = 1; cores <= 2; ++cores) {
+        if (!(p->req.cores & cores)) continue;
+        nomi_worker_t *worker = NULL;
+        if (cores == 2) {
+#ifdef CONFIG_NOMI_DUAL_CORE
+            worker = nomi_worker_create();
+#endif
+            if (!worker) {
+                ESP_LOGE("nomi", "cannot create second core worker, check CONFIG_NOMI_DUAL_CORE");
+                return false;
+            }
+        }
+        // Keep UART, digests, and instrumented frames out of the clean series.
+        bool ok = true;
+        for (unsigned i = 0; ok && i <= 2 * p->req.rounds; ++i) {
+            bool trace = i > p->req.rounds;
+            vTaskDelay(1);
+            ok = sample(model, bytes, info, arena, p, worker, trace ? i - p->req.rounds : i, trace);
+        }
+        if (ok && p->req.check_ops) {
+#ifdef CONFIG_NOMI_DUAL_CORE
+            // Let the idle tasks run between the last timed sample and the
+            // diagnostic replay, just as between two complete samples.
+            vTaskDelay(1);
+            const nomi_i8_reader_t reader = {p, read_input};
+            memset(arena, 0, info->arena_bytes);
+            probe_cores = cores;
+            recorded = 0;
+            int err = nomi_i8_observe(worker, model, bytes, arena, info->arena_bytes, &reader, observe);
+            ok = !err && recorded == capacity;
+            if (!ok) ESP_LOGE("nomi", "probe failed (%d), recorded %u/%u ops", err, recorded, capacity);
+#else
+            ESP_LOGE("nomi", "operator replay requires CONFIG_NOMI_DUAL_CORE");
+            ok = false;
+#endif
+        }
+#ifdef CONFIG_NOMI_DUAL_CORE
+        if (worker) nomi_worker_destroy(worker);
+#endif
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// The host writes the pack length followed by the aligned pack.
 void app_main(void) {
     const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
                                                             ESP_PARTITION_SUBTYPE_ANY, "model");
@@ -20,8 +164,8 @@ void app_main(void) {
         return;
     }
     nomi_i8_info_t info;
-    if (nomi_i8_info(mapped, bytes, &info) != 0 || !info.input_bytes) {
-        ESP_LOGE("nomi", "invalid resident-input pack");
+    if (nomi_i8_info(mapped, bytes, &info) != 0) {
+        ESP_LOGE("nomi", "invalid pack");
         esp_partition_munmap(handle);
         return;
     }
@@ -31,40 +175,23 @@ void app_main(void) {
         esp_partition_munmap(handle);
         return;
     }
-    int8_t *input = arena + info.input_offset;
+    profile_t p;
+    int mode = open_profile(&p);
     uint32_t width;
-    if (nomi_quant_element_bytes(mapped, bytes, -1, &width)) {
-        ESP_LOGE("nomi", "invalid input type");
-        goto done;
-    }
-    for (size_t i = 0; i < info.input_bytes / width; ++i) {
-        input[width * i] = (i * 37) % 65;
-        // The high byte is zero from calloc for this input pattern.
-    }
-    // Long single-core kernels share CPU time with the idle task and its watchdog.
-    vTaskPrioritySet(NULL, tskIDLE_PRIORITY);
-    int err = nomi_i8_run(mapped, bytes, arena, info.arena_bytes, NULL);
-    if (err) {
-        ESP_LOGE("nomi", "inference failed (%d)", err);
+    if (mode < 0) {
+        ESP_LOGE("nomi", "invalid profile request");
+    } else if (mode) {
+        if (profile(mapped, bytes, &info, arena, &p)) ESP_LOGI("nomi", "profile done");
+        free(ends);
+        esp_partition_munmap(p.handle);
+    } else if (!info.input_bytes || nomi_quant_element_bytes(mapped, bytes, -1, &width)) {
+        ESP_LOGE("nomi", "invalid resident input");
     } else {
-        mbedtls_sha256_context ctx;
-        mbedtls_sha256_init(&ctx);
-        mbedtls_sha256_starts(&ctx, 0);
-        size_t total = 0;
-        for (uint32_t i = 0; i < info.outputs; ++i) {
-            uint32_t offset, count;
-            int32_t exponent;
-            if (nomi_i8_output(mapped, bytes, i, &offset, &count, &exponent)) {
-                ESP_LOGE("nomi", "invalid output %u", (unsigned)i);
-                mbedtls_sha256_free(&ctx);
-                goto done;
-            }
-            mbedtls_sha256_update(&ctx, (uint8_t *)arena + offset, count);
-            total += count;
-        }
-        print_digest(&ctx, total);
+        int8_t *input = arena + info.input_offset;
+        for (size_t i = 0; i < info.input_bytes / width; ++i) input[width * i] = (i * 37) % 65;
+        vTaskPrioritySet(NULL, tskIDLE_PRIORITY);
+        sample(mapped, bytes, &info, arena, NULL, NULL, 0, false);
     }
-done:
     heap_caps_free(arena);
     esp_partition_munmap(handle);
 }

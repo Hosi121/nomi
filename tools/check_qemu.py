@@ -1,12 +1,13 @@
 """Run an ESP-IDF app in QEMU or esp-emu until it prints a success marker or reaches a timeout."""
 import argparse
-from pathlib import Path
-import selectors
 import os
+import selectors
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
+
 
 def stop(signum, _frame):
     raise SystemExit(128 + signum)
@@ -27,6 +28,8 @@ sd_mode = p.add_mutually_exclusive_group()
 sd_mode.add_argument("--sd-writable", type=Path, help="Mount a writable private card image in esp-emu")
 sd_mode.add_argument("--sd", type=Path, help="Mount a read-only raw SD card image in esp-emu")
 p.add_argument("--live-uart", action="store_true", help="Forward UART bytes immediately, including partial lines")
+p.add_argument("--fail-on-reset", action="store_true", help="Fail if the app crashes or restarts during verification")
+p.add_argument("--reject-marker", help="Stop when another firmware protocol responds")
 args = p.parse_args()
 build = args.build.resolve()
 project = Path(__file__).resolve().parents[1] / "examples/esp-idf"
@@ -47,7 +50,12 @@ else:
         cmd.append(f"--qemu-extra-args=-m {args.psram_mib}M")
 deadline = time.monotonic() + args.timeout
 pending = b""
-proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+booted = False
+watchdog = False
+# A profile runs a standalone emulator. Keep it in the caller's process
+# group so a cancelled catalog cannot leave detached simulators behind.
+separate_group = not (args.esp_emu and args.fail_on_reset)
+proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=separate_group)
 try:
     with selectors.DefaultSelector() as events, (build / "verification.log").open("wb") as log:
         events.register(proc.stdout, selectors.EVENT_READ)
@@ -67,6 +75,18 @@ try:
             pending = lines.pop()
             for raw in lines:
                 line = raw.decode(errors="replace").strip()
+                if args.reject_marker and args.reject_marker in line:
+                    raise SystemExit(f"unexpected firmware response: {line}; see {log.name}")
+                if args.fail_on_reset:
+                    # A nonfatal task watchdog also prints a register dump.
+                    # Keep the log so the verifier can diagnose this frame.
+                    watchdog |= "task_wdt: Task watchdog got triggered" in line
+                    crash = any(text in line for text in ("Illegal instruction", "abort() was called",
+                                                         "Stack canary watchpoint", "panic'ed"))
+                    crash |= "register dump:" in line and not watchdog
+                    if crash or (booted and line.startswith("rst:")):
+                        raise SystemExit(f"firmware crashed or restarted: {line}; see {log.name}")
+                    booted |= line.startswith("rst:") or "nomi:" in line
                 if args.marker in line:
                     if not args.live_uart:
                         print(line, flush=True)
@@ -78,11 +98,17 @@ try:
         raise SystemExit(f"QEMU timed out; see {log.name}")
 finally:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        if separate_group:
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
     except ProcessLookupError:
         pass
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if separate_group:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
         proc.wait()
