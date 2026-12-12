@@ -1224,6 +1224,93 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn deformable_sampling_splits_inside_a_query() {
+        use crate::qgraph::detector::DetectorOp;
+        // Three queries with three heads each. The split after four rows
+        // must preserve both the selected head and the location offset.
+        let mut data: Vec<u8> = (1..=24).collect();
+        let mut expected = vec![];
+        let mut scores = vec![];
+        for row in 0..9 {
+            let (x, pos) = if row % 2 == 0 { (1i16, 1) } else { (3, 2) };
+            for coordinate in [2, 2, x, 2, 2, 2] {
+                data.extend(coordinate.to_le_bytes());
+            }
+            for probability in [1.0f32, 2.0, 0.0] {
+                scores.extend(probability.to_le_bytes());
+            }
+            for c in 0..2 {
+                let lane = row % 3 * 2 + c;
+                let value = i16::from(data[lane]) + 2 * i16::from(data[pos * 6 + lane]);
+                expected.extend(value.to_le_bytes());
+            }
+        }
+        data.extend(scores);
+        let n = data.len();
+        data.resize(n + expected.len(), 0);
+        let op = Op::Detector(DetectorOp::Deformable {
+            values: span(0, 24),
+            locations: span(24, 108),
+            probs: span(132, 108),
+            dst: span(n, expected.len()),
+            levels: [[1, 1], [1, 2], [1, 1]],
+            points: [1, 1, 1],
+            heads: 3,
+            width: 2,
+            scales: [1., 0.25, 1.],
+        });
+        op.execute_with(
+            &[],
+            Rounding::HalfEven,
+            bytemuck::cast_slice_mut(&mut data),
+            &Portable,
+            &Threads,
+        )
+        .unwrap();
+        assert_eq!(&data[n..], expected);
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
+    fn gated_norm_resets_scratch_and_keeps_the_absolute_input_row() {
+        use crate::qgraph::detector::DetectorOp;
+        // Two gains and two offsets, followed by a constant half gate.
+        let mut bank = [0u32; 3];
+        let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut bank);
+        raw[..4].copy_from_slice(&[2, 0, 3, 0]);
+        raw[8..].copy_from_slice(&0.5f32.to_le_bytes());
+        let words = [2i16, 6, 10, 2, 0, 8];
+        let mut data: Vec<u8> = words.into_iter().flat_map(i16::to_le_bytes).collect();
+        data.resize(60, 0);
+        let op = Op::Detector(DetectorOp::GatedNorm {
+            a: span(0, 12),
+            b: span(12, 12),
+            gate: span(24, 24),
+            dst: span(48, 12),
+            gamma: span(0, 4),
+            beta: span(4, 4),
+            sigmoid: span(8, 4),
+            shift: 0,
+            scales: [1.; 5],
+            epsilon: 0.,
+        });
+        op.execute_with(
+            raw,
+            Rounding::HalfEven,
+            bytemuck::cast_slice_mut(&mut data),
+            &Portable,
+            &Threads,
+        )
+        .unwrap();
+        let expected: Vec<u8> = [-2i16, 3, 2, -3, -2, 3]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        assert_eq!(&data[48..], expected);
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn attention_splits_inside_a_head_and_preserves_the_last_key_tile() {
         use crate::qgraph::{BlockKernel, attention::Attention};
         struct Dots;

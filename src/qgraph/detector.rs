@@ -1,6 +1,6 @@
 //! Quantized proposal selection, multi-scale sampling and box decoding.
 use super::{
-    product,
+    RowExecutor, RowWork, product,
     tensor::read,
     wide::{Operand, round_f32, shifted},
 };
@@ -67,11 +67,13 @@ pub enum DetectorOp {
 }
 
 impl DetectorOp {
-    pub(super) fn execute(
+    pub(super) fn execute<K>(
         self,
         bank: &[u8],
         round: Rounding,
         arena: &mut [i8],
+        backend: &K,
+        executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         let arena = bytemuck::cast_slice_mut::<i8, u8>(arena);
         match self {
@@ -264,31 +266,44 @@ impl DetectorOp {
                     };
                     if q < 0 { 1. - s } else { s }
                 };
-                let mut mixed = [0.; 256];
-                let inv_c = 1. / c as f32;
-                for (row, y) in out.chunks_exact_mut(2 * c).enumerate() {
-                    let base = row * c;
-                    let mut sum = 0.;
-                    for (j, m) in mixed[..c].iter_mut().enumerate() {
-                        let xa = read(a, base + j, true) as f32 * scales[0];
-                        let xb = read(b, base + j, true) as f32 * scales[1];
-                        *m = sig(read(g, 2 * base + j, true)) * xa
-                            + sig(read(g, 2 * base + c + j, true)) * xb;
-                        sum += *m;
-                    }
-                    let mean = sum * inv_c;
-                    let sq = mixed[..c].iter().fold(0., |sum, &v| {
-                        let d = v - mean;
-                        sum + d * d
-                    });
-                    let inv = 1. / libm::sqrtf(sq * inv_c + epsilon);
-                    for (j, o) in y.chunks_exact_mut(2).enumerate() {
-                        let gain = read(gamma, j, true) as f32 * scales[2];
-                        let bias = read(beta, j, true) as f32 * scales[3];
-                        let value = (mixed[j] - mean) * inv * gain + bias;
-                        o.copy_from_slice(&round_f32(value * scales[4], round).to_le_bytes());
-                    }
-                }
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(c * 2, 12),
+                    |_, first, band| {
+                        let mut mixed = [0.; 256];
+                        let inv_c = 1. / c as f32;
+                        for (row, y) in bytemuck::cast_slice_mut::<i8, u8>(band)
+                            .chunks_exact_mut(2 * c)
+                            .enumerate()
+                        {
+                            let base = (first + row) * c;
+                            let mut sum = 0.;
+                            for (j, m) in mixed[..c].iter_mut().enumerate() {
+                                let xa = read(a, base + j, true) as f32 * scales[0];
+                                let xb = read(b, base + j, true) as f32 * scales[1];
+                                *m = sig(read(g, 2 * base + j, true)) * xa
+                                    + sig(read(g, 2 * base + c + j, true)) * xb;
+                                sum += *m;
+                            }
+                            let mean = sum * inv_c;
+                            let sq = mixed[..c].iter().fold(0., |sum, &v| {
+                                let d = v - mean;
+                                sum + d * d
+                            });
+                            let inv = 1. / libm::sqrtf(sq * inv_c + epsilon);
+                            for (j, o) in y.chunks_exact_mut(2).enumerate() {
+                                let gain = read(gamma, j, true) as f32 * scales[2];
+                                let bias = read(beta, j, true) as f32 * scales[3];
+                                let value = (mixed[j] - mean) * inv * gain + bias;
+                                o.copy_from_slice(
+                                    &round_f32(value * scales[4], round).to_le_bytes(),
+                                );
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Deformable {
                 values,
@@ -325,60 +340,84 @@ impl DetectorOp {
                 if loc.len() != product(&[rows, samples, 4])? || probs.len() != loc.len() {
                     return Err(Error::Length);
                 }
-                for (row, y) in out.chunks_exact_mut(2 * width).enumerate() {
-                    let mut acc = [0f32; 64];
-                    let mut base = 0;
-                    let mut point = row * samples;
-                    let head = row % heads;
-                    for ([h, w], p) in levels.into_iter().zip(points) {
-                        let (w, h) = (w as usize, h as usize);
-                        for _ in 0..p {
-                            let j = point;
-                            point += 1;
-                            let a = f32::from_le_bytes(
-                                probs[4 * j..][..4].try_into().map_err(|_| Error::Length)?,
-                            );
-                            let x = read(loc, 2 * j, true) as f32 * scales[1] * w as f32 - 0.5;
-                            let y = read(loc, 2 * j + 1, true) as f32 * scales[1] * h as f32 - 0.5;
-                            if a == 0. || x <= -1. || y <= -1. || x >= w as f32 || y >= h as f32 {
-                                continue;
-                            }
-                            let (ix, iy) = (libm::floorf(x) as i32, libm::floorf(y) as i32);
-                            let (lx, rx) = (ix as f32 + 1. - x, x - ix as f32);
-                            let (ty, by) = (iy as f32 + 1. - y, y - iy as f32);
-                            let taps = [
-                                (ix, iy, lx * ty),
-                                (ix, iy + 1, lx * by),
-                                (ix + 1, iy, rx * ty),
-                                (ix + 1, iy + 1, rx * by),
-                            ]
-                            .map(|(x, y, weight)| {
-                                let idx = if (x as usize) < w && (y as usize) < h {
-                                    Some(
-                                        (base + y as usize * w + x as usize) * channels
-                                            + head * width,
-                                    )
-                                } else {
-                                    None
-                                };
-                                (idx, weight * scales[0])
-                            });
-                            for (c, sum) in acc[..width].iter_mut().enumerate() {
-                                let mut value = 0.;
-                                for (idx, weight) in taps {
-                                    if let Some(idx) = idx {
-                                        value += f32::from(v[idx + c] as i8) * weight;
+                // Each work row is one query/head pair. The band may begin
+                // inside a query, so index both inputs by the absolute row.
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(width * 2, samples.saturating_mul(4)),
+                    |_, first, band| {
+                        for (local, y) in bytemuck::cast_slice_mut::<i8, u8>(band)
+                            .chunks_exact_mut(2 * width)
+                            .enumerate()
+                        {
+                            let row = first + local;
+                            let mut acc = [0f32; 64];
+                            let mut base = 0;
+                            let mut point = row * samples;
+                            let head = row % heads;
+                            for ([h, w], p) in levels.into_iter().zip(points) {
+                                let (w, h) = (w as usize, h as usize);
+                                for _ in 0..p {
+                                    let j = point;
+                                    point += 1;
+                                    let a = f32::from_le_bytes(
+                                        probs[4 * j..][..4]
+                                            .try_into()
+                                            .map_err(|_| Error::Length)?,
+                                    );
+                                    let x =
+                                        read(loc, 2 * j, true) as f32 * scales[1] * w as f32 - 0.5;
+                                    let y =
+                                        read(loc, 2 * j + 1, true) as f32 * scales[1] * h as f32
+                                            - 0.5;
+                                    if a == 0.
+                                        || x <= -1.
+                                        || y <= -1.
+                                        || x >= w as f32
+                                        || y >= h as f32
+                                    {
+                                        continue;
+                                    }
+                                    let (ix, iy) = (libm::floorf(x) as i32, libm::floorf(y) as i32);
+                                    let (lx, rx) = (ix as f32 + 1. - x, x - ix as f32);
+                                    let (ty, by) = (iy as f32 + 1. - y, y - iy as f32);
+                                    let taps = [
+                                        (ix, iy, lx * ty),
+                                        (ix, iy + 1, lx * by),
+                                        (ix + 1, iy, rx * ty),
+                                        (ix + 1, iy + 1, rx * by),
+                                    ]
+                                    .map(|(x, y, weight)| {
+                                        let idx = if (x as usize) < w && (y as usize) < h {
+                                            Some(
+                                                (base + y as usize * w + x as usize) * channels
+                                                    + head * width,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        (idx, weight * scales[0])
+                                    });
+                                    for (c, sum) in acc[..width].iter_mut().enumerate() {
+                                        let mut value = 0.;
+                                        for (idx, weight) in taps {
+                                            if let Some(idx) = idx {
+                                                value += f32::from(v[idx + c] as i8) * weight;
+                                            }
+                                        }
+                                        *sum += a * value;
                                     }
                                 }
-                                *sum += a * value;
+                                base += w * h;
+                            }
+                            for (v, o) in acc.iter().zip(y.chunks_exact_mut(2)) {
+                                o.copy_from_slice(&round_f32(*v * scales[2], round).to_le_bytes())
                             }
                         }
-                        base += w * h;
-                    }
-                    for (v, o) in acc.iter().zip(y.chunks_exact_mut(2)) {
-                        o.copy_from_slice(&round_f32(*v * scales[2], round).to_le_bytes())
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())

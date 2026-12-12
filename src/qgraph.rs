@@ -812,7 +812,7 @@ impl Op {
         use Op::*;
         match *self {
             #[cfg(feature = "espdl-transformer")]
-            Detector(op) => return op.execute(data, rounding, arena),
+            Detector(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]
             Tensor(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]
