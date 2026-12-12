@@ -1,0 +1,248 @@
+"""Audit a complete input matrix and weight each pinned model once per chip."""
+
+import csv
+import hashlib
+import json
+import math
+from collections import defaultdict
+from functools import lru_cache
+from pathlib import Path
+from statistics import geometric_mean, median
+
+from inference_profile import (
+    describe,
+    durations,
+    load,
+    operator_samples,
+    reference_us,
+    require,
+    same_plan,
+    stack_free,
+    staged,
+)
+from int8_inputs import pattern_bytes
+from verify_espdl_catalog import CATALOG
+
+PATTERNS = ("fixed", "random", "edges", "zeros")
+
+
+@lru_cache(maxsize=128)
+def pattern_hashes(size, width):
+    return {hashlib.sha256(pattern_bytes(p, size, width)).hexdigest(): p for p in PATTERNS}
+
+
+def real_inputs(fixtures):
+    """Index by export and raw tensor, independent of the captured filename or plan."""
+    inputs = defaultdict(dict)
+
+    def put(row, key, name):
+        pins = inputs[row["model_sha256"]]
+        require(row[key] not in pins, f"duplicate pinned tensor for {name}")
+        pins[row[key]] = (name, row["output_sha256"])
+
+    photos = json.loads((fixtures / "int8_photos.json").read_text())
+    for chips in photos.values():
+        for row in chips.values():
+            put(row, "photo_input_sha256", "photo")
+    for row in json.loads((fixtures / "speaker_profiles.json").read_text()):
+        put(row, "input_sha256", row["wav"])
+    return inputs
+
+
+def captures(sources):
+    for source in sources:
+        require(source.is_dir(), f"expected a directory with reports and UART logs: {source}")
+        paths = sorted(p for p in source.rglob("*.json") if p.name in ("report.json", "failure.json"))
+        require(paths, f"no captures in {source}")
+        for path in paths:
+            require(path.name != "failure.json", f"failed measurement: {path}")
+            # Pass a directory, never just the JSON. load replays both UART logs.
+            yield path.parent, load(path.parent)
+
+
+def check_series(model, pins, series, core):
+    """Validate one capture for each expected tensor, with no per-input tuning."""
+    first = series[0][1]
+    graph = first["graph"]
+    require(pins, "no pinned real input")
+    require(graph["input_bytes"] <= 12 * 1024**2, "input exceeds profile partition")
+    require(len({name for name, _ in pins.values()}) == len(pins), "duplicate pinned input name")
+    expected = dict(pins)
+    for digest, kind in pattern_hashes(graph["input_bytes"], model["input_element_bytes"]).items():
+        require(digest not in expected, "duplicate input identity in the fixture")
+        expected[digest] = (kind, model["output_sha256"] if kind == "fixed" else None)
+    require(len(expected) == len(pins) + len(PATTERNS), "synthetic inputs must be distinct")
+    seen = {}
+    for path, r in series:
+        require(
+            "isolated" not in r and "espdl" in r and "op_sha256" in r,
+            f"need a paired whole model with --check-ops: {path}",
+        )
+        require(r["rounds"] >= 3, "need at least three clean runs")
+        require(
+            r["model_sha256"] == model["model_sha256"] and r["chip"] == Path(model["path"]).parent.name,
+            "wrong export or chip",
+        )
+        require(
+            r["graph"]["input_element_bytes"] == model["input_element_bytes"]
+            and r["output_bytes"] == model["output_bytes"],
+            "catalog I/O layout differs",
+        )
+        same_plan(first, r, core)
+        digest = r["input_sha256"]
+        require(digest in expected, f"unrecognized input: {path}")
+        kind, golden = expected[digest]
+        require(kind not in seen, f"duplicate input {kind}")
+        require(golden is None or golden == r["output_sha256"], f"{kind} differs from the pinned output")
+        seen[kind] = (path, r, digest in pins)
+    missing = [k for k, _ in expected.values() if k not in seen]
+    require(not missing, f"missing {', '.join(missing)}")
+    return seen
+
+
+def measure(model, series, core):
+    fixed = series["fixed"][1]
+    baseline = operator_samples(fixed, core)
+    fixed_us = median(durations(fixed, core))
+    rows = []
+    for kind, (path, r, real) in sorted(series.items()):
+        clean = durations(r, core)
+        elapsed = median(clean)
+        ref = reference_us(r, core)
+        nomi_total = staged(r, core)
+        ref_total = staged(r, core, "espdl")
+        require(min(elapsed, ref, nomi_total, ref_total) > 0, "unresolved clean timer")
+        samples = operator_samples(r, core)
+        times = list(map(median, samples))
+        hot = max(range(len(times)), key=times.__getitem__)
+        changes = [after - median(before) for after, before in zip(times, baseline, strict=True)]
+        moved = max(range(len(changes)), key=lambda i: abs(changes[i]))
+        before, after = baseline[moved], samples[moved]
+        overlap = min(before) <= max(after) and min(after) <= max(before)
+        rows.append(
+            {
+                "chip": r["chip"],
+                "model": Path(model["path"]).name,
+                "plan": r["plan"],
+                "cores": core,
+                "rounds": r["rounds"],
+                "input": kind,
+                "real": real,
+                "nomi_us": elapsed,
+                "nomi_min_us": min(clean),
+                "nomi_max_us": max(clean),
+                "espdl_us": ref,
+                "speedup": ref / elapsed,
+                "nomi_staged_us": nomi_total,
+                "espdl_staged_us": ref_total,
+                "staged_speedup": ref_total / nomi_total,
+                "arena_bytes": r["graph"]["arena_bytes"],
+                "worker_free_bytes": stack_free(r) if core == 2 else "",
+                "hot_op": hot,
+                "hot_category": describe(r["graph"]["ops"][hot])[1],
+                "hot_us": times[hot],
+                "delta_vs_fixed_us": elapsed - fixed_us,
+                "moved_op": moved if changes[moved] else "",
+                "moved_category": describe(r["graph"]["ops"][moved])[1] if changes[moved] else "",
+                "moved_delta_us": changes[moved],
+                "moved_ranges_overlap": overlap if changes[moved] else "",
+                "model_sha256": r["model_sha256"],
+                "pack_sha256": r["pack_sha256"],
+                "nomi_firmware_sha256": r["nomi"]["firmware_sha256"],
+                "espdl_firmware_sha256": r["espdl"]["firmware_sha256"],
+                "host_sha256": r["host_sha256"],
+                "emulator_sha256": r["emulator_sha256"],
+                "input_sha256": r["input_sha256"],
+                "output_sha256": r["output_sha256"],
+                "directory": str(path),
+            }
+        )
+    return rows
+
+
+def collect(models, pins, reports, core):
+    selected = {m["model_sha256"]: m for m in models}
+    require(selected and len(selected) == len(models), "expected distinct matching catalog exports")
+    by_model = defaultdict(list)
+    by_chip = {}
+    for path, r in reports:
+        digest = r["model_sha256"]
+        if digest not in selected:
+            continue
+        require("espdl" in r, f"missing ESP-DL reference: {path}")
+        first = by_chip.setdefault(r["chip"], r)
+        for key in ("rounds", "cores", "host_sha256", "emulator_sha256", "plan"):
+            require(first[key] == r[key], f"mixed {key}: {path}")
+        for engine in ("nomi", "espdl"):
+            for key in ("target", "firmware_sha256"):
+                require(first[engine][key] == r[engine][key], f"mixed {engine} {key}: {path}")
+        by_model[digest].append((path, r))
+    rows = []
+    problems = []
+    for digest, model in selected.items():
+        try:
+            require(digest in by_model, "no measurements")
+            series = check_series(model, pins.get(digest), by_model[digest], core)
+            rows.extend(measure(model, series, core))
+        except ValueError as error:
+            problems.append(f"{model['path']}: {error}")
+    require(
+        not problems, f"incomplete matrix ({len(problems)}/{len(selected)} exports)\n" + "\n".join(problems)
+    )
+    return rows
+
+
+def ratios(rows, field):
+    # The three WAV files count as one model, exactly like a single photograph.
+    per_model = defaultdict(list)
+    for row in rows:
+        per_model[row["model_sha256"]].append(row[field])
+    return {key: geometric_mean(values) for key, values in per_model.items()}
+
+
+def summarize(rows, top):
+    real = [r for r in rows if r["real"]]
+    synthetic = [r for r in rows if not r["real"]]
+    scores = ratios(real, "speedup")
+    staged_scores = ratios(real, "staged_speedup")
+    wins = sum(x > 1 for x in scores.values())
+    speedup = geometric_mean(scores.values())
+    first = rows[0]
+    print(
+        f"{first['chip']} {first['cores']}c {first['plan']} | {len(rows)} verified inputs | n={first['rounds']} clean"
+    )
+    print(
+        f"  Real inputs  {wins}/{len(scores)} model wins | ESP-DL/Nomi {speedup:.4f}x | incl. input {geometric_mean(staged_scores.values()):.4f}x"
+    )
+    print(
+        f"  Synthetic    {sum(r['speedup'] > 1 for r in synthetic)}/{len(synthetic)} input wins | ESP-DL/Nomi {geometric_mean(r['speedup'] for r in synthetic):.4f}x"
+    )
+    for digest in sorted(scores, key=scores.get)[:top]:
+        worst = min((r for r in real if r["model_sha256"] == digest), key=lambda r: r["speedup"])
+        print(
+            f"  {scores[digest]:.4f}x {worst['model']} | slowest relative input {worst['input']} | Nomi {worst['nomi_us'] / 1000:.3f} ms, ESP-DL {worst['espdl_us'] / 1000:.3f} ms | hot #{worst['hot_op']} {worst['hot_category']} {worst['hot_us'] / 1000:.3f} ms (instrumented)"
+        )
+    return wins / len(scores), speedup
+
+
+def run_matrix(args):
+    for value, label in ((args.min_speedup, "--min-speedup"), (args.min_win_rate, "--min-win-rate")):
+        require(math.isfinite(value) and value >= 0, f"{label} must be finite and nonnegative")
+    require(args.min_win_rate <= 1, "--min-win-rate is a fraction from 0 to 1")
+    models = [
+        m
+        for m in json.loads(CATALOG.read_text())["models"]
+        if (not args.chip or Path(m["path"]).parent.name == args.chip) and args.filter in m["path"]
+    ]
+    rows = collect(models, real_inputs(CATALOG.parent), captures(args.sources), args.cores)
+    if args.csv:
+        with args.csv.open("x", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(rows)
+    failed = []
+    for chip in sorted({r["chip"] for r in rows}):
+        wins, speedup = summarize([r for r in rows if r["chip"] == chip], args.top)
+        if wins < args.min_win_rate or speedup < args.min_speedup:
+            failed.append(chip)
+    require(not failed, "real-input target missed on " + ", ".join(failed))

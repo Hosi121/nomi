@@ -41,7 +41,7 @@ from inference_profile import (
     trace,
     validate,
 )
-from int8_inputs import input_bytes
+from int8_inputs import pattern_bytes
 from verify_espdl_catalog import CATALOG, ROOT, execute
 
 MODEL = 0x310000
@@ -53,17 +53,6 @@ ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, subprocess.Calle
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def pattern_bytes(pattern, size, width):
-    require(width in (1, 2) and size > 0 and size % width == 0, "invalid input size")
-    if pattern == "fixed":
-        block = b"".join((i * 37 % 65).to_bytes(width, "little") for i in range(65))
-        return (block * (size // len(block) + 1))[:size]
-    if pattern == "edges" and width == 2:
-        block = b"\0\x80" * 33 + b"\xff\x7f" * 33
-        return (block * (size // len(block) + 1))[:size]
-    return input_bytes({"random": 1, "edges": 2, "zeros": 3}[pattern], size)
 
 
 def verify_host(args, report, output):
@@ -652,6 +641,22 @@ def main():
         "--baseline", nargs="+", type=Path, help="compare sources in order with these earlier measurements"
     )
     html.add_argument("--allow-plan-change", action="store_true", help="compare different packs of the same model")
+    matrix = commands.add_parser(
+        "matrix", help="verify complete pinned real and synthetic inputs, summarize per chip"
+    )
+    matrix.add_argument(
+        "sources", nargs="+", type=Path, help="capture directories, searched recursively including UART logs"
+    )
+    matrix.add_argument("--chip", choices=("p4", "s3"), help="default requires both chips")
+    matrix.add_argument("--filter", default="", help="substring in pinned catalog paths")
+    matrix.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    matrix.add_argument("--csv", type=Path, help="new per-input CSV")
+    matrix.add_argument(
+        "--min-speedup", type=float, default=0, help="minimum real-input geometric mean per chip"
+    )
+    matrix.add_argument(
+        "--min-win-rate", type=float, default=0, help="minimum fraction of model wins per chip"
+    )
     priority = commands.add_parser("rank", help="rank operator costs across a verified fixed-input catalog")
     priority.add_argument("catalog", type=Path)
     priority.add_argument("--cores", type=int, choices=(1, 2), default=2)
@@ -660,7 +665,7 @@ def main():
         command.add_argument(
             "--min-worker-stack-bytes", type=int, help="require this much unused stack in dual-core mode"
         )
-    for command in (run, show, diff, vary, priority):
+    for command in (run, show, diff, vary, priority, matrix):
         command.add_argument("--top", type=int, default=5)
     args = parser.parse_args()
     try:
@@ -673,6 +678,11 @@ def main():
             from profile_report import export_html
 
             export_html(args.sources, args.cores, args.output, args.baseline, args.allow_plan_change)
+            return
+        if args.command == "matrix":
+            from profile_matrix import run_matrix
+
+            run_matrix(args)
             return
         if args.command == "rank":
             rank(args.catalog, args.cores, args.top)
