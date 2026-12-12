@@ -391,9 +391,7 @@ impl WideOp {
                     RowWork::new(ow, 1),
                     |backend, first, out| {
                         let input = &input[first * iw..][..out.len() / ow * iw];
-                        if round == Rounding::HalfEven
-                            && backend.requantize_band(input, out, [iw, ow], shift)
-                        {
+                        if backend.requantize_band(input, out, [iw, ow], shift, round) {
                             return Ok(());
                         }
                         if !input16 && output16 && (-8..=0).contains(&shift) {
@@ -456,8 +454,24 @@ impl WideOp {
                             bytemuck::try_cast_slice::<_, u16>(table),
                             bytemuck::try_cast_slice_mut::<_, u16>(out),
                         ) {
-                            for (&word, o) in words.iter().zip(dst) {
-                                *o = values[index(u16::from_le(word))];
+                            // The common 2048-interval table uses five low bits
+                            // for rounding. Keep the extra upper endpoint live.
+                            if let Ok(table) = <&[u16; 2049]>::try_from(values) {
+                                if round == Rounding::HalfUp {
+                                    for (&word, o) in words.iter().zip(dst) {
+                                        let v = usize::from(u16::from_le(word) ^ 0x8000);
+                                        *o = table[(v + 16) >> 5];
+                                    }
+                                } else {
+                                    for (&word, o) in words.iter().zip(dst) {
+                                        let v = usize::from(u16::from_le(word) ^ 0x8000);
+                                        *o = table[(v + 15 + ((v >> 5) & 1)) >> 5];
+                                    }
+                                }
+                            } else {
+                                for (&word, o) in words.iter().zip(dst) {
+                                    *o = values[index(u16::from_le(word))];
+                                }
                             }
                         } else {
                             for (i, o) in out.chunks_exact_mut(2).enumerate() {

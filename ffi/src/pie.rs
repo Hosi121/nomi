@@ -49,9 +49,7 @@ unsafe extern "C" {
     fn nomi_sub_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
     #[cfg(target_arch = "riscv32")]
     fn nomi_mul_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize, shift: u32);
-    #[cfg(target_arch = "riscv32")]
     fn nomi_widen_i8(input: *const u8, out: *mut i8, blocks: usize, factor: u32);
-    #[cfg(target_arch = "riscv32")]
     fn nomi_narrow_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
     #[cfg(target_arch = "riscv32")]
     fn nomi_shift_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
@@ -238,8 +236,24 @@ impl BlockKernel for Pie {
         };
         true
     }
-    #[cfg(target_arch = "riscv32")]
-    fn requantize_band(&self, input: &[u8], out: &mut [i8], widths: [usize; 2], shift: i8) -> bool {
+    fn requantize_band(
+        &self,
+        input: &[u8],
+        out: &mut [i8],
+        widths: [usize; 2],
+        shift: i8,
+        round: nomi::quant::Rounding,
+    ) -> bool {
+        #[cfg(target_arch = "riscv32")]
+        if round != nomi::quant::Rounding::HalfEven {
+            return false;
+        }
+        #[cfg(target_arch = "xtensa")]
+        if round != nomi::quant::Rounding::HalfUp
+            || !matches!((widths, shift), ([1, 2], -8) | ([2, 1], 8))
+        {
+            return false;
+        }
         if input.is_empty()
             || (input.as_ptr() as usize | out.as_ptr() as usize | input.len() | out.len()) & 15 != 0
         {
@@ -256,6 +270,7 @@ impl BlockKernel for Pie {
             [2, 1] if input.len() / 2 == out.len() && (1..=15).contains(&shift) => {
                 (nomi_narrow_i16 as _, shift as u32, out.len() / 16)
             }
+            #[cfg(target_arch = "riscv32")]
             [2, 2] if input.len() == out.len() && (1..=15).contains(&shift) => {
                 (nomi_shift_i16 as _, shift as u32, input.len() / 16)
             }

@@ -406,7 +406,7 @@ pub trait BlockKernel {
     fn mul16(&self, _left: &[u8], _right: &[u8], _out: &mut [u8], _shift: u8) -> bool {
         false
     }
-    /// Requantize a band of signed samples, rounding ties to even.
+    /// Requantize a band of signed samples using the model rounding mode.
     /// Widths give the input and output element sizes in bytes.
     fn requantize_band(
         &self,
@@ -414,6 +414,7 @@ pub trait BlockKernel {
         _out: &mut [i8],
         _widths: [usize; 2],
         _shift: i8,
+        _round: Rounding,
     ) -> bool {
         false
     }

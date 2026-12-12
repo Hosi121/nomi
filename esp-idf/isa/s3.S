@@ -214,6 +214,46 @@ nomi_project_s16:
     retw
     .size nomi_project_s16, .-nomi_project_s16
 
+// Eight-bit shifts only. The new low bytes are zero, including for
+// negative samples. Narrowing keeps the high bytes after a saturating
+// half-up increment so 0x7f80 through 0x7fff cannot wrap to -128.
+    .section .text.nomi_widen_i8, "ax", @progbits
+    .align 4
+    .global nomi_widen_i8
+    .type nomi_widen_i8, @function
+nomi_widen_i8:
+    entry sp, 16
+    loopnez a4, 1f
+    ee.zero.q q0
+    ee.vld.128.ip q1, a2, 16
+    ee.vzip.8 q0, q1
+    ee.vst.128.ip q0, a3, 16
+    ee.vst.128.ip q1, a3, 16
+1:  retw
+    .size nomi_widen_i8, .-nomi_widen_i8
+
+    .section .rodata.nomi_half8, "a", @progbits
+    .p2align 4
+.Lnomi_half8:
+    .short 128,128,128,128,128,128,128,128
+    .section .text.nomi_narrow_i16, "ax", @progbits
+    .align 4
+    .global nomi_narrow_i16
+    .type nomi_narrow_i16, @function
+nomi_narrow_i16:
+    entry sp, 16
+    movi a6, .Lnomi_half8
+    ee.vld.128.ip q2, a6, 0
+    loopnez a4, 1f
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a2, 16
+    ee.vadds.s16 q0, q0, q2
+    ee.vadds.s16 q1, q1, q2
+    ee.vunzip.8 q0, q1
+    ee.vst.128.ip q1, a3, 16
+1:  retw
+    .size nomi_narrow_i16, .-nomi_narrow_i16
+
 // q7 converts signed activations to compact table offsets before extraction.
     .section .rodata.nomi_lut_flip, "a", @progbits
     .p2align 4
