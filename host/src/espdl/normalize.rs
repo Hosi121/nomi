@@ -3,6 +3,62 @@ use super::reader::{Attr, Graph, Node};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 
+/// Several branches may widen one INT8 tensor before reducing it. Share
+/// identical INT16 conversions and delay the other exponents until needed.
+/// Only cross reductions of this same group, never a producer dependency.
+pub(super) fn schedule_widening(g: &mut Graph<'_>) {
+    let mut aliases = HashMap::<String, String>::new();
+    let mut pending = Vec::<Node>::new();
+    let mut converted = HashMap::<_, String>::new();
+    let mut source = None;
+    for mut node in std::mem::take(&mut g.nodes) {
+        for name in &mut node.ins {
+            if let Some(original) = aliases.get(name) {
+                name.clone_from(original);
+            }
+        }
+        if node.op == "RequantizeLinear"
+            && let ([x, params @ ..], [y]) = (node.ins.as_slice(), node.outs.as_slice())
+            && g.vals.get(x).is_some_and(|v| v.dtype == 3)
+            && let Some(out) = g.vals.get(y).filter(|v| v.dtype == 5)
+            && !g.outputs.contains(y)
+            // Exporters give equivalent scales and zero points distinct
+            // names. Compare their contents and never move dynamic inputs.
+            && let Some(constants) = params.iter().map(|p| {
+                g.constants.get(p).map(|t| (t.dtype, &t.dims, &t.exp, t.raw))
+            }).collect::<Option<Vec<_>>>()
+        {
+            if source.as_ref() != Some(x) {
+                g.nodes.append(&mut pending);
+                converted.clear();
+                source = Some(x.clone());
+            }
+            let key = (out.exp, constants);
+            if let Some(original) = converted.get(&key) {
+                aliases.insert(y.clone(), original.clone());
+            } else {
+                converted.insert(key, y.clone());
+                pending.push(node);
+            }
+            continue;
+        }
+        if node.op == "ReduceMean"
+            && converted.values().any(|y| y == &node.ins[0])
+            && node.ins[1..].iter().all(|n| g.constants.contains_key(n))
+        {
+            if let Some(i) = pending.iter().position(|cast| cast.outs[0] == node.ins[0]) {
+                g.nodes.push(pending.remove(i));
+            }
+        } else {
+            g.nodes.append(&mut pending);
+            converted.clear();
+            source = None;
+        }
+        g.nodes.push(node);
+    }
+    g.nodes.append(&mut pending);
+}
+
 pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
     let mut nodes = Vec::with_capacity(g.nodes.len());
     let read: HashSet<String> = g

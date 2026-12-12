@@ -930,6 +930,9 @@ fn compile_graph(
         "quantized pack outputs must be INT8 or INT16"
     );
     let shapes = shape::infer(&g)?;
+    if small {
+        normalize::schedule_widening(&mut g);
+    }
     insert_zeros::fuse(&mut g, &shapes)?;
     let (joined, skip) = joined_inputs(&g, &shapes)?;
     let steps: Vec<_> = steps(&g)
@@ -1324,6 +1327,64 @@ fn compile_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_plan_shares_equal_casts_but_keeps_distinct_or_observable_results() {
+        use reader::{Tensor, Value};
+        let node = |op: &str, x: &str, scale: &str, out: &str| Node {
+            name: out.into(),
+            op: op.into(),
+            ins: vec![x.into(), scale.into()],
+            outs: vec![out.into()],
+            attrs: HashMap::new(),
+        };
+        let value = |dtype, exp| Value {
+            dims: vec![16],
+            dtype,
+            exp,
+        };
+        let constant = |raw: &'static [u8]| Tensor {
+            dims: vec![1],
+            dtype: 3,
+            exp: vec![0],
+            raw,
+        };
+        let mut g = Graph {
+            nodes: vec![
+                node("RequantizeLinear", "x", "s", "a"),
+                node("RequantizeLinear", "x", "dup", "b"),
+                node("RequantizeLinear", "x", "s", "c"),
+                node("RequantizeLinear", "x", "other", "d"),
+                node("ReduceMean", "a", "axes", "m"),
+                node("ReduceMean", "b", "axes", "n"),
+                node("Sub", "c", "b", "z"),
+                node("RequantizeLinear", "x", "s", "e"),
+                node("RequantizeLinear", "x", "s", "out"),
+            ],
+            vals: HashMap::from([
+                ("x".into(), value(3, -1)),
+                ("a".into(), value(5, -8)),
+                ("b".into(), value(5, -8)),
+                ("c".into(), value(5, -9)),
+                ("d".into(), value(5, -8)),
+                ("e".into(), value(5, -8)),
+                ("out".into(), value(5, -8)),
+            ]),
+            constants: HashMap::from([
+                ("s".into(), constant(&[1])),
+                ("dup".into(), constant(&[1])),
+                ("other".into(), constant(&[2])),
+                ("axes".into(), constant(&[0])),
+            ]),
+            input: "x".into(),
+            outputs: vec!["out".into()],
+        };
+        normalize::schedule_widening(&mut g);
+        let names: Vec<_> = g.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "m", "n", "c", "d", "z", "e", "out"]);
+        assert_eq!(g.nodes[2].ins[0], "a");
+        assert_eq!(g.nodes[5].ins, ["c", "a"]);
+    }
 
     #[test]
     fn fusion_crosses_an_independent_branch_and_keeps_observable_intermediates() {
