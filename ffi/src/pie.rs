@@ -439,8 +439,14 @@ impl BlockKernel for Pie {
             return false;
         }
         let pixels = (input.len() - 16) / stride + 1;
-        // Up to 4096 signed bytes fit exactly in every S3 20-bit lane.
-        if pixels > 4096 {
+        // Even an all-(-128) input fits a signed 20-bit S3 lane through
+        // 2^12 samples. Each signed 32-bit P4 lane holds 2^24 samples.
+        let limit = if cfg!(target_arch = "xtensa") {
+            1 << 12
+        } else {
+            1 << 24
+        };
+        if pixels > limit {
             return false;
         }
         #[cfg(target_arch = "xtensa")]
