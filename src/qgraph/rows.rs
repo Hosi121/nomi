@@ -966,11 +966,16 @@ mod tests {
                 for (pixel, cell) in layer.input.chunks_exact(ic).zip(out.chunks_exact_mut(oc)) {
                     for (j, x) in cell.iter_mut().enumerate() {
                         let weights = &layer.weights[j / 16 * 16 * ic..];
-                        let mut sum = layer.bias[j];
+                        let suffixes = if layer.rounding == Rounding::HalfUp {
+                            j / 16
+                        } else {
+                            0
+                        };
+                        let mut sum = layer.bias[j + suffixes];
                         for (i, &v) in pixel.iter().enumerate() {
                             sum += i32::from(v) * i32::from(weights[16 * i + j % 16]);
                         }
-                        *x = crate::quant::requantize(sum, layer.shifts[j], Rounding::HalfEven);
+                        *x = crate::quant::requantize(sum, layer.shifts[j], layer.rounding);
                     }
                 }
                 true
@@ -980,39 +985,60 @@ mod tests {
             let (ic, oc) = (16, 32);
             let pixels = h * w;
             let mut data: Vec<i8> = (0..pixels * (ic + oc)).map(|v| (v * 13) as i8).collect();
-            let mut bank = vec![0u32; (ic * oc + 5 * oc) / 4];
-            let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut bank);
-            for (i, x) in raw[..ic * oc].iter_mut().enumerate() {
-                *x = (i * 17) as u8;
+            for mode in [Rounding::HalfEven, Rounding::HalfUp] {
+                let bias_bytes = if mode == Rounding::HalfUp {
+                    2 * 68
+                } else {
+                    2 * 64
+                };
+                let offset = ic * oc + bias_bytes;
+                let mut bank = vec![0u32; (offset + oc) / 4];
+                let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut bank);
+                for (i, x) in raw[..ic * oc].iter_mut().enumerate() {
+                    *x = (i * 17) as u8;
+                }
+                if mode == Rounding::HalfUp {
+                    raw[ic * oc + 64..ic * oc + 68].fill(255);
+                    raw[offset - 4..offset].fill(255);
+                }
+                raw[offset..].fill(9);
+                let op = Op::Conv {
+                    src: span(0, pixels * ic),
+                    dst: span(pixels * ic, pixels * oc),
+                    weights: span(0, ic * oc),
+                    bias: span(ic * oc, bias_bytes),
+                    shifts: span(offset, oc),
+                    hwc: [h as u32, w as u32, ic as u32],
+                    kernel: [1; 2],
+                    stride: [1; 2],
+                    pad: [0; 2],
+                    groups: 1,
+                    lut: None,
+                };
+                let mut expected = data.clone();
+                op.execute(raw, mode, &mut expected).unwrap();
+                let bands = Bands(AtomicUsize::new(0));
+                op.execute_with(raw, mode, &mut data, &bands, &Threads)
+                    .unwrap();
+                assert_eq!(data, expected);
+                assert_eq!(bands.0.load(Ordering::Relaxed), 2);
+                if mode == Rounding::HalfUp {
+                    // One finite limit keeps the entire layer on the per-block path.
+                    raw[offset - 1] = 0;
+                    op.execute_with(raw, mode, &mut data, &bands, &Threads)
+                        .unwrap();
+                    assert_eq!(data, expected);
+                    assert_eq!(bands.0.load(Ordering::Relaxed), 2);
+                    raw[offset - 1] = 255;
+                }
+                // Do not offer an unchecked accumulator to the layer kernel.
+                raw[ic * oc..ic * oc + 4].copy_from_slice(&i32::MIN.to_le_bytes());
+                assert_eq!(
+                    op.execute_with(raw, mode, &mut data, &bands, &Threads),
+                    Err(Error::InvalidQuantization)
+                );
+                assert_eq!(bands.0.load(Ordering::Relaxed), 2);
             }
-            raw[ic * oc + 4 * oc..].fill(9);
-            let op = Op::Conv {
-                src: span(0, pixels * ic),
-                dst: span(pixels * ic, pixels * oc),
-                weights: span(0, ic * oc),
-                bias: span(ic * oc, 4 * oc),
-                shifts: span(ic * oc + 4 * oc, oc),
-                hwc: [h as u32, w as u32, ic as u32],
-                kernel: [1; 2],
-                stride: [1; 2],
-                pad: [0; 2],
-                groups: 1,
-                lut: None,
-            };
-            let mut expected = data.clone();
-            op.execute(raw, Rounding::HalfEven, &mut expected).unwrap();
-            let bands = Bands(AtomicUsize::new(0));
-            op.execute_with(raw, Rounding::HalfEven, &mut data, &bands, &Threads)
-                .unwrap();
-            assert_eq!(data, expected);
-            assert_eq!(bands.0.load(Ordering::Relaxed), 2);
-            // Do not offer an unchecked accumulator to the layer kernel.
-            raw[ic * oc..ic * oc + 4].copy_from_slice(&i32::MIN.to_le_bytes());
-            assert_eq!(
-                op.execute_with(raw, Rounding::HalfEven, &mut data, &bands, &Threads),
-                Err(Error::InvalidQuantization)
-            );
-            assert_eq!(bands.0.load(Ordering::Relaxed), 2);
         }
     }
 
