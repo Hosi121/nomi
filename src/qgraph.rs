@@ -605,6 +605,74 @@ fn average_channels(
 }
 
 impl Op {
+    /// Destination occupied by this operator when its row workers have joined.
+    pub fn destination(&self) -> Span {
+        use Op::*;
+        use wide::WideOp as W;
+        match *self {
+            Conv { dst, .. }
+            | AlignedConv { dst, .. }
+            | Lut { dst, .. }
+            | Add { dst, .. }
+            | Copy { dst, .. }
+            | Pool { dst, .. }
+            | Upsample2x { dst, .. }
+            | MatMul { dst, .. }
+            | Softmax { dst, .. }
+            | JoinedPointwise { dst, .. }
+            | PadCopy { dst, .. }
+            | ReadInput { dst, .. }
+            | GlobalAverage { dst, .. }
+            | PRelu { dst, .. }
+            | Fill { dst, .. }
+            | Mul { dst, .. }
+            | AveragePool { dst, .. }
+            | AddConstant { dst, .. }
+            | UpsampleNearest { dst, .. }
+            | Wide(
+                W::Requant { dst, .. }
+                | W::Lookup { dst, .. }
+                | W::Conv { dst, .. }
+                | W::Binary { dst, .. }
+                | W::Average { dst, .. },
+            ) => dst,
+            #[cfg(feature = "espdl-transformer")]
+            Attention(op) => op.dst,
+            #[cfg(feature = "espdl-transformer")]
+            Transformer(op) => {
+                use transformer::TransformerOp::*;
+                match op {
+                    LayerNorm { dst, .. } | Rotary { dst, .. } => dst,
+                }
+            }
+            #[cfg(feature = "espdl-transformer")]
+            Tensor(op) => {
+                use tensor::TensorOp::*;
+                match op {
+                    Reduce { dst, .. }
+                    | Bilinear { dst, .. }
+                    | Broadcast { dst, .. }
+                    | Clip { dst, .. }
+                    | Logit { dst, .. }
+                    | Softmax16 { dst, .. }
+                    | Quantize16 { dst, .. } => dst,
+                }
+            }
+            #[cfg(feature = "espdl-transformer")]
+            Detector(op) => {
+                use detector::DetectorOp::*;
+                match op {
+                    ProposalIndices { dst, .. }
+                    | Gather { dst, .. }
+                    | TopValues { dst, .. }
+                    | Deformable { dst, .. }
+                    | GatedNorm { dst, .. }
+                    | Boxes { dst, .. } => dst,
+                }
+            }
+        }
+    }
+
     pub fn execute(&self, data: &[u8], rounding: Rounding, arena: &mut [i8]) -> Result<(), Error> {
         self.execute_with(data, rounding, arena, &Portable, &rows::Serial)
     }
@@ -1524,6 +1592,13 @@ impl Op {
 
 type InputReader<'a> = dyn FnMut(usize, &mut [i8]) -> Result<(), Error> + 'a;
 
+fn notify(mut completed: impl FnMut()) -> impl FnMut(&Op, &[i8]) -> Result<(), Error> {
+    move |_, _| {
+        completed();
+        Ok(())
+    }
+}
+
 // Little-endian header words after magic: arena bytes, input start/len/exponent,
 // output count, operation bytes, weight bytes, target rounding (0 S3, 1 P4).
 pub struct Model<'a> {
@@ -1591,6 +1666,10 @@ impl<'a> Model<'a> {
     }
     pub fn arena_bytes(&self) -> usize {
         self.words[0] as usize
+    }
+    /// Unmodified parameter bank used by the decoded operators.
+    pub fn parameters(&self) -> &'a [u8] {
+        self.weights
     }
     fn exponent(&self, descriptor: u32) -> i32 {
         if self.words[7] & TYPED_IO == 0 {
@@ -1701,7 +1780,30 @@ impl<'a> Model<'a> {
         if !self.streams_input() {
             read(0, self.input_mut(arena)?)?;
         }
-        self.run_plan(arena, Some(&mut read), completed, backend, executor)
+        self.run_plan(arena, Some(&mut read), notify(completed), backend, executor)
+    }
+
+    /// Diagnostic replay. Borrow the declared destination immediately after
+    /// each operator, before its storage can be reused. Zero the arena before
+    /// replaying a trace when comparing partially written destinations.
+    pub fn run_observed<K: BlockKernel>(
+        &self,
+        arena: &mut [i8],
+        mut read: impl FnMut(usize, &mut [i8]) -> Result<(), Error>,
+        mut observe: impl FnMut(&[i8]) -> Result<(), Error>,
+        backend: &K,
+        executor: &impl RowExecutor<K>,
+    ) -> Result<(), Error> {
+        if !self.streams_input() {
+            read(0, self.input_mut(arena)?)?;
+        }
+        self.run_plan(
+            arena,
+            Some(&mut read),
+            |op, data| observe(op.destination().read(data)?),
+            backend,
+            executor,
+        )
     }
 
     /// Complete all spatial bands of an operator before its output can be reused.
@@ -1712,7 +1814,7 @@ impl<'a> Model<'a> {
         backend: &K,
         executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
-        self.run_plan(arena, None, completed, backend, executor)
+        self.run_plan(arena, None, notify(completed), backend, executor)
     }
 
     // Share one decoder stack frame between the resident and streamed routes.
@@ -1723,7 +1825,7 @@ impl<'a> Model<'a> {
         &self,
         arena: &mut [i8],
         mut read: Option<&mut InputReader<'_>>,
-        mut completed: impl FnMut(),
+        mut completed: impl FnMut(&Op, &[i8]) -> Result<(), Error>,
         backend: &K,
         executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
@@ -1754,7 +1856,7 @@ impl<'a> Model<'a> {
             } else {
                 op.execute_with(self.weights, self.rounding, arena, backend, executor)?;
             }
-            completed();
+            completed(&op, arena)?;
         }
         Ok(())
     }

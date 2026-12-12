@@ -71,6 +71,21 @@ void nomi_join(nomi_worker_t *w) {
 extern int32_t nomi_i8_run_dispatched(nomi_worker_t *, const uint8_t *, size_t, int8_t *,
                                       size_t, void (*)(void), const nomi_i8_reader_t *);
 
+extern int32_t nomi_i8_observe_dispatched(nomi_worker_t *, const uint8_t *, size_t, int8_t *,
+                                          size_t, const nomi_i8_reader_t *, void (*)(const int8_t *, size_t));
+
+int32_t nomi_i8_observe(nomi_worker_t *w, const uint8_t *model, size_t bytes,
+                        int8_t *arena, size_t arena_bytes, const nomi_i8_reader_t *reader,
+                        void (*observe)(const int8_t *, size_t)) {
+    if (w) {
+        xSemaphoreTake(w->lock, portMAX_DELAY);
+        w->calls = 0;
+    }
+    int32_t result = nomi_i8_observe_dispatched(w, model, bytes, arena, arena_bytes, reader, observe);
+    if (w) xSemaphoreGive(w->lock);
+    return result;
+}
+
 static int32_t i8_locked(nomi_worker_t *w, const uint8_t *model, size_t bytes, int8_t *arena,
                          size_t arena_bytes, void (*after_op)(void), const nomi_i8_reader_t *reader) {
     if (!w) return -1;

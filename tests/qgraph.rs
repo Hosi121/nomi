@@ -316,6 +316,37 @@ fn row_reader_retries_and_checks_each_source_extent_before_calling_back() {
         .unwrap();
     assert_eq!(arena, [1, 2, 3, 3, 4, 5]);
 
+    let mut observed = Vec::new();
+    model
+        .run_observed(
+            &mut arena,
+            |offset, dst| {
+                dst.copy_from_slice(&[9, 8, 7, 6, 5][offset..][..dst.len()]);
+                Ok(())
+            },
+            |dst| {
+                observed.push(dst.to_vec());
+                Ok(())
+            },
+            &nomi::qgraph::Portable,
+            &nomi::qgraph::Serial,
+        )
+        .unwrap();
+    assert_eq!(observed, [[9, 8, 7], [7, 6, 5]]);
+    let mut reads = 0;
+    let result = model.run_observed(
+        &mut arena,
+        |_, dst| {
+            reads += 1;
+            dst.fill(1);
+            Ok(())
+        },
+        |_| Err(Error::ReadFailed),
+        &nomi::qgraph::Portable,
+        &nomi::qgraph::Serial,
+    );
+    assert_eq!((result, reads), (Err(Error::ReadFailed), 1));
+
     let bad = pack(u32::MAX);
     let mut calls = 0;
     let result = Model::load(bytemuck::cast_slice(&bad))

@@ -476,6 +476,78 @@ pub unsafe extern "C" fn nomi_i8_run_dispatched(
     }
 }
 
+fn quant_backend() -> impl nomi::qgraph::BlockKernel + Sync {
+    #[cfg(all(
+        feature = "esp-pie",
+        any(target_arch = "xtensa", target_arch = "riscv32")
+    ))]
+    let backend = pie::Pie;
+    #[cfg(not(all(
+        feature = "esp-pie",
+        any(target_arch = "xtensa", target_arch = "riscv32")
+    )))]
+    let backend = nomi::qgraph::Portable;
+    backend
+}
+
+fn quant_read(
+    reader: &QuantReader,
+) -> Option<impl FnMut(usize, &mut [i8]) -> Result<(), Error> + '_> {
+    let read = reader.read?;
+    Some(move |at, dst: &mut [i8]| {
+        if read(reader.user, at, dst.as_mut_ptr(), dst.len()) == 0 {
+            Ok(())
+        } else {
+            Err(Error::ReadFailed)
+        }
+    })
+}
+
+/// # Safety
+/// The mapping, arena and reader follow nomi_i8_run_from_reader. The worker
+/// must be null or exclusively acquired. observe only borrows its input until
+/// it returns and may not mutate it or reenter this worker.
+#[cfg(feature = "esp-dual-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_observe_dispatched(
+    worker: *mut core::ffi::c_void,
+    ptr: *const u8,
+    len: usize,
+    arena: *mut i8,
+    arena_bytes: usize,
+    reader: *const QuantReader,
+    observe: Option<extern "C" fn(*const i8, usize)>,
+) -> i32 {
+    if reader.is_null()
+        || !reader.is_aligned()
+        || arena.is_null()
+        || arena_bytes > isize::MAX as usize
+    {
+        return -1;
+    }
+    let (Some(read), Some(observe)) = (quant_read(unsafe { &*reader }), observe) else {
+        return -1;
+    };
+    let model = match unsafe { quantized(ptr, len) } {
+        Ok(model) => model,
+        Err(e) => return e,
+    };
+    let arena = unsafe { slice::from_raw_parts_mut(arena, arena_bytes) };
+    let rows = unsafe { rows::DeviceRows::from_raw(worker) };
+    model
+        .run_observed(
+            arena,
+            read,
+            |output| {
+                observe(output.as_ptr(), output.len());
+                Ok(())
+            },
+            &quant_backend(),
+            &rows,
+        )
+        .map_or_else(status, |_| 0)
+}
+
 unsafe fn run_i8(
     _worker: *mut core::ffi::c_void,
     ptr: *const u8,
@@ -492,16 +564,7 @@ unsafe fn run_i8(
         Ok(m) => m,
         Err(e) => return e,
     };
-    #[cfg(all(
-        feature = "esp-pie",
-        any(target_arch = "xtensa", target_arch = "riscv32")
-    ))]
-    let backend = pie::Pie;
-    #[cfg(not(all(
-        feature = "esp-pie",
-        any(target_arch = "xtensa", target_arch = "riscv32")
-    )))]
-    let backend = nomi::qgraph::Portable;
+    let backend = quant_backend();
     let arena = unsafe { slice::from_raw_parts_mut(arena, arena_bytes) };
     let completed = || {
         if let Some(f) = after_op {
@@ -513,22 +576,10 @@ unsafe fn run_i8(
     #[cfg(not(feature = "esp-dual-core"))]
     let rows = nomi::qgraph::Serial;
     let result = if let Some(reader) = reader {
-        let Some(read) = reader.read else {
+        let Some(read) = quant_read(reader) else {
             return -1;
         };
-        m.run_from_reader_scheduled(
-            arena,
-            |at, dst| {
-                if read(reader.user, at, dst.as_mut_ptr(), dst.len()) == 0 {
-                    Ok(())
-                } else {
-                    Err(nomi::Error::ReadFailed)
-                }
-            },
-            completed,
-            &backend,
-            &rows,
-        )
+        m.run_from_reader_scheduled(arena, read, completed, &backend, &rows)
     } else {
         m.run_scheduled(arena, completed, &backend, &rows)
     };

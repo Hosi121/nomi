@@ -65,6 +65,12 @@ int32_t nomi_i8_run_from_reader(const uint8_t *model, size_t bytes, int8_t *aren
 // the same worker. Destroy only after all uses have returned.
 typedef struct nomi_worker nomi_worker_t;
 nomi_worker_t *nomi_worker_create(void);
+// Diagnostic replay with a fresh reader. Pass NULL worker for serial execution.
+// observe borrows each operator's output only during the callback. Do not
+// modify or retain it. Clear the arena first for repeatable partial writes.
+int32_t nomi_i8_observe(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
+                        int8_t *arena, size_t arena_bytes, const nomi_i8_reader_t *reader,
+                        void (*observe)(const int8_t *, size_t));
 int32_t nomi_i8_run_dual(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
                          int8_t *arena, size_t arena_bytes, void (*after_op)(void));
 int32_t nomi_i8_run_dual_from_reader(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
