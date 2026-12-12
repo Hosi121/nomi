@@ -1109,7 +1109,7 @@ nomi_copy_rows:
     .size nomi_copy_rows, .-nomi_copy_rows
 
 // Keep the tile count, pixel increments, shifts and end cursor across pixels.
-.macro nomi_point_kernel name, partial
+.macro nomi_point_kernel name, partial, halfwords=0
     .section .text.\name, "ax", @progbits
     .p2align 2
     .global \name
@@ -1131,7 +1131,7 @@ nomi_copy_rows:
     esp.vld.128.ip q7, a2, 16
     addi t2, t2, -1
     mv t6, a2
-    .if !\partial
+    .if !\partial && !\halfwords
         bnez t2, 5f
         lw t4, 116(a0)
         li a5, 4
@@ -1159,6 +1159,15 @@ nomi_copy_rows:
         beq t4, a4, .Lpartial_done\@
         esp.vst.h.64.ip q0, a3, 8
 .Lpartial_done\@:
+    .elseif \halfwords
+        // A complete block can start two bytes into a row. Do not write
+        // adjacent class scores beyond the sixteen live lanes.
+        nomi_fused_lut
+        .irp i,0,1,2,3,4,5,6,7
+            esp.movi.16.a q0, t4, \i
+            sh t4, (2 * \i)(a3)
+        .endr
+        addi a3, a3, 16
     .else
         nomi_fused_lut
         esp.vst.128.ip q0, a3, 16
@@ -1170,7 +1179,7 @@ nomi_copy_rows:
     j 5b
 6:  esp.movx.w.cfg t5
     ret
-    .if !\partial
+    .if !\partial && !\halfwords
 // With one input vector the hardware loop can advance complete pixels.
 .Lpoint16_relu\@:
     addi a5, t3, 16
@@ -1200,6 +1209,7 @@ nomi_copy_rows:
 .endm
 nomi_point_kernel nomi_point_strip16, 0
 nomi_point_kernel nomi_point_partial16, 1
+nomi_point_kernel nomi_point_pairs16, 0, 1
 
 // Pair each eight-byte input with eight rows of 8 or 16 output weights.
 // Adjacent pixels can alternate between 16-byte and 8-byte alignment.

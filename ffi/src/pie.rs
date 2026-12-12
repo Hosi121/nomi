@@ -83,6 +83,8 @@ unsafe extern "C" {
     fn nomi_point8in_partial16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point8in_partial8(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point_partial16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_point_pairs16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point_strip16(
         param: &Projection,
         x: *const i8,
@@ -913,6 +915,28 @@ impl BlockKernel for Pie {
 
     fn convolve(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
         if !block.supports_aligned_strips(out) {
+            #[cfg(target_arch = "riscv32")]
+            if block.lanes() == 16
+                && (block.output_channels() | out.as_ptr() as usize) & 1 == 0
+                && block.filter_geometry()[..2] == [1, 1]
+                && block.supports_padded_windows()
+                && let Some(mut params) = Projection::new(&block.channels, None)
+                && (block.channels.lut.is_none() || !params.needs_software_lut())
+            {
+                return block.visit_padded_windows(out, |strip, dest| {
+                    params.set_strip(&strip, dest, false);
+                    // Full aligned input and weight vectors, with exactly
+                    // eight halfword stores per pixel on an even pitch.
+                    unsafe {
+                        nomi_point_pairs16(
+                            &params,
+                            strip.input.as_ptr(),
+                            strip.weights.as_ptr(),
+                            dest.as_mut_ptr(),
+                        );
+                    }
+                });
+            }
             let done = compact_projection(block, out);
             // Release the direct projection's parameter blocks before
             // gathering a patch and unpacking partial sums on S3.

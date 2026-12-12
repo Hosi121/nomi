@@ -362,6 +362,11 @@ impl ConvBlock<'_> {
         self.spec.groups != 1
     }
 
+    /// Distance in bytes between consecutive output pixels.
+    pub fn output_channels(&self) -> usize {
+        self.spec.output().channels
+    }
+
     /// The complete input rows intersecting this output band, including its halo.
     pub fn input_band(&self, output_bytes: usize) -> &[i8] {
         let i = self.spec.input();
