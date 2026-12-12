@@ -126,6 +126,31 @@ nomi_mac16:
     retw
     .size nomi_mac16, .-nomi_mac16
 
+// One bounded group ending mid-vector. The last sixteen filter rows
+// overlap the preceding group of taps. Leading zeros in a6 suppress
+// the overlap without reading past either the input or the filter.
+    .section .text.nomi_mac_suffix16, "ax", @progbits
+    .align 4
+    .global nomi_mac_suffix16
+    .type nomi_mac_suffix16, @function
+nomi_mac_suffix16:
+    entry sp, 16
+    ee.zero.qacc
+    nomi_dense_row a5
+    mov a4, a7
+    ee.vld.128.ip q0, a6, 0
+    ee.vld.128.ip q1, a4, 16
+    ee.vld.128.ip q2, a4, 16
+    nomi_mac14
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
+    ee.st.qacc_l.l.128.ip a2, 16
+    ee.st.qacc_l.h.32.ip a2, 16
+    ee.st.qacc_h.l.128.ip a2, 16
+    ee.st.qacc_h.h.32.ip a2, 4
+    retw
+    .size nomi_mac_suffix16, .-nomi_mac_suffix16
+
 .macro nomi_load_bias
     mov a8, a2
     ee.ld.qacc_l.l.128.ip a8, 16

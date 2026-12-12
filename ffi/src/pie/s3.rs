@@ -12,7 +12,7 @@ pub(super) struct Packed([Half; 2]);
 const _: () = assert!(core::mem::size_of::<Packed>() == 64);
 
 impl Packed {
-    #[inline]
+    #[inline(always)]
     pub(super) fn lane(&self, lane: usize) -> i32 {
         let words = &self.0[lane / 8].0;
         let bit = lane % 8 * 20;
@@ -26,6 +26,14 @@ impl Packed {
 }
 
 unsafe extern "C" {
+    fn nomi_mac_suffix16(
+        out: *mut Packed,
+        input: *const i8,
+        weights: *const i8,
+        tiles: usize,
+        suffix: *const i8,
+        last_weights: *const i8,
+    );
     fn nomi_range_i8(bounds: *mut LaneBounds, x: *const i8, blocks: usize);
     fn nomi_weight_sums(w: *const i8, taps: usize, stride: usize, output: *mut [Packed; 2]);
 }
@@ -166,6 +174,83 @@ fn short_filter_fits(initial: &[i32; 16], taps: usize) -> bool {
         && initial
             .iter()
             .all(|b| b.unsigned_abs() <= 524287 - (taps as u32) * 16384)
+}
+
+// A single large input can invalidate the 20-bit bound of an entire
+// gathered filter. Split at a vector boundary, add the two raw sums in
+// i32 and apply the rounding and activation only once.
+#[inline(never)]
+pub(super) fn compact_parts(block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
+    let channels = &block.channels;
+    let weights = channels.weights;
+    let shift = channels.shifts[0];
+    let taps = weights.len() / 16;
+    let tiles = taps.div_ceil(16);
+    // Both parts contain a complete vector. Use the small patch buffer
+    // and include the final partial vector in the per-lane weight bound.
+    if !(3..=14).contains(&tiles)
+        || weights.as_ptr() as usize & 15 != 0
+        || channels.rounding != Rounding::HalfUp
+        || !(1..=19).contains(&shift)
+        || channels.shifts.iter().any(|&s| s != shift)
+        || tiles.div_ceil(2) > Pie.tile_limit(weights)
+    {
+        return false;
+    }
+    let split = tiles / 2;
+    let tail = taps - (tiles - 1) * 16;
+    let half = 1 << (shift - 1);
+    if channels
+        .bias
+        .iter()
+        .any(|&b| b > i32::MAX - half - taps as i32 * 16384)
+    {
+        return false;
+    }
+    let bias = channels.bias.map(|b| b + half);
+    #[repr(align(16))]
+    struct Vector([i8; 16]);
+    let mut suffix = Vector([0; 16]);
+    block.visit_compact_patches(out, |input, cell| {
+        suffix.0[16 - tail..].copy_from_slice(&input[taps - tail..]);
+        let mut first = MaybeUninit::<Packed>::uninit();
+        let mut second = MaybeUninit::<Packed>::uninit();
+        // The visitor supplies an aligned input with exactly `taps` elements.
+        // The suffix reads the final sixteen rows, with all non-tail inputs
+        // zeroed. Both stores initialize all ten words of Packed.
+        let (left, right) = unsafe {
+            super::nomi_mac16(
+                first.as_mut_ptr().cast(),
+                input.as_ptr(),
+                weights.as_ptr(),
+                split,
+            );
+            nomi_mac_suffix16(
+                second.as_mut_ptr(),
+                input[split * 16..].as_ptr(),
+                weights[split * 256..].as_ptr(),
+                tiles - 1 - split,
+                suffix.0.as_ptr(),
+                weights[weights.len() - 256..].as_ptr(),
+            );
+            (first.assume_init_ref(), second.assume_init_ref())
+        };
+        // Constant lane numbers turn the packed 20-bit extraction into
+        // fixed shifts, including the values spanning two words.
+        macro_rules! merge {
+            ($($i:literal),*) => {
+                [$(((bias[$i] + left.lane($i) + right.lane($i)) >> shift).clamp(-128, 127) as i8),*]
+            };
+        }
+        let values = merge!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        if let Some(lut) = channels.lut {
+            for (dest, v) in cell.iter_mut().zip(values) {
+                *dest = lut.apply(v);
+            }
+        } else {
+            cell.copy_from_slice(&values);
+        }
+    })
 }
 
 pub(super) fn projection_bias(

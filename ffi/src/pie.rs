@@ -745,7 +745,14 @@ impl BlockKernel for Pie {
 
     fn convolve(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
         if !block.supports_aligned_strips(out) {
-            return compact_projection(block, out);
+            let done = compact_projection(block, out);
+            // Release the direct projection's parameter blocks before
+            // gathering a patch and unpacking partial sums on S3.
+            #[cfg(target_arch = "xtensa")]
+            if !done && block.supports_compact_patches(out) {
+                return s3::compact_parts(block, out);
+            }
+            return done;
         }
         let half_vector = block.filter_geometry()[2] % 16 == 8;
         #[cfg(target_arch = "xtensa")]
