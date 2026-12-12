@@ -950,6 +950,73 @@ mod tests {
     }
 
     #[test]
+    fn pointwise_layer_keeps_absolute_pixels_in_split_and_odd_bands() {
+        use crate::qgraph::{BlockKernel, PointwiseLayer};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Bands(AtomicUsize);
+        impl BlockKernel for Bands {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn pointwise_layer(&self, layer: &PointwiseLayer<'_>, out: &mut [i8]) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let ic = layer.input_channels;
+                let oc = layer.shifts.len();
+                assert_eq!(layer.input.len() / ic, out.len() / oc);
+                for (pixel, cell) in layer.input.chunks_exact(ic).zip(out.chunks_exact_mut(oc)) {
+                    for (j, x) in cell.iter_mut().enumerate() {
+                        let weights = &layer.weights[j / 16 * 16 * ic..];
+                        let mut sum = layer.bias[j];
+                        for (i, &v) in pixel.iter().enumerate() {
+                            sum += i32::from(v) * i32::from(weights[16 * i + j % 16]);
+                        }
+                        *x = crate::quant::requantize(sum, layer.shifts[j], Rounding::HalfEven);
+                    }
+                }
+                true
+            }
+        }
+        for (h, w) in [(3, 5), (4, 3), (1, 7)] {
+            let (ic, oc) = (16, 32);
+            let pixels = h * w;
+            let mut data: Vec<i8> = (0..pixels * (ic + oc)).map(|v| (v * 13) as i8).collect();
+            let mut bank = vec![0u32; (ic * oc + 5 * oc) / 4];
+            let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut bank);
+            for (i, x) in raw[..ic * oc].iter_mut().enumerate() {
+                *x = (i * 17) as u8;
+            }
+            raw[ic * oc + 4 * oc..].fill(9);
+            let op = Op::Conv {
+                src: span(0, pixels * ic),
+                dst: span(pixels * ic, pixels * oc),
+                weights: span(0, ic * oc),
+                bias: span(ic * oc, 4 * oc),
+                shifts: span(ic * oc + 4 * oc, oc),
+                hwc: [h as u32, w as u32, ic as u32],
+                kernel: [1; 2],
+                stride: [1; 2],
+                pad: [0; 2],
+                groups: 1,
+                lut: None,
+            };
+            let mut expected = data.clone();
+            op.execute(raw, Rounding::HalfEven, &mut expected).unwrap();
+            let bands = Bands(AtomicUsize::new(0));
+            op.execute_with(raw, Rounding::HalfEven, &mut data, &bands, &Threads)
+                .unwrap();
+            assert_eq!(data, expected);
+            assert_eq!(bands.0.load(Ordering::Relaxed), 2);
+            // Do not offer an unchecked accumulator to the layer kernel.
+            raw[ic * oc..ic * oc + 4].copy_from_slice(&i32::MIN.to_le_bytes());
+            assert_eq!(
+                op.execute_with(raw, Rounding::HalfEven, &mut data, &bands, &Threads),
+                Err(Error::InvalidQuantization)
+            );
+            assert_eq!(bands.0.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
     fn convolutions_keep_absolute_padding_and_local_output_offsets() {
         // Height, width, kernel, stride, padding. Exercise both temporal halos
         // and odd pointwise maps whose split lands inside an image row.

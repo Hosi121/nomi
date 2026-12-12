@@ -379,6 +379,18 @@ impl<'a> Lookup<'a> {
         }
     }
 }
+
+/// Contiguous pixels for a dense 1×1 layer. Each input vector feeds
+/// all sixteen-lane filter blocks, sharing one stride and lookup table.
+pub struct PointwiseLayer<'a> {
+    pub input: &'a [i8],
+    pub input_channels: usize,
+    pub weights: &'a [i8],
+    pub bias: &'a [i32],
+    pub shifts: &'a [i8],
+    pub lut: Option<Lookup<'a>>,
+}
+
 /// Optional 16-output NHWC multiply-accumulate implementation. The weights
 /// contain one 16-element row per input. Return false without changing sums
 /// to select the portable implementation.
@@ -512,6 +524,11 @@ pub trait BlockKernel {
         _positive: Option<i8>,
         _rounding: Rounding,
     ) -> bool {
+        false
+    }
+    /// Offer a complete, half-even layer with right shifts and INT32
+    /// headroom validated. Decline before writing any output.
+    fn pointwise_layer(&self, _layer: &PointwiseLayer<'_>, _out: &mut [i8]) -> bool {
         false
     }
     /// Run a complete 16-channel block when the target can fuse its convolution
@@ -989,6 +1006,35 @@ impl Op {
                     let row_bytes = o.width * oc;
                     let w = spec.input().width;
                     let h = spec.input().height;
+                    // Offer all channel blocks at once. This avoids repeatedly
+                    // setting up the same strip for small spatial maps.
+                    if rounding == Rounding::HalfEven
+                        && !aligned
+                        && groups == 1
+                        && ic.is_multiple_of(16)
+                        && oc.is_multiple_of(16)
+                        && kernel == [1, 1]
+                        && stride == [1, 1]
+                        && pad == [0, 0]
+                        && ic <= i32::MAX as usize / 16384
+                        && shifts.iter().all(|&s| (0..=31).contains(&s))
+                        && bias
+                            .iter()
+                            .all(|b| b.unsigned_abs() <= i32::MAX as u32 - ic as u32 * 16384)
+                    {
+                        let start = first_row * w * ic;
+                        let layer = PointwiseLayer {
+                            input: &x[start..][..out.len() / oc * ic],
+                            input_channels: ic,
+                            weights,
+                            bias,
+                            shifts,
+                            lut,
+                        };
+                        if backend.pointwise_layer(&layer, out) {
+                            return Ok(());
+                        }
+                    }
                     if aligned && !direct {
                         for (index, (block_bias, weights)) in bias
                             .chunks(16)

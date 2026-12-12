@@ -966,6 +966,74 @@ impl BlockKernel for Pie {
         true
     }
 
+    #[cfg(target_arch = "riscv32")]
+    #[inline(never)]
+    fn pointwise_layer(&self, layer: &nomi::qgraph::PointwiseLayer<'_>, out: &mut [i8]) -> bool {
+        let ic = layer.input_channels;
+        let oc = layer.shifts.len();
+        if out.is_empty()
+            || ic == 0
+            || oc == 0
+            || !out.len().is_multiple_of(oc)
+            || (ic
+                | oc
+                | out.as_ptr() as usize
+                | layer.input.as_ptr() as usize
+                | layer.weights.as_ptr() as usize)
+                & 15
+                != 0
+            || layer.bias.len() != oc
+            || ic.checked_mul(oc) != Some(layer.weights.len())
+            || (out.len() / oc).checked_mul(ic) != Some(layer.input.len())
+        {
+            return false;
+        }
+        let (lookup, column) = if layer.lut.is_some_and(Lookup::is_relu) {
+            (core::ptr::null(), Projection::RELU)
+        } else if let Some(lut) = layer.lut {
+            let Some(table) = native_lookup(lut) else {
+                return false;
+            };
+            table
+        } else {
+            (core::ptr::null(), 0)
+        };
+        let pixels = out.len() / oc;
+        let mut params = Projection {
+            tiles: (ic / 16) as u32,
+            input_step: ic as u32,
+            output_gap: (oc - 16) as u32,
+            lookup,
+            column,
+            ..Projection::default()
+        };
+        for (block, (bias, shift)) in layer
+            .bias
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(layer.shifts.as_chunks::<16>().0)
+            .enumerate()
+        {
+            let base = block * 16;
+            params.bias = bias.map(|v| v as u32);
+            params.shifts = *shift;
+            params.output_end = out[(pixels - 1) * oc + base + 16..].as_ptr();
+            // Each pixel and each bank of ic×16 weights is aligned and
+            // complete. Stop after the last sixteen lanes of this block.
+            unsafe {
+                nomi_point_strip16(
+                    &params,
+                    layer.input.as_ptr(),
+                    layer.weights[base * ic..].as_ptr(),
+                    out[base..].as_mut_ptr(),
+                    pixels,
+                );
+            }
+        }
+        true
+    }
+
     fn convolve(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
         if !block.supports_aligned_strips(out) {
             #[cfg(target_arch = "riscv32")]
