@@ -790,7 +790,7 @@ impl Op {
             #[cfg(feature = "espdl-transformer")]
             Detector(op) => return op.execute(data, rounding, arena),
             #[cfg(feature = "espdl-transformer")]
-            Tensor(op) => return op.execute(data, rounding, arena),
+            Tensor(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]
             Attention(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]

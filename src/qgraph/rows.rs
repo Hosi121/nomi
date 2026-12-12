@@ -921,6 +921,77 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn averaging_two_planes_rounds_all_signed_pairs_in_both_bands() {
+        use crate::qgraph::tensor::TensorOp;
+        let n = 256 * 256;
+        let mut data = vec![0; 3 * n];
+        for i in 0..n {
+            data[i] = (i / 256) as i8;
+            data[n + i] = i as i8;
+        }
+        let op = Op::Tensor(TensorOp::Reduce {
+            src: span(0, n * 2),
+            dst: span(n * 2, n),
+            axis_len: 2,
+            inner: n as u32,
+            wide: false,
+            factor: 0.5,
+        });
+        for rounding in [Rounding::HalfEven, Rounding::HalfUp] {
+            op.execute_with(&[], rounding, &mut data, &Portable, &Threads)
+                .unwrap();
+            for i in 0..n {
+                let sum = f32::from(data[i]) + f32::from(data[n + i]);
+                assert_eq!(data[2 * n + i], rounding.to_i8(sum * 0.5));
+            }
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
+    fn tensor_bands_keep_broadcast_strides_and_bilinear_pixel_positions() {
+        use crate::qgraph::{
+            tensor::TensorOp,
+            wide::{Binary, Operand},
+        };
+        let n = 3 * 5 * 7;
+        let mut data: Vec<i8> = (0..n * 2).map(|i| (i * 37 + 31) as i8).collect();
+        let bank = [128u8, 43, 0, 66, 255];
+        let op = Op::Tensor(TensorOp::Broadcast {
+            left: span(0, n),
+            right: Operand::Constant(span(0, 5)),
+            dst: span(n, n),
+            shape: [1, 1, 3, 5, 7],
+            lhs: [0, 0, 35, 7, 1],
+            rhs: [0, 0, 0, 1, 0],
+            kind: Binary::Mul,
+            wide: false,
+            scale: 1.0 / 64.0,
+        });
+        op.execute_with(&bank, Rounding::HalfEven, &mut data, &Portable, &Threads)
+            .unwrap();
+        for i in 0..n {
+            let v = f32::from(data[i]) * f32::from(bank[i / 7 % 5] as i8) / 64.;
+            assert_eq!(data[n + i], Rounding::HalfEven.to_i8(v));
+        }
+        let upsample = Op::Tensor(TensorOp::Bilinear {
+            src: span(0, 2 * 3 * 7),
+            dst: span(n, n),
+            hwc: [2, 3, 7],
+            output: [3, 5],
+        });
+        let mut expected = data.clone();
+        upsample
+            .execute(&[], Rounding::HalfEven, &mut expected)
+            .unwrap();
+        upsample
+            .execute_with(&[], Rounding::HalfEven, &mut data, &Portable, &Threads)
+            .unwrap();
+        assert_eq!(expected, data);
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn rotary_preserves_table_phase_and_rounding_across_bands() {
         use crate::qgraph::{transformer::TransformerOp, wide::shifted};
         let (width, rows) = (10, 5);

@@ -1,6 +1,6 @@
 //! Portable tensor operations used between quantized transformer blocks.
 use super::{
-    product,
+    RowExecutor, RowWork, product,
     wide::{Binary, Operand, round_f32, shifted},
 };
 use crate::{
@@ -87,11 +87,13 @@ fn coord(i: usize, size: usize, target: usize, round: Rounding) -> (usize, usize
     )
 }
 impl TensorOp {
-    pub(super) fn execute(
+    pub(super) fn execute<K>(
         self,
         bank: &[u8],
         round: Rounding,
         arena: &mut [i8],
+        backend: &K,
+        executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         let arena = bytemuck::cast_slice_mut::<i8, u8>(arena);
         match self {
@@ -111,6 +113,28 @@ impl TensorOp {
                 let row = product(&[n, stride, bytes])?;
                 if !x.len().is_multiple_of(row) || x.len() / n != out.len() || !factor.is_finite() {
                     return Err(Error::Length);
+                }
+                // A pair of contiguous byte planes can be averaged without
+                // a floating conversion or an i64 accumulator. The signed
+                // floor is exact and only odd sums need tie handling.
+                if !wide && n == 2 && factor == 0.5 && x.len() == row {
+                    let (a, b) = x.split_at(stride);
+                    let up = i16::from(round == Rounding::HalfUp);
+                    return executor.run(
+                        backend,
+                        bytemuck::cast_slice_mut(out),
+                        RowWork::new(1, 1),
+                        |_, first, band| {
+                            for (o, (&l, &r)) in
+                                band.iter_mut().zip(a[first..].iter().zip(&b[first..]))
+                            {
+                                let sum = i16::from(l as i8) + i16::from(r as i8);
+                                let floor = sum >> 1;
+                                *o = (floor + (sum & 1 & (floor | up))) as i8;
+                            }
+                            Ok(())
+                        },
+                    );
                 }
                 for (row, output) in x
                     .chunks_exact(row)
@@ -137,32 +161,42 @@ impl TensorOp {
                 if x.len() != product(&[h, w, c])? || out.len() != product(&[oh, ow, c])? {
                     return Err(Error::Length);
                 }
-                for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
-                    let (y0, y1, wy) = coord(i / ow, h, oh, round);
-                    let (x0, x1, wx) = coord(i % ow, w, ow, round);
-                    let mut taps = [
-                        wy * wx,
-                        wy * (16384 - wx),
-                        (16384 - wy) * wx,
-                        (16384 - wy) * (16384 - wx),
-                    ]
-                    .map(|v| (v + 8192) >> 14);
-                    let mut largest = 0;
-                    for j in 1..4 {
-                        if taps[j] > taps[largest] {
-                            largest = j
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(c, 4),
+                    |_, first, band| {
+                        for (local, pixel) in band.chunks_exact_mut(c).enumerate() {
+                            let i = first + local;
+
+                            let (y0, y1, wy) = coord(i / ow, h, oh, round);
+                            let (x0, x1, wx) = coord(i % ow, w, ow, round);
+                            let mut taps = [
+                                wy * wx,
+                                wy * (16384 - wx),
+                                (16384 - wy) * wx,
+                                (16384 - wy) * (16384 - wx),
+                            ]
+                            .map(|v| (v + 8192) >> 14);
+                            let mut largest = 0;
+                            for j in 1..4 {
+                                if taps[j] > taps[largest] {
+                                    largest = j
+                                }
+                            }
+                            taps[largest] += 16384 - taps.iter().sum::<i32>();
+                            let offsets =
+                                [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1].map(|v| v * c);
+                            for (j, o) in pixel.iter_mut().enumerate() {
+                                let sum: i32 = (0..4)
+                                    .map(|k| i32::from(x[offsets[k] + j] as i8) * taps[k])
+                                    .sum();
+                                *o = shifted(i64::from(sum), 14, round).clamp(-128, 127) as i8;
+                            }
                         }
-                    }
-                    taps[largest] += 16384 - taps.iter().sum::<i32>();
-                    let offsets =
-                        [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1].map(|v| v * c);
-                    for (j, o) in pixel.iter_mut().enumerate() {
-                        let sum: i32 = (0..4)
-                            .map(|k| i32::from(x[offsets[k] + j] as i8) * taps[k])
-                            .sum();
-                        *o = shifted(i64::from(sum), 14, round).clamp(-128, 127) as u8;
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Broadcast {
                 left,
@@ -198,23 +232,38 @@ impl TensorOp {
                         return Err(Error::Length);
                     }
                 }
-                for (i, o) in out.chunks_exact_mut(bytes).enumerate() {
-                    let (mut pos, mut ai, mut bi) = (i, 0, 0);
-                    for j in (0..5).rev() {
-                        let ix = pos % dims[j];
-                        pos /= dims[j];
-                        ai += ix * lhs[j] as usize;
-                        bi += ix * rhs[j] as usize;
-                    }
-                    let (l, r) = (read(a, ai, wide), read(b, bi, wide));
-                    let v = match kind {
-                        Binary::Add => (l + r) as f32,
-                        Binary::Sub => (l - r) as f32,
-                        Binary::Mul => (l * r) as f32 * scale,
-                        Binary::Div => l as f32 / r as f32 * scale,
-                    };
-                    store(o, v, round);
-                }
+                // Only decompose the four outer coordinates once per row.
+                // The last stride may be zero (broadcast) on either side.
+                let pitch = dims[4] * bytes;
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(pitch, 4),
+                    |_, first, band| {
+                        let band = bytemuck::cast_slice_mut::<i8, u8>(band);
+                        for (local, output) in band.chunks_exact_mut(pitch).enumerate() {
+                            let (mut pos, mut ai, mut bi) = (first + local, 0, 0);
+                            for j in (0..4).rev() {
+                                let ix = pos % dims[j];
+                                pos /= dims[j];
+                                ai += ix * lhs[j] as usize;
+                                bi += ix * rhs[j] as usize;
+                            }
+                            for (i, o) in output.chunks_exact_mut(bytes).enumerate() {
+                                let l = read(a, ai + i * lhs[4] as usize, wide);
+                                let r = read(b, bi + i * rhs[4] as usize, wide);
+                                let v = match kind {
+                                    Binary::Add => (l + r) as f32,
+                                    Binary::Sub => (l - r) as f32,
+                                    Binary::Mul => (l * r) as f32 * scale,
+                                    Binary::Div => l as f32 / r as f32 * scale,
+                                };
+                                store(o, v, round);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Clip {
                 src,
