@@ -429,10 +429,25 @@ mod tests {
     #[test]
     fn packed_signed_filters_match_the_channel_major_layout_at_each_split() {
         use crate::qgraph::wide::WideOp;
-        for (h, w, ic, kw, oc) in [(1usize, 1, 16, 1, 24), (1, 9, 8, 5, 16), (3, 5, 24, 1, 8)] {
+        for (h, w, ic, kh, kw, oc, step) in [
+            (1usize, 1usize, 16, 1, 1, 24, 1),
+            (1, 9, 8, 1, 5, 16, 1),
+            (3, 5, 24, 1, 1, 8, 1),
+            (1, 1, 8, 3, 3, 8, 2),
+            (1, 6, 16, 3, 3, 16, 1),
+            (5, 1, 8, 3, 3, 16, 1),
+            (2, 2, 24, 3, 3, 8, 1),
+            (4, 2, 16, 3, 3, 8, 2),
+            (5, 7, 8, 3, 3, 24, 1),
+            (5, 7, 16, 3, 3, 16, 2),
+            (6, 8, 24, 3, 3, 24, 2),
+        ] {
+            let pad = usize::from(kh == 3);
             let input = h * w * ic * 2;
-            let output = h * (w - kw + 1) * oc * 2;
-            let taps = kw * ic;
+            let oh = (h + 2 * pad - kh) / step + 1;
+            let ow = (w + 2 * pad - kw) / step + 1;
+            let output = oh * ow * oc * 2;
+            let taps = kh * kw * ic;
             let filter = taps * oc * 2;
             let shifts = filter + oc * 8;
             let mut dense = vec![0u8; shifts + oc];
@@ -449,7 +464,7 @@ mod tests {
                 let start = filter + ch * 8;
                 dense[start..start + 8]
                     .copy_from_slice(&(123_456 - (ch as i64) * 12345).to_le_bytes());
-                dense[shifts + ch] = 9 + (ch % 5) as u8;
+                dense[shifts + ch] = 9 + (ch % 9) as u8;
             }
             packed[filter..].copy_from_slice(&dense[filter..]);
             let mut a: Vec<i8> = (0..input + output + 8)
@@ -461,7 +476,7 @@ mod tests {
             let bias = span(filter, 8 * oc);
             let shifts = span(shifts, oc);
             let hwc = [h as u32, w as u32, ic as u32];
-            let kernel = [1, kw as u32];
+            let kernel = [kh as u32, kw as u32];
             for relu in [false, true] {
                 let normal = Op::Wide(WideOp::Conv {
                     src,
@@ -471,27 +486,44 @@ mod tests {
                     shifts,
                     hwc,
                     kernel,
-                    stride: [1, 1],
-                    pad: [0, 0],
+                    stride: [step as u32; 2],
+                    pad: [pad as u32; 2],
                     groups: 1,
                     relu,
                     weight8: false,
                     activation8: false,
                     dilation: 1,
                 });
-                let fast = Op::Wide(WideOp::PackedConv {
-                    src,
-                    dst,
-                    filter: span(0, filter),
-                    bias,
-                    shifts,
-                    hwc,
-                    kernel,
-                    relu,
+                let fast = Op::Wide(if kh == 3 {
+                    WideOp::PackedConv3x3 {
+                        src,
+                        dst,
+                        filter: span(0, filter),
+                        bias,
+                        shifts,
+                        hwc,
+                        stride: step as u32,
+                        relu,
+                    }
+                } else {
+                    WideOp::PackedConv {
+                        src,
+                        dst,
+                        filter: span(0, filter),
+                        bias,
+                        shifts,
+                        hwc,
+                        kernel,
+                        relu,
+                    }
                 });
                 normal.execute(&dense, Rounding::HalfEven, &mut a).unwrap();
-                fast.execute_with(&packed, Rounding::HalfEven, &mut b, &Portable, &Threads)
-                    .unwrap();
+                if kh == 3 && oh == 1 {
+                    fast.execute(&packed, Rounding::HalfEven, &mut b).unwrap();
+                } else {
+                    fast.execute_with(&packed, Rounding::HalfEven, &mut b, &Portable, &Threads)
+                        .unwrap();
+                }
                 assert_eq!(a, b);
                 let mut broken = packed.clone();
                 broken[filter..filter + 8].copy_from_slice(&i64::MAX.to_le_bytes());
@@ -500,6 +532,38 @@ mod tests {
                     Err(Error::InvalidQuantization)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn broadcast_multiply_rounds_once_even_for_a_split_inside_the_channel_vector() {
+        use crate::qgraph::wide::{Binary, Operand, WideOp};
+        // Values from the 28th (zero-based) operation of PP-OCRv6-rec.
+        // The product is just below a negative tie when scaled by 2^-11.
+        let activations = [-1786i16, 1786, 1, -1, 3, -3, i16::MIN, i16::MAX];
+        let channels = [22485i16, 22485, 1024, 1024, 1024, 1024, i16::MIN, i16::MIN];
+        let expected = [-19609i16, 19609, 0, 0, 2, -2, i16::MAX, i16::MIN];
+        let mut arena = [0i8; 112];
+        for (i, value) in activations
+            .iter()
+            .cycle()
+            .take(24)
+            .chain(&channels)
+            .enumerate()
+        {
+            arena[2 * i..][..2].copy_from_slice(bytemuck::cast_slice(&value.to_le_bytes()));
+        }
+        let op = Op::Wide(WideOp::Binary {
+            left: span(0, 48),
+            right: Operand::Tensor(span(48, 16)),
+            dst: span(64, 48),
+            kind: Binary::Mul,
+            factor: 1.0 / 2048.0,
+        });
+        op.execute_with(&[], Rounding::HalfEven, &mut arena, &Portable, &Threads)
+            .unwrap();
+        for (actual, value) in arena[64..].chunks_exact(2).zip(expected.iter().cycle()) {
+            assert_eq!(bytemuck::cast_slice::<i8, u8>(actual), value.to_le_bytes());
         }
     }
 

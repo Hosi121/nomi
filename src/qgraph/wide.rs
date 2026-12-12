@@ -20,12 +20,17 @@ pub struct Pointwise16<'a> {
     pub output_stride: usize,
 }
 
-/// A valid, unit-stride INT16 projection. Each of the eight filters
-/// shares the same sliding input window. Strides are expressed in bytes.
+/// Eight INT16 filters sharing one sliding window. A window contains `rows`
+/// runs of `row_bytes` input, and eight times as many weight bytes per run.
+/// Strides are in bytes, measured from the start of a run or pixel.
 pub struct Projection16<'a> {
     pub input: &'a [u8],
     pub input_stride: usize,
     pub weights: &'a [u8],
+    pub rows: usize,
+    pub row_bytes: usize,
+    pub input_row_stride: usize,
+    pub weight_row_stride: usize,
     pub biases: &'a [u8; 64],
     pub shifts: &'a [u8; 8],
     pub output_stride: usize,
@@ -34,17 +39,48 @@ pub struct Projection16<'a> {
 }
 
 impl Projection16<'_> {
+    /// Check the exact last load and store of a strided projection before
+    /// passing any pointers to a vector backend.
+    pub fn positions(&self, output_bytes: usize) -> Option<usize> {
+        let last = self.rows.checked_sub(1)?;
+        let weight_bytes = self.row_bytes.checked_mul(8)?;
+        if self.row_bytes == 0
+            || self.input_stride == 0
+            || self.output_stride < 16
+            || self.input_row_stride < self.row_bytes
+            || self.weight_row_stride < weight_bytes
+            || last
+                .checked_mul(self.weight_row_stride)?
+                .checked_add(weight_bytes)?
+                != self.weights.len()
+        {
+            return None;
+        }
+        let window = last
+            .checked_mul(self.input_row_stride)?
+            .checked_add(self.row_bytes)?;
+        let delta = self.input.len().checked_sub(window)?;
+        let steps = delta / self.input_stride;
+        (delta.is_multiple_of(self.input_stride)
+            && steps.checked_mul(self.output_stride)?.checked_add(16)? == output_bytes)
+            .then_some(steps + 1)
+    }
+
     fn portable(&self, out: &mut [u8]) {
+        debug_assert!(self.positions(out.len()).is_some());
         let biases = core::array::from_fn::<_, 8, _>(|lane| {
             i64::from_le_bytes(self.biases[lane * 8..][..8].try_into().unwrap())
         });
         for (pixel, dest) in out.chunks_mut(self.output_stride).enumerate() {
             let mut sums = biases;
-            let x = &self.input[pixel * self.input_stride..];
-            for (i, weights) in self.weights.chunks_exact(16).enumerate() {
-                let value = i64::from(sample(x, i));
-                for (lane, sum) in sums.iter_mut().enumerate() {
-                    *sum += value * i64::from(sample(weights, lane));
+            for row in 0..self.rows {
+                let x = &self.input[pixel * self.input_stride + row * self.input_row_stride..];
+                let w = &self.weights[row * self.weight_row_stride..][..self.row_bytes * 8];
+                for (i, weights) in w.chunks_exact(16).enumerate() {
+                    let value = i64::from(sample(x, i));
+                    for (lane, sum) in sums.iter_mut().enumerate() {
+                        *sum += value * i64::from(sample(weights, lane));
+                    }
                 }
             }
             for (lane, o) in dest[..16].chunks_exact_mut(2).enumerate() {
@@ -172,6 +208,18 @@ pub enum WideOp {
         kernel: [u32; 2],
         relu: bool,
     },
+    /// Dense INT16 3×3, one pixel of zero padding and stride 1 or 2.
+    /// Keep the export's eight output lanes adjacent for each filter tap.
+    PackedConv3x3 {
+        src: Span,
+        dst: Span,
+        filter: Span,
+        bias: Span,
+        shifts: Span,
+        hwc: [u32; 3],
+        stride: u32,
+        relu: bool,
+    },
 }
 
 #[inline]
@@ -216,7 +264,8 @@ pub(super) fn round_f32(value: f32, round: Rounding) -> i16 {
     }) as i16
 }
 
-// Equal-shape INT16 products use P4's integer vector path. Converting
+// P4 multiplies complete vectors as integers, even when a channel
+// vector is reused across pixels. Converting
 // the product to f32 before scaling can introduce a second rounding:
 // 8194² / 65536 is just above 1024.5, but f32 turns it into an exact tie.
 fn product_shift(factor: f32) -> Option<u8> {
@@ -380,8 +429,7 @@ impl WideOp {
                 }
                 let mul_shift = if matches!(kind, Binary::Mul)
                     && round == Rounding::HalfEven
-                    && a.len() == b.len()
-                    && a.len().is_multiple_of(16)
+                    && b.len().is_multiple_of(16)
                 {
                     product_shift(factor)
                 } else {
@@ -576,6 +624,10 @@ impl WideOp {
                                 input,
                                 input_stride: c * 2,
                                 weights: &weights[ch * taps * 2..][..taps * 16],
+                                rows: 1,
+                                row_bytes: taps * 2,
+                                input_row_stride: taps * 2,
+                                weight_row_stride: taps * 16,
                                 biases: biases[ch * 8..][..64].try_into().unwrap(),
                                 shifts: scales[ch..][..8].try_into().unwrap(),
                                 output_stride: count * 2,
@@ -585,6 +637,91 @@ impl WideOp {
                             let dst = &mut band[offset * 2..][..(n - 1) * count * 2 + 16];
                             if !backend.projection16(&block, dst) {
                                 block.portable(dst);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            Self::PackedConv3x3 {
+                src,
+                dst,
+                filter,
+                bias,
+                shifts,
+                hwc,
+                stride,
+                relu,
+            } => {
+                let (sources, out) = separate(arena, dst)?;
+                let input = sources.get(src)?;
+                let weights = filter.read(data)?;
+                let biases = bias.read(data)?;
+                let scales = shifts.read(data)?;
+                let [h, w, c] = hwc.map(|v| v as usize);
+                let oc = scales.len();
+                let step = stride as usize;
+                if !matches!(step, 1 | 2) || !c.is_multiple_of(8) || !oc.is_multiple_of(8) {
+                    return Err(Error::InvalidShape);
+                }
+                let (oh, ow) = (h.div_ceil(step), w.div_ceil(step));
+                let taps = product(&[9, c])?;
+                if product(&[h, w, c, 2])? != input.len()
+                    || product(&[taps, oc, 2])? != weights.len()
+                    || product(&[oc, 8])? != biases.len()
+                    || product(&[oh, ow, oc, 2])? != out.len()
+                {
+                    return Err(Error::Length);
+                }
+                check_bias_bound(biases, taps, 1 << 30)?;
+                let row = ow * oc * 2;
+                // Only a window centred on the final column loses a tap on
+                // the right. For width 1 the left window covers both edges.
+                let right = ow - usize::from(ow > 1 && (ow - 1) * step == w - 1);
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(row, taps / 2),
+                    |backend, first, band| {
+                        let band = bytemuck::cast_slice_mut::<i8, u8>(band);
+                        for (dy, line) in band.chunks_exact_mut(row).enumerate() {
+                            let y = (first + dy) * step;
+                            let iy = y.saturating_sub(1);
+                            let ky = usize::from(y == 0);
+                            let rows = (3 - ky).min(h - iy);
+                            for (x, end) in [(0, 1), (1, right), (right, ow)] {
+                                if x == end {
+                                    continue;
+                                }
+                                let ix = (x * step).saturating_sub(1);
+                                let kx = usize::from(x == 0);
+                                let width = (3 - kx).min(w - ix);
+                                let steps = end - x - 1;
+                                let start = (iy * w + ix) * c * 2;
+                                let len = ((rows - 1) * w + steps * step + width) * c * 2;
+                                let input = &input[start..][..len];
+                                let offset = (ky * 3 + kx) * c * 16;
+                                let count = ((rows - 1) * 3 + width) * c * 16;
+                                for ch in (0..oc).step_by(8) {
+                                    let block = Projection16 {
+                                        input,
+                                        input_stride: step * c * 2,
+                                        weights: &weights[ch * taps * 2 + offset..][..count],
+                                        rows,
+                                        row_bytes: width * c * 2,
+                                        input_row_stride: w * c * 2,
+                                        weight_row_stride: 3 * c * 16,
+                                        biases: biases[ch * 8..][..64].try_into().unwrap(),
+                                        shifts: scales[ch..][..8].try_into().unwrap(),
+                                        output_stride: oc * 2,
+                                        rounding: round,
+                                        relu,
+                                    };
+                                    let dst = &mut line[(x * oc + ch) * 2..][..steps * oc * 2 + 16];
+                                    if !backend.projection16(&block, dst) {
+                                        block.portable(dst);
+                                    }
+                                }
                             }
                         }
                         Ok(())

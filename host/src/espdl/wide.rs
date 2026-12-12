@@ -242,19 +242,27 @@ impl Compiler<'_> {
                 }
                 // Preserve the export's eight-output order when P4 can feed
                 // an entire input window to its signed halfword accumulators.
-                if self.rounding == nomi::quant::Rounding::HalfEven
+                let packed = self.rounding == nomi::quant::Rounding::HalfEven
                     && a16
                     && !w8
                     && groups == 1
-                    && k[0] == 1
-                    && (k[1] == 1 || hwc[0] == 1)
-                    && s == [1, 1]
-                    && p == [0, 0]
                     && dilation == 1
                     && channels.is_multiple_of(8)
                     && oc.is_multiple_of(8)
-                    && shifts.iter().all(|&s| s <= 31)
-                {
+                    && shifts.iter().all(|&s| s <= 31);
+                if packed && k == [3, 3] && p == [1, 1] && matches!(s, [1, 1] | [2, 2]) {
+                    return Ok(Some(Op::Wide(WideOp::PackedConv3x3 {
+                        src,
+                        dst,
+                        filter: self.store(t.raw, 16)?,
+                        bias: self.store(&biases, 8)?,
+                        shifts: self.store(&shifts, 1)?,
+                        hwc: hwc.map(|v| v as u32),
+                        stride: s[0] as u32,
+                        relu,
+                    })));
+                }
+                if packed && k[0] == 1 && (k[1] == 1 || hwc[0] == 1) && s == [1, 1] && p == [0, 0] {
                     return Ok(Some(Op::Wide(WideOp::PackedConv {
                         src,
                         dst,

@@ -85,6 +85,8 @@ unsafe extern "C" {
     fn nomi_point_s16(params: &[u32; 8], x: *const u8, w: *const u8, out: *mut u8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_project_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_project_rows_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     fn nomi_dot_s16(x: *const u8, w: *const u8, tiles: usize) -> i64;
     #[cfg(target_arch = "riscv32")]
     fn nomi_dot_s16_s8(x: *const u8, w: *const u8, tiles: usize) -> i64;
@@ -392,19 +394,17 @@ impl BlockKernel for Pie {
     #[cfg(target_arch = "riscv32")]
     #[inline(never)]
     fn projection16(&self, b: &nomi::qgraph::wide::Projection16<'_>, out: &mut [u8]) -> bool {
-        let span = b.weights.len() / 8;
+        let Some(positions) = b.positions(out.len()) else {
+            return false;
+        };
         if b.rounding != nomi::quant::Rounding::HalfEven
-            || b.weights.is_empty()
-            || !b.weights.len().is_multiple_of(128)
             || b.shifts.iter().any(|&s| s > 31)
-            || b.input_stride == 0
-            || b.input.len() < span
-            || !(b.input.len() - span).is_multiple_of(b.input_stride)
-            || b.output_stride < 16
-            || out.len() < 16
             || (b.input.as_ptr() as usize
                 | b.weights.as_ptr() as usize
                 | out.as_ptr() as usize
+                | b.row_bytes
+                | b.input_row_stride
+                | b.weight_row_stride
                 | b.input_stride
                 | b.output_stride)
                 & 15
@@ -412,13 +412,12 @@ impl BlockKernel for Pie {
         {
             return false;
         }
-        let positions = 1 + (b.input.len() - span) / b.input_stride;
-        if (positions - 1).checked_mul(b.output_stride) != Some(out.len() - 16) {
-            return false;
-        }
         let mut p = Projection {
             rows: positions as u32,
-            tiles: (span / 16) as u32,
+            tiles: (b.row_bytes / 16) as u32,
+            input_row_stride: (b.input_row_stride - b.row_bytes) as u32,
+            weight_row_stride: (b.weight_row_stride - b.row_bytes * 8) as u32,
+            channels: b.rows as u32,
             input_step: b.input_stride as u32,
             output_gap: b.output_stride as u32,
             column: u32::from(b.relu),
@@ -430,9 +429,14 @@ impl BlockKernel for Pie {
         for (v, &s) in p.shifts.iter_mut().step_by(2).zip(b.shifts) {
             *v = s as i8;
         }
-        // Each position reads span bytes of input and eight weights per
-        // signed halfword. The final store ends exactly at the band boundary.
-        unsafe { nomi_project_s16(&p, b.input.as_ptr(), b.weights.as_ptr(), out.as_mut_ptr()) };
+        // positions() checked the last row of the last window, including
+        // gaps, and the final 16-byte store at the end of the band.
+        let project = if b.rows == 1 {
+            nomi_project_s16
+        } else {
+            nomi_project_rows_s16
+        };
+        unsafe { project(&p, b.input.as_ptr(), b.weights.as_ptr(), out.as_mut_ptr()) };
         true
     }
     fn pointwise16(&self, ch: &nomi::qgraph::wide::Pointwise16<'_>, out: &mut [u8]) -> bool {

@@ -665,18 +665,27 @@ nomi_binary nomi_max_i8, esp.vmax.s8
     .endr
 .endm
 
-nomi_rne_begin nomi_project_s16
+.macro nomi_packed_s16 name, spatial
+nomi_rne_begin \name
     lw t2, 80(a0)
     lw a4, 84(a0)
     addi a4, a4, -1
     lw t0, 100(a0)
     lw t1, 104(a0)
     lw a5, 116(a0)
+    .if \spatial
+        lw a6, 88(a0)
+        lw a7, 92(a0)
+    .endif
     esp.zero.q q4
     mv t6, a2
 1:  mv t3, a1
     mv a2, t6
     nomi_load_bias
+    .if \spatial
+        lw t4, 96(a0)
+    .endif
+5:
     esp.vld.128.ip q0, a1, 16
     esp.vld.128.ip q1, a2, 16
     esp.vld.128.ip q2, a2, 16
@@ -690,6 +699,14 @@ nomi_rne_begin nomi_project_s16
 3:  nomi_s16_taps
     esp.vsmulas.s16.qacc q1, q0, 6
     esp.vsmulas.s16.qacc q2, q0, 7
+    .if \spatial
+        // Skip clipped taps and move to the next source row. The bias
+        // and the final rounding are applied once for the entire window.
+        addi t4, t4, -1
+        add a1, a1, a6
+        add a2, a2, a7
+        bnez t4, 5b
+    .endif
     esp.srcmb.s16.q.qacc q0, q3, 1
     beqz a5, 4f
     esp.vmax.s16 q0, q0, q4
@@ -698,7 +715,11 @@ nomi_rne_begin nomi_project_s16
     add a3, a3, t1
     addi t2, t2, -1
     bnez t2, 1b
-nomi_rne_end nomi_project_s16
+nomi_rne_end \name
+.endm
+
+nomi_packed_s16 nomi_project_s16, 0
+nomi_packed_s16 nomi_project_rows_s16, 1
 
 nomi_rne_begin nomi_mul_i16
     esp.lp.setup 0, a3, 1f
