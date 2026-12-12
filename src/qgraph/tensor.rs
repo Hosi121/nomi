@@ -144,7 +144,7 @@ impl TensorOp {
                         let sum: i64 = (0..n)
                             .map(|r| i64::from(read(row, r * stride + j, wide)))
                             .sum();
-                        store(o, sum as f32 * factor, round);
+                        store(o, crate::quant::accumulator_f32(sum) * factor, round);
                     }
                 }
             }

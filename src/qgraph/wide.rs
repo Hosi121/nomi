@@ -653,7 +653,8 @@ impl WideOp {
                                 }
                             }
                             for (o, &sum) in dst.chunks_exact_mut(2).zip(&sums.0) {
-                                let v = round_f32(sum as f32 * factor, round);
+                                let v =
+                                    round_f32(crate::quant::accumulator_f32(sum) * factor, round);
                                 o.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
                             }
                         }

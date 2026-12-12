@@ -104,7 +104,8 @@ impl TransformerOp {
                         };
                         let mean = sum as f32 * inv;
                         let sum = i64::from(sum);
-                        let var = (n as i64 * squares - sum * sum) as f32 * (inv * inv);
+                        let var = crate::quant::accumulator_f32(n as i64 * squares - sum * sum)
+                            * (inv * inv);
                         let norm = (1. / libm::sqrtf(var * (input_scale * input_scale) + epsilon))
                             * input_scale;
                         if wide {

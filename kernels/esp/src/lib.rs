@@ -162,3 +162,45 @@ pub fn nearest_i32(value: f32) -> i32 {
     }
     result
 }
+
+/// Convert a signed accumulator with one final RNE conversion on RV32F.
+/// Discard at most six bits per step. When a value no longer fits i32,
+/// it has at least 32 significant bit positions, so at least 26 remain.
+/// The low bit is sticky, strictly below the 24-bit significand and its
+/// rounding bit. This preserves both sides of every tie, including for
+/// negative values. Multiplication by a power of two is exact here.
+#[cfg(any(test, all(feature = "p4", target_arch = "riscv32")))]
+#[inline(always)]
+pub fn accumulator_f32(mut x: i64) -> f32 {
+    let mut scale = 1.0;
+    while i64::from(x as i32) != x {
+        x = (x >> 6) | i64::from(x & 63 != 0);
+        scale *= 64.0;
+    }
+    (x as i32 as f32) * scale
+}
+
+#[cfg(test)]
+#[test]
+fn accumulator_rounds_once() {
+    let check = |x: i64| assert_eq!(accumulator_f32(x).to_bits(), (x as f32).to_bits(), "{x}");
+    check(i64::MIN);
+    check(i64::MAX);
+    check(0);
+    for exponent in 23..63 {
+        let base = 1i64 << exponent;
+        let ulp = base >> 23;
+        for half in 0..=4 {
+            for d in -2..=2 {
+                let x = base + half * ulp / 2 + d;
+                check(x);
+                check(-x);
+            }
+        }
+    }
+    let mut state = 1u64;
+    for _ in 0..100000 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        check((state as i64) >> (state & 31));
+    }
+}

@@ -19,6 +19,15 @@ impl Rounding {
     }
 }
 
+#[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+pub(crate) use nomi_esp_kernels::accumulator_f32;
+
+#[cfg(not(all(feature = "esp32p4-fp", target_arch = "riscv32")))]
+#[inline]
+pub(crate) fn accumulator_f32(value: i64) -> f32 {
+    value as f32
+}
+
 #[inline]
 pub(crate) fn nearest_i32(value: f32) -> i32 {
     #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]

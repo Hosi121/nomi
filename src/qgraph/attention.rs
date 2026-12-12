@@ -202,7 +202,8 @@ fn word_row(
         }
         sum = sum_scaled * (1. / 536870912.);
         for (v, &total) in acc[..width].iter_mut().zip(totals.iter()) {
-            *v = fused(total as f32, a.value_scale * (1. / 536870912.), *v);
+            let total = crate::quant::accumulator_f32(total);
+            *v = fused(total, a.value_scale * (1. / 536870912.), *v);
         }
     }
     let inv = 1. / sum;
