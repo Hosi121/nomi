@@ -244,13 +244,12 @@ impl Compiler<'_> {
                 // an entire input window to its signed halfword accumulators.
                 let packed = self.rounding == nomi::quant::Rounding::HalfEven
                     && a16
-                    && !w8
                     && groups == 1
                     && dilation == 1
-                    && channels.is_multiple_of(8)
+                    && channels.is_multiple_of(4 * ww)
                     && oc.is_multiple_of(8)
                     && shifts.iter().all(|&s| s <= 31);
-                if packed && k == [3, 3] && p == [1, 1] && matches!(s, [1, 1] | [2, 2]) {
+                if packed && !w8 && k == [3, 3] && p == [1, 1] && matches!(s, [1, 1] | [2, 2]) {
                     return Ok(Some(Op::Wide(WideOp::PackedConv3x3 {
                         src,
                         dst,
@@ -263,16 +262,35 @@ impl Compiler<'_> {
                     })));
                 }
                 if packed && k[0] == 1 && (k[1] == 1 || hwc[0] == 1) && s == [1, 1] && p == [0, 0] {
-                    return Ok(Some(Op::Wide(WideOp::PackedConv {
-                        src,
-                        dst,
-                        filter: self.store(t.raw, 16)?,
-                        bias: self.store(&biases, 8)?,
-                        shifts: self.store(&shifts, 1)?,
-                        hwc: hwc.map(|v| v as u32),
-                        kernel: k.map(|v| v as u32),
-                        relu,
-                    })));
+                    let filter = self.store(t.raw, 16)?;
+                    let bias = self.store(&biases, 8)?;
+                    let shifts = self.store(&shifts, 1)?;
+                    let hwc = hwc.map(|v| v as u32);
+                    let kernel = k.map(|v| v as u32);
+                    let op = if w8 {
+                        WideOp::PackedConvW8 {
+                            src,
+                            dst,
+                            filter,
+                            bias,
+                            shifts,
+                            hwc,
+                            kernel,
+                            relu,
+                        }
+                    } else {
+                        WideOp::PackedConv {
+                            src,
+                            dst,
+                            filter,
+                            bias,
+                            shifts,
+                            hwc,
+                            kernel,
+                            relu,
+                        }
+                    };
+                    return Ok(Some(Op::Wide(op)));
                 }
                 let lane = if a16 { 8 } else { 16 };
                 let mut filter = vec![0; t.raw.len()];

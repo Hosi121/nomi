@@ -734,6 +734,7 @@ impl Op {
                 | W::Conv { dst, .. }
                 | W::PackedConv { dst, .. }
                 | W::PackedConv3x3 { dst, .. }
+                | W::PackedConvW8 { dst, .. }
                 | W::Binary { dst, .. }
                 | W::Average { dst, .. },
             ) => dst,

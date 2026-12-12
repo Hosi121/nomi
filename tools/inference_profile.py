@@ -419,13 +419,13 @@ def load(path):
 def isolated_operation(report):
     """Normalize storage-only differences for a single replayed convolution."""
     op, _, attrs = describe(report["graph"]["ops"][0])
-    if op in {"Wide.PackedConv", "Wide.PackedConv3x3"}:
+    if op in {"Wide.PackedConv", "Wide.PackedConvW8", "Wide.PackedConv3x3"}:
         return "Wide.Conv", {
             "stride": [1, 1],
             "pad": [0, 0],
             "groups": 1,
             "activation8": False,
-            "weight8": False,
+            "weight8": op == "Wide.PackedConvW8",
             "dilation": 1,
             **attrs,
         }
@@ -497,7 +497,8 @@ def convolution_macs(op, attrs):
     """Count valid input/filter products, irrespective of storage padding or SIMD width."""
     if op == "JoinedPointwise":
         return attrs["dst"]["len"] * sum(attrs["channels"])
-    if op not in {"Conv", "AlignedConv", "Wide.Conv", "Wide.PackedConv", "Wide.PackedConv3x3"} or "shifts" not in attrs:
+    convolutions = {"Conv", "AlignedConv", "Wide.Conv", "Wide.PackedConv", "Wide.PackedConvW8", "Wide.PackedConv3x3"}
+    if op not in convolutions or "shifts" not in attrs:
         return None
 
     def taps(size, kernel, stride, pad, dilation):
@@ -515,7 +516,7 @@ def convolution_macs(op, attrs):
 
     h, w, c = attrs["hwc"]
     kh, kw = attrs["kernel"]
-    if op == "Wide.PackedConv":
+    if op in {"Wide.PackedConv", "Wide.PackedConvW8"}:
         sy, sx, py, px, groups = 1, 1, 0, 0, 1
     else:
         sy, sx = attrs["stride"]

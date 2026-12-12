@@ -20,13 +20,14 @@ pub struct Pointwise16<'a> {
     pub output_stride: usize,
 }
 
-/// Eight INT16 filters sharing one sliding window. A window contains `rows`
-/// runs of `row_bytes` input, and eight times as many weight bytes per run.
+/// Eight filters sharing a sliding INT16 input window. Each run of
+/// `row_bytes` has eight weights per input. INT8 filters stay compact.
 /// Strides are in bytes, measured from the start of a run or pixel.
 pub struct Projection16<'a> {
     pub input: &'a [u8],
     pub input_stride: usize,
     pub weights: &'a [u8],
+    pub weight8: bool,
     pub rows: usize,
     pub row_bytes: usize,
     pub input_row_stride: usize,
@@ -43,8 +44,11 @@ impl Projection16<'_> {
     /// passing any pointers to a vector backend.
     pub fn positions(&self, output_bytes: usize) -> Option<usize> {
         let last = self.rows.checked_sub(1)?;
-        let weight_bytes = self.row_bytes.checked_mul(8)?;
+        let weight_bytes = self
+            .row_bytes
+            .checked_mul(if self.weight8 { 4 } else { 8 })?;
         if self.row_bytes == 0
+            || !self.row_bytes.is_multiple_of(2)
             || self.input_stride == 0
             || self.output_stride < 16
             || self.input_row_stride < self.row_bytes
@@ -75,11 +79,17 @@ impl Projection16<'_> {
             let mut sums = biases;
             for row in 0..self.rows {
                 let x = &self.input[pixel * self.input_stride + row * self.input_row_stride..];
-                let w = &self.weights[row * self.weight_row_stride..][..self.row_bytes * 8];
-                for (i, weights) in w.chunks_exact(16).enumerate() {
+                let step = if self.weight8 { 8 } else { 16 };
+                let w = &self.weights[row * self.weight_row_stride..][..self.row_bytes / 2 * step];
+                for (i, weights) in w.chunks_exact(step).enumerate() {
                     let value = i64::from(sample(x, i));
                     for (lane, sum) in sums.iter_mut().enumerate() {
-                        *sum += value * i64::from(sample(weights, lane));
+                        let weight = if self.weight8 {
+                            i16::from(weights[lane] as i8)
+                        } else {
+                            sample(weights, lane)
+                        };
+                        *sum += value * i64::from(weight);
                     }
                 }
             }
@@ -218,6 +228,17 @@ pub enum WideOp {
         shifts: Span,
         hwc: [u32; 3],
         stride: u32,
+        relu: bool,
+    },
+    /// Eight tap-major INT8 filters per block, INT16 inputs and outputs.
+    PackedConvW8 {
+        src: Span,
+        dst: Span,
+        filter: Span,
+        bias: Span,
+        shifts: Span,
+        hwc: [u32; 3],
+        kernel: [u32; 2],
         relu: bool,
     },
 }
@@ -574,7 +595,19 @@ impl WideOp {
                 hwc,
                 kernel,
                 relu,
+            }
+            | Self::PackedConvW8 {
+                src,
+                dst,
+                filter,
+                bias,
+                shifts,
+                hwc,
+                kernel,
+                relu,
             } => {
+                let weight8 = matches!(self, Self::PackedConvW8 { .. });
+                let ww = if weight8 { 1 } else { 2 };
                 let (sources, out) = separate(arena, dst)?;
                 let input = sources.get(src)?;
                 let weights = filter.read(data)?;
@@ -587,7 +620,7 @@ impl WideOp {
                     || kw == 0
                     || kw > w
                     || (kw != 1 && h != 1)
-                    || !c.is_multiple_of(8)
+                    || !c.is_multiple_of(4 * ww)
                     || !oc.is_multiple_of(8)
                 {
                     return Err(Error::InvalidShape);
@@ -595,13 +628,13 @@ impl WideOp {
                 let positions = product(&[h, w - kw + 1])?;
                 let taps = product(&[c, kw])?;
                 if product(&[h, w, c, 2])? != input.len()
-                    || product(&[taps, oc, 2])? != weights.len()
+                    || product(&[taps, oc, ww])? != weights.len()
                     || product(&[oc, 8])? != biases.len()
                     || product(&[positions, oc, 2])? != out.len()
                 {
                     return Err(Error::Length);
                 }
-                check_bias_bound(biases, taps, 1 << 30)?;
+                check_bias_bound(biases, taps, if weight8 { 1 << 22 } else { 1 << 30 })?;
                 // A single-vector fully connected layer has no positions to
                 // divide. Split it across complete output blocks instead.
                 let split_channels = positions == 1;
@@ -624,11 +657,12 @@ impl WideOp {
                             let block = Projection16 {
                                 input,
                                 input_stride: c * 2,
-                                weights: &weights[ch * taps * 2..][..taps * 16],
+                                weights: &weights[ch * taps * ww..][..taps * 8 * ww],
+                                weight8,
                                 rows: 1,
                                 row_bytes: taps * 2,
                                 input_row_stride: taps * 2,
-                                weight_row_stride: taps * 16,
+                                weight_row_stride: taps * 8 * ww,
                                 biases: biases[ch * 8..][..64].try_into().unwrap(),
                                 shifts: scales[ch..][..8].try_into().unwrap(),
                                 output_stride: count * 2,
@@ -708,6 +742,7 @@ impl WideOp {
                                         input,
                                         input_stride: step * c * 2,
                                         weights: &weights[ch * taps * 2 + offset..][..count],
+                                        weight8: false,
                                         rows,
                                         row_bytes: width * c * 2,
                                         input_row_stride: w * c * 2,

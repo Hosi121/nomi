@@ -429,18 +429,21 @@ mod tests {
     #[test]
     fn packed_signed_filters_match_the_channel_major_layout_at_each_split() {
         use crate::qgraph::wide::WideOp;
-        for (h, w, ic, kh, kw, oc, step) in [
-            (1usize, 1usize, 16, 1, 1, 24, 1),
-            (1, 9, 8, 1, 5, 16, 1),
-            (3, 5, 24, 1, 1, 8, 1),
-            (1, 1, 8, 3, 3, 8, 2),
-            (1, 6, 16, 3, 3, 16, 1),
-            (5, 1, 8, 3, 3, 16, 1),
-            (2, 2, 24, 3, 3, 8, 1),
-            (4, 2, 16, 3, 3, 8, 2),
-            (5, 7, 8, 3, 3, 24, 1),
-            (5, 7, 16, 3, 3, 16, 2),
-            (6, 8, 24, 3, 3, 24, 2),
+        for (h, w, ic, kh, kw, oc, step, ww) in [
+            (1usize, 1usize, 16, 1, 1, 24, 1, 2),
+            (1, 9, 8, 1, 5, 16, 1, 2),
+            (3, 5, 24, 1, 1, 8, 1, 2),
+            (1, 1, 8, 3, 3, 8, 2, 2),
+            (1, 6, 16, 3, 3, 16, 1, 2),
+            (5, 1, 8, 3, 3, 16, 1, 2),
+            (2, 2, 24, 3, 3, 8, 1, 2),
+            (4, 2, 16, 3, 3, 8, 2, 2),
+            (5, 7, 8, 3, 3, 24, 1, 2),
+            (5, 7, 16, 3, 3, 16, 2, 2),
+            (6, 8, 24, 3, 3, 24, 2, 2),
+            (1, 1, 4, 1, 1, 16, 1, 1),
+            (1, 9, 20, 1, 3, 24, 1, 1),
+            (3, 5, 16, 1, 1, 8, 1, 1),
         ] {
             let pad = usize::from(kh == 3);
             let input = h * w * ic * 2;
@@ -448,7 +451,7 @@ mod tests {
             let ow = (w + 2 * pad - kw) / step + 1;
             let output = oh * ow * oc * 2;
             let taps = kh * kw * ic;
-            let filter = taps * oc * 2;
+            let filter = taps * oc * ww;
             let shifts = filter + oc * 8;
             let mut dense = vec![0u8; shifts + oc];
             let mut packed = dense.clone();
@@ -456,10 +459,10 @@ mod tests {
                 for tap in 0..taps {
                     let v =
                         (((tap * 47 + ch * 71 + tap * ch * 13) % 1531) as i16 - 765).to_le_bytes();
-                    let i = 2 * (ch * taps + tap);
-                    let j = 2 * ((ch / 8 * taps + tap) * 8 + ch % 8);
-                    dense[i..i + 2].copy_from_slice(&v);
-                    packed[j..j + 2].copy_from_slice(&v);
+                    let i = ww * (ch * taps + tap);
+                    let j = ww * ((ch / 8 * taps + tap) * 8 + ch % 8);
+                    dense[i..i + ww].copy_from_slice(&v[..ww]);
+                    packed[j..j + ww].copy_from_slice(&v[..ww]);
                 }
                 let start = filter + ch * 8;
                 dense[start..start + 8]
@@ -490,11 +493,22 @@ mod tests {
                     pad: [pad as u32; 2],
                     groups: 1,
                     relu,
-                    weight8: false,
+                    weight8: ww == 1,
                     activation8: false,
                     dilation: 1,
                 });
-                let fast = Op::Wide(if kh == 3 {
+                let fast = Op::Wide(if ww == 1 {
+                    WideOp::PackedConvW8 {
+                        src,
+                        dst,
+                        filter: span(0, filter),
+                        bias,
+                        shifts,
+                        hwc,
+                        kernel,
+                        relu,
+                    }
+                } else if kh == 3 {
                     WideOp::PackedConv3x3 {
                         src,
                         dst,
@@ -542,6 +556,7 @@ mod tests {
             input: &[0; 192],
             input_stride: 32,
             weights: &[0; 1024],
+            weight8: false,
             rows: 3,
             row_bytes: 32,
             input_row_stride: 64,

@@ -615,6 +615,16 @@ class ProfileTests(unittest.TestCase):
         ):
             with patch.dict(record, change), self.assertRaises(ValueError):
                 comparable(left, right, True)
+        mixed = {**attrs, "kernel": [1, 1], "shifts": {"start": 0, "len": 8}}
+        conv = {**mixed, "stride": [1, 1], "pad": [0, 0], "groups": 1,
+                "activation8": False, "weight8": True, "dilation": 1}
+        left["graph"]["ops"] = [{"Wide": {"Conv": conv}}]
+        right["graph"]["ops"] = [{"Wide": {"PackedConvW8": mixed}}]
+        self.assertFalse(comparable(left, right, True))
+        self.assertEqual(convolution_macs("Wide.PackedConvW8", mixed), 64)
+        conv["weight8"] = False
+        with self.assertRaisesRegex(ValueError, "scope"):
+            comparable(left, right, True)
         with self.assertRaisesRegex(ValueError, "complete model"):
             choose([r], None, None)
         r["nomi"]["probes"]["1"][0].update(sha256="1" * 64)

@@ -813,6 +813,37 @@ nomi_rne_begin \name
 nomi_rne_end \name
 .endm
 
+// INT16 samples times INT8 coefficients. Expand two sets of eight
+// coefficients per load. No expanded copy is needed in flash or RAM.
+nomi_rne_begin nomi_project_s16_w8
+    lw t2, 80(a0)
+    lw a4, 84(a0)
+    lw t0, 100(a0)
+    lw t1, 104(a0)
+    lw a5, 116(a0)
+    esp.zero.q q4
+    mv t6, a2
+1:  mv t3, a1
+    mv a2, t6
+    nomi_load_bias
+    esp.lp.setup 0, a4, 2f
+    esp.vld.l.64.ip q0, a1, 8
+    esp.vldext.s8.ip q1, q2, a2, 16
+    esp.vsmulas.s16.qacc q1, q0, 0
+    esp.vsmulas.s16.qacc q2, q0, 1
+    esp.vldext.s8.ip q1, q2, a2, 16
+    esp.vsmulas.s16.qacc q1, q0, 2
+2:  esp.vsmulas.s16.qacc q2, q0, 3
+    esp.srcmb.s16.q.qacc q0, q3, 1
+    beqz a5, 3f
+    esp.vmax.s16 q0, q0, q4
+3:  esp.vst.128.ip q0, a3, 0
+    add a1, t3, t0
+    add a3, a3, t1
+    addi t2, t2, -1
+    bnez t2, 1b
+nomi_rne_end nomi_project_s16_w8
+
 nomi_packed_s16 nomi_project_s16, 0
 nomi_packed_s16 nomi_project_rows_s16, 1
 

@@ -86,6 +86,8 @@ unsafe extern "C" {
     #[cfg(target_arch = "riscv32")]
     fn nomi_project_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     #[cfg(target_arch = "riscv32")]
+    fn nomi_project_s16_w8(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
+    #[cfg(target_arch = "riscv32")]
     fn nomi_project_rows_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     fn nomi_dot_s16(x: *const u8, w: *const u8, tiles: usize) -> i64;
     #[cfg(target_arch = "riscv32")]
@@ -405,15 +407,18 @@ impl BlockKernel for Pie {
         let Some(positions) = b.positions(out.len()) else {
             return false;
         };
+        // The mixed-width loop consumes four halfwords and four sets of
+        // eight signed bytes. Only the input may be aligned to eight.
+        let unit = if b.weight8 { 8 } else { 16 };
         if b.rounding != nomi::quant::Rounding::HalfEven
             || b.shifts.iter().any(|&s| s > 31)
-            || (b.input.as_ptr() as usize
-                | b.weights.as_ptr() as usize
+            || (b.weight8 && b.rows != 1)
+            || (b.input.as_ptr() as usize | b.row_bytes | b.input_row_stride | b.input_stride)
+                & (unit - 1)
+                != 0
+            || (b.weights.as_ptr() as usize
                 | out.as_ptr() as usize
-                | b.row_bytes
-                | b.input_row_stride
                 | b.weight_row_stride
-                | b.input_stride
                 | b.output_stride)
                 & 15
                 != 0
@@ -422,9 +427,9 @@ impl BlockKernel for Pie {
         }
         let mut p = Projection {
             rows: positions as u32,
-            tiles: (b.row_bytes / 16) as u32,
+            tiles: (b.row_bytes / unit) as u32,
             input_row_stride: (b.input_row_stride - b.row_bytes) as u32,
-            weight_row_stride: (b.weight_row_stride - b.row_bytes * 8) as u32,
+            weight_row_stride: (b.weight_row_stride - b.row_bytes * (unit / 2)) as u32,
             channels: b.rows as u32,
             input_step: b.input_stride as u32,
             output_gap: b.output_stride as u32,
@@ -439,7 +444,9 @@ impl BlockKernel for Pie {
         }
         // positions() checked the last row of the last window, including
         // gaps, and the final 16-byte store at the end of the band.
-        let project = if b.rows == 1 {
+        let project = if b.weight8 {
+            nomi_project_s16_w8
+        } else if b.rows == 1 {
             nomi_project_s16
         } else {
             nomi_project_rows_s16
