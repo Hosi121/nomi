@@ -683,6 +683,15 @@ fn average_value(sum: f32, factor: f32, rounding: Rounding) -> i8 {
     rounding.to_i8(sum * factor)
 }
 
+// Six signed halfwords sum exactly in f32. With factor 1/3 the product
+// stays within 0.01 of the exact quotient, which is always at least 1/6
+// from a half-integer. Both rounding modes therefore pick this integer.
+#[inline]
+fn third_of_six(row: usize, pixel: usize, at: impl Fn(usize) -> i32) -> i32 {
+    let sum = at(0) + at(pixel) + at(row) + at(row + pixel) + at(2 * row) + at(2 * row + pixel);
+    (sum + if sum < 0 { -1 } else { 1 }) / 3
+}
+
 // Share the reduction loop across serial and parallel executor instantiations.
 #[inline(never)]
 fn average_channels(
@@ -1346,39 +1355,43 @@ impl Op {
                 if product(&[oh, ow, c])? != out.len() {
                     return Err(Error::Length);
                 }
-                executor.run(
-                    backend,
-                    out,
-                    RowWork::new(ow * c, kh * kw),
-                    |_, first, out| {
-                        for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
-                            let start = ((first + i / ow) * sy * w + i % ow * sx) * c;
-                            if [kh, kw] == [2, 2] && factor == 0.25 {
-                                // The four-byte sum and division by four are both exact in f32.
-                                let top = &x[start..][..2 * c];
-                                let bottom = &x[start + w * c..][..2 * c];
-                                for (ch, o) in pixel.iter_mut().enumerate() {
-                                    let sum = i32::from(top[ch])
-                                        + i32::from(top[ch + c])
-                                        + i32::from(bottom[ch])
-                                        + i32::from(bottom[ch + c]);
-                                    *o = crate::quant::requantize(sum, 2, rounding);
-                                }
-                                continue;
-                            }
+                executor.run(backend, out, RowWork::new(c, kh * kw), |_, first, out| {
+                    for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
+                        let pos = first + i;
+                        let start = (pos / ow * sy * w + pos % ow * sx) * c;
+                        if [kh, kw] == [3, 2] && factor == 1. / 3. {
                             for (ch, o) in pixel.iter_mut().enumerate() {
-                                let mut sum = 0i64;
-                                for ky in 0..kh {
-                                    for kx in 0..kw {
-                                        sum += i64::from(x[start + (ky * w + kx) * c + ch]);
-                                    }
-                                }
-                                *o = rounding.to_i8(sum as f32 * factor);
+                                let value =
+                                    third_of_six(w * c, c, |d| i32::from(x[start + ch + d]));
+                                *o = value.clamp(-128, 127) as i8;
                             }
+                            continue;
                         }
-                        Ok(())
-                    },
-                )?;
+                        if [kh, kw] == [2, 2] && factor == 0.25 {
+                            // The four-byte sum and division by four are both exact in f32.
+                            let top = &x[start..][..2 * c];
+                            let bottom = &x[start + w * c..][..2 * c];
+                            for (ch, o) in pixel.iter_mut().enumerate() {
+                                let sum = i32::from(top[ch])
+                                    + i32::from(top[ch + c])
+                                    + i32::from(bottom[ch])
+                                    + i32::from(bottom[ch + c]);
+                                *o = crate::quant::requantize(sum, 2, rounding);
+                            }
+                            continue;
+                        }
+                        for (ch, o) in pixel.iter_mut().enumerate() {
+                            let mut sum = 0i64;
+                            for ky in 0..kh {
+                                for kx in 0..kw {
+                                    sum += i64::from(x[start + (ky * w + kx) * c + ch]);
+                                }
+                            }
+                            *o = rounding.to_i8(sum as f32 * factor);
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             GlobalAverage { src, dst, factor } => {
                 let (inputs, out) = separate(arena, dst)?;

@@ -619,6 +619,16 @@ impl WideOp {
                             let i = (start + block) * lanes;
                             let pos = i / c;
                             let first = ((pos / ow * sy) * w + pos % ow * sx) * c + i % c;
+                            if [kh, kw] == [3, 2] && factor == 1. / 3. {
+                                for (ch, o) in dst.chunks_exact_mut(2).enumerate() {
+                                    let value = super::third_of_six(w * c, c, |d| {
+                                        i32::from(sample(input, first + ch + d))
+                                    });
+                                    let v = value.clamp(-32768, 32767) as i16;
+                                    o.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
+                                }
+                                continue;
+                            }
                             let mut sums = super::Aligned([0i64; 8]);
                             let contiguous = kh == 1 || kw == w;
                             let vectorized = lanes == 8

@@ -669,18 +669,58 @@ mod tests {
     }
 
     #[test]
+    fn scaled_three_by_two_pool_preserves_every_signed_sum() {
+        use crate::qgraph::{third_of_six, wide::round_f32};
+        for sum in 6 * i32::from(i16::MIN)..=6 * i32::from(i16::MAX) {
+            let v = third_of_six(2, 1, |i| {
+                sum.div_euclid(6) + i32::from((i as i32) < sum.rem_euclid(6))
+            });
+            let expected = sum as f32 * (1. / 3.);
+            for mode in [Rounding::HalfEven, Rounding::HalfUp] {
+                assert_eq!(v.clamp(-32768, 32767) as i16, round_f32(expected, mode));
+                assert_eq!(v.clamp(-128, 127) as i8, mode.to_i8(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn byte_pool_can_split_partway_through_the_only_output_row() {
+        let n = 3 * 10 * 7;
+        let mut data: Vec<_> = (0..n + 35).map(|i| (i * 37 + i / 13) as i8).collect();
+        let op = Op::AveragePool {
+            src: span(0, n),
+            dst: span(n, 35),
+            hwc: [3, 10, 7],
+            kernel: [3, 2],
+            stride: [3, 2],
+            factor: 1. / 3.,
+        };
+        op.execute_with(&[], Rounding::HalfEven, &mut data, &Portable, &Threads)
+            .unwrap();
+        for i in 0..35 {
+            let start = (i / 7) * 14 + i % 7;
+            let sum: f32 = [0, 7, 70, 77, 140, 147]
+                .iter()
+                .map(|offset| f32::from(data[start + offset]))
+                .sum();
+            assert_eq!(data[n + i], Rounding::HalfEven.to_i8(sum * (1. / 3.)));
+        }
+    }
+
+    #[test]
     fn wide_average_keeps_the_original_channels_and_spatial_origin() {
         use crate::qgraph::wide::WideOp;
         for (h, w, c, kh, kw) in [(1usize, 11, 40, 1, 11), (3, 9, 16, 3, 2), (5, 4, 7, 2, 3)] {
             let n = 2 * h * w * c;
             let count = (h - kh + 1) * (w - kw + 1) * c;
+            let factor = if (kh, kw) == (3, 2) { 1. / 3. } else { 0.125 };
             let op = Op::Wide(WideOp::Average {
                 src: span(0, n),
                 dst: span(n, 2 * count),
                 hwc: [h as u32, w as u32, c as u32],
                 kernel: [kh as u32, kw as u32],
                 stride: [1, 1],
-                factor: 0.125,
+                factor,
             });
             let mut data = vec![0i8; n + 2 * count];
             let value = |i: usize| (i * 43 % 799) as i16 - 400;
@@ -700,7 +740,7 @@ mod tests {
                 }
                 assert_eq!(
                     i16::from_le_bytes([bytes[0] as u8, bytes[1] as u8]),
-                    libm::rint(f64::from(sum) / 8.0) as i16
+                    libm::rintf(sum as f32 * factor) as i16
                 );
             }
         }
