@@ -495,9 +495,17 @@ impl Compiler<'_> {
                     && out >= 48
                     && (2..8).contains(&(out % 16))
                     && (taps <= nomi::qgraph::PATCH_CAPACITY || (ic.is_multiple_of(16) && kh == 3));
+                // A single input vector needs no patch. Expand only the
+                // incomplete output vector of a small classifier head.
+                let vector_head = [kh, kw] == [1, 1]
+                    && hwc[..2] == [1, 1]
+                    && ic.is_multiple_of(16)
+                    && (9..16).contains(&out);
                 let aligned = !subpixel
                     && groups == 1
-                    && (short_tail || (out <= 16 || rgb || pointwise_tail) && taps <= 144)
+                    && (vector_head
+                        || short_tail
+                        || (out <= 16 || rgb || pointwise_tail) && taps <= 144)
                     && (!ic.is_multiple_of(16) || !out.is_multiple_of(16))
                     && !self.joined.contains_key(x);
                 if aligned {

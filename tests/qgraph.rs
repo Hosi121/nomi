@@ -415,3 +415,44 @@ fn bilinear_half_pixel_edges_and_half_even_ties() {
         &[0, 0, 2, 2, 1, 2, 2, 3, 3, 4, 4, 5, 4, 4, 6, 6]
     );
 }
+
+#[test]
+fn padded_single_pixel_classifier_exceeds_patch_capacity_and_writes_only_live_lanes() {
+    let channels = 1280;
+    let mut arena = vec![0i8; channels + 16];
+    for (i, x) in arena[..channels].iter_mut().enumerate() {
+        *x = (i % 13) as i8 - 6;
+    }
+    let mut bank = vec![0u8; channels * 16 + 11 * 5];
+    let biases = channels * 16;
+    for (j, w) in bank[..biases].iter_mut().enumerate() {
+        *w = ((j % 17) as i8 - 8) as u8;
+    }
+    bank[biases + 44..].fill(3);
+    let op = Op::AlignedConv {
+        src: span(0, channels as u32),
+        dst: span(channels as u32, 11),
+        weights: span(0, biases as u32),
+        bias: span(biases as u32, 44),
+        shifts: span((biases + 44) as u32, 11),
+        hwc: [1, 1, channels as u32],
+        kernel: [1; 2],
+        stride: [1; 2],
+        pad: [0; 2],
+        groups: 1,
+        lut: None,
+    };
+    for rounding in [Rounding::HalfEven, Rounding::HalfUp] {
+        arena[channels..].fill(-91);
+        op.execute(&bank, rounding, &mut arena).unwrap();
+        for lane in 0..11 {
+            let total: i32 = arena[..channels]
+                .iter()
+                .zip(bank[..biases].chunks_exact(16))
+                .map(|(&v, filter)| i32::from(v) * i32::from(filter[lane] as i8))
+                .sum();
+            assert_eq!(arena[channels + lane], rounding.to_i8(total as f32 / 8.));
+        }
+        assert_eq!(&arena[channels + 11..], &[-91; 5]);
+    }
+}
