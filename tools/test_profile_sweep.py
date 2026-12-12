@@ -5,6 +5,29 @@ from profile_sweep import check_sweep, lookup_table, round_shift, sweep_data
 
 
 class SweepTests(unittest.TestCase):
+    def test_rotary_covers_pairs_and_wraps_the_coefficient_rows(self):
+        data = struct.pack("<8s4x12xIII", b"NOMIQ801", 1, 1, 16).ljust(64, b"\0")
+        data += struct.pack("<8h", 0, 1, 2, -2, -32768, 0, 0, 0)
+        rotation = {
+            "src": {"start": 1, "len": 131072},
+            "dst": {"start": 131073, "len": 131072},
+            "cos": {"start": 0, "len": 8},
+            "sin": {"start": 8, "len": 8},
+            "width": 4,
+            "shift": 1,
+        }
+        op = {"Transformer": {"Rotary": rotation}}
+        info, snapshot, expected = sweep_data(op, "HalfEven", data, bytes(262145))
+        pairs = {(snapshot[i], snapshot[i + 2]) for p in range(1, 131073, 4) for i in (p, p + 1)}
+        self.assertEqual(len(pairs), 65536)
+        self.assertEqual(struct.unpack_from("<8b", expected), (-128, -64, 127, -64, -128, 127, -126, 125))
+        self.assertEqual(struct.unpack_from("<4b", expected, 8), (-128, -64, 127, -62))
+        with self.assertRaisesRegex(ValueError, r"row 0 column 3 with pair \(-128, -127\)"):
+            check_sweep(info, expected, expected[:3] + b"\0" + expected[4:])
+        rotation["width"] = 3
+        with self.assertRaisesRegex(ValueError, "rotary geometry"):
+            sweep_data(op, "HalfEven", data, bytes(262145))
+
     def test_clipping_is_signed_and_inclusive(self):
         clip = {
             "src": {"start": 0, "len": 131072},
@@ -68,7 +91,9 @@ class SweepTests(unittest.TestCase):
             sweep_data(op, "HalfEven", b"", bytes(262144))
 
     def test_lookup_ties_endpoints_and_parameter_bounds(self):
-        data = struct.pack("<8s4x12xIII", b"NOMIQ801", 1, 1, 6).ljust(64, b"\0") + struct.pack("<3h", -9, 0, 19)
+        data = struct.pack("<8s4x12xIII", b"NOMIQ801", 1, 1, 6).ljust(64, b"\0") + struct.pack(
+            "<3h", -9, 0, 19
+        )
         table = {"start": 0, "len": 6}
         op = {
             "Wide": {

@@ -14,22 +14,75 @@ def round_shift(x, shift, mode):
     return lo + int(2 * rem > step or (2 * rem == step and (mode == "HalfUp" or lo % 2 == 1)))
 
 
-def lookup_table(pack, span):
+def halfwords(pack, span):
     # The isolated NOMIQ801 pack has one output and ends in the unchanged parameter bank.
     require(len(pack) >= 52 and pack[:8] == b"NOMIQ801", "expected a NOMIQ801 operator pack")
     outputs, ops_size, bank_size = struct.unpack_from("<III", pack, 24)
     require(outputs == 1 and ((52 + ops_size + 15) & ~15) + bank_size == len(pack), "invalid parameter bank")
     start, size = span["start"], span["len"]
     require(0 <= start <= bank_size - size and size % 2 == 0, "invalid lookup bounds")
-    intervals = size // 2 - 1
+    return struct.unpack_from(f"<{size // 2}h", pack, len(pack) - bank_size + start)
+
+
+def lookup_table(pack, span):
+    intervals = span["len"] // 2 - 1
     require(0 < intervals <= 65536 and intervals & (intervals - 1) == 0, "invalid lookup intervals")
-    return struct.unpack_from(f"<{intervals + 1}h", pack, len(pack) - bank_size + start)
+    return halfwords(pack, span)
+
+
+def checked_source(source, dst, size):
+    start, end = source["start"], source["start"] + source["len"]
+    require(0 <= start < end <= size, "invalid input extent")
+    require(0 <= dst["start"] <= size - dst["len"], "invalid output extent")
+    require(end <= dst["start"] or dst["start"] + dst["len"] <= start, "overlapping sweep input and output")
+    return start, end
+
+
+def rotary_data(attrs, mode, pack, snapshot):
+    """Cover every signed INT8 pair once across the model's actual position table."""
+    start, end = checked_source(attrs["src"], attrs["dst"], len(snapshot))
+    width, shift = attrs["width"], attrs["shift"]
+    require(width > 0 and width % 2 == 0 and -128 <= shift <= 127, "invalid rotary geometry")
+    half = width // 2
+    cos, sin = (halfwords(pack, attrs[key]) for key in ("cos", "sin"))
+    count = end - start
+    require(
+        count == attrs["dst"]["len"]
+        and len(cos) == len(sin) > 0
+        and len(cos) % half == 0
+        and count % (2 * len(cos)) == 0,
+        "inconsistent rotary tables",
+    )
+    require(count >= 2 * 65536, "need 65536 INT8 pairs to cover the signed domain")
+    data = bytearray(snapshot)
+    expected = bytearray(count)
+    for i in range(count // 2):
+        a, b = (i >> 8) % 256 - 128, i % 256 - 128
+        j = i % len(cos)
+        left = i // half * width + i % half
+        data[start + left] = a & 255
+        data[start + left + half] = b & 255
+        real = a * cos[j] - b * sin[j]
+        imag = a * sin[j] + b * cos[j]
+        for value, pos in ((real, left), (imag, left + half)):
+            expected[pos] = min(127, max(-128, round_shift(value, shift, mode))) & 255
+    info = {
+        "op": "Transformer.Rotary",
+        "domain": 65536,
+        "samples": count // 2,
+        "input_width": 1,
+        "output_width": 1,
+        "row_width": width,
+    }
+    return info, bytes(data), bytes(expected)
 
 
 def sweep_data(op, mode, pack, snapshot):
     """Replace only the selected source. Compute every expected result using unbounded Python integers."""
     name, _, attrs = describe(op)
     require(mode in ("HalfEven", "HalfUp"), "unknown rounding mode")
+    if name == "Transformer.Rotary":
+        return rotary_data(attrs, mode, pack, snapshot)
     iw = ow = 2
     if name == "Wide.Requant":
         iw, ow = 1 + attrs["input16"], 1 + attrs["output16"]
@@ -51,7 +104,9 @@ def sweep_data(op, mode, pack, snapshot):
     elif name == "Tensor.Clip":
         source = attrs["src"]
         low, high = attrs["low"], attrs["high"]
-        require(type(low) is int and type(high) is int and -32768 <= low <= high <= 32767, "invalid clip bounds")
+        require(
+            type(low) is int and type(high) is int and -32768 <= low <= high <= 32767, "invalid clip bounds"
+        )
 
         def apply(x):
             return min(high, max(low, x))
@@ -66,22 +121,22 @@ def sweep_data(op, mode, pack, snapshot):
 
     else:
         raise ValueError(
-            "sweep supports Tensor.Clip, Wide.Requant, Wide.Lookup and a Wide.Binary square with identical operands"
+            "sweep supports Transformer.Rotary, Tensor.Clip, Wide.Requant, Wide.Lookup "
+            "and a Wide.Binary square with identical operands"
         )
 
     count, partial = divmod(source["len"], iw)
-    start, end = source["start"], source["start"] + source["len"]
     dst = attrs["dst"]
+    start, end = checked_source(source, dst, len(snapshot))
     length = 1 << (iw * 8)
     require(not partial and count * ow == dst["len"], "inconsistent operator widths")
-    require(0 <= start < end <= len(snapshot), "invalid input extent")
-    require(0 <= dst["start"] <= len(snapshot) - dst["len"], "invalid output extent")
-    require(end <= dst["start"] or dst["start"] + dst["len"] <= start, "overlapping sweep input and output")
     require(count >= length, f"operator holds {count} samples, need {length} to cover the signed domain")
     domain = range(-length // 2, length // 2)
     bound = 1 << (ow * 8 - 1)
     inputs = b"".join(x.to_bytes(iw, "little", signed=True) for x in domain)
-    outputs = b"".join(max(-bound, min(apply(x), bound - 1)).to_bytes(ow, "little", signed=True) for x in domain)
+    outputs = b"".join(
+        max(-bound, min(apply(x), bound - 1)).to_bytes(ow, "little", signed=True) for x in domain
+    )
     copies = (count + length - 1) // length
     values = snapshot[:start] + (inputs * copies)[: end - start] + snapshot[end:]
     info = {"op": name, "domain": length, "samples": count, "input_width": iw, "output_width": ow}
@@ -97,4 +152,12 @@ def check_sweep(info, expected, actual):
     offset = first * width
     want = int.from_bytes(expected[offset : offset + width], "little", signed=True)
     got = int.from_bytes(actual[offset : offset + width], "little", signed=True)
+    if info["op"] == "Transformer.Rotary":
+        row, column = divmod(first, info["row_width"])
+        half = info["row_width"] // 2
+        pair = (row * half + column % half) % n
+        raise ValueError(
+            f"row {row} column {column} with pair ({pair // 256 - 128}, {pair % 256 - 128}) "
+            f"expected {want}, host returned {got}"
+        )
     raise ValueError(f"sample {first} with x={first % n - n // 2} expected {want}, host returned {got}")
