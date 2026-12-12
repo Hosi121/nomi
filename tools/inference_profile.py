@@ -419,6 +419,26 @@ def load(path):
 def isolated_operation(report):
     """Normalize storage-only differences for a single replayed convolution."""
     op, _, attrs = describe(report["graph"]["ops"][0])
+    if op == "Wide.PackedConv3x3" and attrs["hwc"][-1] == 3:
+        # Each eight-filter RGB block appends five zero taps to the 27
+        # samples. Only rebase the adjacent constants of this exact layout.
+        # Keep the original filter offset, tensor spans, and all geometry.
+        weights, bias, shifts = (attrs[k] for k in ("filter", "bias", "shifts"))
+        channels = shifts["len"]
+        start = weights["start"]
+        require(
+            integer(channels, 8) and channels % 8 == 0 and integer(start)
+            and weights == {"start": start, "len": channels * 64}
+            and bias == {"start": start + channels * 64, "len": channels * 8}
+            and shifts["start"] == start + channels * 72,
+            "invalid packed RGB constants",
+        )
+        attrs = {
+            **attrs,
+            "filter": {**weights, "len": channels * 54},
+            "bias": {**bias, "start": start + channels * 54},
+            "shifts": {**shifts, "start": start + channels * 62},
+        }
     if op in {"Wide.PackedConv", "Wide.PackedConvW8", "Wide.PackedConv3x3"}:
         return "Wide.Conv", {
             "stride": [1, 1],

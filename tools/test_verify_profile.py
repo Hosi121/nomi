@@ -625,6 +625,25 @@ class ProfileTests(unittest.TestCase):
         conv["weight8"] = False
         with self.assertRaisesRegex(ValueError, "scope"):
             comparable(left, right, True)
+        rgb = {**attrs, "hwc": [1, 1, 3], "src": {"start": 0, "len": 6}}
+        rgb.update(filter={"start": 16, "len": 432}, bias={"start": 448, "len": 64},
+                   shifts={"start": 512, "len": 8})
+        padded = {**rgb, "stride": 2, "filter": {"start": 16, "len": 512},
+                  "bias": {"start": 528, "len": 64}, "shifts": {"start": 592, "len": 8}}
+        left["graph"]["ops"] = [{"Wide": {"Conv": {
+            **conv, **rgb, "kernel": [3, 3], "stride": [2, 2], "pad": [1, 1],
+        }}}]
+        right["graph"]["ops"] = [{"Wide": {"PackedConv3x3": padded}}]
+        original = copy.deepcopy(right)
+        self.assertFalse(comparable(left, right, True))
+        self.assertEqual(right, original)
+        for key, field in (("bias", "start"), ("filter", "len"), ("shifts", "start")):
+            with patch.dict(padded[key], {field: padded[key][field] + 16}), self.assertRaisesRegex(
+                ValueError, "RGB constants"
+            ):
+                comparable(left, right, True)
+        with patch.dict(rgb["filter"], {"start": 32}), self.assertRaisesRegex(ValueError, "scope"):
+            comparable(left, right, True)
         with self.assertRaisesRegex(ValueError, "complete model"):
             choose([r], None, None)
         r["nomi"]["probes"]["1"][0].update(sha256="1" * 64)
