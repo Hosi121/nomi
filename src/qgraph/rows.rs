@@ -1313,7 +1313,8 @@ mod tests {
     #[test]
     fn attention_splits_inside_a_head_and_preserves_the_last_key_tile() {
         use crate::qgraph::{BlockKernel, attention::Attention};
-        struct Dots;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Dots(AtomicUsize);
         impl BlockKernel for Dots {
             fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
                 false
@@ -1357,6 +1358,28 @@ mod tests {
                 }
                 true
             }
+            fn attention_scores(
+                &self,
+                dots: &[i32],
+                previous: i32,
+                shift: u8,
+                scores: &[u32; 256],
+                factors: &mut [i8],
+            ) -> Option<(i32, u32)> {
+                assert_eq!(dots.len(), factors.len());
+                if dots.len() != 64 {
+                    return None;
+                }
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let next = dots.iter().copied().fold(previous, i32::max);
+                let mut sum = 0;
+                for (&dot, out) in dots.iter().zip(factors) {
+                    let score = scores[((next - dot) >> shift).min(255) as usize];
+                    *out = score as i8;
+                    sum += score;
+                }
+                Some((next, sum))
+            }
             fn weighted_sum(&self, acc: &mut [i32], f: &[i8], values: &[i8]) -> bool {
                 assert!(f.iter().all(|e| *e >= 0));
                 if f.len() != 64 {
@@ -1396,11 +1419,16 @@ mod tests {
             (false, 64, 127u8),
             (false, 24, 127),
             (false, 32, 255),
+            (false, 32, 126),
             (true, 24, 127),
             (true, 16, 127),
         ] {
             for (i, x) in bank[8192..].iter_mut().enumerate() {
                 *x = peak.saturating_sub((i / 2) as u8);
+            }
+            if peak == 126 {
+                // Signed factors alone do not prove a constant LUT tail.
+                bank[8192 + 400] = 1;
             }
             // Exercise two complete tiles and both vector and scalar tails.
             let tokens = if wide && width == 24 { 137 } else { 65 };
@@ -1421,9 +1449,12 @@ mod tests {
             let mut actual: Vec<i8> = (0..n * 4).map(|i| (i * 13 + i / 17) as i8).collect();
             let mut expected = actual.clone();
             op.execute(bank, Rounding::HalfEven, &mut expected).unwrap();
-            op.execute_with(bank, Rounding::HalfEven, &mut actual, &Dots, &Threads)
+            let dots = Dots(AtomicUsize::new(0));
+            op.execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
                 .unwrap();
             assert_eq!(actual, expected);
+            let tiles = if !wide && peak == 127 { tokens * 3 } else { 0 };
+            assert_eq!(dots.0.load(Ordering::Relaxed), tiles);
         }
     }
 }

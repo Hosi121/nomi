@@ -131,6 +131,15 @@ unsafe extern "C" {
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_dots_24_s16(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_byte_scores(
+        previous: i32,
+        dots: *const i32,
+        table: *const u32,
+        factors: *mut i8,
+        tiles: usize,
+        shift: u32,
+    ) -> u64;
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum_24(acc: *mut i32, factors: *const i8, values: *const i8, tiles: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum(
@@ -830,6 +839,38 @@ impl BlockKernel for Pie {
         // Even 24 products of 2^30 fit in the signed 40-bit accumulator.
         unsafe { dot(query.as_ptr(), keys.as_ptr(), dots.as_mut_ptr(), dots.len()) };
         true
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn attention_scores(
+        &self,
+        dots: &[i32],
+        previous: i32,
+        shift: u8,
+        scores: &[u32; 256],
+        factors: &mut [i8],
+    ) -> Option<(i32, u32)> {
+        if dots.is_empty()
+            || dots.len() > 64
+            || dots.len() != factors.len()
+            || shift > 21
+            || (dots.as_ptr() as usize | factors.as_ptr() as usize | dots.len()) & 15 != 0
+        {
+            return None;
+        }
+        // Complete aligned tiles. Gather indices clamp to 0..=255.
+        // The caller supplies a read-only table of signed byte magnitudes.
+        let result = unsafe {
+            nomi_byte_scores(
+                previous,
+                dots.as_ptr(),
+                scores.as_ptr(),
+                factors.as_mut_ptr(),
+                dots.len() / 16,
+                u32::from(shift),
+            )
+        };
+        Some((result as i32, (result >> 32) as u32))
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]

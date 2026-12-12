@@ -470,6 +470,20 @@ pub trait BlockKernel {
     fn attention_dots(&self, _query: &[i8], _keys: &[i8], _wide: bool, _dots: &mut [i32]) -> bool {
         false
     }
+    /// Return the updated peak and sum of the unsigned byte factors.
+    /// The lookup is constant from index 255 onwards. Leave any
+    /// unsupported tile to the portable 512-entry path.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_scores(
+        &self,
+        _dots: &[i32],
+        _previous: i32,
+        _shift: u8,
+        _scores: &[u32; 256],
+        _factors: &mut [i8],
+    ) -> Option<(i32, u32)> {
+        None
+    }
     /// Add a weighted sum of complete row-major value vectors to an attention row.
     #[cfg(feature = "espdl-transformer")]
     fn weighted_sum(&self, _acc: &mut [i32], _factors: &[i8], _values: &[i8]) -> bool {

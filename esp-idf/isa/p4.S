@@ -1313,3 +1313,61 @@ nomi_point_kernel nomi_point_pairs16, 0, 1
 nomi_point8in nomi_point8in_strip16, 0
 nomi_point8in nomi_point8in_partial16, 16
 nomi_point8in nomi_point8in_partial8, 8
+
+// Reduce signed dots to a running maximum and emit 16 softmax factors
+// per pass. a0 = previous peak, a1 = dots, a2 = 256 word scores,
+// a3 = factors, a4 = tile count, a5 = right shift. a1 returns the sum.
+    .section .text.nomi_byte_scores, "ax", @progbits
+    .p2align 2
+    .global nomi_byte_scores
+    .type nomi_byte_scores, @function
+nomi_byte_scores:
+    mv t3, a1
+    esp.vld.128.ip q0, t3, 0
+    mv t4, a4
+1:
+    .rept 4
+        esp.vld.128.ip q1, t3, 16
+        esp.vmax.s32 q0, q0, q1
+    .endr
+    addi t4, t4, -1
+    bnez t4, 1b
+    .irp lane,0,1,2,3
+        esp.movi.32.a q0, t3, \lane
+        bge a0, t3, 2f
+        mv a0, t3
+2:
+    .endr
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    esp.movx.w.cfg t4
+    esp.movx.w.sar a5
+    li t3, 0x01010101
+    .irp lane,0,1,2,3
+        esp.movi.32.q q5, a0, \lane
+        esp.movi.32.q q6, t3, \lane
+    .endr
+    li t4, 255
+    li t6, 0
+    esp.zero.xacc
+3:
+    .irp group,q0,q1,q2,q3
+        esp.vld.128.ip q4, a1, 16
+        esp.vsub.s32 q4, q5, q4
+        esp.vsr.s32 q4, q4
+        esp.vsat.s32 q4, q4, t6, t4
+        .irp lane,0,1,2,3
+            esp.ldxq.32 \group, q4, a2, \lane, (2*\lane)
+        .endr
+    .endr
+    esp.vunzip.16 q0, q1
+    esp.vunzip.16 q2, q3
+    esp.vunzip.8 q0, q2
+    esp.vmulas.s8.xacc q6, q0
+    esp.vst.128.ip q0, a3, 16
+    addi a4, a4, -1
+    bnez a4, 3b
+    esp.movx.r.xacc.l a1
+    esp.movx.w.cfg t5
+    ret
+    .size nomi_byte_scores, .-nomi_byte_scores

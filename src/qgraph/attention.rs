@@ -48,13 +48,20 @@ fn precise(table: &[f32], distance: f32) -> f32 {
     table[i] * (1. - d * (1. - d * (0.5 - d * (1. / 6.))))
 }
 
+struct ByteScores<'a> {
+    table: &'a [f32],
+    scores: &'a [u8; 512],
+    signed: bool,
+    words: Option<[u32; 256]>,
+}
+
 fn byte_row(
     query: &[i8],
     keys: &[i8],
     values: &[i8],
     out: &mut [i8],
     a: &Attention,
-    (table, scores, signed): (&[f32], &[u8; 512], bool),
+    lookup: &ByteScores<'_>,
     backend: &impl BlockKernel,
 ) {
     let width = query.len();
@@ -62,10 +69,10 @@ fn byte_row(
     let mut sum = 0.;
     let mut acc = Aligned([0i32; 64]);
     let acc = &mut acc.0[..width];
-    let mut dots = [0i32; 64];
+    let mut dots = Aligned([0i32; 64]);
     let mut factors = Aligned([0i8; 64]);
     for (k, v) in keys.chunks(width * 64).zip(values.chunks(width * 64)) {
-        let dots = &mut dots[..k.len() / width];
+        let dots = &mut dots.0[..k.len() / width];
         if !backend.attention_dots(query, k, false, dots) {
             for (dot, key) in dots.iter_mut().zip(k.chunks_exact(width)) {
                 *dot = backend
@@ -84,23 +91,30 @@ fn byte_row(
                     });
             }
         }
-        let next = dots.iter().copied().fold(peak, i32::max);
+        let factors = &mut factors.0[..dots.len()];
+        let (next, subtotal) = lookup
+            .words
+            .as_ref()
+            .and_then(|words| backend.attention_scores(dots, peak, a.index_shift, words, factors))
+            .unwrap_or_else(|| {
+                let next = dots.iter().copied().fold(peak, i32::max);
+                let mut subtotal = 0u32;
+                for (&dot, factor) in dots.iter().zip(factors.iter_mut()) {
+                    let idx = (((next - dot) as u32) >> a.index_shift).min(511) as usize;
+                    *factor = lookup.scores[idx] as i8;
+                    subtotal += u32::from(lookup.scores[idx]);
+                }
+                (next, subtotal)
+            });
         if peak != i32::MIN && next > peak {
-            let scale = interpolated(table, (next - peak) as f32 * a.logit_scale);
+            let scale = interpolated(lookup.table, (next - peak) as f32 * a.logit_scale);
             sum *= scale;
             for x in &mut acc[..width] {
                 *x = (*x as f32 * scale) as i32;
             }
         }
         peak = next;
-        let mut subtotal = 0u32;
-        let factors = &mut factors.0[..v.len() / width];
-        for (&dot, factor) in dots.iter().zip(factors.iter_mut()) {
-            let idx = (((peak - dot) as u32) >> a.index_shift).min(511) as usize;
-            *factor = scores[idx] as i8;
-            subtotal += u32::from(scores[idx]);
-        }
-        if !signed || !backend.weighted_sum(acc, factors, v) {
+        if !lookup.signed || !backend.weighted_sum(acc, factors, v) {
             for (&e, value) in factors.iter().zip(v.chunks_exact(width)) {
                 for (t, &x) in acc.iter_mut().zip(value) {
                     *t += i32::from(e as u8) * i32::from(x);
@@ -265,7 +279,16 @@ impl Attention {
             if !signed && tokens > i32::MAX as usize / (255 * 128) {
                 return Err(Error::InvalidQuantization);
             }
-            Some((table, scores, signed))
+            // Expand once per operator, shared read-only by both cores.
+            // Replacing a 511 clamp by 255 is exact only for a constant tail.
+            let words = (signed && scores[256..].iter().all(|&e| e == scores[255]))
+                .then(|| core::array::from_fn(|i| u32::from(scores[i])));
+            Some(ByteScores {
+                table,
+                scores,
+                signed,
+                words,
+            })
         };
         // Split only independent queries. The online softmax always visits keys
         // in the original order, including the final incomplete tile.
@@ -280,7 +303,7 @@ impl Attention {
                     let span = h * tokens * pitch..(h + 1) * tokens * pitch;
                     let (k, v) = (&k[span.clone()], &v[span]);
                     let q = &q[row * pitch..][..pitch];
-                    if let Some(lookup) = bytes {
+                    if let Some(lookup) = &bytes {
                         byte_row(q, k, v, o, self, lookup, backend);
                     } else {
                         word_row(q, k, v, o, self, table, backend);
