@@ -14,10 +14,7 @@ pub(super) fn bias_records(bias: &[u8], weights: &[u8], shifts: &[u8], pointwise
             core::array::from_fn(|i| i32::from_le_bytes(raw[i * 4..][..4].try_into().unwrap()));
         let mut limit = 0;
         let uniform = shifts.iter().all(|s| *s == shifts[0]);
-        if uniform
-            && !pointwise
-            && pack_s3_bias(bytemuck::cast_slice(filter), &bias, shifts[0]).is_some()
-        {
+        if uniform && pack_s3_bias(bytemuck::cast_slice(filter), &bias, shifts[0]).is_some() {
             // Every signed INT8 input fits, including clipped windows. The
             // existing energy field can therefore accept every u32 energy.
             limit = u32::MAX;
@@ -53,7 +50,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dense_filter_with_an_unconditional_bound_uses_the_existing_limit_word() {
+    fn unconditional_filters_use_the_existing_limit_word() {
         let mut bias = [0; 64];
         // At shift one the rounded bias leaves exactly 128 of headroom.
         bias[..4].copy_from_slice(&524_158i32.to_le_bytes());
@@ -65,7 +62,7 @@ mod tests {
             u32::from_le_bytes(record[64..].try_into().unwrap())
         };
         assert_eq!(limit(&bias, &weights, &[1; 16], false), u32::MAX);
-        assert_eq!(limit(&bias, &weights, &[1; 16], true), 128 * 128);
+        assert_eq!(limit(&bias, &weights, &[1; 16], true), u32::MAX);
         bias[..4].copy_from_slice(&524_159i32.to_le_bytes());
         assert_eq!(limit(&bias, &weights, &[1; 16], false), 127 * 127);
         let mut mixed = [1; 16];

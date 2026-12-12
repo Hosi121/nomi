@@ -103,9 +103,10 @@ pub(super) fn convolution_bias(
     half_vector: bool,
 ) -> Option<[u32; 16]> {
     let geometry = block.filter_geometry();
-    if block.energy_limit == Some(u32::MAX) && matches!(geometry, [3, 3, _]) {
-        // Dense 3x3 limits cover both input signs. Pointwise limits use a
-        // different certificate and still go through energy_bias.
+    if block.energy_limit == Some(u32::MAX) {
+        // An unconditional proof, or a limit covering all u32 energies.
+        // Even a legacy pointwise limit halved for mixed signs covers
+        // i32::MAX, the checked worst-case sum of squared input bytes.
         return initial_bias(&block.channels).map(|(_, packed)| packed);
     }
     let sources = [block.input_band(output_bytes)];
