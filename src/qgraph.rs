@@ -386,8 +386,11 @@ pub struct PointwiseLayer<'a> {
     pub input: &'a [i8],
     pub input_channels: usize,
     pub weights: &'a [i8],
+    /// For half-up, each 16-word bias block ends with an additional
+    /// u32::MAX word certifying every signed input. Half-even has no suffix.
     pub bias: &'a [i32],
     pub shifts: &'a [i8],
+    pub rounding: Rounding,
     pub lut: Option<Lookup<'a>>,
 }
 
@@ -526,7 +529,7 @@ pub trait BlockKernel {
     ) -> bool {
         false
     }
-    /// Offer a complete, half-even layer with right shifts and INT32
+    /// Offer a complete layer with right shifts and INT32
     /// headroom validated. Decline before writing any output.
     fn pointwise_layer(&self, _layer: &PointwiseLayer<'_>, _out: &mut [i8]) -> bool {
         false
@@ -1008,7 +1011,8 @@ impl Op {
                     let h = spec.input().height;
                     // Offer all channel blocks at once. This avoids repeatedly
                     // setting up the same strip for small spatial maps.
-                    if rounding == Rounding::HalfEven
+                    let record_width = 16 + usize::from(has_limits);
+                    if (rounding == Rounding::HalfEven || has_limits)
                         && !aligned
                         && groups == 1
                         && ic.is_multiple_of(16)
@@ -1018,9 +1022,12 @@ impl Op {
                         && pad == [0, 0]
                         && ic <= i32::MAX as usize / 16384
                         && shifts.iter().all(|&s| (0..=31).contains(&s))
-                        && bias
-                            .iter()
-                            .all(|b| b.unsigned_abs() <= i32::MAX as u32 - ic as u32 * 16384)
+                        && bias.chunks_exact(record_width).all(|record| {
+                            (!has_limits || record[16] as u32 == u32::MAX)
+                                && record[..16].iter().all(|b| {
+                                    b.unsigned_abs() <= i32::MAX as u32 - ic as u32 * 16384
+                                })
+                        })
                     {
                         let start = first_row * w * ic;
                         let layer = PointwiseLayer {
@@ -1029,6 +1036,7 @@ impl Op {
                             weights,
                             bias,
                             shifts,
+                            rounding,
                             lut,
                         };
                         if backend.pointwise_layer(&layer, out) {

@@ -966,12 +966,16 @@ impl BlockKernel for Pie {
         true
     }
 
-    #[cfg(target_arch = "riscv32")]
     #[inline(never)]
     fn pointwise_layer(&self, layer: &nomi::qgraph::PointwiseLayer<'_>, out: &mut [i8]) -> bool {
         let ic = layer.input_channels;
         let oc = layer.shifts.len();
-        if out.is_empty()
+        #[cfg(target_arch = "xtensa")]
+        let (mode, record_width) = (nomi::quant::Rounding::HalfUp, 17);
+        #[cfg(target_arch = "riscv32")]
+        let (mode, record_width) = (nomi::quant::Rounding::HalfEven, 16);
+        if layer.rounding != mode
+            || out.is_empty()
             || ic == 0
             || oc == 0
             || !out.len().is_multiple_of(oc)
@@ -982,22 +986,33 @@ impl BlockKernel for Pie {
                 | layer.weights.as_ptr() as usize)
                 & 15
                 != 0
-            || layer.bias.len() != oc
+            || layer.bias.len() != oc / 16 * record_width
             || ic.checked_mul(oc) != Some(layer.weights.len())
             || (out.len() / oc).checked_mul(ic) != Some(layer.input.len())
         {
             return false;
         }
-        let (lookup, column) = if layer.lut.is_some_and(Lookup::is_relu) {
-            (core::ptr::null(), Projection::RELU)
-        } else if let Some(lut) = layer.lut {
-            let Some(table) = native_lookup(lut) else {
-                return false;
-            };
-            table
-        } else {
-            (core::ptr::null(), 0)
-        };
+        let (lookup, column) = Projection::activation(layer.lut);
+        if layer.lut.is_some() && lookup.is_null() && column != Projection::RELU {
+            return false;
+        }
+        let blocks = layer
+            .bias
+            .chunks_exact(record_width)
+            .zip(layer.shifts.as_chunks::<16>().0);
+        #[cfg(target_arch = "xtensa")]
+        if !blocks.clone().all(|(b, shifts)| {
+            let s = shifts[0];
+            (0..=19).contains(&s)
+                && shifts.iter().all(|&v| v == s)
+                && b[16] as u32 == u32::MAX
+                && b[..16].iter().all(|&v| {
+                    v.checked_add((1 << s) / 2)
+                        .is_some_and(|v| (-524287..=524287).contains(&v))
+                })
+        }) {
+            return false;
+        }
         let pixels = out.len() / oc;
         let mut params = Projection {
             tiles: (ic / 16) as u32,
@@ -1007,16 +1022,17 @@ impl BlockKernel for Pie {
             column,
             ..Projection::default()
         };
-        for (block, (bias, shift)) in layer
-            .bias
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .zip(layer.shifts.as_chunks::<16>().0)
-            .enumerate()
-        {
+        for (block, (record, shift)) in blocks.enumerate() {
             let base = block * 16;
-            params.bias = bias.map(|v| v as u32);
+            let bias: &[i32; 16] = record[..16].try_into().unwrap();
+            #[cfg(target_arch = "riscv32")]
+            {
+                params.bias = bias.map(|v| v as u32);
+            }
+            #[cfg(target_arch = "xtensa")]
+            {
+                params.bias = nomi::qgraph::rounded_bias(bias, shift[0] as u8).unwrap().1;
+            }
             params.shifts = *shift;
             params.output_end = out[(pixels - 1) * oc + base + 16..].as_ptr();
             // Each pixel and each bank of ic×16 weights is aligned and
@@ -1820,17 +1836,19 @@ impl Projection {
         self.lookup.is_null() && self.column != Self::RELU
     }
 
-    fn with_bias(block: &nomi::qgraph::ChannelBlock<'_>, bias: [u32; 16]) -> Self {
+    fn activation(lut: Option<Lookup<'_>>) -> (*const u8, u32) {
         // Columns 0..3 select a byte in a P4 table. A null pointer with
         // column 4 requests signed vector max with zero on either ISA.
-        let (lookup, column) = if block.lut.is_some_and(Lookup::is_relu) {
+        if lut.is_some_and(Lookup::is_relu) {
             (core::ptr::null(), Self::RELU)
         } else {
-            block
-                .lut
-                .and_then(native_lookup)
+            lut.and_then(native_lookup)
                 .unwrap_or((core::ptr::null(), 0))
-        };
+        }
+    }
+
+    fn with_bias(block: &nomi::qgraph::ChannelBlock<'_>, bias: [u32; 16]) -> Self {
+        let (lookup, column) = Self::activation(block.lut);
         Self {
             bias,
             shifts: *block.shifts,
