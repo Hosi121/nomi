@@ -966,7 +966,7 @@ impl BlockKernel for Pie {
         let projection = Projection::new(&block.channels, None);
         let Some(mut params) = projection else {
             #[cfg(target_arch = "xtensa")]
-            return s3::pointwise_pixels(block, out);
+            return s3::spatial_parts(block, out) || s3::pointwise_pixels(block, out);
             #[cfg(target_arch = "riscv32")]
             return false;
         };
@@ -999,30 +999,8 @@ impl BlockKernel for Pie {
                         strip.weights.as_ptr(),
                         dest.as_mut_ptr(),
                     );
-                } else if strip.rows == 1 {
-                    nomi_point_strip16(
-                        &params,
-                        strip.input.as_ptr(),
-                        strip.weights.as_ptr(),
-                        dest.as_mut_ptr(),
-                        strip.pixels,
-                    );
                 } else {
-                    // The dense row loop consumes all visited input and weight
-                    // vectors. Advance only across the gap to the next row.
-                    let row_bytes = (strip.columns * strip.input_channels) as u32;
-                    // After the last load, the cursor points just past the last
-                    // row. Overlapping windows need a negative correction.
-                    let consumed = (params.rows - 1) * params.input_row_stride + row_bytes;
-                    params.input_step = params.input_step.wrapping_sub(consumed);
-                    params.input_row_stride -= row_bytes;
-                    params.weight_row_stride -= row_bytes * 16;
-                    nomi_strip16(
-                        &params,
-                        strip.input.as_ptr(),
-                        strip.weights.as_ptr(),
-                        dest.as_mut_ptr(),
-                    );
+                    params.dense_strip(&strip, dest);
                 }
             }
             if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
@@ -1674,6 +1652,39 @@ impl Projection {
         self.input_step = strip.input_pixel_stride as u32;
         self.output_gap = (strip.output_pixel_stride - 16) as u32;
         self.output_end = dest.as_ptr_range().end;
+    }
+
+    // The caller sets strip geometry for a full aligned dense block and
+    // proves that each accumulator fits, including all clipped prefixes.
+    #[inline(always)]
+    unsafe fn dense_strip(&mut self, strip: &nomi::qgraph::ConvStrip<'_>, dest: &mut [i8]) {
+        unsafe {
+            if strip.rows == 1 {
+                nomi_point_strip16(
+                    self,
+                    strip.input.as_ptr(),
+                    strip.weights.as_ptr(),
+                    dest.as_mut_ptr(),
+                    strip.pixels,
+                );
+            } else {
+                // The dense row loop consumes all visited input and weight
+                // vectors. Advance only across the gap to the next row.
+                let row_bytes = (strip.columns * strip.input_channels) as u32;
+                // After the last load, the cursor points just past the last
+                // row. Overlapping windows need a negative correction.
+                let consumed = (self.rows - 1) * self.input_row_stride + row_bytes;
+                self.input_step = self.input_step.wrapping_sub(consumed);
+                self.input_row_stride -= row_bytes;
+                self.weight_row_stride -= row_bytes * 16;
+                nomi_strip16(
+                    self,
+                    strip.input.as_ptr(),
+                    strip.weights.as_ptr(),
+                    dest.as_mut_ptr(),
+                );
+            }
+        }
     }
 
     fn new(

@@ -300,6 +300,92 @@ unsafe extern "C" {
     fn nomi_weight_squares(w: *const i8, taps: usize, output: *mut Packed);
 }
 
+// A single bright row can exceed the whole-window budget. The compiler's
+// bound uses the full filter norm, which also dominates every prefix of
+// every clipped row. Accumulate certified rows independently in QACC and
+// combine the exact partial sums with the rounded bias only once.
+#[inline(never)]
+pub(super) fn spatial_parts(block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
+    let [3, 3, channels] = block.filter_geometry() else {
+        return false;
+    };
+    let (Some(limit), Some(&energy)) = (block.energy_limit, block.energy_cache.get()) else {
+        return false;
+    };
+    // energy_bias caches three times the maximum three-pixel sum of
+    // squares. Do not divide a saturated result back into a row bound.
+    if block.is_depthwise()
+        || !channels.is_multiple_of(16)
+        || limit == 0
+        || energy == u32::MAX
+        || energy / 3 > limit
+    {
+        return false;
+    }
+    let Some((bias, packed)) = initial_bias(&block.channels) else {
+        return false;
+    };
+    let mut params = Projection::with_bias(&block.channels, packed);
+    let shift = block.channels.shifts[0];
+    block.visit_batched_strips(out, |strip, dest| {
+        // Horizontal strips cover groups of contiguous aligned pixels.
+        // Bound each row independently before falling back to partial sums.
+        let mut energy = 0u32;
+        if strip.columns == 3 {
+            let pixels = 3 + (strip.pixels - 1) * (strip.input_pixel_stride / channels);
+            for row in 0..strip.rows {
+                let input = &strip.input[row * strip.input_row_stride..][..pixels * channels];
+                energy = energy.saturating_add(unsafe {
+                    nomi_three_pixel_energy(input.as_ptr(), pixels, channels / 16)
+                });
+            }
+            if energy <= limit {
+                params.set_strip(&strip, dest, false);
+                // Same validated dense geometry as the whole-band case.
+                unsafe { params.dense_strip(&strip, dest) };
+                if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
+                    for pixel in dest.chunks_mut(strip.output_pixel_stride) {
+                        for v in &mut pixel[..16] {
+                            *v = table.apply(*v);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        let tiles = strip.columns * channels / 16;
+        for (pixel, cell) in dest.chunks_mut(strip.output_pixel_stride).enumerate() {
+            let mut sums = bias;
+            for row in 0..strip.rows {
+                let src = pixel * strip.input_pixel_stride + row * strip.input_row_stride;
+                let w = row * strip.weight_row_stride;
+                let mut raw = MaybeUninit::<Packed>::uninit();
+                // The visitor supplies aligned vectors for the visible
+                // columns. The kernel initializes both packed halves.
+                let part = unsafe {
+                    super::nomi_mac16(
+                        raw.as_mut_ptr().cast(),
+                        strip.input[src..].as_ptr(),
+                        strip.weights[w..].as_ptr(),
+                        tiles,
+                    );
+                    raw.assume_init_ref()
+                };
+                // Three 20-bit partials and the initial 20-bit bias fit
+                // in i32. Fixed lane numbers avoid variable bit extraction.
+                macro_rules! add {
+                    ($($i:literal),*) => { $(sums[$i] += part.lane($i);)* };
+                }
+                add!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            }
+            for (dst, sum) in cell[..16].iter_mut().zip(sums) {
+                let value = (sum >> shift).clamp(-128, 127) as i8;
+                *dst = block.channels.lut.map_or(value, |lut| lut.apply(value));
+            }
+        }
+    })
+}
+
 // A single high-energy pixel can prevent direct projection of a whole band.
 // Reuse the compiler's certificate on each pixel, then on smaller consecutive
 // groups of input vectors. Only the groups of exceptional pixels spill to i32.
