@@ -242,10 +242,14 @@ impl Compiler<'_> {
                 }
                 // Preserve the export's eight-output order when PIE can feed
                 // an entire input window to its signed halfword accumulators.
+                let rgb = channels == 3
+                    && k == [3, 3]
+                    && !w8
+                    && self.rounding == nomi::quant::Rounding::HalfEven;
                 let packed = a16
                     && groups == 1
                     && dilation == 1
-                    && channels.is_multiple_of(4 * ww)
+                    && (rgb || channels.is_multiple_of(4 * ww))
                     // P4 pointwise layers can write on a word pitch. Keep
                     // the exported channel-major tail for a final short block.
                     && (oc.is_multiple_of(8)
@@ -259,10 +263,25 @@ impl Compiler<'_> {
                             && shifts.chunks_exact(8).all(|g| g.iter().all(|&n| n == g[0]))
                             && nomi::qgraph::wide::fits_40bit_projection(t.raw, &biases)));
                 if packed && !w8 && k == [3, 3] && p == [1, 1] && matches!(s, [1, 1] | [2, 2]) {
+                    let filter = if rgb {
+                        // Gathered RGB windows have 27 samples and five
+                        // zeros. Pad the filters once, outside inference.
+                        let mut padded = vec![0; elems(&[oc, 32, 2])?];
+                        for (source, slot) in t
+                            .raw
+                            .chunks_exact(27 * 16)
+                            .zip(padded.chunks_exact_mut(32 * 16))
+                        {
+                            slot[..source.len()].copy_from_slice(source);
+                        }
+                        self.store(&padded, 16)?
+                    } else {
+                        self.store(t.raw, 16)?
+                    };
                     return Ok(Some(Op::Wide(WideOp::PackedConv3x3 {
                         src,
                         dst,
-                        filter: self.store(t.raw, 16)?,
+                        filter,
                         bias: self.store(&biases, 8)?,
                         shifts: self.store(&shifts, 1)?,
                         hwc: hwc.map(|v| v as u32),

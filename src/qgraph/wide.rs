@@ -70,7 +70,10 @@ impl Projection16<'_> {
             .then_some(steps + 1)
     }
 
-    fn portable(&self, out: &mut [u8]) {
+    fn project(&self, backend: &impl BlockKernel, can_project: bool, out: &mut [u8]) {
+        if can_project && backend.projection16(self, out) {
+            return;
+        }
         debug_assert!(self.positions(out.len()).is_some());
         let biases = core::array::from_fn::<_, 8, _>(|lane| {
             i64::from_le_bytes(self.biases[lane * 8..][..8].try_into().unwrap())
@@ -221,6 +224,7 @@ pub enum WideOp {
     },
     /// Dense INT16 3×3, one pixel of zero padding and stride 1 or 2.
     /// Keep the export's eight output lanes adjacent for each filter tap.
+    /// RGB input windows use five zero samples after the 27 live taps.
     PackedConv3x3 {
         src: Span,
         dst: Span,
@@ -745,9 +749,7 @@ impl WideOp {
                                 relu,
                             };
                             let dst = &mut band[offset * 2..][..(n - 1) * count * 2 + 16];
-                            if !can_project || !backend.projection16(&block, dst) {
-                                block.portable(dst);
-                            }
+                            block.project(backend, can_project, dst);
                         }
                         // The export places each leftover filter in one
                         // contiguous row. Avoid a padded load or store at
@@ -800,11 +802,14 @@ impl WideOp {
                 let [h, w, c] = hwc.map(|v| v as usize);
                 let oc = scales.len();
                 let step = stride as usize;
-                if !matches!(step, 1 | 2) || !c.is_multiple_of(8) || !oc.is_multiple_of(8) {
+                if !matches!(step, 1 | 2)
+                    || (c != 3 && !c.is_multiple_of(8))
+                    || !oc.is_multiple_of(8)
+                {
                     return Err(Error::InvalidShape);
                 }
                 let (oh, ow) = (h.div_ceil(step), w.div_ceil(step));
-                let taps = product(&[9, c])?;
+                let taps = if c == 3 { 32 } else { product(&[9, c])? };
                 if product(&[h, w, c, 2])? != input.len()
                     || product(&[taps, oc, 2])? != weights.len()
                     || product(&[oc, 8])? != biases.len()
@@ -816,6 +821,52 @@ impl WideOp {
                 let can_project =
                     round == Rounding::HalfEven || fits_40bit_projection(weights, biases);
                 let row = ow * oc * 2;
+                if c == 3 {
+                    let spec = Conv2d::new(
+                        Image {
+                            height: h,
+                            width: w,
+                            channels: c,
+                        },
+                        oc,
+                        [3, 3],
+                        [step; 2],
+                        [1, 1],
+                        1,
+                    )?;
+                    executor.run(
+                        backend,
+                        bytemuck::cast_slice_mut(out),
+                        RowWork::new(oc * 2, taps / 2),
+                        |backend, first, band| {
+                            let band = bytemuck::cast_slice_mut::<i8, u8>(band);
+                            rgb_windows(spec, input, first, band, |tile, dst| {
+                                let end = dst.len() - oc * 2 + 16;
+                                for ch in (0..oc).step_by(8) {
+                                    let block = Projection16 {
+                                        input: tile,
+                                        input_stride: 64,
+                                        weights: &weights[ch * 64..][..512],
+                                        weight8: false,
+                                        rows: 1,
+                                        row_bytes: 64,
+                                        input_row_stride: 64,
+                                        weight_row_stride: 512,
+                                        biases: biases[ch * 8..][..64].try_into().unwrap(),
+                                        shifts: scales[ch..][..8].try_into().unwrap(),
+                                        output_stride: oc * 2,
+                                        rounding: round,
+                                        relu,
+                                    };
+                                    block.project(backend, can_project, &mut dst[ch * 2..][..end]);
+                                }
+                                true
+                            });
+                            Ok(())
+                        },
+                    )?;
+                    return Ok(());
+                }
                 // Only a window centred on the final column loses a tap on
                 // the right. For width 1 the left window covers both edges.
                 let right = ow - usize::from(ow > 1 && (ow - 1) * step == w - 1);
@@ -860,9 +911,7 @@ impl WideOp {
                                         relu,
                                     };
                                     let dst = &mut line[(x * oc + ch) * 2..][..steps * oc * 2 + 16];
-                                    if !can_project || !backend.projection16(&block, dst) {
-                                        block.portable(dst);
-                                    }
+                                    block.project(backend, can_project, dst);
                                 }
                             }
                         }

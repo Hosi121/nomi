@@ -455,6 +455,9 @@ mod tests {
             (1, 9, 8, 1, 5, 16, 1, 2),
             (3, 5, 24, 1, 1, 8, 1, 2),
             (1, 1, 8, 3, 3, 8, 2, 2),
+            (1, 1, 3, 3, 3, 8, 2, 2),
+            (5, 13, 3, 3, 3, 24, 2, 2),
+            (7, 8, 3, 3, 3, 16, 1, 2),
             (1, 6, 16, 3, 3, 16, 1, 2),
             (5, 1, 8, 3, 3, 16, 1, 2),
             (2, 2, 24, 3, 3, 8, 1, 2),
@@ -476,16 +479,19 @@ mod tests {
             let output = oh * ow * oc * 2;
             let taps = kh * kw * ic;
             let filter = taps * oc * ww;
+            let packed_taps = if ic == 3 { 32 } else { taps };
+            let packed_filter = packed_taps * oc * ww;
             let shifts = filter + oc * 8;
             let mut dense = vec![0u8; shifts + oc];
-            let mut packed = dense.clone();
+            // A nonzero padding sentinel catches stale RGB patch samples.
+            let mut packed = vec![0x55; packed_filter + 9 * oc];
             for ch in 0..oc {
                 for tap in 0..taps {
                     let v =
                         (((tap * 47 + ch * 71 + tap * ch * 13) % 1531) as i16 - 765).to_le_bytes();
                     let i = ww * (ch * taps + tap);
                     let j = if ch < oc / 8 * 8 {
-                        ww * ((ch / 8 * taps + tap) * 8 + ch % 8)
+                        ww * ((ch / 8 * packed_taps + tap) * 8 + ch % 8)
                     } else {
                         i
                     };
@@ -497,7 +503,7 @@ mod tests {
                     .copy_from_slice(&(123_456 - (ch as i64) * 12345).to_le_bytes());
                 dense[shifts + ch] = 9 + (ch % 9) as u8;
             }
-            packed[filter..].copy_from_slice(&dense[filter..]);
+            packed[packed_filter..].copy_from_slice(&dense[filter..]);
             let mut a: Vec<i8> = (0..input + output + 8)
                 .map(|i| (i * 93 + i / 23) as i8)
                 .collect();
@@ -525,6 +531,9 @@ mod tests {
                     activation8: false,
                     dilation: 1,
                 });
+                let filter = packed_filter;
+                let bias = span(filter, 8 * oc);
+                let shifts = span(filter + 8 * oc, oc);
                 let fast = Op::Wide(if ww == 1 {
                     WideOp::PackedConvW8 {
                         src,
