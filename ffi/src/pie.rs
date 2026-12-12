@@ -93,6 +93,8 @@ unsafe extern "C" {
         pixels: usize,
     );
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_single_2x2(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth3_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_s16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -1095,7 +1097,38 @@ impl BlockKernel for Pie {
         #[repr(align(16))]
         struct Lanes([i8; 16]);
         let mut result = Lanes([0; 16]);
+        #[cfg(target_arch = "riscv32")]
+        let single = (block.output_channels() == 1
+            && block.filter_geometry() == [2, 2, 16]
+            && block.channels.lut.is_none_or(Lookup::is_relu))
+        .then(|| {
+            // Extract the one real coefficient per tap once for this band.
+            #[repr(align(16))]
+            struct Filter([i8; 64]);
+            Filter(core::array::from_fn(|i| block.channels.weights[16 * i]))
+        });
         block.visit_padded_windows(out, |strip, cells| {
+            #[cfg(target_arch = "riscv32")]
+            if let Some(filter) = &single
+                && strip.rows == 2
+                && strip.columns == 2
+            {
+                params.rows = strip.pixels as u32;
+                params.input_row_stride = strip.input_row_stride as u32;
+                params.input_step = strip.input_pixel_stride as u32;
+                params.output_gap = strip.output_pixel_stride as u32;
+                // Two consecutive 16-byte samples per row. The strip
+                // includes the final full window and its one-byte store.
+                unsafe {
+                    nomi_single_2x2(
+                        &params,
+                        strip.input.as_ptr(),
+                        filter.0.as_ptr(),
+                        cells.as_mut_ptr(),
+                    );
+                }
+                return;
+            }
             params.rows = strip.rows as u32;
             params.tiles = (strip.columns * (strip.input_channels / 16)) as u32;
             params.input_row_stride = strip.input_row_stride as u32;

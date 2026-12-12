@@ -723,6 +723,46 @@ nomi_key_tile nomi_dots_64, 64, 0
 nomi_key_tile nomi_dots_24, 24, 0
 nomi_key_tile nomi_dots_24_s16, 24, 1
 
+// A one-channel 2x2 head uses four resident signed-byte weight vectors.
+// Each window has exactly 64 products and one signed 32-bit bias.
+nomi_rne_begin nomi_single_2x2
+    lw a4, 0(a0)
+    srai a5, a4, 31
+    lbu t4, 64(a0)
+    lw a7, 80(a0)
+    lw t0, 88(a0)
+    lw t1, 100(a0)
+    lw t2, 104(a0)
+    lw t3, 116(a0)
+    snez t3, t3
+    addi t3, t3, -1
+    slli t3, t3, 7
+    li a6, 127
+    esp.vld.128.ip q0, a2, 16
+    esp.vld.128.ip q1, a2, 16
+    esp.vld.128.ip q2, a2, 16
+    esp.vld.128.ip q3, a2, 0
+1:  esp.movx.w.xacc.l a4
+    esp.movx.w.xacc.h a5
+    mv a0, a1
+    add a2, a1, t0
+    esp.vld.128.ip q4, a0, 16
+    esp.vmulas.s8.xacc.ld.ip q5, a0, 0, q0, q4
+    esp.vmulas.s8.xacc.ld.ip q4, a2, 16, q1, q5
+    esp.vmulas.s8.xacc.ld.ip q5, a2, 0, q2, q4
+    esp.vmulas.s8.xacc q3, q5
+    esp.srs.s.xacc t6, t4
+    bge t6, t3, 2f
+    mv t6, t3
+2:  ble t6, a6, 3f
+    mv t6, a6
+3:  sb t6, 0(a3)
+    add a1, a1, t1
+    add a3, a3, t2
+    addi a7, a7, -1
+    bnez a7, 1b
+nomi_rne_end nomi_single_2x2
+
 // INT8 values with a 24-byte row pitch. Consume the first sixteen
 // channels, then just the eight low lanes for the final partial vector.
     .section .text.nomi_weighted_sum_24, "ax", @progbits
