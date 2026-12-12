@@ -234,7 +234,7 @@ impl Compiler<'_> {
                         upsample: 0,
                         spatial: [frames, 1],
                         dst,
-                        weights: self.store(&t.raw, 16)?,
+                        weights: self.store(t.raw, 16)?,
                         bias: self.store(&compact, 4)?,
                         shifts: self.store(&shifts, 1)?,
                         lut: relu.then_some(Lookup::RELU),
@@ -296,4 +296,30 @@ fn temporal_views_share_only_input_bytes_and_respect_dilation() {
     assert!(temporal_views(src, 16, 3, 6).is_none());
     assert!(temporal_views(src, 16, 5, 1).is_none());
     assert!(temporal_views(src, 16, 3, usize::MAX).is_none());
+    assert!(
+        temporal_views(
+            Span {
+                start: u32::MAX - 16,
+                ..src
+            },
+            16,
+            3,
+            1
+        )
+        .is_none()
+    );
+    assert!(
+        temporal_views(
+            Span {
+                len: src.len - 1,
+                ..src
+            },
+            16,
+            3,
+            2
+        )
+        .is_none()
+    );
+    assert!(temporal_views(src, 16, 3, 0).is_none());
+    assert!(temporal_views(src, 0, 3, 1).is_none());
 }

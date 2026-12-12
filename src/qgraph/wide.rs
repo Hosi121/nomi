@@ -205,6 +205,14 @@ impl WideOp {
                     RowWork::new(ow, 1),
                     |_, first, out| {
                         let input = &input[first * iw..];
+                        if !input16 && output16 && (-8..=0).contains(&shift) {
+                            // Widening an i8 by at most eight bits never clips.
+                            for (&x, o) in input.iter().zip(out.chunks_exact_mut(2)) {
+                                let value = i16::from(x as i8) << -shift;
+                                o.copy_from_slice(bytemuck::cast_slice(&value.to_le_bytes()));
+                            }
+                            return Ok(());
+                        }
                         for (i, o) in out.chunks_exact_mut(ow).enumerate() {
                             let v = if input16 {
                                 sample(input, i)
@@ -242,15 +250,29 @@ impl WideOp {
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(2, 1),
                     |_, first, out| {
-                        for (i, o) in out.chunks_exact_mut(2).enumerate() {
-                            let v = usize::from((sample(input, first + i) as u16) ^ 0x8000);
+                        let index = |word: u16| {
+                            let v = usize::from(word ^ 0x8000);
                             let whole = v >> bits;
                             // Ties round upward unless the lower neighbor is even.
                             let correction = usize::from(
                                 bits != 0 && round == Rounding::HalfEven && whole & 1 == 0,
                             );
-                            let index = (v + half - correction) >> bits;
-                            o.copy_from_slice(bytemuck::cast_slice(&table[index * 2..][..2]));
+                            (v + half - correction) >> bits
+                        };
+                        let input = &input[first * 2..][..out.len()];
+                        if let (Ok(words), Ok(values), Ok(dst)) = (
+                            bytemuck::try_cast_slice::<_, u16>(input),
+                            bytemuck::try_cast_slice::<_, u16>(table),
+                            bytemuck::try_cast_slice_mut::<_, u16>(out),
+                        ) {
+                            for (&word, o) in words.iter().zip(dst) {
+                                *o = values[index(u16::from_le(word))];
+                            }
+                        } else {
+                            for (i, o) in out.chunks_exact_mut(2).enumerate() {
+                                let ix = index(sample(input, i) as u16);
+                                o.copy_from_slice(bytemuck::cast_slice(&table[ix * 2..][..2]));
+                            }
                         }
                         Ok(())
                     },
@@ -281,27 +303,48 @@ impl WideOp {
                     backend,
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(2, 1),
-                    |_, first, out| {
-                        let n = b.len() / 2;
-                        let mut at = first % n;
-                        for (i, o) in out.chunks_exact_mut(2).enumerate() {
-                            let x = sample(a, first + i);
-                            let y = sample(b, at);
-                            at += 1;
-                            if at == n {
-                                at = 0;
-                            }
-                            let v = match kind {
-                                Binary::Add => x.saturating_add(y),
-                                Binary::Sub => x.saturating_sub(y),
-                                Binary::Mul => {
-                                    round_f32((i32::from(x) * i32::from(y)) as f32 * factor, round)
-                                }
-                                Binary::Div => {
-                                    round_f32(f32::from(x) * (factor / f32::from(y)), round)
-                                }
+                    |backend, first, out| {
+                        // Split at broadcast boundaries. A worker can start
+                        // partway through the right-hand operand.
+                        let mut out = bytemuck::cast_slice_mut::<i8, u8>(out);
+                        let mut left = &a[first * 2..];
+                        let mut right = &b[first * 2 % b.len()..];
+                        while !out.is_empty() {
+                            let n = out.len().min(right.len());
+                            let (dest, rest) = out.split_at_mut(n);
+                            let done = if matches!(kind, Binary::Add | Binary::Sub) {
+                                backend.add_sub16(
+                                    &left[..n],
+                                    &right[..n],
+                                    dest,
+                                    matches!(kind, Binary::Sub),
+                                )
+                            } else {
+                                0
                             };
-                            o.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
+                            for ((l, r), o) in left[done..n]
+                                .chunks_exact(2)
+                                .zip(right[done..n].chunks_exact(2))
+                                .zip(dest[done..].chunks_exact_mut(2))
+                            {
+                                let x = sample(l, 0);
+                                let y = sample(r, 0);
+                                let v = match kind {
+                                    Binary::Add => x.saturating_add(y),
+                                    Binary::Sub => x.saturating_sub(y),
+                                    Binary::Mul => round_f32(
+                                        (i32::from(x) * i32::from(y)) as f32 * factor,
+                                        round,
+                                    ),
+                                    Binary::Div => {
+                                        round_f32(f32::from(x) * (factor / f32::from(y)), round)
+                                    }
+                                };
+                                o.copy_from_slice(&v.to_le_bytes());
+                            }
+                            left = &left[n..];
+                            right = b;
+                            out = rest;
                         }
                         Ok(())
                     },
@@ -336,17 +379,46 @@ impl WideOp {
                 if product(&[oh, ow, c, 2])? != out.len() {
                     return Err(Error::Length);
                 }
-                for (i, o) in out.chunks_exact_mut(2).enumerate() {
-                    let pos = i / c;
-                    let first = ((pos / ow * sy) * w + pos % ow * sx) * c + i % c;
-                    let mut sum = 0i64;
-                    for y in 0..kh {
-                        for x in 0..kw {
-                            sum += i64::from(sample(input, first + (y * w + x) * c));
+                // A single output pixel can reduce hundreds of frames.
+                // Split its channels, keeping each reduction in one task.
+                let lanes = if c.is_multiple_of(8) { 8 } else { 1 };
+                let area = kh * kw;
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(2 * lanes, area),
+                    |backend, start, out| {
+                        for (block, dst) in out.chunks_exact_mut(2 * lanes).enumerate() {
+                            let i = (start + block) * lanes;
+                            let pos = i / c;
+                            let first = ((pos / ow * sy) * w + pos % ow * sx) * c + i % c;
+                            let mut sums = super::Aligned([0i64; 8]);
+                            let contiguous = kh == 1 || kw == w;
+                            let vectorized = lanes == 8
+                                && contiguous
+                                && backend.sum_channels16(
+                                    &input[2 * first..][..2 * ((area - 1) * c + 8)],
+                                    c * 2,
+                                    &mut sums.0,
+                                );
+                            if !vectorized {
+                                for y in 0..kh {
+                                    for x in 0..kw {
+                                        let from = first + (y * w + x) * c;
+                                        for (ch, sum) in sums.0[..lanes].iter_mut().enumerate() {
+                                            *sum += i64::from(sample(input, from + ch));
+                                        }
+                                    }
+                                }
+                            }
+                            for (o, &sum) in dst.chunks_exact_mut(2).zip(&sums.0) {
+                                let v = round_f32(sum as f32 * factor, round);
+                                o.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
+                            }
                         }
-                    }
-                    o.copy_from_slice(&round_f32(sum as f32 * factor, round).to_le_bytes());
-                }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Conv {
                 src,

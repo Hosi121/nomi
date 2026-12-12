@@ -397,9 +397,19 @@ pub trait BlockKernel {
     fn add(&self, _left: &[i8], _right: &[i8], _out: &mut [i8]) -> bool {
         false
     }
+    /// Saturating signed little-endian halfword addition or subtraction.
+    /// Return the number of complete bytes consumed from all three slices.
+    fn add_sub16(&self, _left: &[u8], _right: &[u8], _out: &mut [u8], _subtract: bool) -> usize {
+        0
+    }
     /// Sum sixteen adjacent channels across pixels. The slice ends immediately
     /// after the final sixteen lanes. Return false to use the scalar reduction.
     fn sum_channels(&self, _input: &[i8], _stride: usize, _sums: &mut [i32; 16]) -> bool {
+        false
+    }
+    /// Sum eight adjacent signed halfwords across pixels, with stride in bytes.
+    /// The slice ends after the final group. No rounding or scaling is applied.
+    fn sum_channels16(&self, _input: &[u8], _stride: usize, _sums: &mut [i64; 8]) -> bool {
         false
     }
     /// Merge a row of signed maxima. Return false before writing to fall back.

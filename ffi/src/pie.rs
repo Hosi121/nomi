@@ -32,6 +32,8 @@ const _: () = assert!(core::mem::offset_of!(Scale, doubles) == 88);
 unsafe extern "C" {
     fn nomi_lut16(bank: *const u8, input: *const i8, out: *mut i8, blocks: usize, column: u32);
     fn nomi_sum16(sums: *mut u32, input: *const i8, stride: usize, pixels: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_sum8_s16(sums: *mut i64, input: *const u8, stride: usize, pixels: usize);
     fn nomi_copy_rows(
         input: *const i8,
         out: *mut i8,
@@ -41,6 +43,10 @@ unsafe extern "C" {
         output_stride: usize,
     );
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_add_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_sub_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
     fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
@@ -173,6 +179,21 @@ impl BlockKernel for Pie {
         }
         true
     }
+    #[cfg(target_arch = "riscv32")]
+    fn add_sub16(&self, a: &[u8], b: &[u8], out: &mut [u8], subtract: bool) -> usize {
+        if out.len() < 16
+            || a.len() != out.len()
+            || b.len() != out.len()
+            || (a.as_ptr() as usize | b.as_ptr() as usize | out.as_ptr() as usize) & 15 != 0
+        {
+            return 0;
+        }
+        let blocks = out.len() / 16;
+        let op = if subtract { nomi_sub_i16 } else { nomi_add_i16 };
+        // All three slices hold the same number of complete aligned vectors.
+        unsafe { op(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), blocks) };
+        blocks * 16
+    }
     fn sum_channels(&self, input: &[i8], stride: usize, sums: &mut [i32; 16]) -> bool {
         if stride == 0
             || !stride.is_multiple_of(16)
@@ -204,6 +225,22 @@ impl BlockKernel for Pie {
                 *s = raw.0[i] as i32;
             }
         }
+        true
+    }
+
+    #[cfg(target_arch = "riscv32")]
+    fn sum_channels16(&self, input: &[u8], stride: usize, sums: &mut [i64; 8]) -> bool {
+        if stride == 0
+            || input.len() < 16
+            || !(input.len() - 16).is_multiple_of(stride)
+            || (stride | input.as_ptr() as usize | sums.as_ptr() as usize) & 15 != 0
+        {
+            return false;
+        }
+        let pixels = (input.len() - 16) / stride + 1;
+        // The final vector ends at the slice boundary. All possible i16
+        // sums on a 32-bit target fit in the eight signed 64-bit QACC lanes.
+        unsafe { nomi_sum8_s16(sums.as_mut_ptr(), input.as_ptr(), stride, pixels) };
         true
     }
 

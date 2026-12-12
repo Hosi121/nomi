@@ -192,6 +192,109 @@ mod tests {
     }
 
     #[test]
+    fn padded_windows_clip_rows_and_write_only_live_lanes_on_both_bands() {
+        use crate::qgraph::{BlockKernel, ConvBlock};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Windows(AtomicUsize);
+        impl BlockKernel for Windows {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn padded_windows(&self, block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
+                block.visit_padded_windows(out, |s, dest| {
+                    assert_eq!(s.input.as_ptr() as usize % 16, 0);
+                    assert_eq!(s.weights.as_ptr() as usize % 16, 0);
+                    let lanes = dest.len() - (s.pixels - 1) * s.output_pixel_stride;
+                    assert!(matches!(lanes, 3 | 16));
+                    self.0.fetch_add(s.pixels * lanes, Ordering::Relaxed);
+                    for (p, pixel) in dest.chunks_mut(s.output_pixel_stride).enumerate() {
+                        for (lane, value) in pixel[..lanes].iter_mut().enumerate() {
+                            let mut sum = block.channels.bias[lane];
+                            for y in 0..s.rows {
+                                let from = p * s.input_pixel_stride + y * s.input_row_stride;
+                                for t in 0..s.columns * s.input_channels {
+                                    let w = y * s.weight_row_stride + t * 16 + lane;
+                                    sum += i32::from(s.input[from + t]) * i32::from(s.weights[w]);
+                                }
+                            }
+                            *value = crate::quant::requantize(
+                                sum,
+                                block.channels.shifts[lane],
+                                block.channels.rounding,
+                            );
+                        }
+                    }
+                })
+            }
+        }
+
+        // This 1152-byte window exceeds the gather scratch space. The last
+        // thirteen lanes contain nonzero weights and must never be stored.
+        const IC: usize = 128;
+        const OC: usize = 19;
+        const N: usize = 9 * 11 * IC;
+        const TAPS: usize = 9 * IC;
+        const W: usize = TAPS * 32;
+        let mut params = vec![0u128; (W + 5 * OC).div_ceil(16)];
+        let data = bytemuck::cast_slice_mut::<_, u8>(&mut params);
+        for (i, w) in data[..W].iter_mut().enumerate() {
+            *w = ((i * 13 + i / 37) % 17) as u8;
+        }
+        data[W + 4 * OC..].fill(9);
+        for step in [1usize, 2] {
+            let (oh, ow) = (9usize.div_ceil(step), 11usize.div_ceil(step));
+            let op = Op::AlignedConv {
+                src: span(0, N),
+                dst: span(N, oh * ow * OC),
+                weights: span(0, W),
+                bias: span(W, 4 * OC),
+                shifts: span(W + 4 * OC, OC),
+                hwc: [9, 11, IC as u32],
+                kernel: [3; 2],
+                stride: [step as u32; 2],
+                pad: [1; 2],
+                groups: 1,
+                lut: None,
+            };
+            let mut storage =
+                vec![0x55555555555555555555555555555555u128; (N + oh * ow * OC).div_ceil(16) + 1];
+            let actual = bytemuck::cast_slice_mut::<_, i8>(&mut storage);
+            for (i, v) in actual[..N].iter_mut().enumerate() {
+                *v = (i * 37 + i / 31) as i8;
+            }
+            let mut expected = actual.to_vec();
+            for y in 0..oh {
+                for x in 0..ow {
+                    for c in 0..OC {
+                        let mut sum = 0i32;
+                        for k in 0..9 {
+                            let iy = (y * step + k / 3).wrapping_sub(1);
+                            let ix = (x * step + k % 3).wrapping_sub(1);
+                            if iy < 9 && ix < 11 {
+                                for ch in 0..IC {
+                                    let w = (c / 16 * TAPS + k * IC + ch) * 16 + c % 16;
+                                    sum += i32::from(actual[(iy * 11 + ix) * IC + ch])
+                                        * i32::from(data[w]);
+                                }
+                            }
+                        }
+                        expected[N + (y * ow + x) * OC + c] =
+                            crate::quant::requantize(sum, 9, Rounding::HalfEven);
+                    }
+                }
+            }
+            let mut portable = actual.to_vec();
+            op.execute(data, Rounding::HalfEven, &mut portable).unwrap();
+            assert_eq!(portable, expected);
+            let backend = Windows(AtomicUsize::new(0));
+            op.execute_with(data, Rounding::HalfEven, actual, &backend, &Threads)
+                .unwrap();
+            assert_eq!(backend.0.load(Ordering::Relaxed), oh * ow * OC);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn split_channel_scales_and_integer_average_match_exact_rounding() {
         let n = 8 * 6 * 16;
         let data: Vec<u8> = (0..16).map(|i| (i * 43) as u8).collect();

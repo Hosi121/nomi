@@ -1,20 +1,24 @@
-    .section .text.nomi_sum16, "ax", @progbits
+.macro nomi_channel_sum name, instruction
+    .section .text.\name, "ax", @progbits
     .p2align 2
-    .global nomi_sum16
-    .type nomi_sum16, @function
-nomi_sum16:
+    .global \name
+    .type \name, @function
+\name:
     esp.zero.qacc
     li t4, 1
     esp.movi.32.q q1, t4, 0
     esp.lp.setup 0, a3, 1f
     esp.vld.128.xp q0, a1, a2
-1:  esp.vsmulas.s8.qacc q0, q1, 0
+1:  \instruction q0, q1, 0
     esp.st.qacc.l.l.128.ip a0, 16
     esp.st.qacc.l.h.128.ip a0, 16
     esp.st.qacc.h.l.128.ip a0, 16
     esp.st.qacc.h.h.128.ip a0, 0
     ret
-    .size nomi_sum16, .-nomi_sum16
+    .size \name, .-\name
+.endm
+nomi_channel_sum nomi_sum16, esp.vsmulas.s8.qacc
+nomi_channel_sum nomi_sum8_s16, esp.vsmulas.s16.qacc
 
 // One filter per channel. Keep rounding local to this band and saturate
 // the signed scalar result before narrowing it to a stored halfword.
@@ -629,6 +633,8 @@ nomi_join16:
     .size \name, .-\name
 .endm
 nomi_binary nomi_add_i8, esp.vadd.s8
+nomi_binary nomi_add_i16, esp.vadd.s16
+nomi_binary nomi_sub_i16, esp.vsub.s16
 nomi_binary nomi_max_i8, esp.vmax.s8
 
 // Keep positive PReLU lanes separate while QACC rounds the scaled product.
