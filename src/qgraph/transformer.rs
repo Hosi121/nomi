@@ -1,5 +1,8 @@
 //! Quantized normalization and rotary embeddings for transformer blocks.
-use super::wide::{round_f32, shifted};
+use super::{
+    RowExecutor, RowWork,
+    wide::{round_f32, shifted},
+};
 use crate::{
     Error,
     graph::{Span, separate},
@@ -30,20 +33,18 @@ pub enum TransformerOp {
     },
 }
 
-fn load(data: &[u8], i: usize, wide: bool) -> i32 {
-    if wide {
-        i32::from(i16::from_le_bytes([data[2 * i], data[2 * i + 1]]))
-    } else {
-        i32::from(data[i] as i8)
-    }
+fn load(data: &[u8], i: usize) -> i32 {
+    i32::from(i16::from_le_bytes([data[2 * i], data[2 * i + 1]]))
 }
 
 impl TransformerOp {
-    pub(super) fn execute(
+    pub(super) fn execute<K>(
         self,
         bank: &[u8],
         round: Rounding,
         arena: &mut [i8],
+        backend: &K,
+        executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         match self {
             Self::LayerNorm {
@@ -57,7 +58,7 @@ impl TransformerOp {
                 bias_scale,
                 epsilon,
             } => {
-                let (inputs, out) = separate(bytemuck::cast_slice_mut::<i8, u8>(arena), dst)?;
+                let (inputs, out) = separate(arena, dst)?;
                 let x = inputs.get(src)?;
                 let a = gain.read(bank)?;
                 let b = bias.read(bank)?;
@@ -77,32 +78,56 @@ impl TransformerOp {
                     return Err(Error::InvalidShape);
                 }
                 let inv = 1. / n as f32;
-                for (row, y) in x
-                    .chunks_exact(n * bytes)
-                    .zip(out.chunks_exact_mut(n * bytes))
-                {
-                    let mut sum = 0i64;
-                    let mut squares = 0i64;
-                    for j in 0..n {
-                        let v = i64::from(load(row, j, wide));
-                        sum += v;
-                        squares += v * v;
-                    }
-                    let mean = sum as f32 * inv;
-                    let var = (n as i64 * squares - sum * sum) as f32 * (inv * inv);
-                    let norm = (1. / libm::sqrtf(var * (input_scale * input_scale) + epsilon))
-                        * input_scale;
-                    for (j, o) in y.chunks_exact_mut(bytes).enumerate() {
-                        let v = ((load(row, j, wide) as f32 - mean) * norm)
-                            * (load(a, j, wide) as f32 * gain_scale)
-                            + load(b, j, wide) as f32 * bias_scale;
-                        if wide {
-                            o.copy_from_slice(&round_f32(v, round).to_le_bytes());
+                let pitch = n * bytes;
+                executor.run(backend, out, RowWork::new(pitch, 6), |_, first, band| {
+                    let input = &x[first * pitch..][..band.len()];
+                    for (row, y) in input.chunks_exact(pitch).zip(band.chunks_exact_mut(pitch)) {
+                        // At most 65535 samples. The signed sum fits i32 even
+                        // for INT16. Only the wider squares require i64.
+                        let mut sum = 0i32;
+                        let squares = if wide {
+                            let mut total = 0i64;
+                            for v in row.chunks_exact(2) {
+                                let z = i32::from(i16::from_le_bytes([v[0] as u8, v[1] as u8]));
+                                sum += z;
+                                total += i64::from(z * z);
+                            }
+                            total
                         } else {
-                            o[0] = round.to_i8(v) as u8;
+                            let mut total = 0i32;
+                            for &v in row {
+                                let z = i32::from(v);
+                                sum += z;
+                                total += z * z;
+                            }
+                            i64::from(total)
+                        };
+                        let mean = sum as f32 * inv;
+                        let sum = i64::from(sum);
+                        let var = (n as i64 * squares - sum * sum) as f32 * (inv * inv);
+                        let norm = (1. / libm::sqrtf(var * (input_scale * input_scale) + epsilon))
+                            * input_scale;
+                        if wide {
+                            let row = bytemuck::cast_slice(row);
+                            for (j, o) in y.chunks_exact_mut(2).enumerate() {
+                                let v = ((load(row, j) as f32 - mean) * norm)
+                                    * (load(a, j) as f32 * gain_scale)
+                                    + load(b, j) as f32 * bias_scale;
+                                o.copy_from_slice(bytemuck::cast_slice(
+                                    &round_f32(v, round).to_le_bytes(),
+                                ));
+                            }
+                        } else {
+                            for (((&v, &gain), &bias), o) in row.iter().zip(a).zip(b).zip(y) {
+                                let z = ((f32::from(v) - mean) * norm)
+                                    * (f32::from(gain as i8) * gain_scale)
+                                    + f32::from(bias as i8) * bias_scale;
+                                *o = round.to_i8(z);
+                            }
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             Self::Rotary {
                 src,
@@ -129,21 +154,37 @@ impl TransformerOp {
                 }
                 let half = width / 2;
                 let rows = c.len() / width;
-                for (i, (row, y)) in x
-                    .chunks_exact(width)
-                    .zip(out.chunks_exact_mut(width))
-                    .enumerate()
-                {
-                    for j in 0..half {
-                        let idx = (i % rows) * half + j;
-                        let (cs, sn) =
-                            (i64::from(load(c, idx, true)), i64::from(load(s, idx, true)));
-                        let (lo, hi) = (i64::from(row[j]), i64::from(row[j + half]));
-                        y[j] = shifted(lo * cs - hi * sn, shift, round).clamp(-128, 127) as i8;
-                        y[j + half] =
-                            shifted(lo * sn + hi * cs, shift, round).clamp(-128, 127) as i8;
+                // Two INT8 x INT16 products have magnitude at most 2^23.
+                // The rounding offset for 1..31 bits also fits in a signed word.
+                let narrow = |v: i32| {
+                    if (1..=31).contains(&shift) {
+                        let half = 1 << (shift - 1);
+                        let correction =
+                            i32::from(round == Rounding::HalfEven && (v >> shift) & 1 == 0);
+                        ((v + half - correction) >> shift).clamp(-128, 127) as i8
+                    } else {
+                        shifted(i64::from(v), shift, round).clamp(-128, 127) as i8
                     }
-                }
+                };
+                executor.run(backend, out, RowWork::new(width, 2), |_, first, band| {
+                    let input = &x[first * width..][..band.len()];
+                    for (i, (row, y)) in input
+                        .chunks_exact(width)
+                        .zip(band.chunks_exact_mut(width))
+                        .enumerate()
+                    {
+                        let base = (first + i) % rows * half;
+                        let (lo, hi) = row.split_at(half);
+                        let (left, right) = y.split_at_mut(half);
+                        for j in 0..half {
+                            let (cs, sn) = (load(c, base + j), load(s, base + j));
+                            let (a, b) = (i32::from(lo[j]), i32::from(hi[j]));
+                            left[j] = narrow(a * cs - b * sn);
+                            right[j] = narrow(a * sn + b * cs);
+                        }
+                    }
+                    Ok(())
+                })?;
             }
         }
         Ok(())

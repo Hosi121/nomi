@@ -144,3 +144,21 @@ pub fn mul_add(w: f32, x: f32, sum: f32) -> f32 {
     }
     result
 }
+
+/// Round once to the nearest signed word, with ties to even. RV32F
+/// saturates overflows, but would map NaN to the largest positive integer.
+#[cfg(all(feature = "p4", target_arch = "riscv32"))]
+#[inline(always)]
+pub fn nearest_i32(value: f32) -> i32 {
+    if value.is_nan() {
+        return 0;
+    }
+    let result: i32;
+    // RNE is explicit and does not depend on the caller's rounding mode.
+    unsafe {
+        core::arch::asm!("fcvt.w.s {result}, {value}, rne",
+            result = lateout(reg) result, value = in(freg) value,
+            options(pure, nomem, nostack));
+    }
+    result
+}

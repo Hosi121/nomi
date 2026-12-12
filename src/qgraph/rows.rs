@@ -536,6 +536,39 @@ mod tests {
     }
 
     #[test]
+    fn projection_extents_cover_exactly_the_last_strided_row() {
+        use crate::qgraph::wide::Projection16;
+        let mut p = Projection16 {
+            input: &[0; 192],
+            input_stride: 32,
+            weights: &[0; 1024],
+            rows: 3,
+            row_bytes: 32,
+            input_row_stride: 64,
+            weight_row_stride: 384,
+            biases: &[0; 64],
+            shifts: &[0; 8],
+            output_stride: 32,
+            rounding: Rounding::HalfEven,
+            relu: false,
+        };
+        assert_eq!(p.positions(48), Some(2));
+        assert_eq!(p.positions(47), None);
+        p.input = &p.input[..191];
+        assert_eq!(p.positions(48), None);
+        p.input = &[0; 192];
+        p.weight_row_stride = 385;
+        assert_eq!(p.positions(48), None);
+        p.weight_row_stride = usize::MAX;
+        assert_eq!(p.positions(48), None);
+        p.weight_row_stride = 384;
+        p.input_row_stride = usize::MAX;
+        assert_eq!(p.positions(48), None);
+        p.rows = 0;
+        assert_eq!(p.positions(48), None);
+    }
+
+    #[test]
     fn broadcast_multiply_rounds_once_even_for_a_split_inside_the_channel_vector() {
         use crate::qgraph::wide::{Binary, Operand, WideOp};
         // Values from the 28th (zero-based) operation of PP-OCRv6-rec.
@@ -888,6 +921,102 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn rotary_preserves_table_phase_and_rounding_across_bands() {
+        use crate::qgraph::{transformer::TransformerOp, wide::shifted};
+        let (width, rows) = (10, 5);
+        let n = 3 * width * rows;
+        let table: Vec<i16> = (0..width * rows)
+            .map(|i| (i * 8191 + 32768) as i16)
+            .collect();
+        let bank: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut arena: Vec<i8> = (0..2 * n).map(|i| (i * 47 + 128) as i8).collect();
+        let half = width / 2;
+        for shift in [-32, 0, 1, 14, 15, 31, 32, 65] {
+            for rounding in [Rounding::HalfEven, Rounding::HalfUp] {
+                let op = Op::Transformer(TransformerOp::Rotary {
+                    src: span(0, n),
+                    dst: span(n, n),
+                    cos: span(0, width * rows),
+                    sin: span(width * rows, width * rows),
+                    width: width as u32,
+                    shift,
+                });
+                op.execute_with(&bank, rounding, &mut arena, &Portable, &Threads)
+                    .unwrap();
+                for (i, row) in arena[..n].chunks_exact(width).enumerate() {
+                    for j in 0..half {
+                        let pos = i % rows * half + j;
+                        let (c, s) = (i64::from(table[pos]), i64::from(table[pos + rows * half]));
+                        let (a, b) = (i64::from(row[j]), i64::from(row[j + half]));
+                        for (k, v) in [(j, a * c - b * s), (j + half, a * s + b * c)] {
+                            let expected = shifted(v, shift, rounding).clamp(-128, 127) as i8;
+                            assert_eq!(arena[n + i * width + k], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
+    fn layer_norm_preserves_signed_extremes_and_constant_rows() {
+        use crate::qgraph::transformer::TransformerOp;
+        for wide in [false, true] {
+            let encode = |v: i16| {
+                if wide {
+                    v.to_le_bytes().to_vec()
+                } else {
+                    vec![v as u8]
+                }
+            };
+            let (min, max) = if wide {
+                (i16::MIN, i16::MAX)
+            } else {
+                (-128, 127)
+            };
+            let bank: Vec<u8> = [3, 3, 3, 3, 1, 3, -3, -1]
+                .into_iter()
+                .flat_map(encode)
+                .collect();
+            let mut data: Vec<u8> = [min, max, max, min, min, min, min, min, max, min, min, max]
+                .into_iter()
+                .flat_map(encode)
+                .collect();
+            let n = data.len();
+            data.resize(2 * n, 0);
+            let pitch = n / 3;
+            let op = Op::Transformer(TransformerOp::LayerNorm {
+                src: span(0, n),
+                dst: span(n, n),
+                gain: span(0, pitch),
+                bias: span(pitch, pitch),
+                wide,
+                input_scale: 1.0,
+                gain_scale: 1.0,
+                bias_scale: 0.5,
+                epsilon: 0.0,
+            });
+            op.execute_with(
+                &bank,
+                Rounding::HalfEven,
+                bytemuck::cast_slice_mut(&mut data),
+                &Portable,
+                &Threads,
+            )
+            .unwrap();
+            // Both signed extrema normalize to +/-1. A zero variance and zero
+            // epsilon produce NaN, which saturating float-to-integer maps to 0.
+            let expected: Vec<u8> = [-2, 4, 2, -4, 0, 0, 0, 0, 4, -2, -4, 2]
+                .into_iter()
+                .flat_map(encode)
+                .collect();
+            assert_eq!(&data[n..], expected);
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn attention_splits_inside_a_head_and_preserves_the_last_key_tile() {
         use crate::qgraph::{BlockKernel, attention::Attention};
         struct Dots;
@@ -910,6 +1039,29 @@ mod tests {
                         .map(|(x, y)| v(x) * v(y))
                         .sum(),
                 )
+            }
+            fn attention_dots(&self, q: &[i8], keys: &[i8], wide: bool, dots: &mut [i32]) -> bool {
+                let bytes = 1 + usize::from(wide);
+                let width = q.len() / bytes;
+                assert_eq!(keys.len(), dots.len() * q.len());
+                if width != 24 {
+                    return false;
+                }
+                for (dot, key) in dots.iter_mut().zip(keys.chunks_exact(q.len())) {
+                    let sum = self
+                        .wide_dot(
+                            bytemuck::cast_slice(q),
+                            bytemuck::cast_slice(key),
+                            [bytes; 2],
+                        )
+                        .unwrap();
+                    *dot = if wide {
+                        libm::rint(sum as f64 / 32.0) as i32
+                    } else {
+                        sum as i32
+                    };
+                }
+                true
             }
             fn weighted_sum(&self, acc: &mut [i32], f: &[i8], values: &[i8]) -> bool {
                 assert!(f.iter().all(|e| *e >= 0));
@@ -944,7 +1096,13 @@ mod tests {
             *x = libm::expf(-(i as f32) / 64.);
         }
         let bank = bytemuck::cast_slice_mut::<_, u8>(&mut params);
-        for (wide, width, peak) in [(false, 64, 127u8), (false, 32, 255), (true, 24, 127)] {
+        for (wide, width, peak) in [
+            (false, 64, 127u8),
+            (false, 24, 127),
+            (false, 32, 255),
+            (true, 24, 127),
+            (true, 16, 127),
+        ] {
             for (i, x) in bank[8192..].iter_mut().enumerate() {
                 *x = peak.saturating_sub((i / 2) as u8);
             }

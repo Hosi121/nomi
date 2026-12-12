@@ -656,6 +656,101 @@ nomi_binary nomi_max_i8, esp.vmax.s8
     .size \name, .-\name
 .endm
 
+// One query stays resident across a key tile. a0=query, a1=keys,
+// a2=one signed dot per key, a3=number of keys (including short tiles).
+.macro nomi_key_tile name, width, wide
+nomi_rne_begin \name
+    .if \width == 24 && !\wide
+        esp.zero.q q1
+        esp.vld.l.64.ip q0, a0, 8
+        esp.vld.h.64.ip q0, a0, 8
+        esp.vld.l.64.ip q1, a0, 8
+    .else
+        esp.vld.128.ip q0, a0, 16
+        esp.vld.128.ip q1, a0, 16
+        esp.vld.128.ip q2, a0, 16
+        .if \wide
+            li a4, 5
+        .else
+            esp.vld.128.ip q3, a0, 16
+        .endif
+    .endif
+1:  esp.zero.xacc
+    .if \width == 24 && !\wide
+        esp.vld.l.64.ip q4, a1, 8
+        esp.vld.h.64.ip q4, a1, 8
+        esp.vmulas.s8.xacc q0, q4
+        esp.vld.l.64.ip q4, a1, 8
+        esp.vmulas.s8.xacc q1, q4
+    .elseif \wide
+        .irp reg,0,1,2
+            esp.vld.128.ip q4, a1, 16
+            esp.vmulas.s16.xacc q\reg, q4
+        .endr
+    .else
+        .irp reg,0,1,2,3
+            esp.vld.128.ip q4, a1, 16
+            esp.vmulas.s8.xacc q\reg, q4
+        .endr
+    .endif
+    .if \wide
+        // The 24-term dot is always representable after division by 32.
+        esp.srs.s.xacc a5, a4
+    .else
+        esp.movx.r.xacc.l a5
+    .endif
+    sw a5, 0(a2)
+    addi a2, a2, 4
+    addi a3, a3, -1
+    bnez a3, 1b
+nomi_rne_end \name
+.endm
+nomi_key_tile nomi_dots_64, 64, 0
+nomi_key_tile nomi_dots_24, 24, 0
+nomi_key_tile nomi_dots_24_s16, 24, 1
+
+// INT8 values with a 24-byte row pitch. Consume the first sixteen
+// channels, then just the eight low lanes for the final partial vector.
+    .section .text.nomi_weighted_sum_24, "ax", @progbits
+    .p2align 2
+    .global nomi_weighted_sum_24
+    .type nomi_weighted_sum_24, @function
+nomi_weighted_sum_24:
+    .irp full,1,0
+        mv a4, a0
+        mv a5, a1
+        mv t4, a2
+        esp.ld.qacc.l.l.128.ip a4, 16
+        esp.ld.qacc.l.h.128.ip a4, 16
+        .if \full
+            esp.ld.qacc.h.l.128.ip a4, 16
+            esp.ld.qacc.h.h.128.ip a4, 0
+        .endif
+        esp.lp.setup 0, a3, 2f
+        esp.vld.128.ip q0, a5, 16
+        .irp lane,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+            .if \full
+                esp.vld.l.64.ip q1, t4, 8
+                esp.vld.h.64.ip q1, t4, 16
+            .else
+                esp.vld.l.64.ip q1, t4, 24
+            .endif
+            .if \lane == 15
+2:
+            .endif
+            esp.vsmulas.s8.qacc q1, q0, \lane
+        .endr
+        esp.st.qacc.l.l.128.ip a0, 16
+        esp.st.qacc.l.h.128.ip a0, 16
+        .if \full
+            esp.st.qacc.h.l.128.ip a0, 16
+            esp.st.qacc.h.h.128.ip a0, 16
+            addi a2, a2, 16
+        .endif
+    .endr
+    ret
+    .size nomi_weighted_sum_24, .-nomi_weighted_sum_24
+
 // One input vector updates eight output filters. Alternate the two
 // weight registers so a MAC also fetches the next row of coefficients.
 .macro nomi_s16_taps

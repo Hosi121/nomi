@@ -91,6 +91,14 @@ unsafe extern "C" {
     #[cfg(target_arch = "riscv32")]
     fn nomi_dot_s16_s8(x: *const u8, w: *const u8, tiles: usize) -> i64;
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_dots_64(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_dots_24(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_dots_24_s16(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_weighted_sum_24(acc: *mut i32, factors: *const i8, values: *const i8, tiles: usize);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum(
         acc: *mut i32,
         factors: *const i8,
@@ -623,18 +631,48 @@ impl BlockKernel for Pie {
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn attention_dots(&self, query: &[i8], keys: &[i8], wide: bool, dots: &mut [i32]) -> bool {
+        if dots.is_empty() || query.len().checked_mul(dots.len()) != Some(keys.len()) {
+            return false;
+        }
+        let (dot, mask) = match (wide, query.len()) {
+            (false, 64) => (nomi_dots_64 as unsafe extern "C" fn(_, _, _, _), 15),
+            (false, 24) => (nomi_dots_24 as unsafe extern "C" fn(_, _, _, _), 7),
+            (true, 48) => (nomi_dots_24_s16 as unsafe extern "C" fn(_, _, _, _), 15),
+            _ => return false,
+        };
+        if (query.as_ptr() as usize | keys.as_ptr() as usize) & mask != 0 {
+            return false;
+        }
+        // Each row consists of three 64-bit loads or 3/4 full vectors.
+        // Even 24 products of 2^30 fit in the signed 40-bit accumulator.
+        unsafe { dot(query.as_ptr(), keys.as_ptr(), dots.as_mut_ptr(), dots.len()) };
+        true
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn weighted_sum(&self, acc: &mut [i32], factors: &[i8], values: &[i8]) -> bool {
         if acc.is_empty()
             || factors.is_empty()
             || acc.len().checked_mul(factors.len()) != Some(values.len())
-            || (acc.as_ptr() as usize
-                | factors.as_ptr() as usize
-                | values.as_ptr() as usize
-                | acc.len()
-                | factors.len())
-                & 15
-                != 0
+            || (acc.as_ptr() as usize | factors.as_ptr() as usize | factors.len()) & 15 != 0
         {
+            return false;
+        }
+        if acc.len() == 24 && (values.as_ptr() as usize) & 7 == 0 {
+            // Two complete QACC halves followed by one eight-lane tail.
+            // Every row is 8-byte aligned, including the final tail.
+            unsafe {
+                nomi_weighted_sum_24(
+                    acc.as_mut_ptr(),
+                    factors.as_ptr(),
+                    values.as_ptr(),
+                    factors.len() / 16,
+                )
+            };
+            return true;
+        }
+        if (values.as_ptr() as usize | acc.len()) & 15 != 0 {
             return false;
         }
         // The attention token bound covers all partial sums. The width is the

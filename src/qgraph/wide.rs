@@ -257,11 +257,12 @@ fn rescale(v: i16, shift: i8, round: Rounding) -> i16 {
     ((v + half - correction) >> shift) as i16
 }
 
+#[inline]
 pub(super) fn round_f32(value: f32, round: Rounding) -> i16 {
-    (match round {
-        Rounding::HalfUp => libm::floorf(value + 0.5),
-        Rounding::HalfEven => libm::rintf(value),
-    }) as i16
+    match round {
+        Rounding::HalfUp => libm::floorf(value + 0.5) as i16,
+        Rounding::HalfEven => crate::quant::nearest_i32(value).clamp(-32768, 32767) as i16,
+    }
 }
 
 // P4 multiplies complete vectors as integers, even when a channel

@@ -449,6 +449,13 @@ pub trait BlockKernel {
     fn wide_dot(&self, _input: &[u8], _weights: &[u8], _widths: [usize; 2]) -> Option<i64> {
         None
     }
+    /// Dot one query with a tile of keys. INT8 returns raw dots. INT16
+    /// divides by the next power of two of the head width, rounding ties
+    /// to even. Decline before writing if the tile is unsupported.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_dots(&self, _query: &[i8], _keys: &[i8], _wide: bool, _dots: &mut [i32]) -> bool {
+        false
+    }
     /// Add a weighted sum of complete row-major value vectors to an attention row.
     #[cfg(feature = "espdl-transformer")]
     fn weighted_sum(&self, _acc: &mut [i32], _factors: &[i8], _values: &[i8]) -> bool {
@@ -787,7 +794,7 @@ impl Op {
             #[cfg(feature = "espdl-transformer")]
             Attention(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]
-            Transformer(op) => return op.execute(data, rounding, arena),
+            Transformer(op) => return op.execute(data, rounding, arena, backend, executor),
             Wide(op) => return op.execute(data, rounding, arena, backend, executor),
             ReadInput { .. } => return Err(Error::ReadFailed),
             PadCopy { src, dst, prefix } => {

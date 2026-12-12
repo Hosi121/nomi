@@ -14,8 +14,20 @@ impl Rounding {
     pub fn to_i8(self, value: f32) -> i8 {
         match self {
             Self::HalfUp => libm::floorf(value + 0.5) as i8,
-            Self::HalfEven => libm::rintf(value) as i8,
+            Self::HalfEven => nearest_i32(value).clamp(-128, 127) as i8,
         }
+    }
+}
+
+#[inline]
+pub(crate) fn nearest_i32(value: f32) -> i32 {
+    #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+    {
+        nomi_esp_kernels::nearest_i32(value)
+    }
+    #[cfg(not(all(feature = "esp32p4-fp", target_arch = "riscv32")))]
+    {
+        libm::rintf(value) as i32
     }
 }
 

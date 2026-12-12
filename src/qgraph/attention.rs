@@ -65,24 +65,26 @@ fn byte_row(
     let mut dots = [0i32; 64];
     let mut factors = Aligned([0i8; 64]);
     for (k, v) in keys.chunks(width * 64).zip(values.chunks(width * 64)) {
-        let mut next = peak;
-        for (dot, key) in dots.iter_mut().zip(k.chunks_exact(width)) {
-            *dot = backend
-                .wide_dot(
-                    bytemuck::cast_slice(query),
-                    bytemuck::cast_slice(key),
-                    [1, 1],
-                )
-                .map(|d| d as i32)
-                .unwrap_or_else(|| {
-                    query
-                        .iter()
-                        .zip(key)
-                        .map(|(&x, &y)| i32::from(x) * i32::from(y))
-                        .sum()
-                });
-            next = next.max(*dot);
+        let dots = &mut dots[..k.len() / width];
+        if !backend.attention_dots(query, k, false, dots) {
+            for (dot, key) in dots.iter_mut().zip(k.chunks_exact(width)) {
+                *dot = backend
+                    .wide_dot(
+                        bytemuck::cast_slice(query),
+                        bytemuck::cast_slice(key),
+                        [1, 1],
+                    )
+                    .map(|d| d as i32)
+                    .unwrap_or_else(|| {
+                        query
+                            .iter()
+                            .zip(key)
+                            .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                            .sum()
+                    });
+            }
         }
+        let next = dots.iter().copied().fold(peak, i32::max);
         if peak != i32::MIN && next > peak {
             let scale = interpolated(table, (next - peak) as f32 * a.logit_scale);
             sum *= scale;
@@ -135,19 +137,28 @@ fn word_row(
     let mut sum = 0.;
     for (k, v) in keys.chunks(q.len() * 64).zip(values.chunks(q.len() * 64)) {
         let mut next = peak;
-        for (score, key) in scores.iter_mut().zip(k.chunks_exact(q.len())) {
-            let dot: i64 = backend
-                .wide_dot(bytemuck::cast_slice(q), bytemuck::cast_slice(key), [2, 2])
-                .unwrap_or_else(|| {
-                    q.chunks_exact(2)
-                        .zip(key.chunks_exact(2))
-                        .map(|(x, y)| i64::from(half(x)) * i64::from(half(y)))
-                        .sum()
-                });
-            let floor = dot >> shift;
-            let rem = dot & (unit - 1);
-            let rounded = floor + i64::from(2 * rem > unit || (2 * rem == unit && floor & 1 != 0));
-            *score = rounded as f32 * logit;
+        // Reuse the dot buffer for weights after computing the logits. The
+        // rounded dot fits in i32 since width <= unit and |q*k| <= 2^30.
+        let mut dots = [0i32; 64];
+        let dots = &mut dots[..k.len() / q.len()];
+        if !backend.attention_dots(q, k, true, dots) {
+            for (result, key) in dots.iter_mut().zip(k.chunks_exact(q.len())) {
+                let dot: i64 = backend
+                    .wide_dot(bytemuck::cast_slice(q), bytemuck::cast_slice(key), [2, 2])
+                    .unwrap_or_else(|| {
+                        q.chunks_exact(2)
+                            .zip(key.chunks_exact(2))
+                            .map(|(x, y)| i64::from(half(x)) * i64::from(half(y)))
+                            .sum()
+                    });
+                let floor = dot >> shift;
+                let rem = dot & (unit - 1);
+                *result =
+                    floor as i32 + i32::from(2 * rem > unit || (2 * rem == unit && floor & 1 != 0));
+            }
+        }
+        for (score, &dot) in scores.iter_mut().zip(dots.iter()) {
+            *score = dot as f32 * logit;
             next = next.max(*score);
         }
         if peak.is_finite() && next > peak {
@@ -160,8 +171,7 @@ fn word_row(
         peak = next;
         let mut totals = Aligned([0i64; 64]);
         let totals = &mut totals.0[..width];
-        let mut weights = [0u32; 64];
-        let weights = &mut weights[..v.len() / q.len()];
+        let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
         let mut sum_scaled = sum * 536870912.;
         for (&score, weight) in scores.iter().zip(weights.iter_mut()) {
             let e = precise(table, peak - score) * 536870912.;
