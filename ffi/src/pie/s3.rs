@@ -1,6 +1,7 @@
+use super::{Pie, Projection, nomi_dense16};
 use core::mem::MaybeUninit;
-use nomi::qgraph::{ChannelBlock, ConvBlock, LaneBounds, RangeCache, rounded_bias};
-use nomi::quant::Rounding;
+use nomi::qgraph::{BlockKernel, ChannelBlock, ConvBlock, LaneBounds, RangeCache, rounded_bias};
+use nomi::quant::{Requant, Rounding};
 
 // Each half of QACC is 160 bits. The uninitialized bytes between halves
 // are alignment padding, never read as integer values.
@@ -127,6 +128,46 @@ fn lane_bounds<'a>(cache: &'a RangeCache, sources: &[&[i8]]) -> &'a LaneBounds {
     })
 }
 
+// Eight-lane tails have no padding between taps. The normal weight scanner
+// assumes sixteen weights per tap, so only use the shape bound here.
+pub(super) fn partial_bias(block: &ConvBlock<'_>) -> Option<[u32; 16]> {
+    let taps = block.channels.weights.len() / block.lanes();
+    let (initial, packed) = initial_bias(&block.channels)?;
+    short_filter_fits(&initial, taps).then_some(packed)
+}
+
+// Gathered patches can start at any channel modulo 16. Use only the global
+// extrema of the whole band, including the zero used to clip border taps.
+#[inline(never)]
+pub(super) fn compact_bias(block: &ConvBlock<'_>, output_bytes: usize) -> Option<[u32; 16]> {
+    let (initial, packed) = initial_bias(&block.channels)?;
+    let weights = block.channels.weights;
+    if short_filter_fits(&initial, weights.len() / 16) {
+        return Some(packed);
+    }
+    let sums = WeightSums::collect(weights, 16);
+    if sums.fits(&initial, -128, 127) {
+        return Some(packed);
+    }
+    let input = block.input_band(output_bytes);
+    let (lo, hi) = if !input.is_empty() && (input.as_ptr() as usize | input.len()) & 15 == 0 {
+        let bounds = lane_bounds(block.range_cache, &[input]);
+        (*bounds.low.iter().min()?, *bounds.high.iter().max()?)
+    } else {
+        input
+            .iter()
+            .fold((0, 0), |(lo, hi), &v| (v.min(lo), v.max(hi)))
+    };
+    sums.fits(&initial, lo, hi).then_some(packed)
+}
+
+fn short_filter_fits(initial: &[i32; 16], taps: usize) -> bool {
+    taps < 32
+        && initial
+            .iter()
+            .all(|b| b.unsigned_abs() <= 524287 - (taps as u32) * 16384)
+}
+
 pub(super) fn projection_bias(
     block: &ChannelBlock<'_>,
     measured: Option<(&RangeCache, &[&[i8]])>,
@@ -135,11 +176,8 @@ pub(super) fn projection_bias(
     // Every tap contributes at most 128² per lane. Short filters can be
     // certified before reading a single weight (in particular depthwise 3×3).
     let taps = block.weights.len() / 16;
-    if taps < 32 {
-        let headroom = 524287 - (taps as i32) * 16384;
-        if initial.iter().all(|b| b.unsigned_abs() <= headroom as u32) {
-            return Some(packed);
-        }
+    if short_filter_fits(&initial, taps) {
+        return Some(packed);
     }
     let sums = WeightSums::collect(block.weights, 16);
     if sums.fits(&initial, -128, 127) {
@@ -175,6 +213,80 @@ unsafe extern "C" {
     fn nomi_pixel_energy(x: *const i8, pixels: usize, vectors: usize) -> u32;
     fn nomi_three_pixel_energy(x: *const i8, pixels: usize, vectors: usize) -> u32;
     fn nomi_weight_squares(w: *const i8, taps: usize, output: *mut Packed);
+}
+
+// A single high-energy pixel can prevent direct projection of a whole band.
+// Reuse the compiler's certificate on each pixel, then on smaller consecutive
+// groups of input vectors. Only the groups of exceptional pixels spill to i32.
+#[inline(never)]
+pub(super) fn pointwise_pixels(block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
+    let [1, 1, c] = block.filter_geometry() else {
+        return false;
+    };
+    let Some(mut limit) = block.energy_limit else {
+        return false;
+    };
+    if block.is_depthwise() || c < 32 || !c.is_multiple_of(16) || limit == 0 || out.is_empty() {
+        return false;
+    }
+    let Some((_, packed)) = initial_bias(&block.channels) else {
+        return false;
+    };
+    let bounds = lane_bounds(block.range_cache, &[block.input_band(out.len())]);
+    if bounds.low.iter().any(|&v| v < 0) && bounds.high.iter().any(|&v| v > 0) {
+        limit /= 2;
+    }
+    let mut params = Projection::with_bias(&block.channels, packed);
+    params.rows = 1;
+    params.tiles = (c / 16) as u32;
+    let Ok(scale) = Requant::new(params.shifts[0], Rounding::HalfUp) else {
+        return false;
+    };
+    let fits = |x: &[i8]| {
+        // Inputs and fragment lengths are multiples of one aligned PIE vector.
+        unsafe { nomi_pixel_energy(x.as_ptr(), 1, x.len() / 16) <= limit }
+    };
+    let mut valid = true;
+    block.visit_strips(out, |strip, dest| {
+        let step = strip.input_pixel_stride.max(c);
+        for (x, dst) in strip
+            .input
+            .chunks(step)
+            .zip(dest.chunks_mut(strip.output_pixel_stride))
+        {
+            let x = &x[..c];
+            let dst = &mut dst[..16];
+            if fits(x) {
+                // The complete pixel and its 16 weights per channel are aligned.
+                unsafe {
+                    nomi_dense16(
+                        &params,
+                        x.as_ptr(),
+                        strip.weights.as_ptr(),
+                        dst.as_mut_ptr(),
+                    )
+                };
+                if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
+                    for v in dst {
+                        *v = table.apply(*v);
+                    }
+                }
+                continue;
+            }
+            // Each group starts at zero. The full filter's signed weight norm
+            // also bounds every subset. A single tile always fits (16 * 128²).
+            let mut tiles = (c / 16).div_ceil(2).min(4095);
+            while tiles > 1 && !x.chunks(tiles * 16).all(fits) {
+                tiles = tiles.div_ceil(2);
+            }
+            let mut sums = *block.channels.bias;
+            valid &= Pie.accumulate_bounded(&mut sums, x, strip.weights, tiles);
+            for (d, sum) in dst.iter_mut().zip(sums) {
+                let v = scale.apply(sum);
+                *d = block.channels.lut.map_or(v, |table| table.apply(v));
+            }
+        }
+    }) && valid
 }
 
 /// Cauchy-Schwarz bounds the absolute value of every prefix, including border

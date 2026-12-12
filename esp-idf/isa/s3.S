@@ -17,6 +17,74 @@ nomi_sum16:
     retw
     .size nomi_sum16, .-nomi_sum16
 
+    .section .text.nomi_dot_s8, "ax", @progbits
+    .p2align 2
+    .global nomi_dot_s8
+    .type nomi_dot_s8, @function
+nomi_dot_s8:
+    entry sp, 16
+    ee.zero.accx
+    movi a5, 0
+    loopnez a4, 1f
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.vmulas.s8.accx q0, q1
+1:  ee.srs.accx a2, a5, 0
+    retw
+    .size nomi_dot_s8, .-nomi_dot_s8
+
+// One output channel across a contiguous band of INT16 pixels. The bias
+// includes the half-up increment and each accumulator prefix fits 40 bits.
+    .section .text.nomi_point_s16, "ax", @progbits
+    .p2align 2
+    .global nomi_point_s16
+    .type nomi_point_s16, @function
+nomi_point_s16:
+    entry sp, 16
+    l32i a8, a2, 0
+    l32i a9, a2, 4
+    l32i a6, a2, 8
+    l32i a7, a2, 12
+    l32i a10, a2, 16
+    l32i a11, a2, 20
+    l32i a14, a2, 24
+    l32i a15, a2, 28
+    mov a12, a4
+1:  wur.accx_0 a8
+    wur.accx_1 a9
+    mov a4, a12
+    loopnez a6, 2f
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a4, 16
+    ee.vmulas.s16.accx q0, q1
+2:  ee.srs.accx a13, a7, 0
+    clamps a13, a13, 15
+    max a13, a13, a14
+    s16i a13, a5, 0
+    add a3, a3, a15
+    add a5, a5, a10
+    addi a11, a11, -1
+    bnez a11, 1b
+    retw
+    .size nomi_point_s16, .-nomi_point_s16
+
+    .section .text.nomi_dot_s16, "ax", @progbits
+    .p2align 2
+    .global nomi_dot_s16
+    .type nomi_dot_s16, @function
+nomi_dot_s16:
+    entry sp, 16
+    ee.zero.accx
+    loopnez a4, 1f
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.vmulas.s16.accx q0, q1
+1:  rur.accx_0 a2
+    rur.accx_1 a3
+    sext a3, a3, 7
+    retw
+    .size nomi_dot_s16, .-nomi_dot_s16
+
     .section .text.nomi_mac16, "ax", @progbits
     .align 4
     .global nomi_mac16
@@ -165,14 +233,16 @@ nomi_lut16:
 .Lfinished\@:
 .endm
 
-.macro nomi_project name, depthwise, strip=0
+.macro nomi_project name, depthwise, strip=0, partial=0, wide=0
     .section .text.\name, "ax", @progbits
     .align 4
     .global \name
     .type \name, @function
 \name:
     entry sp, 16
-    nomi_prepare_lut
+    .if !\wide
+        nomi_prepare_lut
+    .endif
     .if \strip
         mov a14, a3
         mov a15, a4
@@ -190,9 +260,25 @@ nomi_lut16:
     l32i a7, a2, 84
     .if \depthwise
         loopnez a7, 4f
-        ee.vld.128.xp q0, a3, a13
-        ee.vld.128.ip q1, a4, 16
-        ee.vmulas.s8.qacc q0, q1
+        .if \partial
+            ee.vld.l.64.ip q0, a3, 8
+            .if \partial == 16
+                ee.vld.h.64.ip q0, a3, 8
+            .endif
+            add a3, a3, a13
+        .else
+            ee.vld.128.xp q0, a3, a13
+        .endif
+        .if \partial == 8
+            ee.vld.l.64.ip q1, a4, 8
+        .else
+            ee.vld.128.ip q1, a4, 16
+        .endif
+        .if \wide
+            ee.vmulas.s16.qacc q0, q1
+        .else
+            ee.vmulas.s8.qacc q0, q1
+        .endif
 4:
     .else
         nomi_dense_row a7
@@ -201,7 +287,25 @@ nomi_lut16:
     add a4, a10, a12
     addi a6, a6, -1
     bnez a6, 3b
-    nomi_finish
+    .if \wide
+        l8ui a8, a2, 64
+        ee.srcmb.s16.qacc q0, a8, 0
+        l32i a8, a2, 116
+        beqz a8, 7f
+        ee.zero.q q1
+        ee.vmax.s16 q0, q0, q1
+7:      ee.vst.128.ip q0, a5, 16
+    .elseif \partial
+        l8ui a8, a2, 64
+        ee.srcmb.s8.qacc q0, a8, 0
+        nomi_linear_activation
+        ee.vst.l.64.ip q0, a5, 8
+        .if \partial == 16
+            ee.vst.h.64.ip q0, a5, 8
+        .endif
+    .else
+        nomi_finish
+    .endif
     .if \strip
         l32i a8, a2, 108
         beq a5, a8, 6f
@@ -220,6 +324,11 @@ nomi_lut16:
 
 nomi_project nomi_dense16, 0
 nomi_project nomi_depth_strip16, 1, 1
+nomi_project nomi_depth_s16, 1, 1, 0, 1
+// For NHWC pitches divisible by 8 but not 16, the residual pixel step
+// excludes the 8 or 16 bytes already consumed by the half-vector loads.
+nomi_project nomi_depth_strip16_unaligned, 1, 1, 16
+nomi_project nomi_depth_strip8, 1, 1, 8
 
 #include "depth3.inc"
 
@@ -431,6 +540,40 @@ nomi_join16:
 .endm
 nomi_binary nomi_add_i8, ee.vadds.s8
 nomi_binary nomi_max_i8, ee.vmax.s8
+
+// Apply a channel multiplier to every pixel. PReLU scales only the negative
+// part and shifts the nonnegative part with saturating doublings.
+    .section .text.nomi_scale_i8, "ax", @progbits
+    .p2align 2
+    .global nomi_scale_i8
+    .type nomi_scale_i8, @function
+nomi_scale_i8:
+    entry sp, 16
+    l8ui a9, a2, 64
+    l32i a10, a2, 84
+    l32i a11, a2, 88
+    ee.zero.q q2
+    ee.zero.q q4
+1:  l32i a12, a2, 80
+    mov a13, a4
+2:  nomi_load_bias
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a13, 16
+    bltz a11, 4f
+    ee.vmax.s8 q2, q0, q4
+    ee.vmin.s8 q0, q0, q4
+    loopnez a11, 4f
+    ee.vadds.s8 q2, q2, q2
+4:  ee.vmulas.s8.qacc q0, q1
+    ee.srcmb.s8.qacc q3, a9, 0
+    ee.vadds.s8 q3, q3, q2
+    ee.vst.128.ip q3, a5, 16
+    addi a12, a12, -1
+    bnez a12, 2b
+    addi a10, a10, -1
+    bnez a10, 1b
+    retw
+    .size nomi_scale_i8, .-nomi_scale_i8
 
     .section .text.nomi_range_i8, "ax", @progbits
     .align 4
@@ -732,13 +875,14 @@ nomi_weight_squares:
 nomi_point_kernel nomi_point_strip16, 0
 nomi_point_kernel nomi_point_partial16, 1
 
-// Each eight-byte input load is paired with exactly eight 16-lane weights.
+// Pair each eight-byte input with eight rows of 8 or 16 output weights.
 // Adjacent pixels can alternate between 16-byte and 8-byte alignment.
-    .section .text.nomi_point8in_strip16, "ax", @progbits
+.macro nomi_point8in name, partial
+    .section .text.\name, "ax", @progbits
     .p2align 2
-    .global nomi_point8in_strip16
-    .type nomi_point8in_strip16, @function
-nomi_point8in_strip16:
+    .global \name
+    .type \name, @function
+\name:
     entry sp, 16
     nomi_prepare_lut
     l32i a11, a2, 96
@@ -750,20 +894,45 @@ nomi_point8in_strip16:
     mov a4, a15
     loopnez a11, 4f
     ee.vld.l.64.ip q0, a3, 8
-    ee.vld.128.ip q1, a4, 16
-    ee.vld.128.ip q2, a4, 16
-    .irp lane,0,2,4
-        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
-        ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
-    .endr
+    .if \partial == 8
+        .irp lane,0,2,4
+            ee.vld.l.64.ip q1, a4, 8
+            ee.vld.l.64.ip q2, a4, 8
+            ee.vsmulas.s8.qacc q1, q0, \lane
+            ee.vsmulas.s8.qacc q2, q0, (\lane+1)
+        .endr
+        ee.vld.l.64.ip q1, a4, 8
+        ee.vld.l.64.ip q2, a4, 8
+    .else
+        ee.vld.128.ip q1, a4, 16
+        ee.vld.128.ip q2, a4, 16
+        .irp lane,0,2,4
+            ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
+            ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
+        .endr
+    .endif
     ee.vsmulas.s8.qacc q1, q0, 6
     ee.vsmulas.s8.qacc q2, q0, 7
-4:  nomi_finish
+4:  .if \partial
+        l8ui a8, a2, 64
+        ee.srcmb.s8.qacc q0, a8, 0
+        nomi_linear_activation
+        ee.vst.l.64.ip q0, a5, 8
+        .if \partial == 16
+            ee.vst.h.64.ip q0, a5, 8
+        .endif
+    .else
+        nomi_finish
+    .endif
     beq a5, a14, 6f
     add a5, a5, a12
     j 5b
 6:  retw
-    .size nomi_point8in_strip16, .-nomi_point8in_strip16
+    .size \name, .-\name
+.endm
+nomi_point8in nomi_point8in_strip16, 0
+nomi_point8in nomi_point8in_partial16, 16
+nomi_point8in nomi_point8in_partial8, 8
 
 // Reduce one input channel into eight spatial outputs in channel order.
     .macro nomi_fp32_channel weight, fused

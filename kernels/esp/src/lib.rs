@@ -124,7 +124,10 @@ pub fn project<const FUSED: bool>(
 }
 
 /// One FP32 rounding in the current floating-point environment.
-#[cfg(all(feature = "fma", any(target_arch = "xtensa", target_arch = "riscv32")))]
+#[cfg(any(
+    all(feature = "fma", target_arch = "xtensa"),
+    all(any(feature = "fma", feature = "p4"), target_arch = "riscv32")
+))]
 #[inline(always)]
 pub fn mul_add(w: f32, x: f32, sum: f32) -> f32 {
     let result: f32;

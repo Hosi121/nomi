@@ -18,6 +18,17 @@ struct SmallStrip {
 #[repr(C, align(16))]
 struct Aligned([u32; 16]);
 
+#[repr(C, align(16))]
+struct Scale {
+    bias: [u32; 16],
+    shift: [i8; 16],
+    blocks: usize,
+    rows: usize,
+    // -1 for plain multiplication, otherwise the number of positive doublings.
+    doubles: i32,
+}
+const _: () = assert!(core::mem::offset_of!(Scale, doubles) == 88);
+
 unsafe extern "C" {
     fn nomi_lut16(bank: *const u8, input: *const i8, out: *mut i8, blocks: usize, column: u32);
     fn nomi_sum16(sums: *mut u32, input: *const i8, stride: usize, pixels: usize);
@@ -30,6 +41,7 @@ unsafe extern "C" {
         output_stride: usize,
     );
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_8in_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
@@ -38,6 +50,8 @@ unsafe extern "C" {
     fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
     fn nomi_point8in_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_point8in_partial16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_point8in_partial8(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point_partial16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_point_strip16(
         param: &Projection,
@@ -48,9 +62,33 @@ unsafe extern "C" {
     );
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth3_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_depth_s16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_depth_strip16_unaligned(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_depth_strip8(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
+    fn nomi_point_s16(params: &[u32; 8], x: *const u8, w: *const u8, out: *mut u8);
+    fn nomi_dot_s16(x: *const u8, w: *const u8, tiles: usize) -> i64;
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_dot_s16_s8(x: *const u8, w: *const u8, tiles: usize) -> i64;
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_weighted_sum(
+        acc: *mut i32,
+        factors: *const i8,
+        values: *const i8,
+        width: usize,
+        tiles: usize,
+    );
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_weighted_sum_s16(
+        totals: *mut i64,
+        factors: *const i16,
+        values: *const i8,
+        stride: usize,
+        tiles: usize,
+    );
+    fn nomi_dot_s8(x: *const u8, w: *const u8, tiles: usize) -> i32;
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
 }
 
@@ -189,9 +227,341 @@ impl BlockKernel for Pie {
         true
     }
 
+    #[inline(never)]
+    fn scale_channels(
+        &self,
+        input: &[i8],
+        factors: &[i8],
+        out: &mut [i8],
+        shift: i8,
+        positive: Option<i8>,
+        rounding: nomi::quant::Rounding,
+    ) -> bool {
+        use nomi::quant::Rounding;
+        if out.is_empty()
+            || input.len() != out.len()
+            || factors.is_empty()
+            || !input.len().is_multiple_of(factors.len())
+            || (input.as_ptr() as usize | out.as_ptr() as usize | factors.len()) & 15 != 0
+            || positive.is_some_and(|s| !(-7..=0).contains(&s))
+        {
+            return false;
+        }
+        // A view can start inside another tensor at a byte offset. Realign
+        // its short channel vector once when every pixel reuses the factors.
+        #[repr(align(16))]
+        struct Factors([i8; 256]);
+        let mut scratch;
+        let factors = if factors.as_ptr() as usize & 15 == 0 {
+            factors
+        } else if factors.len() < input.len() && factors.len() <= 256 {
+            scratch = Factors([0; 256]);
+            let row = &mut scratch.0[..factors.len()];
+            row.copy_from_slice(factors);
+            row
+        } else {
+            return false;
+        };
+        #[cfg(target_arch = "xtensa")]
+        let bias = {
+            // Largest rounded initial value plus one signed product fits QACC.
+            if rounding != Rounding::HalfUp || !(0..=19).contains(&shift) {
+                return false;
+            }
+            let Some((_, packed)) = nomi::qgraph::rounded_bias(&[0; 16], shift as u8) else {
+                return false;
+            };
+            packed
+        };
+        #[cfg(target_arch = "riscv32")]
+        let bias = {
+            if rounding != Rounding::HalfEven || !(0..=31).contains(&shift) {
+                return false;
+            }
+            [0; 16]
+        };
+        let params = Scale {
+            bias,
+            shift: [shift; 16],
+            blocks: factors.len() / 16,
+            rows: out.len() / factors.len(),
+            doubles: positive.map_or(-1, |s| -i32::from(s)),
+        };
+        // Each row reads one complete copy of the factors. For PReLU the
+        // positive and negative products have disjoint nonzero lanes.
+        unsafe { nomi_scale_i8(&params, input.as_ptr(), factors.as_ptr(), out.as_mut_ptr()) };
+        true
+    }
+
+    fn pointwise16(&self, ch: &nomi::qgraph::wide::Pointwise16<'_>, out: &mut [u8]) -> bool {
+        use nomi::quant::Rounding;
+        let n = ch.filter.len();
+        // At least eight shift bits make the 40-bit result representable
+        // in a signed word before clamping. Every prefix must fit, too.
+        if n == 0
+            || n > 63 * 16
+            || (ch.input.as_ptr() as usize | ch.filter.as_ptr() as usize | n) & 15 != 0
+            || ch.input_stride == 0
+            || ch.input_stride > n
+            || !ch.input_stride.is_multiple_of(16)
+            || ch.input.len() < n
+            || !(ch.input.len() - n).is_multiple_of(ch.input_stride)
+            || !(8..=31).contains(&ch.shift)
+            || ch.output_stride < 2
+            || (out.as_ptr() as usize | ch.output_stride) & 1 != 0
+        {
+            return false;
+        }
+        let pixels = 1 + (ch.input.len() - n) / ch.input_stride;
+        if (pixels - 1).checked_mul(ch.output_stride) != out.len().checked_sub(2) || out.len() < 2 {
+            return false;
+        }
+        #[cfg(target_arch = "xtensa")]
+        let bias = {
+            if ch.rounding != Rounding::HalfUp {
+                return false;
+            }
+            let Some(b) = ch.bias.checked_add(1 << (ch.shift - 1)) else {
+                return false;
+            };
+            b
+        };
+        #[cfg(target_arch = "riscv32")]
+        let bias = {
+            if ch.rounding != Rounding::HalfEven {
+                return false;
+            }
+            ch.bias
+        };
+        if bias.unsigned_abs() >= (1u64 << 39) - ((n as u64 / 2) << 30) {
+            return false;
+        }
+        let params = [
+            bias as u32,
+            (bias >> 32) as u32,
+            (n / 16) as u32,
+            ch.shift as u32,
+            ch.output_stride as u32,
+            pixels as u32,
+            if ch.relu { 0 } else { i16::MIN as u32 },
+            ch.input_stride.wrapping_sub(n) as u32,
+        ];
+        // After consuming a complete window, rewind by its overlap with
+        // the next one. Every input vector and output halfword is in bounds.
+        unsafe {
+            nomi_point_s16(
+                &params,
+                ch.input.as_ptr(),
+                ch.filter.as_ptr(),
+                out.as_mut_ptr(),
+            );
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn depthwise16(&self, band: &nomi::qgraph::Depthwise16<'_>, out: &mut [i8]) -> bool {
+        use nomi::quant::Rounding;
+        if (band.input.as_ptr() as usize | out.as_ptr() as usize) & 15 != 0
+            || band.shifts.iter().any(|&s| s > 31)
+        {
+            return false;
+        }
+        #[cfg(target_arch = "xtensa")]
+        if band.rounding != Rounding::HalfUp
+            || band.shifts.chunks_exact(8).any(|s| s.iter().any(|&n| n != s[0]))
+            // Nine products of magnitude <= 2^30, plus half a rounding
+            // unit, must fit in a signed 40-bit lane with the initial bias.
+            || band.biases.chunks_exact(8).any(|b| {
+                i64::from_le_bytes(b.try_into().unwrap()).unsigned_abs() >= 1 << 38
+            })
+        {
+            return false;
+        }
+        #[cfg(target_arch = "riscv32")]
+        if band.rounding != Rounding::HalfEven {
+            return false;
+        }
+        #[repr(align(16))]
+        struct Taps([i8; 144]);
+        let mut taps = Taps([0; 144]);
+        let mut params = Projection {
+            column: if band.relu { Projection::RELU } else { 0 },
+            ..Projection::default()
+        };
+        for first in (0..band.shifts.len()).step_by(8) {
+            for lane in 0..8 {
+                let ch = first + lane;
+                let shift = band.shifts[ch];
+                let bias = i64::from_le_bytes(band.biases[ch * 8..][..8].try_into().unwrap());
+                #[cfg(target_arch = "xtensa")]
+                {
+                    params.shifts[0] = shift as i8;
+                    let bytes = (bias + (1i64 << shift) / 2).to_le_bytes();
+                    // Each 160-bit QACC half occupies two aligned loads.
+                    let start = (lane / 4) * 32 + (lane % 4) * 5;
+                    for (i, &b) in bytes[..5].iter().enumerate() {
+                        let pos = start + i;
+                        let bits = pos % 4 * 8;
+                        let word = &mut params.bias[pos / 4];
+                        *word = (*word & !(255 << bits)) | (u32::from(b) << bits);
+                    }
+                }
+                #[cfg(target_arch = "riscv32")]
+                {
+                    params.bias[lane * 2] = bias as u32;
+                    params.bias[lane * 2 + 1] = (bias >> 32) as u32;
+                    params.shifts[lane * 2] = shift as i8;
+                }
+                for t in 0..9 {
+                    let src = (ch * 9 + t) * 2;
+                    let dst = (t * 8 + lane) * 2;
+                    taps.0[dst] = band.weights[src] as i8;
+                    taps.0[dst + 1] = band.weights[src + 1] as i8;
+                }
+            }
+            if !band.visit_strips(first, &taps.0, out, |strip, dest| {
+                params.set_strip(&strip, dest, true);
+                // The caller checked the entire band and the strip keeps
+                // all image, weight, and output pitches 16-byte aligned.
+                unsafe {
+                    nomi_depth_s16(
+                        &params,
+                        strip.input.as_ptr(),
+                        strip.weights.as_ptr(),
+                        dest.as_mut_ptr(),
+                    );
+                }
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wide_dot(&self, x: &[u8], w: &[u8], widths: [usize; 2]) -> Option<i64> {
+        if x.is_empty() || (x.as_ptr() as usize | w.as_ptr() as usize | x.len() | w.len()) & 15 != 0
+        {
+            return None;
+        }
+        // Each input and filter span contains an integral number of vectors.
+        // Keep every prefix in the signed 40-bit scalar accumulator.
+        match widths {
+            [1, 1] if x.len() == w.len() && x.len() <= i32::MAX as usize / 16384 => {
+                Some(i64::from(unsafe {
+                    nomi_dot_s8(x.as_ptr(), w.as_ptr(), x.len() / 16)
+                }))
+            }
+            [2, 2] if x.len() == w.len() => {
+                // 63 vectors * 8 products * 2^30 < 2^39, even for -32768.
+                let part = |x: &[u8], w: &[u8]| unsafe {
+                    nomi_dot_s16(x.as_ptr(), w.as_ptr(), x.len() / 16)
+                };
+                if x.len() <= 63 * 16 {
+                    return Some(part(x, w));
+                }
+                Some(
+                    x.chunks(63 * 16)
+                        .zip(w.chunks(63 * 16))
+                        .map(|(x, w)| part(x, w))
+                        .sum(),
+                )
+            }
+            #[cfg(target_arch = "riscv32")]
+            [2, 1] if x.len() / 2 == w.len() && w.len() < 1 << 17 => {
+                // 2^17 products of magnitude 2^22 would just exceed 39 bits.
+                Some(unsafe { nomi_dot_s16_s8(x.as_ptr(), w.as_ptr(), w.len() / 16) })
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn weighted_sum(&self, acc: &mut [i32], factors: &[i8], values: &[i8]) -> bool {
+        if acc.is_empty()
+            || factors.is_empty()
+            || acc.len().checked_mul(factors.len()) != Some(values.len())
+            || (acc.as_ptr() as usize
+                | factors.as_ptr() as usize
+                | values.as_ptr() as usize
+                | acc.len()
+                | factors.len())
+                & 15
+                != 0
+        {
+            return false;
+        }
+        // The attention token bound covers all partial sums. The width is the
+        // stride between value vectors, and all rows and lanes are complete.
+        unsafe {
+            nomi_weighted_sum(
+                acc.as_mut_ptr(),
+                factors.as_ptr(),
+                values.as_ptr(),
+                acc.len(),
+                factors.len() / 16,
+            )
+        };
+        true
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    #[inline(never)]
+    fn weighted_sum16(&self, totals: &mut [i64], factors: &[u32], values: &[i8]) -> bool {
+        #[repr(align(16))]
+        struct Buffer<T>(T);
+        if !(8..=64).contains(&factors.len())
+            || !factors.len().is_multiple_of(8)
+            || !(8..=64).contains(&totals.len())
+            || !totals.len().is_multiple_of(8)
+            || totals.len() * 2 * factors.len() != values.len()
+            || (totals.as_ptr() as usize | values.as_ptr() as usize) & 15 != 0
+        {
+            return false;
+        }
+        // Split a nonnegative weight into two signed halfwords without
+        // rounding. Even 64 products of magnitude 2^30 fit in each sum.
+        let mut low = Buffer([0i16; 64]);
+        let mut high = Buffer([0i16; 64]);
+        for (i, &weight) in factors.iter().enumerate() {
+            if weight >= 1 << 30 {
+                return false;
+            }
+            low.0[i] = (weight & 32767) as i16;
+            high.0[i] = (weight >> 15) as i16;
+        }
+        let pitch = totals.len() * 2;
+        let mut upper = Buffer([0i64; 8]);
+        for (i, group) in totals.chunks_exact_mut(8).enumerate() {
+            let x = values[i * 16..].as_ptr();
+            // The final vector ends inside the final full row. Both calls
+            // write exactly eight lanes to aligned, disjoint buffers.
+            unsafe {
+                nomi_weighted_sum_s16(
+                    group.as_mut_ptr(),
+                    low.0.as_ptr(),
+                    x,
+                    pitch,
+                    factors.len() / 8,
+                );
+                nomi_weighted_sum_s16(
+                    upper.0.as_mut_ptr(),
+                    high.0.as_ptr(),
+                    x,
+                    pitch,
+                    factors.len() / 8,
+                );
+            }
+            for (v, &u) in group.iter_mut().zip(&upper.0) {
+                *v += u << 15;
+            }
+        }
+        true
+    }
+
     fn convolve(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
         if !block.supports_aligned_strips(out) {
-            return false;
+            return compact_projection(block, out);
         }
         let half_vector = block.filter_geometry()[2] % 16 == 8;
         #[cfg(target_arch = "xtensa")]
@@ -200,22 +570,14 @@ impl BlockKernel for Pie {
         #[cfg(target_arch = "riscv32")]
         let projection = Projection::new(&block.channels, None);
         let Some(mut params) = projection else {
+            #[cfg(target_arch = "xtensa")]
+            return s3::pointwise_pixels(block, out);
+            #[cfg(target_arch = "riscv32")]
             return false;
         };
         let depthwise = block.is_depthwise();
-        block.visit_strips(out, |strip, dest| {
-            params.rows = strip.rows as u32;
-            params.tiles = if depthwise {
-                strip.columns
-            } else {
-                strip.columns * (strip.input_channels / 16)
-            } as u32;
-            params.input_row_stride = strip.input_row_stride as u32;
-            params.weight_row_stride = strip.weight_row_stride as u32;
-            params.channels = strip.input_channels as u32;
-            params.input_step = strip.input_pixel_stride as u32;
-            params.output_gap = (strip.output_pixel_stride - 16) as u32;
-            params.output_end = dest.as_ptr_range().end;
+        block.visit_batched_strips(out, |strip, dest| {
+            params.set_strip(&strip, dest, depthwise);
             // The strip ends exactly after the last sixteen output lanes.
             // Each step starts at the same clipped filter geometry.
             unsafe {
@@ -278,6 +640,103 @@ impl BlockKernel for Pie {
         })
     }
 
+    #[inline(never)]
+    fn convolve_partial(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
+        if block.channels.lut.is_some_and(|table| !table.is_relu()) {
+            return false;
+        }
+        #[cfg(target_arch = "xtensa")]
+        let projection =
+            s3::partial_bias(block).map(|bias| Projection::with_bias(&block.channels, bias));
+        #[cfg(target_arch = "riscv32")]
+        let projection = Projection::new(&block.channels, None);
+        let Some(mut params) = projection else {
+            return false;
+        };
+        block.visit_partial_strips(out, |strip, dest, lanes| {
+            params.output_gap = (strip.output_pixel_stride - lanes) as u32;
+            params.output_end = dest.as_ptr_range().end;
+            let kernel = if block.is_depthwise() {
+                params.rows = strip.rows as u32;
+                params.tiles = strip.columns as u32;
+                params.input_row_stride = strip.input_row_stride as u32;
+                params.weight_row_stride = strip.weight_row_stride as u32;
+                params.input_step = strip.input_pixel_stride as u32;
+                // The 64-bit loads already advanced past the live lanes.
+                params.channels = (strip.input_channels - lanes) as u32;
+                if lanes == 8 {
+                    nomi_depth_strip8
+                } else {
+                    nomi_depth_strip16_unaligned
+                }
+            } else {
+                params.channels = strip.input_channels as u32;
+                if lanes == 8 {
+                    nomi_point8in_partial8
+                } else {
+                    nomi_point8in_partial16
+                }
+            };
+            // Each input and output is 8-byte aligned. The final block
+            // reads eight weights per tap and writes only eight activations.
+            unsafe {
+                kernel(
+                    &params,
+                    strip.input.as_ptr(),
+                    strip.weights.as_ptr(),
+                    dest.as_mut_ptr(),
+                );
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn padded_windows(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
+        if !block.supports_padded_windows() || out.is_empty() {
+            return false;
+        }
+        #[cfg(target_arch = "xtensa")]
+        let projection = s3::convolution_bias(block, out.len(), false)
+            .map(|bias| Projection::with_bias(&block.channels, bias));
+        #[cfg(target_arch = "riscv32")]
+        let projection = Projection::new(&block.channels, None);
+        let Some(mut params) = projection else {
+            return false;
+        };
+        #[repr(align(16))]
+        struct Lanes([i8; 16]);
+        let mut result = Lanes([0; 16]);
+        block.visit_padded_windows(out, |strip, cells| {
+            params.rows = strip.rows as u32;
+            params.tiles = (strip.columns * (strip.input_channels / 16)) as u32;
+            params.input_row_stride = strip.input_row_stride as u32;
+            params.weight_row_stride = strip.weight_row_stride as u32;
+            let lanes = cells.len() - (strip.pixels - 1) * strip.output_pixel_stride;
+            for (index, cell) in cells.chunks_mut(strip.output_pixel_stride).enumerate() {
+                // Each row spans complete 16-byte vectors. Only the live
+                // channels of this projection are copied into the image.
+                unsafe {
+                    nomi_dense16(
+                        &params,
+                        strip.input[index * strip.input_pixel_stride..].as_ptr(),
+                        strip.weights.as_ptr(),
+                        result.0.as_mut_ptr(),
+                    );
+                }
+                let dst = &mut cell[..lanes];
+                if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
+                    for (o, &x) in dst.iter_mut().zip(&result.0) {
+                        *o = table.apply(x);
+                    }
+                } else {
+                    dst.copy_from_slice(&result.0[..lanes]);
+                }
+            }
+        })
+    }
+
+    // Keep padded-filter temporaries out of the compact-filter worker stack.
+    #[inline(never)]
     fn gathered(&self, block: &nomi::qgraph::GatheredBlock<'_>, out: &mut [i8]) -> bool {
         let weights = block.channels.weights;
         if weights.as_ptr() as usize & 15 != 0 {
@@ -310,11 +769,11 @@ impl BlockKernel for Pie {
         let Some(mut params) = Projection::new(&block.channels, None) else {
             return false;
         };
-        params.rows = 1;
-        params.tiles = (weights.len() / 256) as u32;
         #[repr(align(16))]
         struct Lanes([i8; 16]);
         let mut result = Lanes([0; 16]);
+        params.rows = 1;
+        params.tiles = (weights.len() / 256) as u32;
         block.visit_with_strided_strips(
             out,
             |region, inputs, stride, cells| {
@@ -587,6 +1046,74 @@ impl BlockKernel for Pie {
     }
 }
 
+// Small dense filters with an unaligned pixel pitch cannot use direct strips.
+// Project the complete vectors and carry the raw accumulator into a last
+// overlapping vector. Its leading input lanes are zero, so each tap contributes
+// exactly once and the packed model needs no additional weight rows.
+#[inline(never)]
+fn compact_projection(block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
+    let weights = block.channels.weights;
+    if !block.supports_compact_patches(out) || (weights.as_ptr() as usize & 15) != 0 {
+        return false;
+    }
+    #[cfg(target_arch = "xtensa")]
+    let projection =
+        s3::compact_bias(block, out.len()).map(|p| Projection::with_bias(&block.channels, p));
+    #[cfg(target_arch = "riscv32")]
+    let projection = Projection::new(&block.channels, None);
+    let Some(mut projection) = projection else {
+        return false;
+    };
+    projection.rows = 1;
+    projection.tiles = (weights.len() / 256) as u32;
+    let tail = weights.len() / 16 % 16;
+    let mut last = projection;
+    last.tiles = 1;
+    #[repr(align(16))]
+    struct Vector([i8; 16]);
+    let mut suffix = Vector([0; 16]);
+    let mut result = Vector([0; 16]);
+    block.visit_compact_patches(out, |input, cell| {
+        // All full tiles, the final sixteen weight rows and the aligned
+        // scratch are inside their respective slices, including at borders.
+        unsafe {
+            if tail == 0 {
+                nomi_dense16(
+                    &projection,
+                    input.as_ptr(),
+                    weights.as_ptr(),
+                    result.0.as_mut_ptr(),
+                );
+            } else {
+                let start = input.len() - tail;
+                suffix.0[16 - tail..].copy_from_slice(&input[start..]);
+                nomi_prefix16(
+                    &projection,
+                    input.as_ptr(),
+                    weights.as_ptr(),
+                    last.bias.as_mut_ptr(),
+                );
+                nomi_dense16(
+                    &last,
+                    suffix.0.as_ptr(),
+                    weights[weights.len() - 256..].as_ptr(),
+                    result.0.as_mut_ptr(),
+                );
+            }
+        }
+        if let Some(table) = block
+            .channels
+            .lut
+            .filter(|_| projection.needs_software_lut())
+        {
+            for v in &mut result.0 {
+                *v = table.apply(*v);
+            }
+        }
+        cell.copy_from_slice(&result.0);
+    })
+}
+
 // Validate aligned per-pixel spans and assign the native tile count for each
 // source. A nearest-neighbour source supplies one pixel per four destinations.
 fn joined_segments(
@@ -647,7 +1174,7 @@ fn joined_segments(
 
 // The assembler offsets are checked below. Bias and shifts stay aligned even
 // when the caller's model contains unaligned or partial parameter banks.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(C, align(16))]
 struct Projection {
     bias: [u32; 16],
@@ -682,6 +1209,22 @@ const _: () = {
 };
 
 impl Projection {
+    #[inline(always)]
+    fn set_strip(&mut self, strip: &nomi::qgraph::ConvStrip<'_>, dest: &[i8], depthwise: bool) {
+        self.rows = strip.rows as u32;
+        self.tiles = if depthwise {
+            strip.columns
+        } else {
+            strip.columns * (strip.input_channels / 16)
+        } as u32;
+        self.input_row_stride = strip.input_row_stride as u32;
+        self.weight_row_stride = strip.weight_row_stride as u32;
+        self.channels = strip.input_channels as u32;
+        self.input_step = strip.input_pixel_stride as u32;
+        self.output_gap = (strip.output_pixel_stride - 16) as u32;
+        self.output_end = dest.as_ptr_range().end;
+    }
+
     fn new(
         block: &nomi::qgraph::ChannelBlock<'_>,
         _measured: Option<(&nomi::qgraph::RangeCache, &[&[i8]])>,
@@ -720,16 +1263,9 @@ impl Projection {
         Self {
             bias,
             shifts: *block.shifts,
-            rows: 0,
-            tiles: 0,
-            input_row_stride: 0,
-            weight_row_stride: 0,
-            channels: 0,
-            input_step: 0,
-            output_gap: 0,
-            output_end: core::ptr::null(),
             lookup,
             column,
+            ..Self::default()
         }
     }
 }
