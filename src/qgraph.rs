@@ -1568,19 +1568,40 @@ impl Op {
                 }
                 let work = RowWork::new(s.output().width * c, kh * kw);
                 executor.run(backend, out, work, |backend, first, out| {
+                    let merge = |dest: &mut [i8], sample: &[i8]| {
+                        if !backend.max_assign(dest, sample) {
+                            for (v, &s) in dest.iter_mut().zip(sample) {
+                                *v = (*v).max(s);
+                            }
+                        }
+                    };
+                    // For each horizontal tap, consecutive output pixels
+                    // read a contiguous row. Clip the two ends separately.
+                    let ow = s.output().width;
+                    if sx == 1 {
+                        for (dy, row) in out.chunks_exact_mut(ow * c).enumerate() {
+                            let top = (first + dy) * sy;
+                            row.fill(i8::MIN);
+                            for iy in top.saturating_sub(py)..(top + kh).saturating_sub(py).min(h) {
+                                for kx in (px + 1).saturating_sub(ow)..kw.min(px + w) {
+                                    let dst = px.saturating_sub(kx);
+                                    let src = kx.saturating_sub(px);
+                                    let n = (ow - dst).min(w - src) * c;
+                                    let start = (iy * w + src) * c;
+                                    merge(&mut row[dst * c..][..n], &x[start..][..n]);
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     for (i, cell) in out.chunks_exact_mut(c).enumerate() {
-                        let top = (first + i / s.output().width) * sy;
-                        let left = i % s.output().width * sx;
+                        let top = (first + i / ow) * sy;
+                        let left = i % ow * sx;
                         cell.fill(i8::MIN);
                         for iy in top.saturating_sub(py)..(top + kh).saturating_sub(py).min(h) {
                             for ix in left.saturating_sub(px)..(left + kw).saturating_sub(px).min(w)
                             {
-                                let sample = &x[(iy * w + ix) * c..][..c];
-                                if !backend.max_assign(cell, sample) {
-                                    for (v, &s) in cell.iter_mut().zip(sample) {
-                                        *v = (*v).max(s);
-                                    }
-                                }
+                                merge(cell, &x[(iy * w + ix) * c..][..c]);
                             }
                         }
                     }

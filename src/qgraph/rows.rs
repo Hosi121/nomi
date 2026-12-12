@@ -678,6 +678,50 @@ mod tests {
     }
 
     #[test]
+    fn row_maxima_cover_padded_corners_and_partial_channels() {
+        for (w, c, k, py, px, sy, sx) in [
+            (9, 16, 2, 0, 0, 1, 1),
+            (4, 7, 5, 2, 2, 2, 1),
+            (1, 16, 1, 2, 3, 1, 1),
+            (3, 32, 5, 2, 1, 1, 1),
+            (7, 13, 3, 0, 2, 2, 2),
+        ] {
+            let h = 7;
+            let n = h * w * c;
+            let ow = (w + 2 * px - k) / sx + 1;
+            let oh = (h + 2 * py - k) / sy + 1;
+            let op = Op::Pool {
+                src: span(0, n),
+                dst: span(n, oh * ow * c),
+                hwc: [h, w, c].map(|v| v as u32),
+                kernel: [k as u32; 2],
+                stride: [sy as u32, sx as u32],
+                pad: [py as u32, px as u32],
+            };
+            let mut a: Vec<_> = (0..n + oh * ow * c)
+                .map(|i| (i * 127 + i / 11) as i8)
+                .collect();
+            op.execute_with(&[], Rounding::HalfEven, &mut a, &Portable, &Threads)
+                .unwrap();
+            for (p, pixel) in a[n..].chunks_exact(c).enumerate() {
+                for (ch, &v) in pixel.iter().enumerate() {
+                    let mut expected = i8::MIN;
+                    for dy in 0..k {
+                        for dx in 0..k {
+                            let y = (p / ow * sy + dy).wrapping_sub(py);
+                            let x = (p % ow * sx + dx).wrapping_sub(px);
+                            if y < h && x < w {
+                                expected = expected.max(a[(y * w + x) * c + ch]);
+                            }
+                        }
+                    }
+                    assert_eq!(v, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scaled_three_by_two_pool_preserves_every_signed_sum() {
         use crate::qgraph::{third_of_six, wide::round_f32};
         for sum in 6 * i32::from(i16::MIN)..=6 * i32::from(i16::MAX) {
