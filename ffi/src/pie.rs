@@ -47,6 +47,14 @@ unsafe extern "C" {
     fn nomi_add_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
     #[cfg(target_arch = "riscv32")]
     fn nomi_sub_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_mul_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize, shift: u32);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_widen_i8(input: *const u8, out: *mut i8, blocks: usize, factor: u32);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_narrow_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_shift_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
     fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
@@ -75,6 +83,8 @@ unsafe extern "C" {
     #[cfg(target_arch = "riscv32")]
     fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
     fn nomi_point_s16(params: &[u32; 8], x: *const u8, w: *const u8, out: *mut u8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_project_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     fn nomi_dot_s16(x: *const u8, w: *const u8, tiles: usize) -> i64;
     #[cfg(target_arch = "riscv32")]
     fn nomi_dot_s16_s8(x: *const u8, w: *const u8, tiles: usize) -> i64;
@@ -193,6 +203,55 @@ impl BlockKernel for Pie {
         // All three slices hold the same number of complete aligned vectors.
         unsafe { op(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), blocks) };
         blocks * 16
+    }
+    #[cfg(target_arch = "riscv32")]
+    fn mul16(&self, a: &[u8], b: &[u8], out: &mut [u8], shift: u8) -> bool {
+        if out.is_empty()
+            || a.len() != out.len()
+            || b.len() != out.len()
+            || !(1..=31).contains(&shift)
+            || (a.as_ptr() as usize | b.as_ptr() as usize | out.as_ptr() as usize | out.len()) & 15
+                != 0
+        {
+            return false;
+        }
+        // Each block reads two vectors (which may alias) and writes one.
+        unsafe {
+            nomi_mul_i16(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() / 16,
+                u32::from(shift),
+            )
+        };
+        true
+    }
+    #[cfg(target_arch = "riscv32")]
+    fn requantize_band(&self, input: &[u8], out: &mut [i8], widths: [usize; 2], shift: i8) -> bool {
+        if input.is_empty()
+            || (input.as_ptr() as usize | out.as_ptr() as usize | input.len() | out.len()) & 15 != 0
+        {
+            return false;
+        }
+        // Each loop traverses whole vectors. Widening and narrowing consume
+        // sixteen elements per iteration, a word-to-word shift consumes eight.
+        let (op, arg, blocks) = match widths {
+            [1, 2] if out.len() / 2 == input.len() && (-8..=0).contains(&shift) => (
+                nomi_widen_i8 as unsafe extern "C" fn(*const u8, *mut i8, usize, u32),
+                1 << -shift,
+                input.len() / 16,
+            ),
+            [2, 1] if input.len() / 2 == out.len() && (1..=15).contains(&shift) => {
+                (nomi_narrow_i16 as _, shift as u32, out.len() / 16)
+            }
+            [2, 2] if input.len() == out.len() && (1..=15).contains(&shift) => {
+                (nomi_shift_i16 as _, shift as u32, input.len() / 16)
+            }
+            _ => return false,
+        };
+        unsafe { op(input.as_ptr(), out.as_mut_ptr(), blocks, arg) };
+        true
     }
     fn sum_channels(&self, input: &[i8], stride: usize, sums: &mut [i32; 16]) -> bool {
         if stride == 0
@@ -330,6 +389,52 @@ impl BlockKernel for Pie {
         true
     }
 
+    #[cfg(target_arch = "riscv32")]
+    #[inline(never)]
+    fn projection16(&self, b: &nomi::qgraph::wide::Projection16<'_>, out: &mut [u8]) -> bool {
+        let span = b.weights.len() / 8;
+        if b.rounding != nomi::quant::Rounding::HalfEven
+            || b.weights.is_empty()
+            || !b.weights.len().is_multiple_of(128)
+            || b.shifts.iter().any(|&s| s > 31)
+            || b.input_stride == 0
+            || b.input.len() < span
+            || !(b.input.len() - span).is_multiple_of(b.input_stride)
+            || b.output_stride < 16
+            || out.len() < 16
+            || (b.input.as_ptr() as usize
+                | b.weights.as_ptr() as usize
+                | out.as_ptr() as usize
+                | b.input_stride
+                | b.output_stride)
+                & 15
+                != 0
+        {
+            return false;
+        }
+        let positions = 1 + (b.input.len() - span) / b.input_stride;
+        if (positions - 1).checked_mul(b.output_stride) != Some(out.len() - 16) {
+            return false;
+        }
+        let mut p = Projection {
+            rows: positions as u32,
+            tiles: (span / 16) as u32,
+            input_step: b.input_stride as u32,
+            output_gap: b.output_stride as u32,
+            column: u32::from(b.relu),
+            ..Projection::default()
+        };
+        for (word, bytes) in p.bias.iter_mut().zip(b.biases.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        for (v, &s) in p.shifts.iter_mut().step_by(2).zip(b.shifts) {
+            *v = s as i8;
+        }
+        // Each position reads span bytes of input and eight weights per
+        // signed halfword. The final store ends exactly at the band boundary.
+        unsafe { nomi_project_s16(&p, b.input.as_ptr(), b.weights.as_ptr(), out.as_mut_ptr()) };
+        true
+    }
     fn pointwise16(&self, ch: &nomi::qgraph::wide::Pointwise16<'_>, out: &mut [u8]) -> bool {
         use nomi::quant::Rounding;
         let n = ch.filter.len();

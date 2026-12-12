@@ -402,6 +402,21 @@ pub trait BlockKernel {
     fn add_sub16(&self, _left: &[u8], _right: &[u8], _out: &mut [u8], _subtract: bool) -> usize {
         0
     }
+    /// Multiply signed halfwords, rounding the shifted product once to nearest even.
+    fn mul16(&self, _left: &[u8], _right: &[u8], _out: &mut [u8], _shift: u8) -> bool {
+        false
+    }
+    /// Requantize a band of signed samples, rounding ties to even.
+    /// Widths give the input and output element sizes in bytes.
+    fn requantize_band(
+        &self,
+        _input: &[u8],
+        _out: &mut [i8],
+        _widths: [usize; 2],
+        _shift: i8,
+    ) -> bool {
+        false
+    }
     /// Sum sixteen adjacent channels across pixels. The slice ends immediately
     /// after the final sixteen lanes. Return false to use the scalar reduction.
     fn sum_channels(&self, _input: &[i8], _stride: usize, _sums: &mut [i32; 16]) -> bool {
@@ -419,6 +434,10 @@ pub trait BlockKernel {
     /// One signed INT16 pointwise channel, including its final requantization.
     /// The destination ends after the last sample. Decline before writing.
     fn pointwise16(&self, _channel: &wide::Pointwise16<'_>, _out: &mut [u8]) -> bool {
+        false
+    }
+    /// Eight adjacent INT16 outputs with a complete vector of weights per tap.
+    fn projection16(&self, _block: &wide::Projection16<'_>, _out: &mut [u8]) -> bool {
         false
     }
     /// 3x3 signed INT16 depthwise convolution. Decline before writing any pixels.
@@ -706,6 +725,7 @@ impl Op {
                 W::Requant { dst, .. }
                 | W::Lookup { dst, .. }
                 | W::Conv { dst, .. }
+                | W::PackedConv { dst, .. }
                 | W::Binary { dst, .. }
                 | W::Average { dst, .. },
             ) => dst,

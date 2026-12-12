@@ -637,6 +637,111 @@ nomi_binary nomi_add_i16, esp.vadd.s16
 nomi_binary nomi_sub_i16, esp.vsub.s16
 nomi_binary nomi_max_i8, esp.vmax.s8
 
+// Use the same nearest-even mode as the dense projections and restore
+// the previous vector configuration before returning to the caller.
+.macro nomi_rne_begin name
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+.endm
+.macro nomi_rne_end name
+    esp.movx.w.cfg t5
+    ret
+    .size \name, .-\name
+.endm
+
+// One input vector updates eight output filters. Alternate the two
+// weight registers so a MAC also fetches the next row of coefficients.
+.macro nomi_s16_taps
+    .irp lane,0,2,4
+        esp.vsmulas.s16.qacc.ld.incp q1, a2, q1, q0, \lane
+        esp.vsmulas.s16.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
+    .endr
+.endm
+
+nomi_rne_begin nomi_project_s16
+    lw t2, 80(a0)
+    lw a4, 84(a0)
+    addi a4, a4, -1
+    lw t0, 100(a0)
+    lw t1, 104(a0)
+    lw a5, 116(a0)
+    esp.zero.q q4
+    mv t6, a2
+1:  mv t3, a1
+    mv a2, t6
+    nomi_load_bias
+    esp.vld.128.ip q0, a1, 16
+    esp.vld.128.ip q1, a2, 16
+    esp.vld.128.ip q2, a2, 16
+    beqz a4, 3f
+    esp.lp.setup 0, a4, 2f
+    nomi_s16_taps
+    esp.vsmulas.s16.qacc.ld.incp q1, a2, q1, q0, 6
+    esp.vsmulas.s16.qacc.ld.incp q0, a1, q2, q0, 7
+2:  esp.vld.128.ip q2, a2, 16
+    // No speculative reads beyond the last input or weight vector.
+3:  nomi_s16_taps
+    esp.vsmulas.s16.qacc q1, q0, 6
+    esp.vsmulas.s16.qacc q2, q0, 7
+    esp.srcmb.s16.q.qacc q0, q3, 1
+    beqz a5, 4f
+    esp.vmax.s16 q0, q0, q4
+4:  esp.vst.128.ip q0, a3, 0
+    add a1, t3, t0
+    add a3, a3, t1
+    addi t2, t2, -1
+    bnez t2, 1b
+nomi_rne_end nomi_project_s16
+
+nomi_rne_begin nomi_mul_i16
+    esp.lp.setup 0, a3, 1f
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q1, a1, 16
+    esp.zero.qacc
+    esp.vmulas.s16.qacc q0, q1
+    esp.srcmb.s16.qacc q2, a4, 1
+1:  esp.vst.128.ip q2, a2, 16
+nomi_rne_end nomi_mul_i16
+
+nomi_rne_begin nomi_widen_i8
+    esp.movi.32.q q2, a3, 0
+    li a3, 0
+    esp.lp.setup 0, a2, 1f
+    esp.vldext.s8.ip q0, q1, a0, 16
+    esp.zero.qacc
+    esp.vsmulas.s16.qacc q0, q2, 0
+    esp.srcmb.s16.qacc q3, a3, 1
+    esp.vst.128.ip q3, a1, 16
+    esp.zero.qacc
+    esp.vsmulas.s16.qacc q1, q2, 0
+    esp.srcmb.s16.qacc q3, a3, 1
+1:  esp.vst.128.ip q3, a1, 16
+nomi_rne_end nomi_widen_i8
+
+nomi_rne_begin nomi_narrow_i16
+    esp.lp.setup 0, a2, 1f
+    esp.ldqa.s16.128.ip a0, 16
+    esp.srcmb.s8.qacc q0, a3, 1
+    esp.ldqa.s16.128.ip a0, 16
+    esp.srcmb.s8.qacc q1, a3, 1
+    esp.vunzip.8 q0, q1
+1:  esp.vst.128.ip q0, a1, 16
+nomi_rne_end nomi_narrow_i16
+
+nomi_rne_begin nomi_shift_i16
+    esp.lp.setup 0, a2, 1f
+    esp.ldqa.s16.128.ip a0, 16
+    esp.srcmb.s16.qacc q0, a3, 1
+1:  esp.vst.128.ip q0, a1, 16
+nomi_rne_end nomi_shift_i16
+
 // Keep positive PReLU lanes separate while QACC rounds the scaled product.
     .section .text.nomi_scale_i8, "ax", @progbits
     .p2align 2

@@ -20,6 +20,41 @@ pub struct Pointwise16<'a> {
     pub output_stride: usize,
 }
 
+/// A valid, unit-stride INT16 projection. Each of the eight filters
+/// shares the same sliding input window. Strides are expressed in bytes.
+pub struct Projection16<'a> {
+    pub input: &'a [u8],
+    pub input_stride: usize,
+    pub weights: &'a [u8],
+    pub biases: &'a [u8; 64],
+    pub shifts: &'a [u8; 8],
+    pub output_stride: usize,
+    pub rounding: Rounding,
+    pub relu: bool,
+}
+
+impl Projection16<'_> {
+    fn portable(&self, out: &mut [u8]) {
+        let biases = core::array::from_fn::<_, 8, _>(|lane| {
+            i64::from_le_bytes(self.biases[lane * 8..][..8].try_into().unwrap())
+        });
+        for (pixel, dest) in out.chunks_mut(self.output_stride).enumerate() {
+            let mut sums = biases;
+            let x = &self.input[pixel * self.input_stride..];
+            for (i, weights) in self.weights.chunks_exact(16).enumerate() {
+                let value = i64::from(sample(x, i));
+                for (lane, sum) in sums.iter_mut().enumerate() {
+                    *sum += value * i64::from(sample(weights, lane));
+                }
+            }
+            for (lane, o) in dest[..16].chunks_exact_mut(2).enumerate() {
+                let v = shifted(sums[lane], self.shifts[lane] as i8, self.rounding);
+                o.copy_from_slice(&if self.relu { v.max(0) } else { v }.to_le_bytes());
+            }
+        }
+    }
+}
+
 // Gather eight clipped RGB windows once for all output channels. A 3x3
 // INT16 filter has 54 live bytes. Its zero tail allows four aligned loads.
 #[inline(never)]
@@ -125,6 +160,18 @@ pub enum WideOp {
         stride: [u32; 2],
         factor: f32,
     },
+    /// Dense INT16 1×1 or temporal 1×K convolution. Weights are tap-major
+    /// inside each block of eight output channels, without padding.
+    PackedConv {
+        src: Span,
+        dst: Span,
+        filter: Span,
+        bias: Span,
+        shifts: Span,
+        hwc: [u32; 3],
+        kernel: [u32; 2],
+        relu: bool,
+    },
 }
 
 #[inline]
@@ -169,6 +216,33 @@ pub(super) fn round_f32(value: f32, round: Rounding) -> i16 {
     }) as i16
 }
 
+// Equal-shape INT16 products use P4's integer vector path. Converting
+// the product to f32 before scaling can introduce a second rounding:
+// 8194² / 65536 is just above 1024.5, but f32 turns it into an exact tie.
+fn product_shift(factor: f32) -> Option<u8> {
+    let bits = factor.to_bits();
+    let exponent = bits >> 23;
+    if bits & 0x807f_ffff == 0 && (96..127).contains(&exponent) {
+        Some((127 - exponent) as u8)
+    } else {
+        None
+    }
+}
+
+fn check_bias_bound(biases: &[u8], taps: usize, magnitude: i64) -> Result<(), Error> {
+    let radius = i64::try_from(taps)
+        .ok()
+        .and_then(|n| n.checked_mul(magnitude))
+        .ok_or(Error::SizeOverflow)?;
+    for raw in biases.chunks_exact(8) {
+        let bias = i64::from_le_bytes(raw.try_into().unwrap());
+        if bias.checked_sub(radius).is_none() || bias.checked_add(radius).is_none() {
+            return Err(Error::InvalidQuantization);
+        }
+    }
+    Ok(())
+}
+
 impl WideOp {
     pub(super) fn execute<K: BlockKernel>(
         self,
@@ -203,8 +277,13 @@ impl WideOp {
                     backend,
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(ow, 1),
-                    |_, first, out| {
-                        let input = &input[first * iw..];
+                    |backend, first, out| {
+                        let input = &input[first * iw..][..out.len() / ow * iw];
+                        if round == Rounding::HalfEven
+                            && backend.requantize_band(input, out, [iw, ow], shift)
+                        {
+                            return Ok(());
+                        }
                         if !input16 && output16 && (-8..=0).contains(&shift) {
                             // Widening an i8 by at most eight bits never clips.
                             for (&x, o) in input.iter().zip(out.chunks_exact_mut(2)) {
@@ -299,6 +378,15 @@ impl WideOp {
                 {
                     return Err(Error::Length);
                 }
+                let mul_shift = if matches!(kind, Binary::Mul)
+                    && round == Rounding::HalfEven
+                    && a.len() == b.len()
+                    && a.len().is_multiple_of(16)
+                {
+                    product_shift(factor)
+                } else {
+                    None
+                };
                 executor.run(
                     backend,
                     bytemuck::cast_slice_mut(out),
@@ -312,7 +400,11 @@ impl WideOp {
                         while !out.is_empty() {
                             let n = out.len().min(right.len());
                             let (dest, rest) = out.split_at_mut(n);
-                            let done = if matches!(kind, Binary::Add | Binary::Sub) {
+                            let done = if let Some(shift) = mul_shift
+                                && backend.mul16(&left[..n], &right[..n], dest, shift)
+                            {
+                                n
+                            } else if matches!(kind, Binary::Add | Binary::Sub) {
                                 backend.add_sub16(
                                     &left[..n],
                                     &right[..n],
@@ -332,10 +424,14 @@ impl WideOp {
                                 let v = match kind {
                                     Binary::Add => x.saturating_add(y),
                                     Binary::Sub => x.saturating_sub(y),
-                                    Binary::Mul => round_f32(
-                                        (i32::from(x) * i32::from(y)) as f32 * factor,
-                                        round,
-                                    ),
+                                    Binary::Mul => {
+                                        let p = i32::from(x) * i32::from(y);
+                                        if let Some(s) = mul_shift {
+                                            shifted(i64::from(p), s as i8, round)
+                                        } else {
+                                            round_f32(p as f32 * factor, round)
+                                        }
+                                    }
                                     Binary::Div => {
                                         round_f32(f32::from(x) * (factor / f32::from(y)), round)
                                     }
@@ -420,6 +516,81 @@ impl WideOp {
                     },
                 )?;
             }
+            Self::PackedConv {
+                src,
+                dst,
+                filter,
+                bias,
+                shifts,
+                hwc,
+                kernel,
+                relu,
+            } => {
+                let (sources, out) = separate(arena, dst)?;
+                let input = sources.get(src)?;
+                let weights = filter.read(data)?;
+                let biases = bias.read(data)?;
+                let scales = shifts.read(data)?;
+                let [h, w, c] = hwc.map(|v| v as usize);
+                let [kh, kw] = kernel.map(|v| v as usize);
+                let oc = scales.len();
+                if kh != 1
+                    || kw == 0
+                    || kw > w
+                    || (kw != 1 && h != 1)
+                    || !c.is_multiple_of(8)
+                    || !oc.is_multiple_of(8)
+                {
+                    return Err(Error::InvalidShape);
+                }
+                let positions = product(&[h, w - kw + 1])?;
+                let taps = product(&[c, kw])?;
+                if product(&[h, w, c, 2])? != input.len()
+                    || product(&[taps, oc, 2])? != weights.len()
+                    || product(&[oc, 8])? != biases.len()
+                    || product(&[positions, oc, 2])? != out.len()
+                {
+                    return Err(Error::Length);
+                }
+                check_bias_bound(biases, taps, 1 << 30)?;
+                // A single-vector fully connected layer has no positions to
+                // divide. Split it across complete output blocks instead.
+                let split_channels = positions == 1;
+                let row = if split_channels { 16 } else { oc * 2 };
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(row, taps / 2),
+                    |backend, first, band| {
+                        let band = bytemuck::cast_slice_mut::<i8, u8>(band);
+                        let (x, base, count) = if split_channels {
+                            (0, first * 8, band.len() / 2)
+                        } else {
+                            (first, 0, oc)
+                        };
+                        let n = band.len() / (count * 2);
+                        let input = &input[x * c * 2..][..((n - 1) * c + taps) * 2];
+                        for offset in (0..count).step_by(8) {
+                            let ch = base + offset;
+                            let block = Projection16 {
+                                input,
+                                input_stride: c * 2,
+                                weights: &weights[ch * taps * 2..][..taps * 16],
+                                biases: biases[ch * 8..][..64].try_into().unwrap(),
+                                shifts: scales[ch..][..8].try_into().unwrap(),
+                                output_stride: count * 2,
+                                rounding: round,
+                                relu,
+                            };
+                            let dst = &mut band[offset * 2..][..(n - 1) * count * 2 + 16];
+                            if !backend.projection16(&block, dst) {
+                                block.portable(dst);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
             Self::Conv {
                 src,
                 dst,
@@ -480,16 +651,7 @@ impl WideOp {
                 let ic = c / groups;
 
                 // Validate the accumulator bound once per filter, including untrusted packs.
-                let radius = i64::try_from(taps)
-                    .ok()
-                    .and_then(|n| n.checked_mul(if weight8 { 1 << 22 } else { 1 << 30 }))
-                    .ok_or(Error::SizeOverflow)?;
-                for raw in biases.chunks_exact(8) {
-                    let bias = i64::from_le_bytes(raw.try_into().unwrap());
-                    if bias.checked_sub(radius).is_none() || bias.checked_add(radius).is_none() {
-                        return Err(Error::InvalidQuantization);
-                    }
-                }
+                check_bias_bound(biases, taps, if weight8 { 1 << 22 } else { 1 << 30 })?;
                 // The strip visitor uses byte pitches. Only complete output
                 // rows may be split between workers when batching borders.
                 let depthwise = if groups == c

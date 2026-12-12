@@ -427,6 +427,146 @@ mod tests {
     }
 
     #[test]
+    fn packed_signed_filters_match_the_channel_major_layout_at_each_split() {
+        use crate::qgraph::wide::WideOp;
+        for (h, w, ic, kw, oc) in [(1usize, 1, 16, 1, 24), (1, 9, 8, 5, 16), (3, 5, 24, 1, 8)] {
+            let input = h * w * ic * 2;
+            let output = h * (w - kw + 1) * oc * 2;
+            let taps = kw * ic;
+            let filter = taps * oc * 2;
+            let shifts = filter + oc * 8;
+            let mut dense = vec![0u8; shifts + oc];
+            let mut packed = dense.clone();
+            for ch in 0..oc {
+                for tap in 0..taps {
+                    let v =
+                        (((tap * 47 + ch * 71 + tap * ch * 13) % 1531) as i16 - 765).to_le_bytes();
+                    let i = 2 * (ch * taps + tap);
+                    let j = 2 * ((ch / 8 * taps + tap) * 8 + ch % 8);
+                    dense[i..i + 2].copy_from_slice(&v);
+                    packed[j..j + 2].copy_from_slice(&v);
+                }
+                let start = filter + ch * 8;
+                dense[start..start + 8]
+                    .copy_from_slice(&(123_456 - (ch as i64) * 12345).to_le_bytes());
+                dense[shifts + ch] = 9 + (ch % 5) as u8;
+            }
+            packed[filter..].copy_from_slice(&dense[filter..]);
+            let mut a: Vec<i8> = (0..input + output + 8)
+                .map(|i| (i * 93 + i / 23) as i8)
+                .collect();
+            let mut b = a.clone();
+            let src = span(0, input);
+            let dst = span(input, output);
+            let bias = span(filter, 8 * oc);
+            let shifts = span(shifts, oc);
+            let hwc = [h as u32, w as u32, ic as u32];
+            let kernel = [1, kw as u32];
+            for relu in [false, true] {
+                let normal = Op::Wide(WideOp::Conv {
+                    src,
+                    dst,
+                    filter: span(0, filter),
+                    bias,
+                    shifts,
+                    hwc,
+                    kernel,
+                    stride: [1, 1],
+                    pad: [0, 0],
+                    groups: 1,
+                    relu,
+                    weight8: false,
+                    activation8: false,
+                    dilation: 1,
+                });
+                let fast = Op::Wide(WideOp::PackedConv {
+                    src,
+                    dst,
+                    filter: span(0, filter),
+                    bias,
+                    shifts,
+                    hwc,
+                    kernel,
+                    relu,
+                });
+                normal.execute(&dense, Rounding::HalfEven, &mut a).unwrap();
+                fast.execute_with(&packed, Rounding::HalfEven, &mut b, &Portable, &Threads)
+                    .unwrap();
+                assert_eq!(a, b);
+                let mut broken = packed.clone();
+                broken[filter..filter + 8].copy_from_slice(&i64::MAX.to_le_bytes());
+                assert_eq!(
+                    fast.execute(&broken, Rounding::HalfEven, &mut b),
+                    Err(Error::InvalidQuantization)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vector_square_rounds_the_full_integer_product_once_for_all_i16_values() {
+        use crate::qgraph::wide::{Binary, Operand, WideOp};
+        let n = 2 * 65536;
+        let op = Op::Wide(WideOp::Binary {
+            left: span(0, n),
+            right: Operand::Tensor(span(0, n)),
+            dst: span(n, n),
+            kind: Binary::Mul,
+            factor: 1.0 / 65536.0,
+        });
+        let mut data = vec![0i8; 2 * n];
+        for (x, bytes) in (i16::MIN..=i16::MAX).zip(data.chunks_exact_mut(2)) {
+            bytes.copy_from_slice(bytemuck::cast_slice(&x.to_le_bytes()));
+        }
+        op.execute_with(&[], Rounding::HalfEven, &mut data, &Portable, &Threads)
+            .unwrap();
+        for (x, bytes) in (i16::MIN..=i16::MAX).zip(data[n..].chunks_exact(2)) {
+            let exact = f64::from(x) * f64::from(x) / 65536.0;
+            let expected = libm::rint(exact) as i16;
+            let actual = i16::from_le_bytes([bytes[0] as u8, bytes[1] as u8]);
+            assert_eq!(actual, expected, "sample {x}");
+        }
+    }
+
+    #[test]
+    fn wide_average_keeps_the_original_channels_and_spatial_origin() {
+        use crate::qgraph::wide::WideOp;
+        for (h, w, c, kh, kw) in [(1usize, 11, 40, 1, 11), (3, 9, 16, 3, 2), (5, 4, 7, 2, 3)] {
+            let n = 2 * h * w * c;
+            let count = (h - kh + 1) * (w - kw + 1) * c;
+            let op = Op::Wide(WideOp::Average {
+                src: span(0, n),
+                dst: span(n, 2 * count),
+                hwc: [h as u32, w as u32, c as u32],
+                kernel: [kh as u32, kw as u32],
+                stride: [1, 1],
+                factor: 0.125,
+            });
+            let mut data = vec![0i8; n + 2 * count];
+            let value = |i: usize| (i * 43 % 799) as i16 - 400;
+            for (i, bytes) in data[..n].chunks_exact_mut(2).enumerate() {
+                bytes.copy_from_slice(bytemuck::cast_slice(&value(i).to_le_bytes()));
+            }
+            op.execute_with(&[], Rounding::HalfEven, &mut data, &Portable, &Threads)
+                .unwrap();
+            for (i, bytes) in data[n..].chunks_exact(2).enumerate() {
+                let y = (i / c) / (w - kw + 1);
+                let x = (i / c) % (w - kw + 1);
+                let mut sum = 0;
+                for dy in 0..kh {
+                    for dx in 0..kw {
+                        sum += i32::from(value(((y + dy) * w + x + dx) * c + i % c));
+                    }
+                }
+                assert_eq!(
+                    i16::from_le_bytes([bytes[0] as u8, bytes[1] as u8]),
+                    libm::rint(f64::from(sum) / 8.0) as i16
+                );
+            }
+        }
+    }
+
+    #[test]
     fn split_wide_convolutions_keep_pixel_origins_and_signed_dot_products() {
         use crate::qgraph::{BlockKernel, wide::WideOp};
         struct ScalarDots;
