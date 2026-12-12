@@ -501,10 +501,19 @@ impl Compiler<'_> {
                     && hwc[..2] == [1, 1]
                     && ic.is_multiple_of(16)
                     && (9..16).contains(&out);
+                // Direct P4 strips rotate the input at each pixel. Limit the
+                // padded weights to row widths and tails the kernel accepts.
+                let uneven = self.rounding == Rounding::HalfEven
+                    && out >= 16
+                    && matches!(out % 16, 0 | 1)
+                    && taps <= nomi::qgraph::PATCH_CAPACITY
+                    && ((matches!([kh, kw], [1, 1] | [3, 3]) && ic > 16 && ic % 16 == 1)
+                        || [kh, kw, ic] == [7, 7, 3]);
                 let aligned = !subpixel
                     && groups == 1
                     && (vector_head
                         || short_tail
+                        || uneven
                         || (out <= 16 || rgb || pointwise_tail) && taps <= 144)
                     && (!ic.is_multiple_of(16) || !out.is_multiple_of(16))
                     && !self.joined.contains_key(x);

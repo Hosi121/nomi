@@ -1070,6 +1070,81 @@ nomi_rgb_strip nomi_rgb_strip16, 16
 nomi_rgb_strip nomi_rgb_strip8, 8
 nomi_rgb_strip nomi_rgb_strip16_split, 2
 
+// Read each complete window directly, even when consecutive pixels
+// have a different alignment. Rows have 16*k + {1,3,5} signed inputs.
+// No padding between rows in the filter. Only the last block is padded.
+nomi_rne_begin nomi_unaligned_strip
+    lw t2, 0(a1)
+    lw a7, 4(a1)
+    lw t3, 8(a1)
+    lw a3, 12(a1)
+    lw t4, 28(a1)
+    srli a6, t4, 4
+    andi t1, t4, 15
+    mv t6, a2
+1:  nomi_load_bias
+    lw t0, 24(a1)
+    mv a2, t6
+    mv a4, t2
+2:  mv a5, a4
+    esp.vld.128.ip q1, a2, 16
+    esp.vld.128.ip q2, a2, 16
+    esp.lp.setup 0, a6, 3f
+    esp.ld.128.usar.ip q4, a5, 16
+    esp.ld.128.usar.ip q5, a5, 0
+    esp.src.q q0, q4, q5
+    nomi_mac14
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+3:  esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 15
+    esp.ld.128.usar.ip q4, a5, 16
+    esp.ld.128.usar.ip q5, a5, 0
+    esp.src.q q0, q4, q5
+    li t4, 1
+    bne t1, t4, 4f
+    esp.vsmulas.s8.qacc q1, q0, 0
+    addi a2, a2, -16
+    j 6f
+4:  esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 0
+    li t4, 3
+    bne t1, t4, 5f
+    esp.vsmulas.s8.qacc q2, q0, 1
+    esp.vsmulas.s8.qacc q1, q0, 2
+    j 6f
+5:  esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 2
+    esp.vsmulas.s8.qacc q2, q0, 3
+    esp.vsmulas.s8.qacc q1, q0, 4
+6:  add a4, a4, a7
+    addi t0, t0, -1
+    bnez t0, 2b
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    nomi_fused_lut
+    lw t4, 32(a1)
+    li a5, 1
+    bne t4, a5, 7f
+    esp.movi.16.a q0, t4, 0
+    sb t4, 0(a3)
+    addi a3, a3, 1
+    j 9f
+7:  andi t4, a3, 15
+    bnez t4, 8f
+    esp.vst.128.ip q0, a3, 16
+    j 9f
+8:  .irp i,0,1,2,3,4,5,6,7
+        esp.movi.16.a q0, t4, \i
+        sb t4, (2 * \i)(a3)
+        srli t4, t4, 8
+        sb t4, (2 * \i + 1)(a3)
+    .endr
+    addi a3, a3, 16
+9:  lw t4, 16(a1)
+    beq a3, t4, 10f
+    lw t4, 20(a1)
+    add t2, t2, t3
+    add a3, a3, t4
+    j 1b
+10: nomi_rne_end nomi_unaligned_strip
+
 // Direct 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
 .macro nomi_small_strip name, ic, oc
     .section .text.\name, "ax", @progbits

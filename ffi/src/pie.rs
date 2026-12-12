@@ -15,7 +15,20 @@ struct SmallStrip {
     output: *mut i8,
     end: *mut i8,
     output_gap: usize,
+    #[cfg(target_arch = "riscv32")]
+    rows: usize,
+    #[cfg(target_arch = "riscv32")]
+    row_bytes: usize,
+    #[cfg(target_arch = "riscv32")]
+    lanes: usize,
 }
+
+#[cfg(target_arch = "riscv32")]
+const _: () = {
+    assert!(core::mem::offset_of!(SmallStrip, rows) == 24);
+    assert!(core::mem::offset_of!(SmallStrip, row_bytes) == 28);
+    assert!(core::mem::offset_of!(SmallStrip, lanes) == 32);
+};
 
 #[repr(C, align(16))]
 struct Aligned([u32; 16]);
@@ -74,6 +87,8 @@ unsafe extern "C" {
     fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_unaligned_strip(param: &Projection, strip: &SmallStrip, w: *const i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_rgb_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
     #[cfg(target_arch = "riscv32")]
@@ -1303,9 +1318,9 @@ impl BlockKernel for Pie {
         let mut result = Lanes([0; 16]);
         params.rows = 1;
         params.tiles = (weights.len() / 256) as u32;
-        block.visit_with_lane_strips(
+        block.visit_with_kernel_strips(
             out,
-            |region, inputs, stride, lanes, cells| {
+            |region, shape, stride, lanes, cells| {
                 let strip = SmallStrip {
                     input: region.input.as_ptr().wrapping_add(region.offset),
                     pitch: region.pitch,
@@ -1313,17 +1328,37 @@ impl BlockKernel for Pie {
                     output: cells.as_mut_ptr(),
                     end: cells.as_mut_ptr_range().end,
                     output_gap: stride - lanes,
+                    #[cfg(target_arch = "riscv32")]
+                    rows: shape[0],
+                    #[cfg(target_arch = "riscv32")]
+                    row_bytes: shape[1] * shape[2],
+                    #[cfg(target_arch = "riscv32")]
+                    lanes,
                 };
                 // Geometry covers both aligned loads in the original allocation.
                 unsafe {
-                    let kernel = match inputs {
-                        3 if stride.is_multiple_of(16) => nomi_rgb_strip16,
+                    let kernel = match shape {
+                        [3, 3, 3] if stride.is_multiple_of(16) => nomi_rgb_strip16,
                         #[cfg(target_arch = "riscv32")]
-                        3 if lanes == 8 => nomi_rgb_strip8,
+                        [3, 3, 3] if lanes == 8 => nomi_rgb_strip8,
                         #[cfg(target_arch = "riscv32")]
-                        3 => nomi_rgb_strip16_split,
-                        8 => nomi_8in_strip16,
-                        16 => nomi_16in_strip8,
+                        [3, 3, 3] => nomi_rgb_strip16_split,
+                        [3, 3, 8] => nomi_8in_strip16,
+                        [3, 3, 16] => nomi_16in_strip8,
+                        #[cfg(target_arch = "riscv32")]
+                        [kh, kw, ic]
+                            if matches!(lanes, 1 | 16)
+                                && kw * ic >= 16
+                                && matches!((kw * ic) % 16, 1 | 3 | 5) =>
+                        {
+                            // A row ends with 1, 3 or 5 taps. The one-tap
+                            // case preloads one padded vector after the row.
+                            let width = kw * ic;
+                            if width % 16 == 1 && kh * width * 16 == weights.len() {
+                                return false;
+                            }
+                            nomi_unaligned_strip
+                        }
                         _ => return false,
                     };
                     kernel(&params, &strip, weights.as_ptr());
