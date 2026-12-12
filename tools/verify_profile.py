@@ -366,11 +366,13 @@ def capture(args):
         return report
 
 
-def reuse(args, directory, row):
+def reuse(args, directory, row, *, real_pin=None):
     """Revalidate both UART logs and the exact workload before reusing a completed capture."""
+    require(not (directory / "failure.json").exists(), f"cannot reuse a failed capture: {directory}")
     r = load(directory)
     emulator = shutil.which(args.esp_emu)
     require(emulator, f"cannot find esp-emu: {args.esp_emu}")
+    pattern = getattr(args, "pattern", "fixed")
     expected = {
         "chip": args.chip,
         "plan": args.plan,
@@ -378,12 +380,21 @@ def reuse(args, directory, row):
         "cores": [1, 2] if args.cores == "both" else [int(args.cores)],
         "model": args.model.name,
         "model_sha256": row["model_sha256"],
-        "output_sha256": row["output_sha256"],
         "output_bytes": row["output_bytes"],
-        "input": "fixed",
         "host_sha256": sha(args.host.read_bytes()),
         "emulator_sha256": sha(Path(emulator).read_bytes()),
     }
+    if real_pin is not None:
+        expected["input_sha256"], expected["output_sha256"] = real_pin
+        require(sha(args.input.read_bytes()) == expected["input_sha256"], "pinned input changed")
+    else:
+        require(not getattr(args, "input", None), "cannot reuse an unpinned input")
+        expected["input"] = pattern
+        if pattern == "fixed":
+            expected["output_sha256"] = row["output_sha256"]
+        size = r["graph"]["input_bytes"]
+        require(size <= 12 * 1024**2, "input exceeds profile partition")
+        expected["input_sha256"] = sha(pattern_bytes(pattern, size, row["input_element_bytes"]))
     for key, value in expected.items():
         require(r[key] == value, f"cannot reuse a different {key}")
     require(
@@ -393,8 +404,6 @@ def reuse(args, directory, row):
         and bool(args.reference_image) == ("espdl" in r),
         "cannot reuse different verification settings",
     )
-    values = pattern_bytes("fixed", r["graph"]["input_bytes"], row["input_element_bytes"])
-    require(sha(values) == r["input_sha256"], "cannot reuse a different input")
     for name, path in (("nomi", args.image), ("espdl", args.reference_image)):
         if path:
             require(

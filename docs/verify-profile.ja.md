@@ -249,3 +249,27 @@ python3 "$v" matrix "$b/speaker-runs" --filter sv_tdnn_tiny --csv "$b/speaker.cs
 - `--min-speedup 1.20 --min-win-rate 0.90` を付けると、どちらかを下回るチップがあれば失敗する。両方とも実入力の推論区間が対象。入力転送込みの比率も別に表示する。検証済みで速度目標だけが未達なら、原因を調べられるように CSV を残す。既存 CSV は上書きしない。
 
 CSV の `delta_vs_fixed_us` は同一モデルの固定入力に対する推論時間の差。正なら遅くなった。`hot_op` はその入力で最も時間がかかった演算、`moved_op` は固定入力から中央値の変化が最も大きい演算。変化がなければ空欄。`moved_ranges_overlap` が真なら両者の標本範囲が重なる。演算別の値は計測付き実行で得た調査用の値なので、採否は計測用フックを外した全体時間で決める。
+
+### 入力を作って同じ条件で測り直す
+
+[一括実行スクリプト](../tools/run_profile_matrix.py) はチップごとに使う。上の共通ファームを S3 と P4 の両方で用意し、P4 では話者照合の前処理ファームもビルドする。画像の再作成には NumPy と Pillow が必要。入力は NumPy 2.4.2 と Pillow 12.1.1 で確認した。
+
+```sh
+bus="$PWD/target/bus.jpg"
+curl -fL https://raw.githubusercontent.com/ultralytics/assets/f87be446817321d32d1b6c0d4fec6d0ae1792f71/im/bus.jpg -o "$bus"
+echo "c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63  $bus" | sha256sum -c -
+
+for chip in s3 p4
+do
+  b="$PWD/target/profile-$chip"
+  python3 tools/run_profile_matrix.py "$chip" "$espdl" "$b/runs" \
+    --image "$b/nomi/merged-binary.bin" --reference-image "$b/espdl/merged-binary.bin" \
+    --bus "$bus" --audio-image "$b/wav/merged-binary.bin" --jobs 2 || exit 1
+done
+python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
+  --csv target/matrix.csv --min-speedup 1.2 --min-win-rate 0.9
+```
+
+まず `--filter human_face_detect_msr` で 1 件を試せる。話者照合を含まない場合は `--audio-image` を省略できる。`--prepare-only` で推論の比較を始める前にモデルと入力を確認できる。話者照合の前処理だけはこの段階でも ESP-EMU で実行する。音声の特徴量は ESP-DL の公式 WAV から、画像は固定した bus.jpg または ESP-DL のサンプルから [変換手順](../tools/prepare_profile_photo.py) に沿って作る。画像は一部に切り出しを含む。同じテンソルを使う速度比較であり、検出精度や話者の識別率は評価しない。
+
+すべての出力先に新しいディレクトリを指定する。中断した場合は新しい出力先で同じコマンドに `--reuse-from "$b/runs"` を追加する。完了している計測はバイナリ、入力、出力と UART ログを照合してコピーし、未完了の分を実行する。ファームなどが変わったときは再利用を外して再測定する。全件では時間がかかるので `--jobs` で同時実行数を調整する。表示する時間はシミュレータ内の経過時間で、並列実行の待ち時間を含まない。

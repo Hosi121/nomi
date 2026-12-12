@@ -14,6 +14,25 @@ from pathlib import Path
 from verify_espdl_catalog import CATALOG
 
 
+def example(path, upstream, bus):
+    """Example asset and optional Pillow crop for a pinned catalog path."""
+    family = path.parts[1]
+    if family in ("coco_pose", "coco_seg", "coco_detect", "ltdetrv2", "yolo26", "pp_ocr_v6"):
+        if not bus:
+            raise ValueError(f"--bus is required for {path.name}")
+        return bus, (630, 432, 749, 456) if "_rec_" in path.stem else None
+    examples = upstream / "examples"
+    if family == "imagenet_cls":
+        return examples / "mobilenetv2_cls/main/cat.jpg", None
+    if family == "hand_gesture_recognition":
+        return examples / "hand_gesture_recognition/gestures/gesture.jpg", (74, 282, 211, 419)
+    if family == "person_reid":
+        return examples / "person_reid/persons/hrx1.jpg", None
+    if family == "human_face_recognition" or "_mnp_" in path.stem:
+        return examples / "human_face_recognition/faces/bill1.jpg", (65, 20, 245, 200)
+    return examples / family / "main" / (family.removesuffix("_detect") + ".jpg"), None
+
+
 def recipe(model):
     """Use the pinned export's input exponent and the example's RGB convention."""
     digest = hashlib.sha256(model.read_bytes()).hexdigest()

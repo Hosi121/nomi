@@ -7,12 +7,16 @@ import tempfile
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
 from inference_profile import validate
+from prepare_profile_photo import example
 from profile_matrix import captures, collect, pattern_hashes, run_matrix, summarize
+from run_profile_matrix import run_one, workloads
 from test_verify_profile import paired_fixture, reference_uart, uart
+from verify_profile import reuse
 
 
 class MatrixTests(unittest.TestCase):
@@ -175,3 +179,86 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing photo"):
                     run_matrix(args)
                 self.assertFalse(args.csv.exists())
+
+    def test_real_capture_reuse_requires_the_same_bytes_and_golden_output(self):
+        data = b"real"
+        self.photo = sha256(data).hexdigest()
+        r = self.series[-1][1]
+        r["input_sha256"] = r["nomi"]["input_sha256"] = r["espdl"]["input_sha256"] = self.photo
+        self.series[-1] = (Path(self.photo), r)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary, src = root / "firmware", root / "photo"
+            binary.write_bytes(b"build")
+            src.write_bytes(data)
+            build = sha256(binary.read_bytes()).hexdigest()
+            r["nomi"]["firmware_sha256"] = r["espdl"]["firmware_sha256"] = build
+            r["host_sha256"] = r["emulator_sha256"] = build
+            self.write(root)
+            args = Namespace(
+                esp_emu="esp-emu",
+                chip="s3",
+                model=Path(r["model"]),
+                input=src,
+                host=binary,
+                image=binary,
+                reference_image=binary,
+                output=root / "copy",
+                cores="both",
+                check_ops=True,
+                reference_ops=True,
+                rounds=3,
+                plan="full",
+            )
+            pin = (self.photo, r["output_sha256"])
+            with patch("verify_profile.shutil.which", return_value=str(binary)):
+                reuse(args, root / self.photo, self.model, real_pin=pin)
+                self.assertTrue((args.output / "report.json").exists())
+                args.output = root / "rejected"
+                with self.assertRaisesRegex(ValueError, "output_sha256"):
+                    reuse(args, root / self.photo, self.model, real_pin=(self.photo, "0" * 64))
+                src.write_bytes(b"fake")
+                with self.assertRaisesRegex(ValueError, "pinned input"):
+                    reuse(args, root / self.photo, self.model, real_pin=pin)
+                self.assertFalse(args.output.exists())
+
+    def test_preflight_verifies_the_export_and_tensor_before_timing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / self.model["path"]
+            model.parent.mkdir(parents=True)
+            model.write_bytes(b"export")
+            tensor = root / "input"
+            tensor.write_bytes(b"real")
+            digest = sha256(model.read_bytes()).hexdigest()
+            self.model.update(native=True, host_plans=["full"], model_sha256=digest)
+            args = Namespace(upstream=root, plan="full", output=root / "matrix", reuse_from=None)
+            pins = {digest: {sha256(tensor.read_bytes()).hexdigest(): ("photo", "c" * 64)}}
+            with patch("run_profile_matrix.image_input", return_value=tensor):
+                tasks = workloads(args, [self.model], pins)
+                self.assertEqual(len({t.output for t, _, _ in tasks}), 5)
+                with (
+                    patch(
+                        "run_profile_matrix.capture",
+                        return_value=dict(self.series[-1][1], model_sha256=digest),
+                    ),
+                    self.assertRaisesRegex(ValueError, "pinned input or output"),
+                ):
+                    run_one(*tasks[-1])
+                tensor.write_bytes(b"other")
+                args.output = root / "bad"
+                with self.assertRaisesRegex(ValueError, "raw tensor"):
+                    workloads(args, [self.model], pins)
+                model.write_bytes(b"wrong")
+                with self.assertRaisesRegex(ValueError, "catalog export"):
+                    workloads(args, [self.model], pins)
+
+    def test_explicit_crops_and_missing_bus(self):
+        upstream, bus = Path("/upstream"), Path("bus.jpg")
+        rec = Path("models/pp_ocr_v6/models/p4/pp_ocr_v6_rec_s16.espdl")
+        self.assertEqual(example(rec, upstream, bus), (bus, (630, 432, 749, 456)))
+        with self.assertRaisesRegex(ValueError, "bus"):
+            example(rec, upstream, None)
+        face = Path("models/human_face_detect/models/s3/human_face_detect_mnp_s8_v1.espdl")
+        source, crop = example(face, upstream, None)
+        self.assertEqual((source.name, crop), ("bill1.jpg", (65, 20, 245, 200)))
