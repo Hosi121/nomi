@@ -794,19 +794,26 @@ pub fn rounded_bias(bias: &[i32; 16], shift: u8) -> Option<([i32; 16], [u32; 16]
     let half = (1i32 << shift) / 2;
     let mut values = [0i32; 16];
     let mut packed = [0u32; 16];
-    for (i, &b) in bias.iter().enumerate() {
-        let initial = b.checked_add(half)?;
-        if !(-524287..=524287).contains(&initial) {
+    for (value, &b) in values.iter_mut().zip(bias) {
+        *value = b.checked_add(half)?;
+        if !(-524287..=524287).contains(value) {
             return None;
         }
-        values[i] = initial;
-        let bits = initial as u32 & 0xfffff;
-        let offset = (i % 8) * 20;
-        let word = (i / 8) * 8 + offset / 32;
-        packed[word] |= bits << (offset % 32);
-        if offset % 32 > 12 {
-            packed[word + 1] |= bits >> (32 - offset % 32);
-        }
+    }
+    // Each aligned half contains eight consecutive 20-bit lanes (five
+    // words) followed by three unused words. All shifts are fixed.
+    for (half, words) in values
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(packed.chunks_exact_mut(8))
+    {
+        let [a, b, c, d, e, f, g, h] = half.map(|v| v as u32 & 0xfffff);
+        words[0] = a | (b << 20);
+        words[1] = (b >> 12) | (c << 8) | (d << 28);
+        words[2] = (d >> 4) | (e << 16);
+        words[3] = (e >> 16) | (f << 4) | (g << 24);
+        words[4] = (g >> 8) | (h << 12);
     }
     Some((values, packed))
 }
