@@ -49,16 +49,18 @@ FMA rounds each pointwise multiply-add once. Both modes matched their respective
 
 ### Models streamed from SD
 
-Two-core guest time per request in ESP-EMU 1.5.0. Each row measures the stated input and output, including SD reads.
+The December 2026 benchmarks report **guest seconds per request** on two cores in ESP-EMU 1.5.0. The firmware timer includes SD reads and writes. It starts after mounting the card and stops before closing the files. Physical-board latency remains unmeasured.
 
 | Workload | S3 | P4 rev3 |
 | --- | ---: | ---: |
 | FastSAM-s, 640×640 RGB to two masks | 313.48 s | 98.97 s |
 | EfficientSAM-Ti, three queries on a cached 256-side embedding | 6.73 s | 4.07 s |
-| Depth Anything V2 Small, 518×518 RGB network input to 512×512 relative depth | 639.88 s | 304.11 s |
+| Depth Anything V2 Small, 512×512 RGB to 512×512 relative depth (518×518 network input) | 639.88 s | 304.11 s |
 | ViLT-B/32, two questions on one 192×128 image | 84.72 s | 53.88 s |
 | Whisper tiny, Japanese JSUT clip through end of text | 288.36 s | 149.28 s |
 | SmolVLM-256M, caption from cached 512-side features | 391.72 s | 203.49 s |
+
+Depth Anything streamed the 98.85 MB FP32 model once per request with I/O profiling enabled. Attention and feed-forward layers took 64% of guest time on S3 and 67% on P4. File I/O across all phases took 4.3% on S3 and 2.9% on P4. [Phase timings and output checks](https://github.com/Hosi121/nomi/blob/dbd5a0ed4bf3258f65b9b28503b874190ee54cf0/models/depth/results.json)
 
 SmolVLM also produced the same caption directly from 512×512 RGB on S3 in 1,409.61 s with 7.50 MB peak Rust heap. The P4 RGB run has no completed timing. [Prepare and compare model outputs](models/README.md) · [Measure a request](examples/model-sd/README.md#profile)
 
