@@ -847,6 +847,35 @@ nomi_rne_end nomi_project_s16_w8
 nomi_packed_s16 nomi_project_s16, 0
 nomi_packed_s16 nomi_project_rows_s16, 1
 
+// Convert signed input directly to a centered nearest-even index.
+// q7 is the center plus one when the table starts in a high halfword.
+// q4 selects the containing word, q0 selects its low or high half.
+nomi_rne_begin nomi_lookup_i16
+    esp.vld.128.ip q7, a4, 0
+    esp.zero.q q1
+    esp.vcmp.eq.s16 q5, q1, q1
+    esp.vsub.s16 q5, q1, q5
+    esp.notq q6, q5
+    li a5, 5
+    esp.lp.setup 0, a3, 1f
+    esp.ldqa.s16.128.ip a1, 16
+    esp.srcmb.s16.qacc q0, a5, 1
+    esp.vadd.s16 q0, q0, q7
+    esp.andq q4, q0, q6
+    esp.vsrd.16 q4, q4, q5
+    .irp lane,0,1,2,3
+        esp.ldxq.32 q1, q4, a0, \lane, \lane
+        esp.ldxq.32 q2, q4, a0, \lane, (\lane+4)
+    .endr
+    esp.vunzip.16 q1, q2
+    esp.andq q0, q0, q5
+    esp.vcmp.eq.s16 q0, q0, q5
+    esp.xorq q2, q1, q2
+    esp.andq q2, q2, q0
+    esp.xorq q1, q1, q2
+1:  esp.vst.128.ip q1, a2, 16
+nomi_rne_end nomi_lookup_i16
+
 nomi_rne_begin nomi_mul_i16
     esp.lp.setup 0, a3, 1f
     esp.vld.128.ip q0, a0, 16

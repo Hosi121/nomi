@@ -30,6 +30,16 @@ struct Scale {
 const _: () = assert!(core::mem::offset_of!(Scale, doubles) == 88);
 
 unsafe extern "C" {
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_lookup_i16(
+        pairs: *const u8,
+        input: *const u8,
+        out: *mut i8,
+        blocks: usize,
+        base: *const u16,
+    );
+    #[cfg(target_arch = "xtensa")]
+    fn nomi_lookup_i16(table: *const u8, input: *const u8, out: *mut i8, samples: usize);
     fn nomi_lut16(bank: *const u8, input: *const i8, out: *mut i8, blocks: usize, column: u32);
     fn nomi_sum16(sums: *mut u32, input: *const i8, stride: usize, pixels: usize);
     #[cfg(target_arch = "riscv32")]
@@ -149,6 +159,70 @@ impl BlockKernel for Pie {
         unsafe { nomi_lut16(bank, x.as_ptr(), out.as_mut_ptr(), bulk / 16, column) };
         for (o, &v) in out[bulk..].iter_mut().zip(&x[bulk..]) {
             *o = table.apply(v);
+        }
+        true
+    }
+    fn lookup16(
+        &self,
+        bank: &[u8],
+        table: nomi::graph::Span,
+        input: &[u8],
+        out: &mut [i8],
+        round: nomi::quant::Rounding,
+    ) -> bool {
+        if table.len != 4098 || input.len() != out.len() || out.is_empty() {
+            return false;
+        }
+        let Ok(entries) = table.read(bank) else {
+            return false;
+        };
+        let addr = entries.as_ptr() as usize;
+        let alignment = input.as_ptr() as usize | out.as_ptr() as usize | input.len();
+        if (addr | alignment) & 1 != 0 {
+            return false;
+        }
+        #[cfg(target_arch = "riscv32")]
+        {
+            if round != nomi::quant::Rounding::HalfEven || alignment & 15 != 0 {
+                return false;
+            }
+            // A word gather reads two entries. A table beginning in a high
+            // halfword needs two valid bytes before it, a low one needs two
+            // after it. Fall back at bank boundaries, even for the last index.
+            let skew = addr & 2;
+            let Some(start) = (table.start as usize).checked_sub(skew) else {
+                return false;
+            };
+            let Some(pairs) = bank[start..].get(..4100) else {
+                return false;
+            };
+            #[repr(align(16))]
+            struct Base([u16; 8]);
+            let base = Base([1024 + (skew / 2) as u16; 8]);
+            unsafe {
+                nomi_lookup_i16(
+                    pairs.as_ptr(),
+                    input.as_ptr(),
+                    out.as_mut_ptr(),
+                    out.len() / 16,
+                    base.0.as_ptr(),
+                )
+            }
+        }
+        #[cfg(target_arch = "xtensa")]
+        {
+            if round != nomi::quant::Rounding::HalfUp {
+                return false;
+            }
+            // Index relative to the middle entry ranges from -1024 to +1024.
+            unsafe {
+                nomi_lookup_i16(
+                    entries.as_ptr(),
+                    input.as_ptr(),
+                    out.as_mut_ptr(),
+                    out.len() / 2,
+                )
+            }
         }
         true
     }

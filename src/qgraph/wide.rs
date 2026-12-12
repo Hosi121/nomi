@@ -422,7 +422,8 @@ impl WideOp {
             Self::Lookup { src, dst, table } => {
                 let (sources, out) = separate(arena, dst)?;
                 let input = sources.get(src)?;
-                let table = table.read(data)?;
+                let region = table;
+                let table = region.read(data)?;
                 let intervals = (table.len() / 2).checked_sub(1).ok_or(Error::Length)?;
                 if !intervals.is_power_of_two()
                     || intervals > 65536
@@ -438,7 +439,7 @@ impl WideOp {
                     backend,
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(2, 1),
-                    |_, first, out| {
+                    |backend, first, out| {
                         let index = |word: u16| {
                             let v = usize::from(word ^ 0x8000);
                             let whole = v >> bits;
@@ -449,6 +450,9 @@ impl WideOp {
                             (v + half - correction) >> bits
                         };
                         let input = &input[first * 2..][..out.len()];
+                        if backend.lookup16(data, region, input, out, round) {
+                            return Ok(());
+                        }
                         if let (Ok(words), Ok(values), Ok(dst)) = (
                             bytemuck::try_cast_slice::<_, u16>(input),
                             bytemuck::try_cast_slice::<_, u16>(table),

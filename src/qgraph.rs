@@ -382,6 +382,18 @@ pub trait BlockKernel {
     fn lookup(&self, _table: Lookup<'_>, _x: &[i8], _out: &mut [i8]) -> bool {
         false
     }
+    /// Apply a signed halfword lookup to a band. The parameter bank and
+    /// table extent let vector backends validate complete gather loads.
+    fn lookup16(
+        &self,
+        _bank: &[u8],
+        _table: Span,
+        _input: &[u8],
+        _out: &mut [i8],
+        _round: Rounding,
+    ) -> bool {
+        false
+    }
     /// Copy equal-width channel rows between disjoint tensors with byte strides.
     fn copy_rows(
         &self,

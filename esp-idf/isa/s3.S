@@ -214,6 +214,27 @@ nomi_project_s16:
     retw
     .size nomi_project_s16, .-nomi_project_s16
 
+// Using a signed offset from the table midpoint avoids an XOR and
+// preserves the upper endpoint after rounding the sample toward +infinity.
+    .section .text.nomi_lookup_i16, "ax", @progbits
+    .align 4
+    .global nomi_lookup_i16
+    .type nomi_lookup_i16, @function
+nomi_lookup_i16:
+    entry sp, 16
+    addmi a2, a2, 2048
+    loopnez a5, 1f
+    l16si a6, a3, 0
+    addi a6, a6, 16
+    srai a6, a6, 5
+    addx2 a6, a6, a2
+    l16ui a6, a6, 0
+    s16i a6, a4, 0
+    addi a3, a3, 2
+    addi a4, a4, 2
+1:  retw
+    .size nomi_lookup_i16, .-nomi_lookup_i16
+
 // Eight-bit shifts only. The new low bytes are zero, including for
 // negative samples. Narrowing keeps the high bytes after a saturating
 // half-up increment so 0x7f80 through 0x7fff cannot wrap to -128.
