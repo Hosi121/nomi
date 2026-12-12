@@ -539,7 +539,7 @@ impl Compiler<'_> {
                     raw
                 };
                 let pointwise_limit =
-                    [kh, kw] == [1, 1] && ic >= 48 && !subpixel && !self.joined.contains_key(x);
+                    [kh, kw] == [1, 1] && !subpixel && !self.joined.contains_key(x);
                 let biases = if self.rounding == Rounding::HalfUp
                     && ([kh, kw] == [3, 3] || pointwise_limit)
                     && groups == 1
