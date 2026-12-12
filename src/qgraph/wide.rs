@@ -895,12 +895,12 @@ impl WideOp {
                     && c.is_multiple_of(8)
                     && !activation8
                     && !weight8
-                    && kernel == [3, 3]
+                    && taps <= 9
                     && dilation == 1
-                    && h >= 3
-                    && w >= 3
-                    && pad[0] < 3
-                    && pad[1] < 3
+                    && h >= kernel[0]
+                    && w >= kernel[1]
+                    && pad[0] < kernel[0]
+                    && pad[1] < kernel[1]
                 {
                     Some(Conv2d::new(
                         Image {

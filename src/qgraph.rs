@@ -453,7 +453,8 @@ pub trait BlockKernel {
     fn projection16(&self, _block: &wide::Projection16<'_>, _out: &mut [u8]) -> bool {
         false
     }
-    /// 3x3 signed INT16 depthwise convolution. Decline before writing any pixels.
+    /// Signed INT16 depthwise convolution with up to nine taps per channel.
+    /// Decline before writing any pixels.
     fn depthwise16(&self, _band: &Depthwise16<'_>, _out: &mut [i8]) -> bool {
         false
     }

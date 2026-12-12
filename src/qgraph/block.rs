@@ -549,8 +549,8 @@ impl ConvBlock<'_> {
     }
 }
 
-/// An already checked 3x3 depthwise INT16 band. The model stores nine
-/// little-endian weights per channel and one signed 64-bit bias per channel.
+/// A checked depthwise INT16 band. The model stores one little-endian
+/// weight per tap and one signed 64-bit bias per channel.
 pub struct Depthwise16<'a> {
     pub(super) bytes: Conv2d,
     pub(super) first_row: usize,
@@ -563,6 +563,11 @@ pub struct Depthwise16<'a> {
 }
 
 impl Depthwise16<'_> {
+    /// The channel stride in the model's untransposed weights, in halfwords.
+    pub fn taps(&self) -> usize {
+        self.bytes.kernel[0] * self.bytes.kernel[1]
+    }
+
     /// Visit eight channels with the caller's transposed tap-major weights.
     /// All offsets and strides in the callback are in bytes.
     pub fn visit_strips(
@@ -580,7 +585,7 @@ impl Depthwise16<'_> {
             first_row: self.first_row,
             base: first_channel * 2,
             input: self.input,
-            weights,
+            weights: &weights[..16 * self.taps()],
         }
         .strips(out, 16, true, visit)
     }
@@ -774,6 +779,58 @@ pub fn rounded_bias(bias: &[i32; 16], shift: u8) -> Option<([i32; 16], [u32; 16]
 mod tests {
     use super::*;
     use crate::Image;
+
+    #[test]
+    fn narrow_depthwise_bands_keep_the_filter_origin_at_padded_edges() {
+        for (kh, kw) in [(1, 1), (1, 5), (7, 1), (2, 4), (3, 3)] {
+            let image = Image {
+                height: 7,
+                width: 9,
+                channels: 32,
+            };
+            let (py, px) = (kh / 2, kw / 2);
+            let spec = Conv2d::new(image, 32, [kh, kw], [1, 1], [py, px], 32).unwrap();
+            let input = [0; 7 * 9 * 32];
+            let taps = core::array::from_fn(|i| (i / 16 + 1) as i8);
+            let band = Depthwise16 {
+                bytes: spec,
+                first_row: 0,
+                input: &input,
+                weights: &[0; 288][..kh * kw * 32],
+                biases: &[0; 128],
+                shifts: &[0; 16],
+                rounding: Rounding::HalfEven,
+                relu: false,
+            };
+            assert_eq!(band.taps(), kh * kw);
+            let shape = spec.output();
+            let mut output = [0; 8 * 10 * 32];
+            let out = &mut output[..shape.elements().unwrap()];
+            assert!(band.visit_strips(8, &taps, out, |strip, dst| {
+                for p in 0..strip.pixels {
+                    let pos = p * strip.output_pixel_stride;
+                    assert_eq!(dst[pos], 0);
+                    for y in 0..strip.rows {
+                        for x in 0..strip.columns {
+                            dst[pos] += strip.weights[y * strip.weight_row_stride + x * 16];
+                        }
+                    }
+                }
+            }));
+            for (p, cell) in out.chunks_exact(32).enumerate() {
+                let (y, x) = (p / shape.width, p % shape.width);
+                let mut expected = 0;
+                for t in 0..kh * kw {
+                    if (py..py + 7).contains(&(y + t / kw)) && (px..px + 9).contains(&(x + t % kw))
+                    {
+                        expected += (t + 1) as i8;
+                    }
+                }
+                assert_eq!(cell[16], expected);
+                assert_eq!(cell[0], 0);
+            }
+        }
+    }
 
     #[test]
     fn column_runs_cover_the_same_pixels_and_taps_in_each_worker_band() {

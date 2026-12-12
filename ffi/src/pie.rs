@@ -624,7 +624,9 @@ impl BlockKernel for Pie {
     #[inline(never)]
     fn depthwise16(&self, band: &nomi::qgraph::Depthwise16<'_>, out: &mut [i8]) -> bool {
         use nomi::quant::Rounding;
+        let count = band.taps();
         if (band.input.as_ptr() as usize | out.as_ptr() as usize) & 15 != 0
+            || !(1..=9).contains(&count)
             || band.shifts.iter().any(|&s| s > 31)
         {
             return false;
@@ -632,7 +634,7 @@ impl BlockKernel for Pie {
         #[cfg(target_arch = "xtensa")]
         if band.rounding != Rounding::HalfUp
             || band.shifts.chunks_exact(8).any(|s| s.iter().any(|&n| n != s[0]))
-            // Nine products of magnitude <= 2^30, plus half a rounding
+            // At most nine products of magnitude <= 2^30, plus half a rounding
             // unit, must fit in a signed 40-bit lane with the initial bias.
             || band.biases.chunks_exact(8).any(|b| {
                 i64::from_le_bytes(b.try_into().unwrap()).unsigned_abs() >= 1 << 38
@@ -657,8 +659,8 @@ impl BlockKernel for Pie {
                 let shift = band.shifts[ch];
                 let bias = i64::from_le_bytes(band.biases[ch * 8..][..8].try_into().unwrap());
                 params.set_lane16(lane, bias, shift);
-                for t in 0..9 {
-                    let src = (ch * 9 + t) * 2;
+                for t in 0..count {
+                    let src = (ch * count + t) * 2;
                     let dst = (t * 8 + lane) * 2;
                     taps.0[dst] = band.weights[src] as i8;
                     taps.0[dst + 1] = band.weights[src + 1] as i8;
