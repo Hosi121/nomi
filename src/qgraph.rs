@@ -724,13 +724,26 @@ fn average_channels(
     rounding: Rounding,
 ) {
     let pixels = input.len() / channels;
+    // Up to 2^17 signed bytes sum exactly in f32. For a divisor up
+    // to 2^23, the half-up addition cannot round a sub-half into a tie.
+    let shift = wide::product_shift(factor).filter(|&s| s <= 23 && pixels <= (1 << 17));
     for (block, lanes) in dst.chunks_mut(16).enumerate() {
         let channel = first + block * 16;
         let span = (pixels - 1) * channels + lanes.len();
         let values = &input[channel..][..span];
-        let mut sums = [0i32; 16];
-        if lanes.len() == 16 && backend.sum_channels(values, channels, &mut sums) {
-            for (value, sum) in lanes.iter_mut().zip(sums) {
+        let mut sums = Aligned([0i32; 16]);
+        if lanes.len() == 16 && backend.sum_channels(values, channels, &mut sums.0) {
+            if let Some(s) = shift {
+                let scales = OutputScales {
+                    right_only: true,
+                    uniform_half_up: (rounding == Rounding::HalfUp).then_some(s - 1),
+                    shifts: Aligned([s as i8; 16]),
+                    rounding,
+                };
+                finish_block(backend, lanes, &sums.0, &scales, None);
+                continue;
+            }
+            for (value, sum) in lanes.iter_mut().zip(sums.0) {
                 *value = average_value(sum as f32, factor, rounding);
             }
         } else {
@@ -740,7 +753,7 @@ fn average_channels(
                     .step_by(channels)
                     .map(|&x| i64::from(x))
                     .sum();
-                *value = average_value(sum as f32, factor, rounding);
+                *value = average_value(crate::quant::accumulator_f32(sum), factor, rounding);
             }
         }
     }

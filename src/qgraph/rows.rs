@@ -907,6 +907,49 @@ mod tests {
     }
 
     #[test]
+    fn channel_sums_preserve_fractional_scales_and_signed_ties() {
+        struct Sums;
+        impl crate::qgraph::BlockKernel for Sums {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn sum_channels(&self, values: &[i8], stride: usize, sums: &mut [i32; 16]) -> bool {
+                for x in values.chunks(stride) {
+                    for (s, &v) in sums.iter_mut().zip(x) {
+                        *s += i32::from(v);
+                    }
+                }
+                true
+            }
+        }
+        let mut input: Vec<i8> = (0..17 * 32).map(|i| (i * 37 + i / 11) as i8).collect();
+        input.resize(18 * 32, 0);
+        for factor in [
+            0.125,
+            0.5,
+            1. / 7.,
+            1.,
+            -0.125,
+            1. / 8388608.,
+            1. / 16777216.,
+        ] {
+            let op = Op::GlobalAverage {
+                src: span(0, 17 * 32),
+                dst: span(17 * 32, 32),
+                factor,
+            };
+            for mode in [Rounding::HalfEven, Rounding::HalfUp] {
+                let mut expected = input.clone();
+                let mut actual = input.clone();
+                op.execute(&[], mode, &mut expected).unwrap();
+                op.execute_with(&[], mode, &mut actual, &Sums, &Threads)
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn convolutions_keep_absolute_padding_and_local_output_offsets() {
         // Height, width, kernel, stride, padding. Exercise both temporal halos
         // and odd pointwise maps whose split lands inside an image row.

@@ -296,7 +296,7 @@ pub(super) fn round_f32(value: f32, round: Rounding) -> i16 {
 // vector is reused across pixels. Converting
 // the product to f32 before scaling can introduce a second rounding:
 // 8194² / 65536 is just above 1024.5, but f32 turns it into an exact tie.
-fn product_shift(factor: f32) -> Option<u8> {
+pub(super) fn product_shift(factor: f32) -> Option<u8> {
     let bits = factor.to_bits();
     let exponent = bits >> 23;
     if bits & 0x807f_ffff == 0 && (96..127).contains(&exponent) {
