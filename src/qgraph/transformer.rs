@@ -1,6 +1,6 @@
 //! Quantized normalization and rotary embeddings for transformer blocks.
 use super::{
-    RowExecutor, RowWork,
+    BlockKernel, RowExecutor, RowWork,
     wide::{round_f32, shifted},
 };
 use crate::{
@@ -38,7 +38,7 @@ fn load(data: &[u8], i: usize) -> i32 {
 }
 
 impl TransformerOp {
-    pub(super) fn execute<K>(
+    pub(super) fn execute<K: BlockKernel>(
         self,
         bank: &[u8],
         round: Rounding,
@@ -167,25 +167,42 @@ impl TransformerOp {
                         shifted(i64::from(v), shift, round).clamp(-128, 127) as i8
                     }
                 };
-                executor.run(backend, out, RowWork::new(width, 2), |_, first, band| {
-                    let input = &x[first * width..][..band.len()];
-                    for (i, (row, y)) in input
-                        .chunks_exact(width)
-                        .zip(band.chunks_exact_mut(width))
-                        .enumerate()
-                    {
-                        let base = (first + i) % rows * half;
-                        let (lo, hi) = row.split_at(half);
-                        let (left, right) = y.split_at_mut(half);
-                        for j in 0..half {
-                            let (cs, sn) = (load(c, base + j), load(s, base + j));
-                            let (a, b) = (i32::from(lo[j]), i32::from(hi[j]));
-                            left[j] = narrow(a * cs - b * sn);
-                            right[j] = narrow(a * sn + b * cs);
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(width, 2),
+                    |kernel, first, band| {
+                        let input = &x[first * width..][..band.len()];
+                        for (i, (row, y)) in input
+                            .chunks_exact(width)
+                            .zip(band.chunks_exact_mut(width))
+                            .enumerate()
+                        {
+                            let base = (first + i) % rows * half;
+                            if round == Rounding::HalfEven
+                                && (1..=31).contains(&shift)
+                                && kernel.rotary_row(
+                                    row,
+                                    &c[base * 2..][..width],
+                                    &s[base * 2..][..width],
+                                    y,
+                                    shift as u8,
+                                )
+                            {
+                                continue;
+                            }
+                            let (lo, hi) = row.split_at(half);
+                            let (left, right) = y.split_at_mut(half);
+                            for j in 0..half {
+                                let (cs, sn) = (load(c, base + j), load(s, base + j));
+                                let (a, b) = (i32::from(lo[j]), i32::from(hi[j]));
+                                left[j] = narrow(a * cs - b * sn);
+                                right[j] = narrow(a * sn + b * cs);
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())

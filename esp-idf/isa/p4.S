@@ -973,6 +973,33 @@ nomi_clip_i16:
     ret
     .size nomi_clip_i16, .-nomi_clip_i16
 
+// Negate the widened byte, never the sine (which may be -32768).
+// Both exact products fit together in the low signed word of each
+// 64-bit lane. Keep those even bytes after rounding directly to INT8.
+nomi_rne_begin nomi_rotary_row
+    mv t4, a5
+    mv a5, a6
+    esp.zero.q q7
+    esp.lp.setup 0, a7, 1f
+    esp.vld.l.64.ip q0, a0, 8
+    esp.vld.h.64.ip q0, a1, 8
+    esp.vext.s8 q1, q2, q0
+    esp.vsub.s16 q3, q7, q2
+    esp.vld.128.ip q4, a4, 16
+    esp.vld.128.ip q5, t4, 16
+    esp.zero.qacc
+    esp.vmulas.s16.qacc q1, q4
+    esp.vmulas.s16.qacc q3, q5
+    esp.srcmb.s8.qacc q0, a5, 1
+    esp.zero.qacc
+    esp.vmulas.s16.qacc q1, q5
+    esp.vmulas.s16.qacc q2, q4
+    esp.srcmb.s8.qacc q6, a5, 1
+    esp.vunzip.8 q0, q6
+    esp.vst.l.64.ip q0, a2, 8
+1:  esp.vst.h.64.ip q0, a3, 8
+nomi_rne_end nomi_rotary_row
+
 nomi_rne_begin nomi_widen_i8
     esp.movi.32.q q2, a3, 0
     li a3, 0

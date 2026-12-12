@@ -82,6 +82,17 @@ unsafe extern "C" {
     fn nomi_mul_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize, shift: u32);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_clip_i16(input: *const u8, out: *mut u8, blocks: usize, bounds: *const i16);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_rotary_row(
+        x: *const i8,
+        y: *const i8,
+        real: *mut i8,
+        imag: *mut i8,
+        cos: *const u8,
+        sin: *const u8,
+        shift: u32,
+        blocks: usize,
+    );
     fn nomi_widen_i8(input: *const u8, out: *mut i8, blocks: usize, factor: u32);
     fn nomi_narrow_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
     #[cfg(target_arch = "riscv32")]
@@ -856,6 +867,38 @@ impl BlockKernel for Pie {
                 out.as_mut_ptr(),
                 out.len() / 16,
                 limits.0.as_ptr().cast(),
+            );
+        }
+        true
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn rotary_row(&self, input: &[i8], cos: &[u8], sin: &[u8], out: &mut [i8], shift: u8) -> bool {
+        let width = input.len();
+        if width == 0
+            || out.len() != width
+            || cos.len() != width
+            || sin.len() != width
+            || !(1..=31).contains(&shift)
+            || (width | cos.as_ptr() as usize | sin.as_ptr() as usize) & 15 != 0
+            || (input.as_ptr() as usize | out.as_ptr() as usize) & 7 != 0
+        {
+            return false;
+        }
+        let (x, y) = input.split_at(width / 2);
+        let (real, imag) = out.split_at_mut(width / 2);
+        // Each iteration consumes eight pairs of bytes, two aligned
+        // vectors of halfwords, and writes exactly eight bytes per half.
+        unsafe {
+            nomi_rotary_row(
+                x.as_ptr(),
+                y.as_ptr(),
+                real.as_mut_ptr(),
+                imag.as_mut_ptr(),
+                cos.as_ptr(),
+                sin.as_ptr(),
+                shift.into(),
+                width / 16,
             );
         }
         true

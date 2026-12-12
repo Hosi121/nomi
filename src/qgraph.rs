@@ -489,6 +489,19 @@ pub trait BlockKernel {
     fn clip16(&self, _input: &[u8], _out: &mut [u8], _low: i16, _high: i16) -> bool {
         false
     }
+    /// Rotate a split INT8 row using signed INT16 cosines and sines.
+    /// Round both products together to nearest even, then saturate.
+    #[cfg(feature = "espdl-transformer")]
+    fn rotary_row(
+        &self,
+        _input: &[i8],
+        _cos: &[u8],
+        _sin: &[u8],
+        _out: &mut [i8],
+        _shift: u8,
+    ) -> bool {
+        false
+    }
     /// Dot one query with a tile of keys. INT8 returns raw dots. INT16
     /// divides by the next power of two of the head width, rounding ties
     /// to even. Decline before writing if the tile is unsupported.
