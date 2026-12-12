@@ -83,7 +83,6 @@ unsafe extern "C" {
     #[cfg(target_arch = "riscv32")]
     fn nomi_requant16(sums: *const i32, shifts: *const i8, out: *mut i8);
     fn nomi_point_s16(params: &[u32; 8], x: *const u8, w: *const u8, out: *mut u8);
-    #[cfg(target_arch = "riscv32")]
     fn nomi_project_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_project_s16_w8(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
@@ -401,7 +400,6 @@ impl BlockKernel for Pie {
         true
     }
 
-    #[cfg(target_arch = "riscv32")]
     #[inline(never)]
     fn projection16(&self, b: &nomi::qgraph::wide::Projection16<'_>, out: &mut [u8]) -> bool {
         let Some(positions) = b.positions(out.len()) else {
@@ -410,8 +408,18 @@ impl BlockKernel for Pie {
         // The mixed-width loop consumes four halfwords and four sets of
         // eight signed bytes. Only the input may be aligned to eight.
         let unit = if b.weight8 { 8 } else { 16 };
-        if b.rounding != nomi::quant::Rounding::HalfEven
-            || b.shifts.iter().any(|&s| s > 31)
+        #[cfg(target_arch = "xtensa")]
+        if b.rounding != nomi::quant::Rounding::HalfUp
+            || b.weight8
+            || b.shifts.iter().any(|&s| s != b.shifts[0])
+        {
+            return false;
+        }
+        #[cfg(target_arch = "riscv32")]
+        if b.rounding != nomi::quant::Rounding::HalfEven {
+            return false;
+        }
+        if b.shifts.iter().any(|&s| s > 31)
             || (b.weight8 && b.rows != 1)
             || (b.input.as_ptr() as usize | b.row_bytes | b.input_row_stride | b.input_stride)
                 & (unit - 1)
@@ -436,14 +444,18 @@ impl BlockKernel for Pie {
             column: u32::from(b.relu),
             ..Projection::default()
         };
-        for (word, bytes) in p.bias.iter_mut().zip(b.biases.chunks_exact(4)) {
-            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        for (lane, bytes) in b.biases.chunks_exact(8).enumerate() {
+            p.set_lane16(
+                lane,
+                i64::from_le_bytes(bytes.try_into().unwrap()),
+                b.shifts[lane],
+            );
         }
-        for (v, &s) in p.shifts.iter_mut().step_by(2).zip(b.shifts) {
-            *v = s as i8;
-        }
+        #[cfg(target_arch = "xtensa")]
+        let project = nomi_project_s16;
         // positions() checked the last row of the last window, including
         // gaps, and the final 16-byte store at the end of the band.
+        #[cfg(target_arch = "riscv32")]
         let project = if b.weight8 {
             nomi_project_s16_w8
         } else if b.rows == 1 {
@@ -555,25 +567,7 @@ impl BlockKernel for Pie {
                 let ch = first + lane;
                 let shift = band.shifts[ch];
                 let bias = i64::from_le_bytes(band.biases[ch * 8..][..8].try_into().unwrap());
-                #[cfg(target_arch = "xtensa")]
-                {
-                    params.shifts[0] = shift as i8;
-                    let bytes = (bias + (1i64 << shift) / 2).to_le_bytes();
-                    // Each 160-bit QACC half occupies two aligned loads.
-                    let start = (lane / 4) * 32 + (lane % 4) * 5;
-                    for (i, &b) in bytes[..5].iter().enumerate() {
-                        let pos = start + i;
-                        let bits = pos % 4 * 8;
-                        let word = &mut params.bias[pos / 4];
-                        *word = (*word & !(255 << bits)) | (u32::from(b) << bits);
-                    }
-                }
-                #[cfg(target_arch = "riscv32")]
-                {
-                    params.bias[lane * 2] = bias as u32;
-                    params.bias[lane * 2 + 1] = (bias >> 32) as u32;
-                    params.shifts[lane * 2] = shift as i8;
-                }
+                params.set_lane16(lane, bias, shift);
                 for t in 0..9 {
                     let src = (ch * 9 + t) * 2;
                     let dst = (t * 8 + lane) * 2;
@@ -1407,6 +1401,28 @@ const _: () = {
 };
 
 impl Projection {
+    fn set_lane16(&mut self, lane: usize, bias: i64, shift: u8) {
+        #[cfg(target_arch = "xtensa")]
+        {
+            self.shifts[0] = shift as i8;
+            let bytes = (bias + (1i64 << shift) / 2).to_le_bytes();
+            // Each 160-bit QACC half occupies two aligned loads.
+            let start = (lane / 4) * 32 + (lane % 4) * 5;
+            for (i, &b) in bytes[..5].iter().enumerate() {
+                let pos = start + i;
+                let bits = pos % 4 * 8;
+                let word = &mut self.bias[pos / 4];
+                *word = (*word & !(255 << bits)) | (u32::from(b) << bits);
+            }
+        }
+        #[cfg(target_arch = "riscv32")]
+        {
+            self.bias[lane * 2] = bias as u32;
+            self.bias[lane * 2 + 1] = (bias >> 32) as u32;
+            self.shifts[lane * 2] = shift as i8;
+        }
+    }
+
     #[inline(always)]
     fn set_strip(&mut self, strip: &nomi::qgraph::ConvStrip<'_>, dest: &[i8], depthwise: bool) {
         self.rows = strip.rows as u32;

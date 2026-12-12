@@ -240,15 +240,18 @@ impl Compiler<'_> {
                         lut: relu.then_some(Lookup::RELU),
                     }));
                 }
-                // Preserve the export's eight-output order when P4 can feed
+                // Preserve the export's eight-output order when PIE can feed
                 // an entire input window to its signed halfword accumulators.
-                let packed = self.rounding == nomi::quant::Rounding::HalfEven
-                    && a16
+                let packed = a16
                     && groups == 1
                     && dilation == 1
                     && channels.is_multiple_of(4 * ww)
                     && oc.is_multiple_of(8)
-                    && shifts.iter().all(|&s| s <= 31);
+                    && shifts.iter().all(|&s| s <= 31)
+                    && (self.rounding == nomi::quant::Rounding::HalfEven
+                        || (!w8
+                            && shifts.chunks_exact(8).all(|g| g.iter().all(|&n| n == g[0]))
+                            && nomi::qgraph::wide::fits_40bit_projection(t.raw, &biases)));
                 if packed && !w8 && k == [3, 3] && p == [1, 1] && matches!(s, [1, 1] | [2, 2]) {
                     return Ok(Some(Op::Wide(WideOp::PackedConv3x3 {
                         src,

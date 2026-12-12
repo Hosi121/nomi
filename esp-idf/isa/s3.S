@@ -159,6 +159,61 @@ nomi_mac_suffix16:
     ee.ld.qacc_h.h.32.ip a8, 0
 .endm
 
+// Each input vector feeds eight filters in parallel. The caller has
+// bounded every partial sum, including the half-up bias, to 40 bits.
+.macro nomi_s16_mac6
+    .irp lane,0,2,4
+        ee.vsmulas.s16.qacc.ld.incp q1, a4, q1, q0, \lane
+        ee.vsmulas.s16.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
+    .endr
+.endm
+    .section .text.nomi_project_s16, "ax", @progbits
+    .align 4
+    .global nomi_project_s16
+    .type nomi_project_s16, @function
+nomi_project_s16:
+    entry sp, 16
+    l32i a6, a2, 80
+    l32i a9, a2, 88
+    l32i a10, a2, 92
+    l32i a11, a2, 100
+    l32i a12, a2, 104
+    mov a15, a4
+    ee.zero.q q4
+1:  mov a14, a3
+    mov a4, a15
+    nomi_load_bias
+    l32i a13, a2, 96
+3:  l32i a7, a2, 84
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a4, 16
+    ee.vld.128.ip q2, a4, 16
+    addi a7, a7, -1
+    loopnez a7, 2f
+    nomi_s16_mac6
+    ee.vsmulas.s16.qacc.ld.incp q1, a4, q1, q0, 6
+    ee.vsmulas.s16.qacc.ld.incp q0, a3, q2, q0, 7
+    ee.vld.128.ip q2, a4, 16
+2:  nomi_s16_mac6
+    ee.vsmulas.s16.qacc q1, q0, 6
+    ee.vsmulas.s16.qacc q2, q0, 7
+    add a3, a3, a9
+    add a4, a4, a10
+    addi a13, a13, -1
+    bnez a13, 3b
+    l8ui a8, a2, 64
+    ee.srcmb.s16.qacc q0, a8, 0
+    l32i a8, a2, 116
+    beqz a8, 4f
+    ee.vmax.s16 q0, q0, q4
+4:  ee.vst.128.ip q0, a5, 0
+    add a3, a14, a11
+    add a5, a5, a12
+    addi a6, a6, -1
+    bnez a6, 1b
+    retw
+    .size nomi_project_s16, .-nomi_project_s16
+
 // q7 converts signed activations to compact table offsets before extraction.
     .section .rodata.nomi_lut_flip, "a", @progbits
     .p2align 4

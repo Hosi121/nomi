@@ -300,6 +300,47 @@ fn product_shift(factor: f32) -> Option<u8> {
     }
 }
 
+/// Check the entire signed INT16 bank once, before splitting it into
+/// overlapping rows. Even the partial sums of a clipped window must fit
+/// a signed 40-bit accumulator. Reserve half an ulp for shifts up to 31.
+pub fn fits_40bit_projection(weights: &[u8], biases: &[u8]) -> bool {
+    if biases.is_empty()
+        || !biases.len().is_multiple_of(64)
+        || weights.is_empty()
+        || !weights.len().is_multiple_of(biases.len() / 4)
+    {
+        return false;
+    }
+    let taps = weights.len() / (biases.len() / 4);
+    let bias = biases
+        .chunks_exact(8)
+        .map(|b| i64::from_le_bytes(b.try_into().unwrap()).unsigned_abs())
+        .max()
+        .unwrap();
+    let Some(room) = ((1u64 << 39) - 1 - (1 << 30)).checked_sub(bias) else {
+        return false;
+    };
+    // Each input factor has magnitude at most 2^15. Small filters meet
+    // the bound even at both signed extremes, without reading the bank.
+    let limit = (room >> 15) as u32;
+    if taps <= (limit >> 15) as usize {
+        return true;
+    }
+    for block in weights.chunks_exact(taps * 16) {
+        let mut mass = [0u32; 8];
+        for row in block.chunks_exact(16) {
+            for (lane, w) in mass.iter_mut().zip(row.chunks_exact(2)) {
+                let value = i16::from_le_bytes([w[0], w[1]]);
+                *lane = lane.saturating_add(u32::from(value.unsigned_abs()));
+            }
+        }
+        if mass.iter().any(|&v| v > limit) {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_bias_bound(biases: &[u8], taps: usize, magnitude: i64) -> Result<(), Error> {
     let radius = i64::try_from(taps)
         .ok()
@@ -635,6 +676,8 @@ impl WideOp {
                     return Err(Error::Length);
                 }
                 check_bias_bound(biases, taps, if weight8 { 1 << 22 } else { 1 << 30 })?;
+                let can_project = round == Rounding::HalfEven
+                    || (!weight8 && fits_40bit_projection(weights, biases));
                 // A single-vector fully connected layer has no positions to
                 // divide. Split it across complete output blocks instead.
                 let split_channels = positions == 1;
@@ -670,7 +713,7 @@ impl WideOp {
                                 relu,
                             };
                             let dst = &mut band[offset * 2..][..(n - 1) * count * 2 + 16];
-                            if !backend.projection16(&block, dst) {
+                            if !can_project || !backend.projection16(&block, dst) {
                                 block.portable(dst);
                             }
                         }
@@ -709,6 +752,8 @@ impl WideOp {
                     return Err(Error::Length);
                 }
                 check_bias_bound(biases, taps, 1 << 30)?;
+                let can_project =
+                    round == Rounding::HalfEven || fits_40bit_projection(weights, biases);
                 let row = ow * oc * 2;
                 // Only a window centred on the final column loses a tap on
                 // the right. For width 1 the left window covers both edges.
@@ -754,7 +799,7 @@ impl WideOp {
                                         relu,
                                     };
                                     let dst = &mut line[(x * oc + ch) * 2..][..steps * oc * 2 + 16];
-                                    if !backend.projection16(&block, dst) {
+                                    if !can_project || !backend.projection16(&block, dst) {
                                         block.portable(dst);
                                     }
                                 }
@@ -1033,6 +1078,26 @@ impl WideOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_mass_limits_include_rounding_and_the_last_lane() {
+        let mut bank = [0u8; 16 * 512];
+        let mut bias = [0; 64];
+        for row in bank.chunks_exact_mut(16) {
+            row[14..].copy_from_slice(&i16::MIN.to_le_bytes());
+        }
+        assert!(fits_40bit_projection(&bank[..16 * 510], &bias));
+        assert!(!fits_40bit_projection(&bank[..16 * 511], &bias));
+        assert!(!fits_40bit_projection(&bank, &bias));
+        bank[16 * 510..].fill(0);
+        assert!(fits_40bit_projection(&bank, &bias));
+        bias[56..].copy_from_slice(&(-(1i64 << 30)).to_le_bytes());
+        assert!(!fits_40bit_projection(&bank, &bias));
+        bias[56..].copy_from_slice(&i64::MIN.to_le_bytes());
+        assert!(!fits_40bit_projection(&bank[..16], &bias));
+        assert!(!fits_40bit_projection(&bank[1..], &[0; 64]));
+        assert!(!fits_40bit_projection(&bank, &[]));
+    }
 
     #[test]
     fn wide_shifts_cover_negative_ties_extreme_shifts_and_saturation() {
