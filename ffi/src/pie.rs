@@ -74,6 +74,10 @@ unsafe extern "C" {
     fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_rgb_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_rgb_strip16_split(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_8in_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_16in_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -1196,10 +1200,9 @@ impl BlockKernel for Pie {
         let mut result = Lanes([0; 16]);
         params.rows = 1;
         params.tiles = (weights.len() / 256) as u32;
-        block.visit_with_strided_strips(
+        block.visit_with_lane_strips(
             out,
-            |region, inputs, stride, cells| {
-                let lanes = if inputs == 16 { 8 } else { 16 };
+            |region, inputs, stride, lanes, cells| {
                 let strip = SmallStrip {
                     input: region.input.as_ptr().wrapping_add(region.offset),
                     pitch: region.pitch,
@@ -1211,7 +1214,11 @@ impl BlockKernel for Pie {
                 // Geometry covers both aligned loads in the original allocation.
                 unsafe {
                     let kernel = match inputs {
-                        3 => nomi_rgb_strip16,
+                        3 if stride.is_multiple_of(16) => nomi_rgb_strip16,
+                        #[cfg(target_arch = "riscv32")]
+                        3 if lanes == 8 => nomi_rgb_strip8,
+                        #[cfg(target_arch = "riscv32")]
+                        3 => nomi_rgb_strip16_split,
                         8 => nomi_8in_strip16,
                         16 => nomi_16in_strip8,
                         _ => return false,

@@ -483,7 +483,11 @@ impl Compiler<'_> {
                         table: self.store_table(&bytes)?,
                     }]);
                 }
-                let rgb = ic == 3 && [kh, kw] == [3, 3] && out.is_multiple_of(16);
+                let rgb = ic == 3
+                    && [kh, kw] == [3, 3]
+                    && (out.is_multiple_of(16)
+                        || (self.rounding == nomi::quant::Rounding::HalfEven
+                            && out.is_multiple_of(8)));
                 let pointwise_tail = [kh, kw] == [1, 1] && ic.is_multiple_of(16) && out % 16 == 8;
                 // Short tails in a dense head otherwise fall back to a
                 // scalar pass for every pixel. Limit padding to large banks.

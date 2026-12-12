@@ -179,7 +179,32 @@ impl GatheredBlock<'_> {
         mut direct: impl FnMut(SmallStrip<'_>, usize, usize, &mut [i8]) -> bool,
         mut visit: impl FnMut(&[i8], &mut [i8]),
     ) {
-        self.visit_rows(out, &mut direct, &mut visit);
+        self.visit_rows(
+            out,
+            &mut |strip, ic, stride, cells| {
+                (ic != 3 || stride.is_multiple_of(16)) && direct(strip, ic, stride, cells)
+            },
+            &mut visit,
+        );
+    }
+
+    /// Visit a direct strip with the input channels, output byte stride and
+    /// number of live output lanes. RGB blocks may end on eight lanes.
+    /// Each destination ends just after its last live byte.
+    pub fn visit_with_lane_strips(
+        &self,
+        out: &mut [i8],
+        mut direct: impl FnMut(SmallStrip<'_>, usize, usize, usize, &mut [i8]) -> bool,
+        mut visit: impl FnMut(&[i8], &mut [i8]),
+    ) {
+        self.visit_rows(
+            out,
+            &mut |strip, ic, stride, cells| {
+                let lanes = (stride - self.first_channel).min(16);
+                direct(strip, ic, stride, lanes, cells)
+            },
+            &mut visit,
+        );
     }
 
     // Keep a single copy of the clipping and gather logic for both the
@@ -268,10 +293,16 @@ impl GatheredBlock<'_> {
                     };
                     let lanes = end - first;
                     if kh == 3
-                        && ((i.channels == 3 && o.channels.is_multiple_of(16) && lanes == 16)
+                        && ((i.channels == 3
+                            && o.channels.is_multiple_of(8)
+                            && matches!(lanes, 8 | 16))
                             || matches!((i.channels, o.channels), (8, 16) | (16, 8)))
                         && self.input.as_ptr() as usize & 15 == 0
-                        && (cells.as_ptr() as usize).is_multiple_of(lanes)
+                        && (cells.as_ptr() as usize).is_multiple_of(if o.channels % 16 == 8 {
+                            8
+                        } else {
+                            lanes
+                        })
                     {
                         // The final logical row is in bounds by construction.
                         // Check the rounded-down second vector separately.
@@ -935,8 +966,16 @@ mod tests {
     fn direct_strips_match_individual_patches_and_keep_aligned_loads_inside_the_image() {
         let input =
             super::super::Aligned(core::array::from_fn::<_, { 19 * 21 * 16 }, _>(|i| i as i8));
-        for (ic, oc, first_channel) in [(3, 16, 0), (3, 32, 0), (3, 32, 16), (8, 16, 0), (16, 8, 0)]
-        {
+        for (ic, oc, first_channel) in [
+            (3, 8, 0),
+            (3, 16, 0),
+            (3, 24, 0),
+            (3, 24, 16),
+            (3, 32, 0),
+            (3, 32, 16),
+            (8, 16, 0),
+            (16, 8, 0),
+        ] {
             for width in 3..=21 {
                 for stride in [1, 2, 3] {
                     let image = Image {
@@ -964,10 +1003,12 @@ mod tests {
                     let len = spec.output().elements().unwrap();
                     let sum = |x: &[i8]| x.iter().fold(0i8, |s, &v| s.wrapping_add(v));
                     block.visit_patches(&mut expected.0[..len], |patch, out| out.fill(sum(patch)));
-                    block.visit_with_strided_strips(
+                    block.visit_with_lane_strips(
                         &mut actual.0[..len],
-                        |run, channels, pitch, cells| {
+                        |run, channels, pitch, lanes, cells| {
                             assert_eq!((channels, pitch), (ic, oc));
+                            assert_eq!(lanes, (oc - first_channel).min(16));
+                            assert_eq!((cells.len() - 1) % pitch + 1, lanes);
                             for (pixel, out) in cells.chunks_mut(oc).enumerate() {
                                 let mut value = 0i8;
                                 for row in 0..3 {
@@ -979,7 +1020,7 @@ mod tests {
                                     value = value
                                         .wrapping_add(sum(&run.input[offset..offset + 3 * ic]));
                                 }
-                                out[..oc.min(16)].fill(value);
+                                out[..lanes].fill(value);
                             }
                             true
                         },

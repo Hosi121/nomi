@@ -1033,15 +1033,8 @@ nomi_scale_i8:
 
 #include "rgb_rows.inc"
 
-    .section .text.nomi_rgb_strip16, "ax", @progbits
-    .p2align 2
-    .global nomi_rgb_strip16
-    .type nomi_rgb_strip16, @function
-nomi_rgb_strip16:
-    esp.movx.r.cfg t5
-    andi t4, t5, -241
-    ori t4, t4, 96
-    esp.movx.w.cfg t4
+.macro nomi_rgb_strip name, store
+nomi_rne_begin \name
     lw t3, 0(a1)
     lw t2, 4(a1)
     addi t2, t2, -16
@@ -1056,7 +1049,14 @@ nomi_rgb_strip16:
     nomi_rgb_rows esp, a4, a5, a2, q6, q7
     esp.srcmb.s8.q.qacc q0, q3, 1
     nomi_fused_lut
-    esp.vst.128.ip q0, a3, 16
+    .if \store == 16
+        esp.vst.128.ip q0, a3, 16
+    .else
+        esp.vst.l.64.ip q0, a3, 8
+        .if \store == 2
+            esp.vst.h.64.ip q0, a3, 8
+        .endif
+    .endif
     lw a4, 16(a1)
     beq a3, a4, 2f
     lw a4, 8(a1)
@@ -1064,9 +1064,11 @@ nomi_rgb_strip16:
     lw a4, 20(a1)
     add a3, a3, a4
     j 1b
-2:  esp.movx.w.cfg t5
-    ret
-    .size nomi_rgb_strip16, .-nomi_rgb_strip16
+2:  nomi_rne_end \name
+.endm
+nomi_rgb_strip nomi_rgb_strip16, 16
+nomi_rgb_strip nomi_rgb_strip8, 8
+nomi_rgb_strip nomi_rgb_strip16_split, 2
 
 // Direct 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
 .macro nomi_small_strip name, ic, oc
