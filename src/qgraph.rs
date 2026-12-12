@@ -285,9 +285,15 @@ fn scales(
     taps: usize,
     rounding: Rounding,
 ) -> Result<OutputScales, Error> {
+    // Each tap contributes at most 128² to an INT8 dot. All lanes
+    // share the tap count. Keep the check in one native word even on RV32.
+    if taps > i32::MAX as usize / 16384 {
+        return Err(Error::InvalidQuantization);
+    }
+    let headroom = i32::MAX as u32 - taps as u32 * 16384;
     let mut values = [shifts[0]; 16];
     for (j, &b) in biases.iter().enumerate() {
-        if taps > ((i64::from(i32::MAX) - i64::from(b).abs()) / 16384).max(0) as usize {
+        if b.unsigned_abs() > headroom && taps != 0 {
             return Err(Error::InvalidQuantization);
         }
         Requant::new(shifts[j], rounding)?;
