@@ -5,6 +5,23 @@ from profile_sweep import check_sweep, lookup_table, round_shift, sweep_data
 
 
 class SweepTests(unittest.TestCase):
+    def test_clipping_is_signed_and_inclusive(self):
+        clip = {
+            "src": {"start": 0, "len": 131072},
+            "dst": {"start": 131072, "len": 131072},
+            "low": -371,
+            "high": 41,
+        }
+        op = {"Tensor": {"Clip": clip}}
+        meta, _, expected = sweep_data(op, "HalfEven", b"", bytes(262144))
+        self.assertEqual(meta["domain"], 65536)
+        for x in (-32768, -372, -371, -370, 0, 40, 41, 42, 32767):
+            value = struct.unpack_from("<h", expected, (x + 32768) * 2)[0]
+            self.assertEqual(value, min(max(-371, x), 41))
+        clip["high"] = -372
+        with self.assertRaisesRegex(ValueError, "invalid clip bounds"):
+            sweep_data(op, "HalfEven", b"", bytes(262144))
+
     def test_signed_rounding_and_saturation(self):
         self.assertEqual([round_shift(x, 1, "HalfEven") for x in [-5, -3, -1, 1, 3]], [-2, -2, 0, 0, 2])
         self.assertEqual([round_shift(x, 1, "HalfUp") for x in [-5, -3, -1, 1, 3]], [-2, -1, 0, 1, 2])

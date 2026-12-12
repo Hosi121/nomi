@@ -125,7 +125,7 @@ python3 "$v" html "$dir/small" --baseline "$dir/profile" --allow-plan-change --o
 python3 "$v" sweep p4 "$sv" "$nomi" "$dir/square-all" --op 12
 ```
 
-`sweep` は `Wide.Requant`、`Wide.Lookup`、両入力が同じテンソルを指す `Wide.Binary` の二乗に対応する。対象の入力領域に INT8 なら 256 要素、INT16 なら 65,536 要素以上が必要。最小値から順に並べ、残りには同じ列を繰り返す。入力範囲と出力範囲が重なる場合は拒否する。小メモリ版の話者照合では `--plan small --op 11` を使う。
+`sweep` は `Tensor.Clip`、`Wide.Requant`、`Wide.Lookup`、両入力が同じテンソルを指す `Wide.Binary` の二乗に対応する。対象の入力領域に INT8 なら 256 要素、INT16 なら 65,536 要素以上が必要。最小値から順に並べ、残りには同じ列を繰り返す。入力範囲と出力範囲が重なる場合は拒否する。小メモリ版の話者照合では `--plan small --op 11` を使う。
 
 独立した Python の整数計算とホストのバイト列を比較し、さらに各コア設定の Nomi ファームを検査する。ホストでずれた場合は入力値と期待値、実際の値を表示する。結果は `sweep.json` と `nomi.log` に残る。差し替えた中間値に対する検査なので、ESP-DL とのモデル全体の照合や速度集計からは分離している。
 

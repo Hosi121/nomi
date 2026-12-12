@@ -48,6 +48,14 @@ def sweep_data(op, mode, pack, snapshot):
         def apply(x):
             return round_shift(x * x, 1 - exponent, mode)
 
+    elif name == "Tensor.Clip":
+        source = attrs["src"]
+        low, high = attrs["low"], attrs["high"]
+        require(type(low) is int and type(high) is int and -32768 <= low <= high <= 32767, "invalid clip bounds")
+
+        def apply(x):
+            return min(high, max(low, x))
+
     elif name == "Wide.Lookup":
         source = attrs["src"]
         table = lookup_table(pack, attrs["table"])
@@ -57,7 +65,9 @@ def sweep_data(op, mode, pack, snapshot):
             return table[round_shift(x + 32768, shift, mode)]
 
     else:
-        raise ValueError("sweep supports Wide.Requant, Wide.Lookup and a Wide.Binary square with identical operands")
+        raise ValueError(
+            "sweep supports Tensor.Clip, Wide.Requant, Wide.Lookup and a Wide.Binary square with identical operands"
+        )
 
     count, partial = divmod(source["len"], iw)
     start, end = source["start"], source["start"] + source["len"]
