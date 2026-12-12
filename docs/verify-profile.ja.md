@@ -1,0 +1,220 @@
+# ESP-EMU で出力を検証して遅い演算を探す
+
+[verify_profile.py](../tools/verify_profile.py) は単一入力の量子化 `.espdl` を S3 または P4 向けに変換し、ESP-EMU 上の Nomi を検証する。比較用の ESP-DL ファームも指定すれば、同じ入力を両方に渡して全出力を照合し、時間を比較できる。実機は不要。
+
+最初は小さなモデルを 1 件だけ実行し、`show` の上位演算を `--op` で再現する。変更後はモデル全体を再実行して `compare` で採否を決める。改善する演算の候補が多ければ [複数モデルの順位](#複数モデルの順位) を見る。
+
+## 共通ファームを作る
+
+リポジトリ直下から Bash で実行する。Python 3.10 以降、ESP-IDF 5.5.2、ESP-EMU 1.5.0、Rust を使用。S3 には Espressif の Rust ツールチェーン `esp` と rust-src、P4 には `riscv32imafc-unknown-none-elf` を用意する。対象チップを変えるときはこの節からやり直す。
+
+```sh
+chip=s3                          # または p4
+espdl=/absolute/path/to/esp-dl
+test "$(git -C "$espdl" rev-parse HEAD)" = 1fedcc4a67ce1dcedb7132526df2e089d2d6f798 || exit 1
+esp-emu --version
+cargo build --release --locked -p nomi-host -p esp-profile
+
+b="$PWD/target/profile-$chip"
+mkdir -p "$b/nomi" "$b/espdl"
+idf.py -C tests/catalog -B "$b/nomi" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$b/nomi/sdkconfig" build merge-bin
+idf.py -C tests/catalog -B "$b/espdl" -D IDF_TARGET="esp32$chip" \
+  -D SDKCONFIG="$b/espdl/sdkconfig" -D NOMI_CATALOG_ESPDL="$espdl" build merge-bin
+
+nomi="$b/nomi/merged-binary.bin"
+ref="$b/espdl/merged-binary.bin"
+model="$espdl/models/human_face_detect/models/$chip/human_face_detect_msr_s8_v1.espdl"
+v=tools/verify_profile.py
+```
+
+参照用 ESP-DL は [固定カタログ](../tests/fixtures/espdl_catalog.json) と同じ 3.3.16。オフラインで依存関係を揃える場合は、`dl_fft` 0.8.0 と `esp_new_jpeg` 1.0.2 のコンポーネントを置いた親ディレクトリを、参照ビルドに `-D EXTRA_COMPONENT_DIRS=/absolute/path/to/components` として渡し、`IDF_COMPONENT_MANAGER=0` で実行する。
+
+S3 は 160 MHz・PSRAM 8 MiB、P4 は rev3・400 MHz・32 MiB。両方とも性能優先のビルド。P4 の ESP-DL では LT-DETRv2 専用演算のソースに限り [浮動小数点の積和の結合を抑止](../tests/catalog/main/CMakeLists.txt) している。GCC の最適化で積和の丸めが変わると固定出力に一致しないためで、この条件は UART にも記録する。
+
+## 1 件を実行する
+
+```sh
+python3 "$v" run "$chip" "$model" "$nomi" "$b/before" \
+  --reference-image "$ref" --check-ops
+python3 "$v" show "$b/before" --top 8
+python3 tools/verify_arena.py "$b/before/report.json" --top 4
+python3 "$v" html "$b/before" --output "$b/before.html"
+target/release/esp-profile wall "$b/before/trace-2c.json" 1 1 category
+```
+
+出力先には新しいパスを指定する。実行開始時に読み取ったファームのバイト列をハッシュし、モデルと入力は一時コピーだけに書き込む。既定は 1 コア・2 コアの両方で各 3 回。`--cores 2` で 2 コアだけにできる。モデル領域は 16 MiB（Nomi はヘッダー 16 バイト込み）、入力領域は 12 MiB（ヘッダー 32 バイト込み）。
+
+P4 の一部の INT16 畳み込みと全結合は `Wide.PackedConv`、パディング付きの 3×3 畳み込みは条件が合えば `Wide.PackedConv3x3` になる。これらを使う場合、ホストとファームを同じ版からビルドすること。既存パックは引き続き読み込める。古いファームは追加された演算を解釈できない。
+
+| 出力 | 判断に使う情報 |
+| --- | --- |
+| `before.html` | ブラウザで開く。演算別の時間割合、個別の形状と所要時間、指定した倍率で高速化できた場合の短縮幅。外部通信は不要 |
+| `report.json` | 全サンプル、グラフ、各バイナリ・入出力の SHA-256、照合先、周波数、メモリ構成、モデル全体の配置表 |
+| `nomi.log`、`espdl.log` | UART 原文。`show DIR` は JSON とログを再照合する。`show DIR/report.json` は JSON 内の整合性のみ検査する |
+| `operators.csv` | 演算番号、形状、出力位置、各回の範囲、中央値、代表回の時間と割合、畳み込みの積和数、1 コアと 2 コアの差 |
+| `reference.csv` | `--reference-ops` 指定時の ESP-DL の各層、出力長・ハッシュ、一致した Nomi の演算候補、代表回の時間差 |
+| `trace-1c.json`、`trace-2c.json` | Perfetto または `esp-profile wall` で見る演算順と時間の内訳。両コアの作業が合流した 1 本の時系列 |
+
+### 正しさをどこまで確かめたか
+
+- ホストで得た連結出力のバイト数と SHA-256 をウォームアップも含めて毎回照合する。既定入力の既知モデルではカタログ、既知のモデルと写真入力の組では [写真の固定値](../tests/fixtures/int8_photos.json) も検査する。元の `.espdl` と量子化後の入力で識別するので、パックの形式を変えても検査できる。手元に正解の連結バイト列があれば `--expected OUTPUT.bin` で追加できる。
+- `--reference-image` で ESP-DL を実行し、同じモデル、入力、出力、デバイス設定を照合する。モデルや入力が未知で参照も指定しない場合、確認できる範囲は Nomi のホストとファームの一致まで。
+- `--check-ops` は別の実行で Nomi の各演算が書き終えた直後の領域をホストと照合する。最初の不一致を番号・種類・形状・位置で報告する。
+- `--reference-ops` は `--reference-image` と組み合わせて使用し、`--check-ops` も有効にする。ESP-DL の各層の出力について、バイト数と SHA-256 が等しい Nomi の演算候補を列挙する。複数出力はグラフの出力順に連結する。両コア設定の検査では、ESP-DL 同士でも層ごとに一致を確認する。
+- `--require-match NOMI_OP ESPDL_MODULE` は指定した 2 つの出力の一致を必須にする。番号はそれぞれ 0 始まり。複数指定できる。`run` では `--reference-ops` を有効にして判定条件も保存する。`show` では収集済みの両側の記録を再検査できる。
+- 実行前に [配置検査](../tools/verify_arena.py) で領域の衝突、共有範囲、寿命、同時に必要な予約量のピークを確認する。HTML の「メモリ配置」にはピーク時のバッファが並ぶ。配置表はコンパイラのステップを使うため、実行時の演算番号と区別する。`--op` の単体再生では元モデルの配置を検査してから単体用のスナップショットを作り、配置表は記録しない。配置表を含まない旧形式の記録も読める。
+- リセット、未完の試行、照合失敗、ウォッチドッグ警告のある計測は採用しない。ファームの失敗時にはログと `failure.json` を確認する。参照照合や時間の検査だけで失敗した場合、既に得た Nomi の内訳を `diagnostic.csv` と `diagnostic-*c.json` に残す。これらは原因調査専用。
+- ESP-DL との照合で失敗し、両方の中間出力がそろっていれば、`diagnostic-reference.csv` にも候補を残す。`show` は最初に候補が消えた ESP-DL の層と、その前に候補を一つに絞れた位置を示す。融合や分割があっても候補は消えるので、境界を確かめてから原因を特定する。たとえば文字認識の出力が合わなければ、直前の乗算の入力、繰り返すチャネルの長さ、丸めの順を確認できる。
+
+### 時間の読み方
+
+`clean` は 1 回のウォームアップ後に測る、演算ごとの時計読み出しを含まない推論の中央値。初期化、画像変換、後処理、出力ハッシュ、UART は除外する。`incl. input` は毎回の推論と入力コピーを足してから取った中央値。行入力は推論中の読み込みにコピー時間を含む。両方式を比べるときは入力込みで見る。
+
+`instrumented` は別に同じ回数を測る。内訳には合計時間が中央値に最も近い実際の 1 回を採用する。演算間の処理やコールバック費用も含み、最初の区間には呼び出し開始時の処理も入る。積和数はクリップされた境界とグループ数を考慮し、埋め草の計算を除く。`MAC/guest cycle` は積和数をゲスト時間と設定周波数から求めたサイクル数で割った両コア合計の参考値。実機の使用率や消費電力はここから推定できない。
+
+`--cores both` では、HTML の「2 コアで時間が増えた順」で、並列化の見直し候補を絞れる。CSV の `one_core_over_two_cores` は記録付き実行での演算ごとの中央値の比、`two_minus_one_core_us` は 2 コア側で増えた時間。計時や同期の費用を含み、2 コア設定でも実際に分割しない演算がある。小さな差の場合は `--op N` で再現し、採否は全体の通常実行で判断する。
+
+### ESP-DL のどの層で差がつくか
+
+`--reference-ops` の場合も、通常実行には ESP-DL の `model.run(runtime)` を使う。内訳を取るときだけ 1 層ずつ同じコア設定でステージ実行する。ハッシュ用にもう 1 回実行し、メモリを再利用する前に各出力を読む。各層の時間にはステージ呼び出しや時計の費用が入る。通常実行の差を内訳の合計で置き換えない。
+
+HTML の「ESP-DL の層と照合」または `reference.csv` を見る。`unique` は両側で一致候補が 1 件ずつのとき。正の `nomi_minus_espdl_us` が大きいほど Nomi 側で時間が増えている。`ambiguous` は同じ値が複数ある場合で、候補の番号をすべて残す。`unmatched` には演算の結合・分割やデータ配置の違いも含む。ゼロ入力などでは無関係な出力が一致することもある。別の入力でも調べ、形状や前後の演算から処理範囲を確認した上で `--require-match` に指定する。
+
+### 話者照合を公式 WAV から再現する
+
+共通ファームを `chip=p4` で用意する。[前処理専用のテスト](../tests/speaker_input) は同じ ESP-DL の `SpeakerVerification` をそのままビルドして、メルフィルタバンク、平均の減算、INT16 量子化を実行する。テスト用の呼び出し元だけに `-fno-access-control` を指定して非公開の入力を取り出す。下の例では、分散を求める途中の二乗が両側で一致することも検証する。
+
+```sh
+mkdir -p "$b/wav"
+idf.py -C tests/speaker_input -B "$b/wav" -D IDF_TARGET=esp32p4 \
+  -D SDKCONFIG="$b/wav/sdkconfig" -D NOMI_CATALOG_ESPDL="$espdl" build merge-bin
+
+seconds=3                        # または 6
+sample=a                         # a, b, c
+sv="$espdl/models/speaker_verification/models/p4/sv_tdnn_tiny_${seconds}s.espdl"
+wav="$espdl/examples/speaker_verification/main/audio_${sample}.wav"
+dir="$b/speaker-$sample-${seconds}s"
+python3 tools/prepare_profile_audio.py "$espdl" "$b/wav/merged-binary.bin" \
+  "$wav" "$dir" --seconds "$seconds"
+python3 "$v" run p4 "$sv" "$nomi" "$dir/profile" --input "$dir/input.i16" \
+  --reference-image "$ref" --cores 2 --rounds 3 --require-match 12 12
+python3 "$v" show "$dir/profile" --require-match 0 0 --require-match 12 12
+python3 "$v" html "$dir/profile" --output "$dir/profile.html"
+```
+
+`audio.json` に前処理だけの 3 回の時間、入力と埋め込みの SHA-256 を残す。`input.i16` は 3 秒で 48,000 B、6 秒で 96,000 B。モデルの 512 B の生出力までを比較し、録音、ファイル読み込み、特徴抽出、埋め込みの正規化、話者間の類似度計算を推論時間に含めない。公式の 3 ファイルは [固定のハッシュ](../tests/fixtures/speaker_profiles.json) も検査する。手元の 16 kHz・モノラル・符号付き 16 ビット PCM の WAV を使う場合、`audio.log` に音声の特徴量がそのまま含まれるので、入力と同様に扱う。
+
+この版の話者照合では ESP-DL の 18 番の結合が Nomi の 18・19 番のコピーに分かれる。結合後を比べる指定は `--require-match 19 18`。変換方法を変更したときは、番号と演算の種類を確認し直す。
+
+メモリに制約がある場合は `small` も同じ入力で試す。INT8 を INT16 に変換する枝が並ぶとき、同じ倍率・ゼロ点の非公開の結果を共有する。別の倍率への変換は、先の枝で平均を計算した後まで遅らせる。話者照合ではこの変更で二乗の番号が 11 番に移る。
+
+```sh
+python3 "$v" run p4 "$sv" "$nomi" "$dir/small" --plan small --input "$dir/input.i16" \
+  --reference-image "$ref" --cores 2 --rounds 3 --require-match 11 12
+python3 "$v" compare "$dir/profile" "$dir/small" --allow-plan-change
+python3 "$v" choose "$dir/profile" "$dir/small" --max-arena-bytes 2000000
+python3 "$v" html "$dir/small" --baseline "$dir/profile" --allow-plan-change --output "$dir/small.html"
+```
+
+## 最初に見る演算を決める
+
+`show` 末尾の `#N` はコンパイル後の 0 始まりの番号。次の例では、S3 の MobileNetV2 で入力による時間の差を調べ、52 番の演算を再生する。写真の準備には Pillow と NumPy が必要。
+
+```sh
+mobile="$espdl/models/imagenet_cls/models/$chip/imagenet_cls_mobilenetv2_s8_v1.espdl"
+python3 tools/prepare_profile_photo.py "$mobile" \
+  "$espdl/examples/mobilenetv2_cls/main/cat.jpg" "$b/cat.i8"
+python3 "$v" run "$chip" "$mobile" "$nomi" "$b/photo" \
+  --reference-image "$ref" --input "$b/cat.i8" --cores 2 --check-ops
+for input in fixed zeros random edges; do
+  python3 "$v" run "$chip" "$mobile" "$nomi" "$b/$input" \
+    --reference-image "$ref" --pattern "$input" --cores 2 --check-ops
+done
+python3 "$v" inputs "$b"/{photo,fixed,zeros,random,edges}
+python3 "$v" run "$chip" "$mobile" "$nomi" "$b/op52" \
+  --pattern zeros --cores 2 --check-ops --op 52
+```
+
+`inputs` はファーム、パック、コア数などを揃え、入力ごとの演算時間の中央値の差が大きい順に表示する。範囲が重なる場合はその旨も示す。番号は変換方法で変わるので、実際のレポートに合わせて選ぶ。
+
+`--input` は量子化済みの生データを受け取る。INT16 はリトルエンディアン。[写真変換](../tools/prepare_profile_photo.py) は既知のモデルをハッシュで識別し、対応するサイズ、色順、正規化、丸め規則で量子化する。必要なら `--crop LEFT TOP RIGHT BOTTOM` でリサイズ前の領域を指定できる。座標は元画像の左上が原点で、右端と下端は含めない。デコードやリサイズはホストで行う。実機のカメラ処理や検出精度は対象外。
+
+`--op` はホストで直前まで実行し、アリーナを復元して指定の演算を同じ配置で実行する。元の演算の書き込み結果とも照合する。入力の準備時間にはアリーナ全体の復元が入る。単体時間には呼び出しや同期も含む。前後の演算によるキャッシュ状態は再現しない。`ReadInput` 自体の単独実行と、モデル全体用の `--reference-image`、`--expected` の併用には対応しない。
+
+## 変更前後を比べる
+
+カーネルを変更したらホストと Nomi ファームを再ビルドし、先ほどと同じ条件で計測する。
+
+```sh
+cargo build --release --locked -p nomi-host
+idf.py -C tests/catalog -B "$b/nomi" build merge-bin
+python3 "$v" run "$chip" "$model" "$nomi" "$b/after" \
+  --reference-image "$ref" --check-ops
+python3 "$v" compare "$b/before" "$b/after" --require-new-firmware --max-regression-pct 0
+python3 "$v" html "$b/after" --baseline "$b/before" --output "$b/changes.html"
+```
+
+比較では入力、モデル、出力、回数、コア構成、エミュレータ、ターゲット設定を照合する。`--require-new-firmware` は Nomi ファームの SHA-256 が同一なら失敗する。カーネルの変更後に、古い結合済みバイナリを再計測してしまうのを防げる。ホスト側の変換だけを変更した場合はこの指定を外す。
+
+同一パックなら個々の演算の増減も表示する。変換方式が違う場合は意図を確認して `--allow-plan-change` を指定する。パックが異なるモデル全体の比較では、入力込みの時間と種類別の差を見る。単体再生でフィルターの配置を変更した場合は、元の入力、演算番号、正規化した演算の属性、実行直前のアリーナ全体と出力が一致したときだけ、復元時間を除いた実行時間を比べられる。`--max-regression-pct` は一つでも指定率を超えて遅くなれば非ゼロで終了する。小さな変動を改善と解釈する前に範囲と反復回数も確認する。
+
+## 作業領域の上限から候補を選ぶ
+
+```sh
+cat_model="$espdl/models/cat_detect/models/$chip/espdet_pico_224_224_cat.espdl"
+for plan in full small stream; do
+  python3 "$v" run "$chip" "$cat_model" "$nomi" "$b/cat-$plan" --plan "$plan" --check-ops
+done
+python3 "$v" choose "$b"/cat-{full,small,stream} --max-arena-bytes 310000 \
+  --min-worker-stack-bytes 512
+```
+
+同一ビルドで計測した候補から、指定した制約を満たして入力込みの中央値が最小の方式とコア数を表示する。この例の上限は 310,000 バイトで、2 コア時に必要なワーカーの未使用スタックを 512 バイトと仮定した。アリーナは活性値の領域だけで、Flash、スレッドのスタック、モデル管理領域などは別。候補がなければ失敗する。未知の入力や実機での最良構成を保証するものではない。
+
+選択したプランが別の入力でも速いかを確かめるには、`--holdout` に採点専用の計測を渡す。次の例は固定入力で 1 回選び、既定の合成入力とは異なる写真で採点する。写真に合わせた選び直しは行わない。採点側の同じ予算で実行できた最速の候補に比べ、遅れが 5% を超えると失敗する。
+
+```sh
+python3 tools/prepare_profile_photo.py "$cat_model" "$espdl/examples/cat_detect/main/cat.jpg" "$b/cat-photo.i8"
+for plan in full small stream; do
+  python3 "$v" run "$chip" "$cat_model" "$nomi" "$b/test-$plan" --plan "$plan" \
+    --input "$b/cat-photo.i8" --reference-image "$ref" --check-ops
+done
+python3 "$v" choose "$b"/cat-{full,small,stream} --max-arena-bytes 310000 \
+  --min-worker-stack-bytes 512 --holdout "$b"/test-{full,small,stream} --max-regret-pct 5
+```
+
+複数の採点用入力も渡せる。入力の SHA-256 ごとに、選択側と同じプランをすべて 1 件ずつ用意する。入力の使い回し、比較対象の欠落、パックやファームの違いを検出する。`choose --cores 2` と指定すると、両側で 2 コアの設定だけを選択・採点の対象にする。
+
+コンパイラの配置表も [verify_arena.py](../tools/verify_arena.py) で直接検査できる。ピーク時に生きている領域を大きい順に表示し、予約範囲の重なり、ビュー、寿命、領域再利用を検査する。Quint の導入は不要。
+
+```sh
+target/release/nomi-host compile-budget target/fixtures/yolo11n_320.onnx \
+  "$b/yolo.nomi" 8388608 --arena-report "$b/arena.json"
+python3 tools/verify_arena.py "$b/arena.json" --max-arena-bytes 8388608
+```
+
+## 複数モデルの順位
+
+```sh
+python3 "$v" catalog "$chip" "$espdl" "$nomi" "$b/catalog" \
+  --cores 2 --rounds 1 --reference-image "$ref" --check-ops --timeout 3600
+python3 "$v" rank "$b/catalog" --top 8
+python3 "$v" html "$b/catalog" "$b/photo" "$b/op52" --output "$b/index.html"
+```
+
+`catalog` は固定入力でカタログを順次実行する。`--filter human_face_detect` などでパスを絞れる。`--jobs` は並行するシミュレータの数。`--timeout` は各ファームの実行を待つホスト側の秒数。大きなモデルの全演算照合には時間がかかる。中断時は同じ引数で**出力先だけ新しく**し、`--reuse-from "$b/catalog"` を加える。完了済みのログ・バイナリのハッシュ・実行条件が一致した計測をコピーする。互換性がないものは失敗として記録する。
+
+`summary.csv` に成功、失敗した段階と原因、未対応を残す。`rank` と HTML は元の検証済みレポートから再集計する。各モデルの重みは同じで、使わない演算は 0% とする。たとえば平均 30% を占める処理だけが 2 倍速になれば、他の費用が一定の場合の短縮幅は平均 15%。これは優先順位を決めるための試算。1 回の計測は候補探しに使い、採用前に複数入力で反復し直す。
+
+別のビルドで同じカタログを `"$b/catalog-next"` に記録した場合は、次のように比較する。
+
+```sh
+python3 "$v" compare "$b/catalog" "$b/catalog-next" --allow-plan-change --top 8
+python3 "$v" html "$b/catalog-next" "$b/after" \
+  --baseline "$b/catalog" "$b/before" --allow-plan-change --output "$b/compare.html"
+```
+
+HTML では先頭から順に比較元と対応づける。モデルを増減率順に並べ、アリーナ、パック、ワーカーの空きスタックの差も確認できる。パックが一つでも変わると、そのカタログの変更前後は全件を入力込みで比較する。ESP-DL との速度比は、同じ入力方式の通常実行どうしで計算する。
+
+`inventory.json` は実行開始時の対象一覧。中断した行が欠けていれば未完了と表示する。比較は両方が完了し、成功したモデルの集合と、元からそのプランに未対応のモデルの集合がそれぞれ一致する場合に限る。失敗したモデルを黙って除外しない。時間やメモリは CSV の数値を信用せず、各ディレクトリの JSON と UART ログを再照合して取得する。

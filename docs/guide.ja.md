@@ -17,7 +17,9 @@ python3 tools/verify_yolo.py target/fixtures/yolo11n_320.onnx
 
 アプリに組み込む場合は `nomi-host compile MODEL.onnx MODEL.nomi` で変換する。ESP-IDF に `esp-idf/` を追加し、4 バイト境界のモデルをマップする。`nomi_model_info` の示す arena に入力を書き、`nomi_run`、`nomi_output_span` の順に呼ぶ。大きい画像には帯ごとに読む計画もある。INT8 YOLO11n 320 は 475 KiB の arena で各入力バイトを一度読み、5 入力の全ヘッドが ESP-DL と一致した。[入力方式ごとの時間とメモリ](../README.md#yolo11n-memory-versus-latency)
 
-配置を検査するには、コンパイル時の `--arena-report target/placement.json` で割り当て表を保存し、`python3 tools/verify_arena.py target/placement.json` を実行する。Quint 0.35.0 が各バッファの寿命と予約範囲を照合する。[配置仕様](../tests/quint/arena_certificate.qnt)
+配置を検査するには、コンパイル時の `--arena-report target/placement.json` で割り当て表を保存し、`python3 tools/verify_arena.py target/placement.json` を実行する。[配置検査](../tools/verify_arena.py) は Python 標準ライブラリだけで寿命、予約範囲、共有領域を照合し、同時使用量のピークに寄与するバッファを表示する。
+
+現在のビルドで推論時間を測る手順は [ESP-EMU で出力を検証して遅い演算を探す](verify-profile.ja.md) を参照。以下は README に掲載した旧ベンチマークの手順。
 
 ## MobileNetV2 と ESP-DL を比較する
 

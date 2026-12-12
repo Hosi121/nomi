@@ -4,13 +4,16 @@ Nomi is a Rust inference framework for ESP32-S3 and ESP32-P4. Its host compiler 
 
 ## Why Nomi?
 
-- **Know whether a model fits before flashing.** The compiler assigns temporary buffers by their last use. It fits FP32 YOLO11n at 704×704 in a 7,953,088-byte arena on the 8 MiB S3 emulator. [Memory planner](host/src/arena.rs) · [Quint placement checks](tests/quint)
+- **Know whether a model fits before flashing.** The compiler assigns temporary buffers by their last use. It fits FP32 YOLO11n at 704×704 in a 7,953,088-byte arena on the 8 MiB S3 emulator. [Memory planner](host/src/arena.rs) · [Check a memory plan](tools/verify_arena.py)
+- **Find the next operator to speed up.** Measure clean inference separately from operator timings, verify each destination against the host, and replay a slow operator with its original inputs. Compare two builds, rank costs across models, or open an offline HTML report. [Simulator guide (日本語)](docs/verify-profile.ja.md) · [Verifier](tools/verify_profile.py)
 - **Share work across two cores.** Both cores read the same weights and write separate output regions. A convolution can read its input branches directly, saving a copy. The second worker adds 4,748 bytes of internal heap in the detector example. [INT8 compiler](host/src/espdl) · [ESP kernels](esp-idf/isa)
 - **Run models larger than RAM.** The SD adapters stream weights for models including Depth Anything, Whisper and SmolVLM. A saved image embedding can serve later prompts. [Model recipes](models/README.md) · [SD firmware](examples/model-sd/README.md)
 
 ## Benchmark
 
 ### Nomi and ESP-DL on two INT8 models
+
+The table records the earlier ESP-EMU 1.4.0 baseline. For measurements of your current build, follow the [profile and verification guide](docs/verify-profile.ja.md).
 
 Median inference time in **milliseconds** over three runs of each model's quantized photograph. Both runtimes used ESP-IDF 5.5.2 and ESP-EMU 1.4.0. S3 ran at 160 MHz with 8 MiB PSRAM and P4 rev3 at 400 MHz with 32 MiB. These are emulator guest times. Physical-board latency and power remain unmeasured.
 
