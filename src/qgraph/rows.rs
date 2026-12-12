@@ -68,10 +68,10 @@ mod tests {
     use std::{thread, vec, vec::Vec};
 
     struct Threads;
-    impl RowExecutor<Portable> for Threads {
-        fn run<F>(&self, k: &Portable, out: &mut [i8], work: RowWork, job: F) -> Result<(), Error>
+    impl<K: Sync> RowExecutor<K> for Threads {
+        fn run<F>(&self, k: &K, out: &mut [i8], work: RowWork, job: F) -> Result<(), Error>
         where
-            F: Fn(&Portable, usize, &mut [i8]) -> Result<(), Error> + Sync,
+            F: Fn(&K, usize, &mut [i8]) -> Result<(), Error> + Sync,
         {
             let (row, split) = work.midpoint(out.len(), 0).expect("two complete bands");
             let (head, tail) = out.split_at_mut(split);
@@ -81,12 +81,310 @@ mod tests {
             })
         }
     }
+
+    #[test]
+    fn narrow_strips_match_portable_including_the_last_eight_channels() {
+        use crate::qgraph::{BlockKernel, ConvBlock};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        // Consume exactly the slices that the two PIE kernels receive.
+        struct Partial(AtomicUsize);
+        impl BlockKernel for Partial {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn convolve_partial(&self, b: &ConvBlock<'_>, out: &mut [i8]) -> bool {
+                b.visit_partial_strips(out, |s, dest, lanes| {
+                    assert_eq!(dest.len(), (s.pixels - 1) * s.output_pixel_stride + lanes);
+                    assert_eq!(s.input.as_ptr() as usize % 8, 0);
+                    assert_eq!(dest.as_ptr() as usize % 8, 0);
+                    assert_eq!(s.weights.as_ptr() as usize % lanes, 0);
+                    if lanes == 8 {
+                        self.0.fetch_add(s.pixels, Ordering::Relaxed);
+                    }
+                    for (p, pixel) in dest.chunks_mut(s.output_pixel_stride).enumerate() {
+                        for (lane, value) in pixel[..lanes].iter_mut().enumerate() {
+                            let mut sum = b.channels.bias[lane];
+                            for y in 0..s.rows {
+                                let start = p * s.input_pixel_stride + y * s.input_row_stride;
+                                let taps = if b.is_depthwise() {
+                                    s.columns
+                                } else {
+                                    s.input_channels
+                                };
+                                for t in 0..taps {
+                                    let x = if b.is_depthwise() {
+                                        t * s.input_channels + lane
+                                    } else {
+                                        t
+                                    };
+                                    let w = y * s.weight_row_stride + t * lanes + lane;
+                                    sum += i32::from(s.input[start + x]) * i32::from(s.weights[w]);
+                                }
+                            }
+                            *value = crate::quant::requantize(
+                                sum,
+                                b.channels.shifts[lane],
+                                b.channels.rounding,
+                            );
+                        }
+                    }
+                })
+            }
+        }
+        for (ic, oc, k, stride, pad, active) in [
+            (8, 8, 3, 1, 1, true),
+            (24, 24, 3, 2, 0, true),
+            (40, 40, 3, 2, 1, true),
+            (24, 24, 1, 1, 0, true),
+            (16, 24, 1, 1, 0, true),
+            (32, 24, 1, 1, 0, true),
+            (96, 20, 1, 1, 0, false),
+            (24, 23, 1, 1, 0, false),
+        ] {
+            let (h, w) = (9, 11);
+            let groups = if k == 1 { 1 } else { ic };
+            let n = h * w * ic;
+            let pixels = ((h + pad * 2 - k) / stride + 1) * ((w + pad * 2 - k) / stride + 1);
+            let count = pixels * oc;
+            let weights = k * k * ic / groups * oc;
+            let op = Op::Conv {
+                src: span(0, n),
+                dst: span(n, count),
+                weights: span(0, weights),
+                bias: span(weights, 4 * oc),
+                shifts: span(weights + 4 * oc, oc),
+                hwc: [h as u32, w as u32, ic as u32],
+                kernel: [k as u32; 2],
+                stride: [stride as u32; 2],
+                pad: [pad as u32; 2],
+                groups: groups as u32,
+                lut: None,
+            };
+            let mut data = vec![0u128; (weights + 5 * oc).div_ceil(16)];
+            let data = bytemuck::cast_slice_mut::<_, u8>(&mut data);
+            for (i, v) in data[..weights].iter_mut().enumerate() {
+                *v = (i * 31) as u8;
+            }
+            data[weights + 4 * oc..].fill(9);
+            let mut storage = vec![0u128; (n + count).div_ceil(16) + 1];
+            let actual = bytemuck::cast_slice_mut::<_, i8>(&mut storage);
+            for (i, v) in actual.iter_mut().enumerate() {
+                *v = (i * 37) as i8;
+            }
+            let mut expected = actual.to_vec();
+            op.execute(data, Rounding::HalfEven, &mut expected).unwrap();
+            let backend = Partial(AtomicUsize::new(0));
+            op.execute_with(data, Rounding::HalfEven, actual, &backend, &Threads)
+                .unwrap();
+            assert_eq!(
+                backend.0.load(Ordering::Relaxed),
+                if active { pixels } else { 0 }
+            );
+            assert_eq!(actual, expected);
+        }
+    }
     fn span(start: usize, len: usize) -> Span {
         Span {
             start: start as u32,
             len: len as u32,
         }
     }
+
+    #[test]
+    fn split_channel_scales_and_integer_average_match_exact_rounding() {
+        let n = 8 * 6 * 16;
+        let data: Vec<u8> = (0..16).map(|i| (i * 43) as u8).collect();
+        for round in [Rounding::HalfEven, Rounding::HalfUp] {
+            for op in [
+                Op::Mul {
+                    left: span(0, n),
+                    right: span(n, 16),
+                    dst: span(2 * n, n),
+                    shift: 7,
+                },
+                Op::Mul {
+                    left: span(0, n),
+                    right: span(n, n),
+                    dst: span(2 * n, n),
+                    shift: 6,
+                },
+                Op::PRelu {
+                    src: span(0, n),
+                    dst: span(2 * n, n),
+                    alpha: span(0, 16),
+                    positive: -2,
+                    negative: 5,
+                },
+                Op::AveragePool {
+                    src: span(0, n),
+                    dst: span(2 * n, n / 4),
+                    hwc: [8, 6, 16],
+                    kernel: [2, 2],
+                    stride: [2, 2],
+                    factor: 0.25,
+                },
+            ] {
+                let mut actual: Vec<i8> = (0..3 * n).map(|i| (i * 71 + i / 47) as i8).collect();
+                let mut expected = actual.clone();
+                op.execute(&data, round, &mut expected).unwrap();
+                op.execute_with(&data, round, &mut actual, &Portable, &Threads)
+                    .unwrap();
+                assert_eq!(actual, expected);
+                if matches!(op, Op::AveragePool { .. }) {
+                    for (i, &v) in actual[2 * n..2 * n + n / 4].iter().enumerate() {
+                        let at = (i / 48) * 192 + (i / 16 % 3) * 32 + i % 16;
+                        let sum: f32 = [0, 16, 96, 112]
+                            .iter()
+                            .map(|d| f32::from(actual[at + d]))
+                            .sum();
+                        assert_eq!(v, round.to_i8(sum * 0.25));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int16_windows_match_scalar_at_padded_edges_and_across_temporal_splits() {
+        use crate::qgraph::{
+            BlockKernel,
+            wide::{Pointwise16, WideOp, shifted},
+        };
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Rows(AtomicUsize);
+        impl BlockKernel for Rows {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn pointwise16(&self, block: &Pointwise16<'_>, out: &mut [u8]) -> bool {
+                let windows = block
+                    .input
+                    .windows(block.filter.len())
+                    .step_by(block.input_stride);
+                let cells = out.chunks_mut(block.output_stride);
+                assert_eq!(windows.len(), cells.len());
+                let word = |b: &[u8]| i64::from(i16::from_le_bytes([b[0], b[1]]));
+                for (x, cell) in windows.zip(cells) {
+                    let sum = x
+                        .chunks_exact(2)
+                        .zip(block.filter.chunks_exact(2))
+                        .fold(block.bias, |sum, (a, b)| sum + word(a) * word(b));
+                    let v = shifted(sum, block.shift, block.rounding);
+                    cell[..2].copy_from_slice(&if block.relu { v.max(0) } else { v }.to_le_bytes());
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+        }
+        for (h, w, c, kh, kw, stride, pad) in [
+            (9, 13, 3, 3, 3, 2, 1),
+            (3, 2, 3, 3, 3, 1, 2),
+            (1, 19, 16, 1, 5, 1, 0),
+        ] {
+            let oc = 7;
+            let pixels = ((h + 2 * pad - kh) / stride + 1) * ((w + 2 * pad - kw) / stride + 1);
+            let size = 2 * h * w * c;
+            let bytes = 2 * pixels * oc;
+            let weights = 2 * c * kh * kw * oc;
+            let mut bank: Vec<u8> = (0..weights).map(|i| (i * 37 + i / 5) as u8).collect();
+            for b in 0..oc {
+                bank.extend_from_slice(&(b as i64 * 393728 - 600123).to_le_bytes());
+            }
+            bank.extend((0..oc).map(|i| 15 + i as u8));
+            for rounding in [Rounding::HalfEven, Rounding::HalfUp] {
+                let op = Op::Wide(WideOp::Conv {
+                    src: span(0, size),
+                    dst: span(size, bytes),
+                    filter: span(0, weights),
+                    bias: span(weights, 8 * oc),
+                    shifts: span(weights + 8 * oc, oc),
+                    hwc: [h as u32, w as u32, c as u32],
+                    kernel: [kh as u32, kw as u32],
+                    pad: [pad as u32; 2],
+                    stride: [stride as u32; 2],
+                    groups: 1,
+                    relu: rounding == Rounding::HalfUp,
+                    weight8: false,
+                    activation8: false,
+                    dilation: 1,
+                });
+                let mut actual: Vec<i8> = (0..size + bytes + 1)
+                    .map(|i| (i * 77 + i / 3) as i8)
+                    .collect();
+                let mut expected = actual.clone();
+                let backend = Rows(AtomicUsize::new(0));
+                op.execute(&bank, rounding, &mut expected).unwrap();
+                op.execute_with(&bank, rounding, &mut actual, &backend, &Threads)
+                    .unwrap();
+                assert_eq!(backend.0.load(Ordering::Relaxed), pixels * oc);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn split_wide_convolutions_keep_pixel_origins_and_signed_dot_products() {
+        use crate::qgraph::{BlockKernel, wide::WideOp};
+        struct ScalarDots;
+        impl BlockKernel for ScalarDots {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn wide_dot(&self, x: &[u8], w: &[u8], [aw, ww]: [usize; 2]) -> Option<i64> {
+                let value = |v: &[u8]| match v {
+                    [a] => i64::from(*a as i8),
+                    [a, b] => i64::from(i16::from_le_bytes([*a, *b])),
+                    _ => panic!(),
+                };
+                assert_eq!(x.len() / aw, w.len() / ww);
+                Some(
+                    x.chunks_exact(aw)
+                        .zip(w.chunks_exact(ww))
+                        .map(|(a, b)| value(a) * value(b))
+                        .sum(),
+                )
+            }
+        }
+        for (aw, ww) in [(2, 2), (2, 1), (1, 1), (1, 2)] {
+            let n = 9 * 16 * aw;
+            let output = 9 * 6 * aw;
+            let weight = 6 * 3 * 8 * ww;
+            let mut data: Vec<u8> = (0..weight).map(|i| (i * 331) as u8).collect();
+            data.extend_from_slice(&[0; 48]);
+            data.extend_from_slice(&[if ww + aw == 4 { 20 } else { 12 }; 6]);
+            let op = Op::Wide(WideOp::Conv {
+                src: span(0, n),
+                dst: span(n, output),
+                filter: span(0, weight),
+                bias: span(weight, 48),
+                shifts: span(weight + 48, 6),
+                hwc: [1, 9, 16],
+                kernel: [1, 3],
+                pad: [0, 2],
+                stride: [1, 1],
+                groups: 2,
+                relu: false,
+                weight8: ww == 1,
+                activation8: aw == 1,
+                dilation: 2,
+            });
+            let mut actual: Vec<i8> = (0..n + output + 1).map(|i| (i * 71) as i8).collect();
+            let mut expected = actual.clone();
+            op.execute(&data, Rounding::HalfEven, &mut expected)
+                .unwrap();
+            op.execute_with(
+                &data,
+                Rounding::HalfEven,
+                &mut actual,
+                &ScalarDots,
+                &Threads,
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     fn compare(op: Op, input: usize, output: usize, oc: usize, weights: usize) {
         let mut bank = vec![0u32; (5 * oc + weights).div_ceil(4)];
         let data = bytemuck::cast_slice_mut::<_, u8>(&mut bank);
@@ -223,6 +521,146 @@ mod tests {
                 lut: None,
             };
             compare(op, a + b, output, oc, n);
+        }
+    }
+    #[test]
+    fn wide_lookup_keeps_ties_endpoints_and_split_origins() {
+        use crate::qgraph::wide::{Binary, Operand, WideOp};
+        let n = 65536;
+        let mut arena = vec![0i8; 4 * n];
+        for (chunk, v) in arena.chunks_exact_mut(2).zip(i16::MIN..=i16::MAX) {
+            chunk.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
+        }
+        for intervals in [1usize, 2048, 65536] {
+            let table: Vec<u8> = (0..=intervals)
+                .flat_map(|i| (i as u16).to_le_bytes())
+                .collect();
+            let op = Op::Wide(WideOp::Lookup {
+                src: span(0, 2 * n),
+                dst: span(2 * n, 2 * n),
+                table: span(0, table.len()),
+            });
+            for mode in [Rounding::HalfEven, Rounding::HalfUp] {
+                op.execute_with(&table, mode, &mut arena, &Portable, &Threads)
+                    .unwrap();
+                let step = n / intervals;
+                for (i, v) in bytemuck::cast_slice::<i8, u8>(&arena[2 * n..])
+                    .chunks_exact(2)
+                    .enumerate()
+                {
+                    let floor = i / step;
+                    let r = i % step;
+                    let up = r * 2 > step
+                        || r * 2 == step && (mode == Rounding::HalfUp || floor % 2 == 1);
+                    assert_eq!(
+                        u16::from_le_bytes([v[0], v[1]]) as usize,
+                        floor + usize::from(up)
+                    );
+                }
+            }
+        }
+        // Second worker starts inside the seven-element periodic operand.
+        let bytes = 7 * 5 * 2;
+        for kind in [Binary::Add, Binary::Sub, Binary::Mul, Binary::Div] {
+            let op = Op::Wide(WideOp::Binary {
+                left: span(0, bytes),
+                right: Operand::Constant(span(0, 14)),
+                dst: span(bytes, bytes),
+                kind,
+                factor: 0.005,
+            });
+            let mut actual: Vec<i8> = (0..bytes * 2).map(|i| (i * 31) as i8).collect();
+            let mut expected = actual.clone();
+            let b: Vec<u8> = (1i16..=7).flat_map(|i| (i * 113).to_le_bytes()).collect();
+            op.execute(&b, Rounding::HalfEven, &mut expected).unwrap();
+            op.execute_with(&b, Rounding::HalfEven, &mut actual, &Portable, &Threads)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
+    fn attention_splits_inside_a_head_and_preserves_the_last_key_tile() {
+        use crate::qgraph::{BlockKernel, attention::Attention};
+        struct Dots;
+        impl BlockKernel for Dots {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn wide_dot(&self, a: &[u8], b: &[u8], widths: [usize; 2]) -> Option<i64> {
+                assert!(matches!(widths, [1, 1] | [2, 2]));
+                let v = |x: &[u8]| {
+                    if x.len() == 1 {
+                        i64::from(x[0] as i8)
+                    } else {
+                        i64::from(i16::from_le_bytes([x[0], x[1]]))
+                    }
+                };
+                Some(
+                    a.chunks_exact(widths[0])
+                        .zip(b.chunks_exact(widths[1]))
+                        .map(|(x, y)| v(x) * v(y))
+                        .sum(),
+                )
+            }
+            fn weighted_sum(&self, acc: &mut [i32], f: &[i8], values: &[i8]) -> bool {
+                assert!(f.iter().all(|e| *e >= 0));
+                if f.len() != 64 {
+                    return false;
+                }
+                for (&e, row) in f.iter().zip(values.chunks_exact(acc.len())) {
+                    for (a, &x) in acc.iter_mut().zip(row) {
+                        *a += i32::from(x) * i32::from(e);
+                    }
+                }
+                true
+            }
+            fn weighted_sum16(&self, acc: &mut [i64], f: &[u32], values: &[i8]) -> bool {
+                assert!(f.len().is_multiple_of(8));
+                assert_eq!(values.len(), 2 * acc.len() * f.len());
+                assert_eq!(acc.as_ptr() as usize % 16, 0);
+                for (&weight, row) in f.iter().zip(values.chunks_exact(acc.len() * 2)) {
+                    assert!(weight < 1 << 30);
+                    let low = i64::from((weight & 32767) as i16);
+                    let high = i64::from((weight >> 15) as i16);
+                    for (a, x) in acc.iter_mut().zip(row.chunks_exact(2)) {
+                        let x = i64::from(i16::from_le_bytes([x[0] as u8, x[1] as u8]));
+                        *a += low * x + ((high * x) << 15);
+                    }
+                }
+                true
+            }
+        }
+        let mut params = vec![0f32; 2048 + 128];
+        for (i, x) in params[..2048].iter_mut().enumerate() {
+            *x = libm::expf(-(i as f32) / 64.);
+        }
+        let bank = bytemuck::cast_slice_mut::<_, u8>(&mut params);
+        for (wide, width, peak) in [(false, 64, 127u8), (false, 32, 255), (true, 24, 127)] {
+            for (i, x) in bank[8192..].iter_mut().enumerate() {
+                *x = peak.saturating_sub((i / 2) as u8);
+            }
+            let n = 65 * 3 * width * (1 + usize::from(wide));
+            let op = Op::Attention(Attention {
+                qkv: [span(0, n), span(n, n), span(2 * n, n)],
+                dst: span(3 * n, n),
+                heads: 3,
+                width: width as u32,
+                wide,
+                exp_table: span(0, 8192),
+                score_table: span(8192, 512),
+                index_shift: 10,
+                logit_scale: if wide { 1e-9 } else { 1e-5 },
+                value_scale: 0.25,
+                output_scale: 2.,
+            });
+            let mut actual: Vec<i8> = (0..n * 4).map(|i| (i * 13 + i / 17) as i8).collect();
+            let mut expected = actual.clone();
+            op.execute(bank, Rounding::HalfEven, &mut expected).unwrap();
+            op.execute_with(bank, Rounding::HalfEven, &mut actual, &Dots, &Threads)
+                .unwrap();
+            assert_eq!(actual, expected);
         }
     }
 }

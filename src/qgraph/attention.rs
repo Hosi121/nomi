@@ -1,12 +1,19 @@
 //! Quantized self-attention with a 64-key online softmax tile. Each query
 //! keeps one row of accumulators, independently of the sequence length.
-use super::{product, wide::round_f32};
+use super::{Aligned, BlockKernel, RowExecutor, RowWork, product, wide::round_f32};
 use crate::{
     Error,
     graph::{Span, separate},
     quant::Rounding,
 };
 use serde::{Deserialize, Serialize};
+
+// These three operations are fused in the reference as well. This is
+// independent of the optional pointwise contraction policy.
+#[cfg(not(all(feature = "esp32p4-fp", target_arch = "riscv32")))]
+use libm::fmaf as fused;
+#[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+use nomi_esp_kernels::mul_add as fused;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Attention {
@@ -29,7 +36,7 @@ fn interpolated(table: &[f32], distance: f32) -> f32 {
     if i == 1024 {
         return table[i];
     }
-    libm::fmaf(table[i + 1] - table[i], pos - i as f32, table[i])
+    fused(table[i + 1] - table[i], pos - i as f32, table[i])
 }
 
 fn precise(table: &[f32], distance: f32) -> f32 {
@@ -47,22 +54,33 @@ fn byte_row(
     values: &[i8],
     out: &mut [i8],
     a: &Attention,
-    table: &[f32],
-    scores: &[u8],
+    (table, scores): (&[f32], &[u8]),
+    backend: &impl BlockKernel,
 ) {
     let width = query.len();
     let mut peak = i32::MIN;
     let mut sum = 0.;
-    let mut acc = [0i32; 64];
+    let mut acc = Aligned([0i32; 64]);
+    let acc = &mut acc.0[..width];
     let mut dots = [0i32; 64];
+    let mut factors = Aligned([0i8; 64]);
     for (k, v) in keys.chunks(width * 64).zip(values.chunks(width * 64)) {
         let mut next = peak;
         for (dot, key) in dots.iter_mut().zip(k.chunks_exact(width)) {
-            *dot = query
-                .iter()
-                .zip(key)
-                .map(|(&x, &y)| i32::from(x) * i32::from(y))
-                .sum();
+            *dot = backend
+                .wide_dot(
+                    bytemuck::cast_slice(query),
+                    bytemuck::cast_slice(key),
+                    [1, 1],
+                )
+                .map(|d| d as i32)
+                .unwrap_or_else(|| {
+                    query
+                        .iter()
+                        .zip(key)
+                        .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                        .sum()
+                });
             next = next.max(*dot);
         }
         if peak != i32::MIN && next > peak {
@@ -74,18 +92,23 @@ fn byte_row(
         }
         peak = next;
         let mut subtotal = 0u32;
-        for (&dot, value) in dots.iter().zip(v.chunks_exact(width)) {
+        let factors = &mut factors.0[..v.len() / width];
+        for (&dot, factor) in dots.iter().zip(factors.iter_mut()) {
             let idx = (((peak - dot) as u32) >> a.index_shift).min(511) as usize;
-            let e = i32::from(scores[idx]);
-            subtotal += e as u32;
-            for (t, &x) in acc.iter_mut().zip(value) {
-                *t += e * i32::from(x);
+            *factor = scores[idx] as i8;
+            subtotal += u32::from(scores[idx]);
+        }
+        if factors.iter().any(|&e| e < 0) || !backend.weighted_sum(acc, factors, v) {
+            for (&e, value) in factors.iter().zip(v.chunks_exact(width)) {
+                for (t, &x) in acc.iter_mut().zip(value) {
+                    *t += i32::from(e as u8) * i32::from(x);
+                }
             }
         }
-        sum = libm::fmaf(subtotal as f32, 1. / 127., sum);
+        sum = fused(subtotal as f32, 1. / 127., sum);
     }
     let inv = (a.value_scale * (1. / 127.)) / sum;
-    for (o, v) in out.iter_mut().zip(acc) {
+    for (o, &v) in out.iter_mut().zip(acc.iter()) {
         *o = Rounding::HalfEven.to_i8(v as f32 * inv * a.output_scale);
     }
 }
@@ -93,7 +116,15 @@ fn half(bytes: &[i8]) -> i32 {
     i32::from(i16::from_le_bytes([bytes[0] as u8, bytes[1] as u8]))
 }
 
-fn word_row(q: &[i8], keys: &[i8], values: &[i8], out: &mut [i8], a: &Attention, table: &[f32]) {
+fn word_row(
+    q: &[i8],
+    keys: &[i8],
+    values: &[i8],
+    out: &mut [i8],
+    a: &Attention,
+    table: &[f32],
+    backend: &impl BlockKernel,
+) {
     let width = q.len() / 2;
     let shift = width.next_power_of_two().trailing_zeros();
     let unit = 1i64 << shift;
@@ -105,11 +136,14 @@ fn word_row(q: &[i8], keys: &[i8], values: &[i8], out: &mut [i8], a: &Attention,
     for (k, v) in keys.chunks(q.len() * 64).zip(values.chunks(q.len() * 64)) {
         let mut next = peak;
         for (score, key) in scores.iter_mut().zip(k.chunks_exact(q.len())) {
-            let dot: i64 = q
-                .chunks_exact(2)
-                .zip(key.chunks_exact(2))
-                .map(|(x, y)| i64::from(half(x)) * i64::from(half(y)))
-                .sum();
+            let dot: i64 = backend
+                .wide_dot(bytemuck::cast_slice(q), bytemuck::cast_slice(key), [2, 2])
+                .unwrap_or_else(|| {
+                    q.chunks_exact(2)
+                        .zip(key.chunks_exact(2))
+                        .map(|(x, y)| i64::from(half(x)) * i64::from(half(y)))
+                        .sum()
+                });
             let floor = dot >> shift;
             let rem = dot & (unit - 1);
             let rounded = floor + i64::from(2 * rem > unit || (2 * rem == unit && floor & 1 != 0));
@@ -124,18 +158,38 @@ fn word_row(q: &[i8], keys: &[i8], values: &[i8], out: &mut [i8], a: &Attention,
             }
         }
         peak = next;
-        let mut totals = [0i64; 64];
+        let mut totals = Aligned([0i64; 64]);
+        let totals = &mut totals.0[..width];
+        let mut weights = [0u32; 64];
+        let weights = &mut weights[..v.len() / q.len()];
         let mut sum_scaled = sum * 536870912.;
-        for (&score, row) in scores.iter().zip(v.chunks_exact(q.len())) {
+        for (&score, weight) in scores.iter().zip(weights.iter_mut()) {
             let e = precise(table, peak - score) * 536870912.;
             sum_scaled += e;
-            for (t, x) in totals.iter_mut().zip(row.chunks_exact(2)) {
-                *t += (e as i64) * i64::from(half(x));
+            // Keep the original floating-point sum, including weights that
+            // truncate to zero. Only the following integer products commute.
+            *weight = e as u32;
+        }
+        let full = weights.len() / 8 * 8;
+        let done =
+            if full > 0 && backend.weighted_sum16(totals, &weights[..full], &v[..full * q.len()]) {
+                full
+            } else {
+                0
+            };
+        for (&weight, row) in weights[done..]
+            .iter()
+            .zip(v[done * q.len()..].chunks_exact(q.len()))
+        {
+            if weight != 0 {
+                for (t, x) in totals.iter_mut().zip(row.chunks_exact(2)) {
+                    *t += i64::from(weight) * i64::from(half(x));
+                }
             }
         }
         sum = sum_scaled * (1. / 536870912.);
-        for (v, total) in acc[..width].iter_mut().zip(totals) {
-            *v = libm::fmaf(total as f32, a.value_scale * (1. / 536870912.), *v);
+        for (v, &total) in acc[..width].iter_mut().zip(totals.iter()) {
+            *v = fused(total as f32, a.value_scale * (1. / 536870912.), *v);
         }
     }
     let inv = 1. / sum;
@@ -147,11 +201,13 @@ fn word_row(q: &[i8], keys: &[i8], values: &[i8], out: &mut [i8], a: &Attention,
 }
 
 impl Attention {
-    pub(super) fn execute(
+    pub(super) fn execute<K: BlockKernel>(
         &self,
         bank: &[u8],
         round: Rounding,
         arena: &mut [i8],
+        backend: &K,
+        executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         let (sources, out) = separate(arena, self.dst)?;
         let [q, k, v] = self.qkv.map(|s| sources.get(s));
@@ -182,23 +238,37 @@ impl Attention {
         let table: &[f32] = bytemuck::try_cast_slice(self.exp_table.read(bank)?)
             .map_err(|_| Error::InvalidModel)?;
         let scores = self.score_table.read(bank)?;
-        if table.len() != 2048 || (!self.wide && scores.len() != 512) {
+        if table.len() != 2048
+            || (!self.wide && scores.len() != 512)
+            || (self.wide && table.iter().any(|&e| !(0.0..=1.0).contains(&e)))
+        {
             return Err(Error::Length);
         }
-        for h in 0..heads {
-            let span = h * tokens * pitch..(h + 1) * tokens * pitch;
-            let (k, v) = (&k[span.clone()], &v[span.clone()]);
-            for (q, o) in q[span.clone()]
-                .chunks_exact(pitch)
-                .zip(out[span].chunks_exact_mut(pitch))
-            {
-                if self.wide {
-                    word_row(q, k, v, o, self, table);
-                } else {
-                    byte_row(q, k, v, o, self, table, scores);
-                }
-            }
+        if !self.wide && scores.iter().any(|&e| e > 127) && tokens > i32::MAX as usize / (255 * 128)
+        {
+            return Err(Error::InvalidQuantization);
         }
-        Ok(())
+        // Split only independent queries. The online softmax always visits keys
+        // in the original order, including the final incomplete tile.
+        executor.run(
+            backend,
+            out,
+            RowWork::new(pitch, tokens),
+            |backend, first, band| {
+                for (index, o) in band.chunks_exact_mut(pitch).enumerate() {
+                    let row = first + index;
+                    let h = row / tokens;
+                    let span = h * tokens * pitch..(h + 1) * tokens * pitch;
+                    let (k, v) = (&k[span.clone()], &v[span]);
+                    let q = &q[row * pitch..][..pitch];
+                    if self.wide {
+                        word_row(q, k, v, o, self, table, backend);
+                    } else {
+                        byte_row(q, k, v, o, self, (table, scores), backend);
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 }

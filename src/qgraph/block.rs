@@ -2,7 +2,7 @@
 use crate::{conv::Conv2d, quant::Rounding};
 
 /// One already-validated output-channel block. Weights are tap-major with
-/// sixteen adjacent output lanes. Depthwise blocks have one tap per kernel cell.
+/// 16 lanes or a final 8-lane tail. Depthwise blocks have one tap per kernel cell.
 pub struct ConvBlock<'a> {
     pub(super) spec: Conv2d,
     pub(super) first_row: usize,
@@ -16,8 +16,8 @@ pub struct ConvBlock<'a> {
     pub channels: ChannelBlock<'a>,
 }
 
-/// Parameters for sixteen output channels. Each tap contributes a row of
-/// sixteen weights in lane order.
+/// Parameters for up to sixteen output channels. Each tap contributes a row
+/// of sixteen weights, or eight in the final block of a partial convolution.
 #[derive(Clone, Copy)]
 pub struct ChannelBlock<'a> {
     pub weights: &'a [i8],
@@ -60,9 +60,13 @@ type PatchVisitor<'a> = dyn FnMut(&[i8], &mut [i8]) + 'a;
 pub type RgbStrip<'a> = SmallStrip<'a>;
 type SmallVisitor<'a> = dyn FnMut(SmallStrip<'_>, usize, usize, &mut [i8]) -> bool + 'a;
 
-// The three source rows of an interior 3x3 patch have a fixed byte width.
+/// Maximum aligned patch in bytes, covering a 3×3 window through 65 channels.
+pub const PATCH_CAPACITY: usize = (3usize * 3 * 65).next_multiple_of(16);
+
+// Source rows of an interior patch have a fixed byte width.
 // Trailing padded taps retain the zeros set when the patch was allocated.
-fn gather_rows<const BYTES: usize>(
+#[inline(never)]
+fn gather_rows<const BYTES: usize, const ROWS: usize>(
     input: &[i8],
     pitch: usize,
     step: usize,
@@ -73,7 +77,7 @@ fn gather_rows<const BYTES: usize>(
 ) {
     for (x, cell) in cells.chunks_exact_mut(channels).enumerate() {
         let start = x * step;
-        for r in 0..3 {
+        for r in 0..ROWS {
             patch[r * BYTES..][..BYTES].copy_from_slice(&input[r * pitch + start..][..BYTES]);
         }
         visit(patch, cell);
@@ -187,6 +191,32 @@ impl GatheredBlock<'_> {
         direct: &mut SmallVisitor<'_>,
         visit: &mut PatchVisitor<'_>,
     ) {
+        if self.padded <= 224 {
+            self.gather::<224>(out, direct, visit);
+        } else {
+            self.gather::<PATCH_CAPACITY>(out, direct, visit);
+        }
+    }
+
+    // Keep a large patch off the worker stack for smaller filters.
+    #[inline(never)]
+    fn gather<const N: usize>(
+        &self,
+        out: &mut [i8],
+        direct: &mut SmallVisitor<'_>,
+        visit: &mut PatchVisitor<'_>,
+    ) {
+        self.visit_bands(out, direct, visit, &mut super::Aligned([0; N]).0);
+    }
+
+    #[inline(never)]
+    fn visit_bands(
+        &self,
+        out: &mut [i8],
+        direct: &mut SmallVisitor<'_>,
+        visit: &mut PatchVisitor<'_>,
+        work: &mut [i8],
+    ) {
         let i = self.spec.input();
         let o = self.spec.output();
         let first = self.first_channel;
@@ -211,12 +241,9 @@ impl GatheredBlock<'_> {
             return;
         }
         let taps = kh * kw * i.channels;
-        let mut work = super::Aligned([0; 144]);
-        let fast_rows = kh == 3
-            && kw == 3
-            && i.width >= kw
+        let fast_rows = i.width >= kw
             && i.height >= kh
-            && matches!(i.channels, 3 | 8 | 16);
+            && matches!((kh, kw, i.channels), (3, 3, 3 | 8 | 16 | 24) | (7, 7, 3));
         let inner_start = px.div_ceil(sx).min(o.width);
         let inner_end = if fast_rows {
             ((i.width + px - kw) / sx + 1).min(o.width)
@@ -230,7 +257,7 @@ impl GatheredBlock<'_> {
             let ky1 = (i.height + py).saturating_sub(y * sy).min(kh);
             let mut col = 0;
             while col < o.width {
-                if ky0 == 0 && ky1 == 3 && col == inner_start && col < inner_end {
+                if ky0 == 0 && ky1 == kh && col == inner_start && col < inner_end {
                     let start = (y * sy - py) * pitch + (col * sx - px) * i.channels;
                     let input = &self.input[start..];
                     let cells = &mut dest[col * o.channels..inner_end * o.channels];
@@ -240,8 +267,9 @@ impl GatheredBlock<'_> {
                         0
                     };
                     let lanes = end - first;
-                    if ((i.channels == 3 && o.channels.is_multiple_of(16) && lanes == 16)
-                        || matches!((i.channels, o.channels), (8, 16) | (16, 8)))
+                    if kh == 3
+                        && ((i.channels == 3 && o.channels.is_multiple_of(16) && lanes == 16)
+                            || matches!((i.channels, o.channels), (8, 16) | (16, 8)))
                         && self.input.as_ptr() as usize & 15 == 0
                         && (cells.as_ptr() as usize).is_multiple_of(lanes)
                     {
@@ -267,15 +295,23 @@ impl GatheredBlock<'_> {
                             continue;
                         }
                     }
-                    let patch = &mut work.0[..self.padded];
+                    let patch = &mut work[..self.padded];
                     match kw * i.channels {
-                        9 => gather_rows::<9>(input, pitch, step, cells, o.channels, patch, visit),
-                        24 => {
-                            gather_rows::<24>(input, pitch, step, cells, o.channels, patch, visit)
+                        9 => {
+                            gather_rows::<9, 3>(input, pitch, step, cells, o.channels, patch, visit)
                         }
-                        48 => {
-                            gather_rows::<48>(input, pitch, step, cells, o.channels, patch, visit)
-                        }
+                        21 => gather_rows::<21, 7>(
+                            input, pitch, step, cells, o.channels, patch, visit,
+                        ),
+                        24 => gather_rows::<24, 3>(
+                            input, pitch, step, cells, o.channels, patch, visit,
+                        ),
+                        48 => gather_rows::<48, 3>(
+                            input, pitch, step, cells, o.channels, patch, visit,
+                        ),
+                        72 => gather_rows::<72, 3>(
+                            input, pitch, step, cells, o.channels, patch, visit,
+                        ),
                         _ => unreachable!(),
                     }
                     col = inner_end;
@@ -284,7 +320,7 @@ impl GatheredBlock<'_> {
                 let kx0 = px.saturating_sub(col * sx).min(kw);
                 let kx1 = (i.width + px).saturating_sub(col * sx).min(kw);
                 if ky0 != 0 || ky1 != kh || kx0 != 0 || kx1 != kw {
-                    work.0[..taps].fill(0);
+                    work[..taps].fill(0);
                 }
                 if kx1 > kx0 {
                     for ky in ky0..ky1 {
@@ -292,11 +328,11 @@ impl GatheredBlock<'_> {
                         let start =
                             ((y * sy + ky - py) * i.width + col * sx + kx0 - px) * i.channels;
                         let dst = (ky * kw + kx0) * i.channels;
-                        work.0[dst..dst + n].copy_from_slice(&self.input[start..start + n]);
+                        work[dst..dst + n].copy_from_slice(&self.input[start..start + n]);
                     }
                 }
                 visit(
-                    &work.0[..self.padded],
+                    &work[..self.padded],
                     &mut dest[col * o.channels..][..o.channels],
                 );
                 col += 1;
@@ -305,9 +341,9 @@ impl GatheredBlock<'_> {
     }
 }
 
-/// A horizontal run whose pixels see the same clipped filter rectangle.
+/// A run whose pixels see the same clipped filter rectangle.
 /// Strides are bytes. Slices include only the span up to the last accessible
-/// lane. A depthwise tap reads 16 channels at an input pixel.
+/// lane. A depthwise tap reads only the live lanes at an input pixel.
 pub struct ConvStrip<'a> {
     pub input: &'a [i8],
     pub weights: &'a [i8],
@@ -353,6 +389,66 @@ impl ConvBlock<'_> {
         ]
     }
 
+    /// Eligible dense filters may end mid-vector without weight padding.
+    pub fn supports_compact_patches(&self, out: &[i8]) -> bool {
+        let o = self.spec.output();
+        let taps = self.spec.weight_elements() / o.channels;
+        let pitch = o.width * o.channels;
+        !self.is_depthwise()
+            && self.lanes() == 16
+            && (16..=PATCH_CAPACITY).contains(&taps)
+            && out.len().is_multiple_of(pitch)
+            && out.len() / pitch <= o.height.saturating_sub(self.first_row)
+    }
+
+    /// Gather a compact dense filter's patch without adding zeros to the
+    /// stored weights. Each input is 16-byte aligned but may end mid-vector.
+    pub fn visit_compact_patches(
+        &self,
+        out: &mut [i8],
+        mut visit: impl FnMut(&[i8], &mut [i8]),
+    ) -> bool {
+        if !self.supports_compact_patches(out) {
+            return false;
+        }
+        GatheredBlock {
+            spec: self.spec,
+            first_channel: self.base,
+            first_row: self.first_row,
+            input: self.input,
+            padded: self.spec.weight_elements() / self.spec.output().channels,
+            channels: self.channels,
+        }
+        .visit_rows(out, &mut |_, _, _, _| false, &mut visit);
+        true
+    }
+
+    /// Check for dense filters with aligned input pixels, sixteen
+    /// weights per tap and a possibly shorter output block.
+    pub fn supports_padded_windows(&self) -> bool {
+        let i = self.spec.input();
+        let [kh, kw] = self.spec.kernel;
+        let [py, px] = self.spec.padding;
+        !self.is_depthwise()
+            && i.channels.is_multiple_of(16)
+            && self.channels.weights.len() / 16 == kh * kw * i.channels
+            && (self.input.as_ptr() as usize | self.channels.weights.as_ptr() as usize) & 15 == 0
+            && i.height >= kh
+            && i.width >= kw
+            && py < kh
+            && px < kw
+    }
+
+    /// Write only the live output lanes of each window. The input and
+    /// weights already consist of complete vectors, including clipped rows.
+    pub fn visit_padded_windows(
+        &self,
+        out: &mut [i8],
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+    ) -> bool {
+        self.supports_padded_windows() && self.strips(out, 16, true, visit)
+    }
+
     /// PIE loads require an aligned channel block at every visited pixel.
     /// Very large padding can create completely empty windows. The general
     /// convolution path handles those and any short or unaligned channel block.
@@ -387,13 +483,131 @@ impl ConvBlock<'_> {
     pub fn visit_strips(
         &self,
         output: &mut [i8],
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+    ) -> bool {
+        self.supports_aligned_strips(output) && self.strips(output, 16, false, visit)
+    }
+
+    /// Like visit_strips, but group consecutive border pixels down
+    /// a column. The visitor must honor both strides, with no ordering assumption.
+    pub fn visit_batched_strips(
+        &self,
+        output: &mut [i8],
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+    ) -> bool {
+        self.supports_aligned_strips(output) && self.strips(output, 16, true, visit)
+    }
+
+    /// Number of live activation and weight lanes per tap.
+    pub fn lanes(&self) -> usize {
+        (self.spec.output().channels - self.base).min(16)
+    }
+
+    /// Visit 8-byte aligned activations. The last argument gives the number
+    /// of live lanes per tap (8 or 16), with no implicit padding. Respect
+    /// both strides as in visit_batched_strips.
+    pub fn visit_partial_strips(
+        &self,
+        output: &mut [i8],
+        mut visit: impl FnMut(ConvStrip<'_>, &mut [i8], usize),
+    ) -> bool {
+        let i = self.spec.input();
+        let oc = self.spec.output().channels;
+        let [kh, kw] = self.spec.kernel;
+        let [py, px] = self.spec.padding;
+        let lanes = self.lanes();
+        if oc % 16 != 8
+            || !i.channels.is_multiple_of(8)
+            || (self.input.as_ptr() as usize | output.as_ptr() as usize) & 7 != 0
+            || !(self.channels.weights.as_ptr() as usize).is_multiple_of(lanes)
+            || i.height < kh
+            || i.width < kw
+            || py >= kh
+            || px >= kw
+            || (!self.is_depthwise() && ([kh, kw] != [1, 1] || self.spec.stride != [1, 1]))
+        {
+            return false;
+        }
+        self.strips(output, lanes, true, |strip, dst| visit(strip, dst, lanes))
+    }
+
+    fn strips(
+        &self,
+        output: &mut [i8],
+        lanes: usize,
+        batch: bool,
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+    ) -> bool {
+        StripSource {
+            spec: self.spec,
+            first_row: self.first_row,
+            base: self.base,
+            input: self.input,
+            weights: self.channels.weights,
+        }
+        .strips(output, lanes, batch, visit)
+    }
+}
+
+/// An already checked 3x3 depthwise INT16 band. The model stores nine
+/// little-endian weights per channel and one signed 64-bit bias per channel.
+pub struct Depthwise16<'a> {
+    pub(super) bytes: Conv2d,
+    pub(super) first_row: usize,
+    pub input: &'a [i8],
+    pub weights: &'a [u8],
+    pub biases: &'a [u8],
+    pub shifts: &'a [u8],
+    pub rounding: Rounding,
+    pub relu: bool,
+}
+
+impl Depthwise16<'_> {
+    /// Visit eight channels with the caller's transposed tap-major weights.
+    /// All offsets and strides in the callback are in bytes.
+    pub fn visit_strips(
+        &self,
+        first_channel: usize,
+        weights: &[i8; 144],
+        out: &mut [i8],
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+    ) -> bool {
+        if first_channel >= self.bytes.input().channels / 2 || !first_channel.is_multiple_of(8) {
+            return false;
+        }
+        StripSource {
+            spec: self.bytes,
+            first_row: self.first_row,
+            base: first_channel * 2,
+            input: self.input,
+            weights,
+        }
+        .strips(out, 16, true, visit)
+    }
+}
+
+// Byte geometry shared by INT8 and INT16. In the depthwise case input,
+// output and tap offsets all address the same contiguous lane group.
+struct StripSource<'a> {
+    spec: Conv2d,
+    first_row: usize,
+    base: usize,
+    input: &'a [i8],
+    weights: &'a [i8],
+}
+
+impl StripSource<'_> {
+    fn strips(
+        &self,
+        output: &mut [i8],
+        lanes: usize,
+        batch: bool,
         mut visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
     ) -> bool {
         let shape = self.spec.output();
         let row_bytes = shape.width * shape.channels;
         let rows = output.len() / row_bytes;
-        if !self.supports_aligned_strips(output)
-            || !output.len().is_multiple_of(row_bytes)
+        if !output.len().is_multiple_of(row_bytes)
             || rows > shape.height.saturating_sub(self.first_row)
         {
             return false;
@@ -403,17 +617,18 @@ impl ConvBlock<'_> {
         let [kh, kw] = self.spec.kernel;
         let [sy, sx] = self.spec.stride;
         let [py, px] = self.spec.padding;
-        let depthwise = self.is_depthwise();
-        let weight_tap = if depthwise { 16 } else { 16 * i.channels };
+        let depthwise = self.spec.groups != 1;
+        let weight_tap = if depthwise { lanes } else { lanes * i.channels };
+        let written = lanes.min(o.channels - self.base);
         let input_offset = if depthwise { self.base } else { 0 };
-        let read_channels = if depthwise { 16 } else { i.channels };
+        let read_channels = if depthwise { lanes } else { i.channels };
         if [kh, kw] == [1, 1] && [sy, sx] == [1, 1] && [py, px] == [0, 0] && rows != 0 {
             let pixels = rows * o.width;
             let start = self.first_row * i.width * i.channels + input_offset;
             visit(
                 ConvStrip {
                     input: &self.input[start..][..(pixels - 1) * i.channels + read_channels],
-                    weights: self.channels.weights,
+                    weights: self.weights,
                     pixels,
                     rows: 1,
                     columns: 1,
@@ -423,12 +638,18 @@ impl ConvBlock<'_> {
                     input_pixel_stride: i.channels,
                     output_pixel_stride: o.channels,
                 },
-                &mut output[self.base..][..(pixels - 1) * o.channels + 16],
+                &mut output[self.base..][..(pixels - 1) * o.channels + written],
             );
             return true;
         }
         let interior_end = ((i.width + px - kw) / sx + 1).min(o.width);
         let interior_start = px.div_ceil(sx);
+        let vertical = if batch {
+            self.first_row.max(py.div_ceil(sy))
+                ..(self.first_row + rows).min((i.height + py - kh) / sy + 1)
+        } else {
+            0..0
+        };
         for local_y in 0..rows {
             let y = self.first_row + local_y;
             let top = y * sy;
@@ -439,7 +660,14 @@ impl ConvBlock<'_> {
                 let left = x * sx;
                 let kx = px.saturating_sub(left);
                 let columns = (i.width + px - left).min(kw) - kx;
-                let pixels = if (interior_start..interior_end).contains(&x) {
+                let column = columns < kw && vertical.contains(&y);
+                if column && y != vertical.start {
+                    x += 1;
+                    continue;
+                }
+                let pixels = if column {
+                    vertical.len()
+                } else if (interior_start..interior_end).contains(&x) {
                     interior_end - x
                 } else {
                     1
@@ -449,17 +677,24 @@ impl ConvBlock<'_> {
                 let weight_start = (ky * kw + kx) * weight_tap;
                 let output_start = (local_y * o.width + x) * o.channels + self.base;
                 // Avoid multiplying an unconstrained stride for a singleton run.
-                let pixel_stride = if pixels > 1 { sx * i.channels } else { 0 };
+                let pixel_stride = if pixels == 1 {
+                    0
+                } else if column {
+                    sy * i.width * i.channels
+                } else {
+                    sx * i.channels
+                };
+                let output_stride = if column { row_bytes } else { o.channels };
                 let input_len = (rows - 1) * i.width * i.channels
                     + (columns - 1) * i.channels
                     + (pixels - 1) * pixel_stride
                     + read_channels;
                 let weight_len = ((rows - 1) * kw + columns) * weight_tap;
-                let out_len = (pixels - 1) * o.channels + 16;
+                let out_len = (pixels - 1) * output_stride + written;
                 visit(
                     ConvStrip {
                         input: &self.input[input_start..][..input_len],
-                        weights: &self.channels.weights[weight_start..][..weight_len],
+                        weights: &self.weights[weight_start..][..weight_len],
                         pixels,
                         rows,
                         columns,
@@ -467,11 +702,11 @@ impl ConvBlock<'_> {
                         input_row_stride: i.width * i.channels,
                         weight_row_stride: kw * weight_tap,
                         input_pixel_stride: pixel_stride,
-                        output_pixel_stride: o.channels,
+                        output_pixel_stride: output_stride,
                     },
                     &mut output[output_start..][..out_len],
                 );
-                x += pixels;
+                x += if column { 1 } else { pixels };
             }
         }
         true
@@ -539,6 +774,100 @@ pub fn rounded_bias(bias: &[i32; 16], shift: u8) -> Option<([i32; 16], [u32; 16]
 mod tests {
     use super::*;
     use crate::Image;
+
+    #[test]
+    fn column_runs_cover_the_same_pixels_and_taps_in_each_worker_band() {
+        extern crate std;
+        use super::super::Aligned;
+        use std::vec::Vec;
+
+        let image = Image {
+            channels: 32,
+            height: 11,
+            width: 9,
+        };
+        let input = Aligned([0; 11 * 9 * 32]);
+        let weights = Aligned([0; 5 * 5 * 32 * 16]);
+        for groups in [1, 32] {
+            for (k, stride, pad) in [(3, 1, 1), (3, 2, 1), (3, 3, 0), (5, 2, 3), (5, 1, 2)] {
+                let spec = Conv2d::new(image, 32, [k; 2], [stride; 2], [pad; 2], groups).unwrap();
+                let o = spec.output();
+                for (first_row, end) in [
+                    (0, 1),
+                    (0, o.height / 2),
+                    (o.height / 2, o.height),
+                    (0, o.height),
+                ] {
+                    let block = ConvBlock {
+                        spec,
+                        first_row,
+                        base: 16,
+                        input: &input.0,
+                        energy_cache: &core::cell::OnceCell::new(),
+                        range_cache: &RangeCache::new(),
+                        energy_limit: None,
+                        channels: ChannelBlock {
+                            weights: &weights.0[..k * k * 32 / groups * 16],
+                            bias: &[0; 16],
+                            shifts: &[0; 16],
+                            rounding: Rounding::HalfUp,
+                            lut: None,
+                        },
+                    };
+                    let mut output = Aligned([0; 11 * 9 * 32]);
+                    let dest = &mut output.0[..(end - first_row) * o.width * 32];
+                    let start = dest.as_ptr() as usize;
+                    let mut collect = |batch| {
+                        let mut visited = Vec::new();
+                        let mut calls = 0;
+                        let mut visit = |s: ConvStrip<'_>, y: &mut [i8]| {
+                            calls += 1;
+                            for p in 0..s.pixels {
+                                let x = p * s.input_pixel_stride;
+                                let d = p * s.output_pixel_stride;
+                                let channels = if groups == 1 { 32 } else { 16 };
+                                assert!(
+                                    x + (s.rows - 1) * s.input_row_stride
+                                        + (s.columns - 1) * 32
+                                        + channels
+                                        <= s.input.len()
+                                );
+                                assert!(
+                                    (s.rows - 1) * s.weight_row_stride
+                                        + s.columns * 32 / groups * 16
+                                        <= s.weights.len()
+                                );
+                                assert!(d + 16 <= y.len());
+                                visited.push((
+                                    y.as_ptr() as usize + d - start,
+                                    s.input.as_ptr() as usize + x,
+                                    s.weights.as_ptr(),
+                                    s.rows,
+                                    s.columns,
+                                ));
+                            }
+                        };
+                        assert!(if batch {
+                            block.visit_batched_strips(dest, &mut visit)
+                        } else {
+                            block.visit_strips(dest, &mut visit)
+                        });
+                        visited.sort_unstable();
+                        (visited, calls)
+                    };
+                    let (ordered, rows) = collect(false);
+                    let (batched, calls) = collect(true);
+                    assert_eq!(batched, ordered);
+                    assert_eq!(batched.len(), (end - first_row) * o.width);
+                    assert!(batched.iter().enumerate().all(|(i, p)| p.0 == i * 32 + 16));
+                    assert!(calls <= rows);
+                    if pad != 0 && end - first_row == o.height {
+                        assert!(calls < rows);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn direct_strips_match_individual_patches_and_keep_aligned_loads_inside_the_image() {
@@ -686,6 +1015,71 @@ mod tests {
                     pixel += 1;
                 });
                 assert_eq!(pixel, o.width * o.height);
+            }
+        }
+    }
+    #[test]
+    fn compact_patches_preserve_the_unpadded_final_taps_and_band_boundary() {
+        extern crate std;
+        use std::vec::Vec;
+        for (k, c) in [(7, 3), (3, 24), (3, 25), (3, 51), (3, 64), (3, 65), (3, 66)] {
+            let image = Image {
+                height: 13,
+                width: 11,
+                channels: c,
+            };
+            let spec = Conv2d::new(image, 32, [k; 2], [2; 2], [k / 2; 2], 1).unwrap();
+            let input: Vec<i8> = (0..image.elements().unwrap())
+                .map(|i| (i * 17 + 5) as i8)
+                .collect();
+            let block = ConvBlock {
+                spec,
+                first_row: 2,
+                base: 16,
+                input: &input,
+                energy_cache: &core::cell::OnceCell::new(),
+                range_cache: &RangeCache::new(),
+                energy_limit: None,
+                channels: ChannelBlock {
+                    weights: &[],
+                    bias: &[0; 16],
+                    shifts: &[0; 16],
+                    rounding: Rounding::HalfUp,
+                    lut: None,
+                },
+            };
+            let o = spec.output();
+            let mut output = std::vec![77; (o.height-2)*o.width*32];
+            let mut row = 2 * o.width;
+            let fits = block.visit_compact_patches(&mut output, |patch, dst| {
+                assert_eq!(patch.len(), k * k * c);
+                assert_eq!(patch.as_ptr() as usize % 16, 0);
+                assert_eq!(dst.len(), 16);
+                for (i, &v) in patch.iter().enumerate() {
+                    let x = (row % o.width * 2 + i / c % k).wrapping_sub(k / 2);
+                    let y = (row / o.width * 2 + i / c / k).wrapping_sub(k / 2);
+                    let expected = if x < 11 && y < 13 {
+                        input[(y * 11 + x) * c + i % c]
+                    } else {
+                        0
+                    };
+                    assert_eq!(v, expected);
+                }
+                dst.fill(1);
+                row += 1;
+            });
+            assert_eq!(fits, k * k * c <= PATCH_CAPACITY);
+            assert_eq!(
+                row,
+                if fits {
+                    o.width * o.height
+                } else {
+                    2 * o.width
+                }
+            );
+            for cell in output.chunks_exact(32) {
+                assert_eq!(&cell[..16], &[77; 16]);
+                assert_eq!(&cell[16..], &[if fits { 1 } else { 77 }; 16]);
             }
         }
     }

@@ -1,11 +1,72 @@
 //! Portable mixed-width integer kernels. Arena offsets and lengths are bytes.
-use super::{Rounding, product};
+use super::{BlockKernel, Depthwise16, Rounding, RowExecutor, RowWork, product};
 use crate::{
     Error, Image,
     conv::Conv2d,
     graph::{Span, separate},
 };
 use serde::{Deserialize, Serialize};
+
+/// A single output channel of a dense INT16 projection. The input span
+/// ends at the last filter window, including when adjacent windows overlap.
+pub struct Pointwise16<'a> {
+    pub input: &'a [u8],
+    pub input_stride: usize,
+    pub filter: &'a [u8],
+    pub bias: i64,
+    pub shift: i8,
+    pub rounding: Rounding,
+    pub relu: bool,
+    pub output_stride: usize,
+}
+
+// Gather eight clipped RGB windows once for all output channels. A 3x3
+// INT16 filter has 54 live bytes. Its zero tail allows four aligned loads.
+#[inline(never)]
+fn rgb_windows(
+    spec: Conv2d,
+    input: &[u8],
+    first: usize,
+    out: &mut [u8],
+    mut project: impl FnMut(&[u8], &mut [u8]) -> bool,
+) -> bool {
+    const WIDTH: usize = 64;
+    const BATCH: usize = 8;
+    let mut tile = super::Aligned([0u8; WIDTH * BATCH]);
+    let i = spec.input();
+    let o = spec.output();
+    let [py, px] = spec.padding;
+    let [sy, sx] = spec.stride;
+    for (batch, part) in out.chunks_mut(BATCH * o.channels * 2).enumerate() {
+        let n = part.len() / (o.channels * 2);
+        let packed = &mut tile.0[..n * WIDTH];
+        for (j, patch) in packed.chunks_exact_mut(WIDTH).enumerate() {
+            let pixel = first + batch * BATCH + j;
+            let y = pixel / o.width * sy;
+            let x = pixel % o.width * sx;
+            let start = x.saturating_sub(px);
+            let skip = px.saturating_sub(x).min(3);
+            let bytes = 6 * (3 - skip).min(i.width.saturating_sub(start));
+            if bytes < 18 || y < py || y - py + 3 > i.height {
+                patch[..54].fill(0);
+            }
+            if bytes > 0 {
+                for ky in 0..3 {
+                    let row = (y + ky).wrapping_sub(py);
+                    if row < i.height {
+                        let src = (row * i.width + start) * 6;
+                        let dst = (ky * 3 + skip) * 6;
+                        patch[dst..dst + bytes].copy_from_slice(&input[src..src + bytes]);
+                    }
+                }
+            }
+        }
+        if !project(packed, part) {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Operand {
@@ -80,12 +141,27 @@ pub(super) fn shifted(value: i64, shift: i8, round: Rounding) -> i16 {
         return 0;
     }
     let floor = value >> bits;
+    if round == Rounding::HalfUp {
+        return (floor + ((value >> (bits - 1)) & 1)).clamp(-32768, 32767) as i16;
+    }
     let half = 1u64 << (bits - 1);
     let rem = value as u64 & ((1u64 << bits) - 1);
-    (floor
-        + i64::from(rem > half || (rem == half && (round == Rounding::HalfUp || floor & 1 != 0))))
-    .clamp(-32768, 32767) as i16
+    (floor + i64::from(rem > half || (rem == half && floor & 1 != 0))).clamp(-32768, 32767) as i16
 }
+#[inline]
+fn rescale(v: i16, shift: i8, round: Rounding) -> i16 {
+    let v = i32::from(v);
+    if shift <= 0 {
+        return (v << (-i16::from(shift)).min(16)).clamp(-32768, 32767) as i16;
+    }
+    if shift >= 16 {
+        return 0;
+    }
+    let half = 1 << (shift - 1);
+    let correction = i32::from(round == Rounding::HalfEven && (v >> shift) & 1 == 0);
+    ((v + half - correction) >> shift) as i16
+}
+
 pub(super) fn round_f32(value: f32, round: Rounding) -> i16 {
     (match round {
         Rounding::HalfUp => libm::floorf(value + 0.5),
@@ -94,11 +170,13 @@ pub(super) fn round_f32(value: f32, round: Rounding) -> i16 {
 }
 
 impl WideOp {
-    pub(super) fn execute(
+    pub(super) fn execute<K: BlockKernel>(
         self,
         data: &[u8],
         round: Rounding,
         arena: &mut [i8],
+        backend: &K,
+        executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
         let arena = bytemuck::cast_slice_mut::<i8, u8>(arena);
         match self {
@@ -119,19 +197,30 @@ impl WideOp {
                 {
                     return Err(Error::Length);
                 }
-                for (i, o) in out.chunks_exact_mut(ow).enumerate() {
-                    let v = if input16 {
-                        sample(input, i)
-                    } else {
-                        i16::from(input[i] as i8)
-                    };
-                    let v = shifted(i64::from(v), shift, round);
-                    if output16 {
-                        o.copy_from_slice(&v.to_le_bytes());
-                    } else {
-                        o[0] = v.clamp(-128, 127) as u8;
-                    }
-                }
+                // A signed 16-bit sample and its rounding increment fit i32.
+                // Group work by sample so odd split points never cut a word.
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(ow, 1),
+                    |_, first, out| {
+                        let input = &input[first * iw..];
+                        for (i, o) in out.chunks_exact_mut(ow).enumerate() {
+                            let v = if input16 {
+                                sample(input, i)
+                            } else {
+                                i16::from(input[i] as i8)
+                            };
+                            let v = rescale(v, shift, round);
+                            if output16 {
+                                o.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
+                            } else {
+                                o[0] = v.clamp(-128, 127) as i8;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Lookup { src, dst, table } => {
                 let (sources, out) = separate(arena, dst)?;
@@ -146,19 +235,26 @@ impl WideOp {
                 {
                     return Err(Error::Length);
                 }
-                let step = 65536 / intervals;
-                for (i, o) in out.chunks_exact_mut(2).enumerate() {
-                    let v = usize::from((sample(input, i) as u16) ^ 0x8000);
-                    let whole = v / step;
-                    let rem = v % step;
-                    let index = whole
-                        + usize::from(
-                            rem * 2 > step
-                                || (rem * 2 == step
-                                    && (round == Rounding::HalfUp || whole % 2 == 1)),
-                        );
-                    o.copy_from_slice(&table[index * 2..][..2]);
-                }
+                let bits = 16 - intervals.trailing_zeros();
+                let half = (1usize << bits) / 2;
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(2, 1),
+                    |_, first, out| {
+                        for (i, o) in out.chunks_exact_mut(2).enumerate() {
+                            let v = usize::from((sample(input, first + i) as u16) ^ 0x8000);
+                            let whole = v >> bits;
+                            // Ties round upward unless the lower neighbor is even.
+                            let correction = usize::from(
+                                bits != 0 && round == Rounding::HalfEven && whole & 1 == 0,
+                            );
+                            let index = (v + half - correction) >> bits;
+                            o.copy_from_slice(bytemuck::cast_slice(&table[index * 2..][..2]));
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Binary {
                 left,
@@ -181,19 +277,35 @@ impl WideOp {
                 {
                     return Err(Error::Length);
                 }
-                for (i, o) in out.chunks_exact_mut(2).enumerate() {
-                    let x = sample(a, i);
-                    let y = sample(b, i % (b.len() / 2));
-                    let v = match kind {
-                        Binary::Add => x.saturating_add(y),
-                        Binary::Sub => x.saturating_sub(y),
-                        Binary::Mul => {
-                            round_f32((i32::from(x) * i32::from(y)) as f32 * factor, round)
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(2, 1),
+                    |_, first, out| {
+                        let n = b.len() / 2;
+                        let mut at = first % n;
+                        for (i, o) in out.chunks_exact_mut(2).enumerate() {
+                            let x = sample(a, first + i);
+                            let y = sample(b, at);
+                            at += 1;
+                            if at == n {
+                                at = 0;
+                            }
+                            let v = match kind {
+                                Binary::Add => x.saturating_add(y),
+                                Binary::Sub => x.saturating_sub(y),
+                                Binary::Mul => {
+                                    round_f32((i32::from(x) * i32::from(y)) as f32 * factor, round)
+                                }
+                                Binary::Div => {
+                                    round_f32(f32::from(x) * (factor / f32::from(y)), round)
+                                }
+                            };
+                            o.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
                         }
-                        Binary::Div => round_f32(f32::from(x) * (factor / f32::from(y)), round),
-                    };
-                    o.copy_from_slice(&v.to_le_bytes());
-                }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Average {
                 src,
@@ -300,53 +412,211 @@ impl WideOp {
                     .ok()
                     .and_then(|n| n.checked_mul(if weight8 { 1 << 22 } else { 1 << 30 }))
                     .ok_or(Error::SizeOverflow)?;
-                for (ch, raw) in biases.chunks_exact(8).enumerate() {
+                for raw in biases.chunks_exact(8) {
                     let bias = i64::from_le_bytes(raw.try_into().unwrap());
                     if bias.checked_sub(radius).is_none() || bias.checked_add(radius).is_none() {
                         return Err(Error::InvalidQuantization);
                     }
-                    let group = ch / (oc / groups);
-                    let ow = spec.output().width;
-                    let filter = &weights[ch * taps * ww..][..taps * ww];
-                    for (p, pixel) in out.chunks_exact_mut(oc * aw).enumerate() {
-                        let mut sum = bias;
-                        let y = p / ow * stride[0];
-                        let x = p % ow * stride[1];
-                        for ky in 0..kernel[0] {
-                            let iy = (y + ky).wrapping_sub(pad[0]);
-                            if iy >= h {
-                                continue;
-                            }
-                            for kx in 0..kernel[1] {
-                                let ix = (x + kx * dilation).wrapping_sub(pad[1]);
-                                if ix >= w {
+                }
+                // The strip visitor uses byte pitches. Only complete output
+                // rows may be split between workers when batching borders.
+                let depthwise = if groups == c
+                    && c == oc
+                    && c.is_multiple_of(8)
+                    && !activation8
+                    && !weight8
+                    && kernel == [3, 3]
+                    && dilation == 1
+                    && h >= 3
+                    && w >= 3
+                    && pad[0] < 3
+                    && pad[1] < 3
+                {
+                    Some(Conv2d::new(
+                        Image {
+                            channels: c * 2,
+                            ..spec.input()
+                        },
+                        c * 2,
+                        kernel,
+                        stride,
+                        pad,
+                        c * 2,
+                    )?)
+                } else {
+                    None
+                };
+                let pixels = depthwise.map_or(1, |spec| spec.output().width);
+                let work = RowWork::new(pixels * oc * aw, taps.div_ceil(aw));
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    work,
+                    |backend, first, out| {
+                        if let Some(bytes) = depthwise
+                            && backend.depthwise16(
+                                &Depthwise16 {
+                                    bytes,
+                                    first_row: first,
+                                    input: bytemuck::cast_slice(input),
+                                    weights,
+                                    biases,
+                                    shifts,
+                                    rounding: round,
+                                    relu,
+                                },
+                                out,
+                            )
+                        {
+                            return Ok(());
+                        }
+                        let first = first * pixels;
+                        let out: &mut [u8] = bytemuck::cast_slice_mut(out);
+                        if !weight8
+                            && !activation8
+                            && groups == 1
+                            && dilation == 1
+                            && c == 3
+                            && kernel == [3, 3]
+                            && rgb_windows(spec, input, first, out, |input, part| {
+                                let n = input.len() / 64;
+                                let mut padded = super::Aligned([0u8; 64]);
+                                for (ch, filter) in weights.chunks_exact(54).enumerate() {
+                                    padded.0[..54].copy_from_slice(filter);
+                                    let channel = Pointwise16 {
+                                        input,
+                                        input_stride: 64,
+                                        filter: &padded.0,
+                                        bias: i64::from_le_bytes(
+                                            biases[ch * 8..][..8].try_into().unwrap(),
+                                        ),
+                                        shift: shifts[ch] as i8,
+                                        rounding: round,
+                                        relu,
+                                        output_stride: oc * 2,
+                                    };
+                                    if !backend.pointwise16(
+                                        &channel,
+                                        &mut part[ch * 2..][..(n - 1) * oc * 2 + 2],
+                                    ) {
+                                        // The ordinary loop below rewrites the entire band.
+                                        return false;
+                                    }
+                                }
+                                true
+                            })
+                        {
+                            return Ok(());
+                        }
+                        for (ch, raw) in biases.chunks_exact(8).enumerate() {
+                            let bias = i64::from_le_bytes(raw.try_into().unwrap());
+                            let group = ch / (oc / groups);
+                            let ow = spec.output().width;
+                            let filter = &weights[ch * taps * ww..][..taps * ww];
+                            if !weight8
+                                && !activation8
+                                && groups == 1
+                                && kernel[0] == 1
+                                && (kernel[1] == 1 || h == 1)
+                                && dilation == 1
+                                && stride == [1, 1]
+                                && pad == [0, 0]
+                                && !out.is_empty()
+                            {
+                                let count = out.len() / (oc * 2);
+                                let channel = Pointwise16 {
+                                    input: &input[first * c * 2..]
+                                        [..(count - 1) * c * 2 + filter.len()],
+                                    input_stride: c * 2,
+                                    filter,
+                                    bias,
+                                    shift: shifts[ch] as i8,
+                                    rounding: round,
+                                    relu,
+                                    output_stride: oc * 2,
+                                };
+                                if backend.pointwise16(
+                                    &channel,
+                                    &mut out[ch * 2..][..(count - 1) * oc * 2 + 2],
+                                ) {
                                     continue;
                                 }
-                                let base = (iy * w + ix) * c + group * ic;
-                                let tap = (ky * kernel[1] + kx) * ic;
-                                for k in 0..ic {
-                                    let v = if weight8 {
-                                        i16::from(filter[tap + k] as i8)
-                                    } else {
-                                        sample(filter, tap + k)
-                                    };
-                                    sum += i64::from(if activation8 {
-                                        i16::from(input[base + k] as i8)
-                                    } else {
-                                        sample(input, base + k)
-                                    }) * i64::from(v);
+                            }
+                            for (p, pixel) in out.chunks_exact_mut(oc * aw).enumerate() {
+                                let p = first + p;
+                                let mut sum = bias;
+                                let y = p / ow * stride[0];
+                                let x = p % ow * stride[1];
+                                for ky in 0..kernel[0] {
+                                    let iy = (y + ky).wrapping_sub(pad[0]);
+                                    if iy >= h {
+                                        continue;
+                                    }
+                                    // Unpadded segments of a dense filter row are
+                                    // contiguous even when the window is clipped.
+                                    if groups == 1 && dilation == 1 && c >= 8 {
+                                        let skip = pad[1].saturating_sub(x);
+                                        let left = x.saturating_sub(pad[1]);
+                                        let cols = kernel[1]
+                                            .saturating_sub(skip)
+                                            .min(w.saturating_sub(left));
+                                        if cols == 0 {
+                                            continue;
+                                        }
+                                        let base = (iy * w + left) * c;
+                                        let tap = (ky * kernel[1] + skip) * c;
+                                        if let Some(partial) = backend.wide_dot(
+                                            &input[base * aw..][..cols * c * aw],
+                                            &filter[tap * ww..][..cols * c * ww],
+                                            [aw, ww],
+                                        ) {
+                                            sum += partial;
+                                            continue;
+                                        }
+                                    }
+                                    for kx in 0..kernel[1] {
+                                        let ix = (x + kx * dilation).wrapping_sub(pad[1]);
+                                        if ix >= w {
+                                            continue;
+                                        }
+                                        let base = (iy * w + ix) * c + group * ic;
+                                        let tap = (ky * kernel[1] + kx) * ic;
+                                        if ic >= 8
+                                            && let Some(partial) = backend.wide_dot(
+                                                &input[base * aw..][..ic * aw],
+                                                &filter[tap * ww..][..ic * ww],
+                                                [aw, ww],
+                                            )
+                                        {
+                                            sum += partial;
+                                            continue;
+                                        }
+                                        for k in 0..ic {
+                                            let v = if weight8 {
+                                                i16::from(filter[tap + k] as i8)
+                                            } else {
+                                                sample(filter, tap + k)
+                                            };
+                                            sum += i64::from(if activation8 {
+                                                i16::from(input[base + k] as i8)
+                                            } else {
+                                                sample(input, base + k)
+                                            }) * i64::from(v);
+                                        }
+                                    }
+                                }
+                                let v = shifted(sum, shifts[ch] as i8, round);
+                                let v = if relu { v.max(0) } else { v };
+                                if activation8 {
+                                    pixel[ch] = v.clamp(-128, 127) as u8;
+                                } else {
+                                    pixel[2 * ch..][..2].copy_from_slice(&v.to_le_bytes());
                                 }
                             }
                         }
-                        let v = shifted(sum, shifts[ch] as i8, round);
-                        let v = if relu { v.max(0) } else { v };
-                        if activation8 {
-                            pixel[ch] = v.clamp(-128, 127) as u8;
-                        } else {
-                            pixel[2 * ch..][..2].copy_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())
@@ -389,9 +659,45 @@ mod tests {
         for (dst, v) in arena[1..7].chunks_exact_mut(2).zip([-384i16, 384, 32767]) {
             dst.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
         }
-        op.execute(&[], Rounding::HalfEven, &mut arena).unwrap();
+        super::super::Op::Wide(op)
+            .execute(&[], Rounding::HalfEven, &mut arena)
+            .unwrap();
         assert_eq!(&arena[8..], &[-2, 2, 127]);
-        op.execute(&[], Rounding::HalfUp, &mut arena).unwrap();
+        super::super::Op::Wide(op)
+            .execute(&[], Rounding::HalfUp, &mut arena)
+            .unwrap();
         assert_eq!(&arena[8..], &[-1, 2, 127]);
+    }
+    #[test]
+    fn word_to_word_rounding_agrees_on_all_signed_samples() {
+        for mode in [Rounding::HalfUp, Rounding::HalfEven] {
+            for shift in [
+                i8::MIN,
+                -16,
+                -8,
+                -1,
+                0,
+                1,
+                2,
+                3,
+                4,
+                6,
+                7,
+                8,
+                9,
+                10,
+                14,
+                15,
+                16,
+                31,
+                63,
+                64,
+                i8::MAX,
+            ] {
+                for v in i16::MIN..=i16::MAX {
+                    assert_eq!(rescale(v, shift, mode), shifted(i64::from(v), shift, mode));
+                }
+            }
+        }
     }
 }

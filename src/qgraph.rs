@@ -13,8 +13,8 @@ pub mod transformer;
 mod transpose;
 pub mod wide;
 pub use block::{
-    ChannelBlock, ConvBlock, ConvStrip, GatheredBlock, JoinedBlock, LaneBounds, PointwiseBand,
-    RangeCache, RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
+    ChannelBlock, ConvBlock, ConvStrip, Depthwise16, GatheredBlock, JoinedBlock, LaneBounds,
+    PATCH_CAPACITY, PointwiseBand, RangeCache, RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
 };
 pub use rows::{RowExecutor, RowWork, Serial};
 
@@ -406,9 +406,57 @@ pub trait BlockKernel {
     fn max_assign(&self, _out: &mut [i8], _input: &[i8]) -> bool {
         false
     }
+    /// One signed INT16 pointwise channel, including its final requantization.
+    /// The destination ends after the last sample. Decline before writing.
+    fn pointwise16(&self, _channel: &wide::Pointwise16<'_>, _out: &mut [u8]) -> bool {
+        false
+    }
+    /// 3x3 signed INT16 depthwise convolution. Decline before writing any pixels.
+    fn depthwise16(&self, _band: &Depthwise16<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
+    /// Exact dot product of two contiguous rows of signed
+    /// little-endian samples in an unblocked filter.
+    fn wide_dot(&self, _input: &[u8], _weights: &[u8], _widths: [usize; 2]) -> Option<i64> {
+        None
+    }
+    /// Add a weighted sum of complete row-major value vectors to an attention row.
+    #[cfg(feature = "espdl-transformer")]
+    fn weighted_sum(&self, _acc: &mut [i32], _factors: &[i8], _values: &[i8]) -> bool {
+        false
+    }
+    /// Fill one fresh attention subtotal from signed INT16 rows and exact
+    /// nonnegative coefficients. Decline before writing any subtotal.
+    #[cfg(feature = "espdl-transformer")]
+    fn weighted_sum16(&self, _totals: &mut [i64], _factors: &[u32], _values: &[i8]) -> bool {
+        false
+    }
+    /// Signed elementwise multiplication with repeating channel factors.
+    /// PReLU supplies a distinct shift for unscaled nonnegative inputs.
+    fn scale_channels(
+        &self,
+        _input: &[i8],
+        _factors: &[i8],
+        _out: &mut [i8],
+        _shift: i8,
+        _positive: Option<i8>,
+        _rounding: Rounding,
+    ) -> bool {
+        false
+    }
     /// Run a complete 16-channel block when the target can fuse its convolution
     /// and requantization. Return false before modifying any output to fall back.
     fn convolve(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
+    /// Pointwise or depthwise convolution with an eight-channel tail. The
+    /// last block has only eight weights per tap. Only visit its live lanes
+    /// via visit_partial_strips. Return false before writing to fall back.
+    fn convolve_partial(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
+    /// Dense rows with sixteen weights per tap but possibly fewer live outputs.
+    fn padded_windows(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
         false
     }
     /// Project one small, padded receptive field per output pixel.
@@ -510,8 +558,23 @@ fn dot_block(
         return;
     }
     match lanes {
+        1 => {
+            let part = kernel.wide_dot(
+                bytemuck::cast_slice(x),
+                bytemuck::cast_slice(weights),
+                [1, 1],
+            );
+            if let Some(v) = part {
+                // scales() checked the INT32 bound for all taps plus bias.
+                sums[0] += v as i32;
+            } else {
+                dot_lanes::<1>(sums, x, weights);
+            }
+        }
         16 => dot_lanes::<16>(sums, x, weights),
         8 => dot_lanes::<8>(sums, x, weights),
+        4 => dot_lanes::<4>(sums, x, weights),
+        3 => dot_lanes::<3>(sums, x, weights),
         _ => {
             for (&a, f) in x.iter().zip(weights.chunks_exact(lanes)) {
                 for (s, &b) in sums.iter_mut().zip(f) {
@@ -691,10 +754,10 @@ impl Op {
             #[cfg(feature = "espdl-transformer")]
             Tensor(op) => return op.execute(data, rounding, arena),
             #[cfg(feature = "espdl-transformer")]
-            Attention(op) => return op.execute(data, rounding, arena),
+            Attention(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]
             Transformer(op) => return op.execute(data, rounding, arena),
-            Wide(op) => return op.execute(data, rounding, arena),
+            Wide(op) => return op.execute(data, rounding, arena, backend, executor),
             ReadInput { .. } => return Err(Error::ReadFailed),
             PadCopy { src, dst, prefix } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -764,16 +827,22 @@ impl Op {
                 )?;
                 let o = spec.output();
                 let aligned = matches!(self, AlignedConv { .. });
+                // Aligned input rows need no patch buffer. Preserve the
+                // specialized pointwise and 16-input, 8-output strip kernels.
+                let direct = aligned
+                    && ic.is_multiple_of(16)
+                    && kernel != [1, 1]
+                    && !(kernel == [3, 3] && ic == 16 && oc == 8);
                 let taps = spec.weight_elements() / oc;
                 let padded = taps
                     .checked_next_multiple_of(16)
                     .ok_or(Error::SizeOverflow)?;
                 let weight_count = if aligned {
-                    if groups != 1 || padded > 144 {
+                    if groups != 1 || (!direct && padded > block::PATCH_CAPACITY) {
                         return Err(Error::InvalidShape);
                     }
                     oc.div_ceil(16)
-                        .checked_mul(padded * 16)
+                        .checked_mul(padded.checked_mul(16).ok_or(Error::SizeOverflow)?)
                         .ok_or(Error::SizeOverflow)?
                 } else {
                     spec.weight_elements()
@@ -825,7 +894,7 @@ impl Op {
                     let row_bytes = o.width * oc;
                     let w = spec.input().width;
                     let h = spec.input().height;
-                    if aligned {
+                    if aligned && !direct {
                         for (index, (block_bias, weights)) in bias
                             .chunks(16)
                             .zip(weights.chunks_exact(padded * 16))
@@ -872,37 +941,52 @@ impl Op {
                         };
                     let range_cache = RangeCache::new();
                     let energy_cache = core::cell::OnceCell::new();
+                    let partial = oc % 16 == 8
+                        && ic.is_multiple_of(8)
+                        && (groups != 1 || (kernel == [1, 1] && stride == [1, 1] && pad == [0, 0]));
                     for (block, record) in bias.chunks(16 + usize::from(has_limits)).enumerate() {
                         let biases = &record[..record.len().min(16)];
                         let base = block * 16;
                         let lanes = biases.len();
                         let scales = scales(biases, &shifts[base..], taps, rounding)?;
-                        let block_weights = &weights[base * taps..][..lanes * taps];
-                        if input_limit.is_none()
-                            && let Ok(bias) = biases.try_into()
-                            && backend.convolve(
-                                &ConvBlock {
-                                    range_cache: &range_cache,
-                                    energy_cache: &energy_cache,
-                                    energy_limit: record.get(16).map(|&n| n as u32),
-                                    spec,
-                                    first_row,
-                                    base,
-                                    input: x,
-                                    channels: ChannelBlock {
-                                        weights: block_weights,
-                                        bias,
-                                        shifts: &scales.shifts.0,
-                                        rounding,
-                                        lut,
-                                    },
+                        let stored = if direct { 16 } else { lanes };
+                        let block_weights = &weights[base * taps..][..stored * taps];
+                        if input_limit.is_none() && (stored == 16 || partial) {
+                            let mut tail;
+                            let bias = if let Ok(full) = biases.try_into() {
+                                full
+                            } else {
+                                tail = [0; 16];
+                                tail[..lanes].copy_from_slice(biases);
+                                &tail
+                            };
+                            let block = ConvBlock {
+                                range_cache: &range_cache,
+                                energy_cache: &energy_cache,
+                                energy_limit: record.get(16).map(|&n| n as u32),
+                                spec,
+                                first_row,
+                                base,
+                                input: x,
+                                channels: ChannelBlock {
+                                    weights: block_weights,
+                                    bias,
+                                    shifts: &scales.shifts.0,
+                                    rounding,
+                                    lut,
                                 },
-                                out,
-                            )
-                        {
-                            continue;
+                            };
+                            let done = if direct {
+                                backend.padded_windows(&block, out)
+                            } else {
+                                (partial && backend.convolve_partial(&block, out))
+                                    || (lanes == 16 && backend.convolve(&block, out))
+                            };
+                            if done {
+                                continue;
+                            }
                         }
-                        let limit = if groups == 1 && lanes == 16 {
+                        let limit = if groups == 1 && stored == 16 {
                             input_limit.unwrap_or_else(|| backend.tile_limit(block_weights))
                         } else {
                             1
@@ -923,16 +1007,16 @@ impl Op {
                                     }
                                     let pixel = ((y * sy + ky - py) * w + col * sx + kx0 - px) * ic;
                                     let count = (kx1 - kx0) * ig;
-                                    let start = (ky * kw + kx0) * ig * lanes;
-                                    let filters = &block_weights[start..][..count * lanes];
+                                    let start = (ky * kw + kx0) * ig * stored;
+                                    let filters = &block_weights[start..][..count * stored];
                                     if groups == 1 {
                                         dot_block(
                                             backend,
                                             sums,
                                             &x[pixel..][..count],
                                             filters,
-                                            lanes,
-                                            aligned_limit(limit, start / lanes),
+                                            stored,
+                                            aligned_limit(limit, start / stored),
                                         );
                                     } else {
                                         for (kx, filter) in filters.chunks_exact(lanes).enumerate()
@@ -1163,9 +1247,22 @@ impl Op {
                     return Err(Error::Length);
                 }
                 let q = Requant::new(shift, rounding)?;
-                for ((o, &x), &y) in out.iter_mut().zip(a).zip(b.iter().cycle()) {
-                    *o = q.apply(i32::from(x) * i32::from(y));
-                }
+                let row = if b.len() == a.len() { 16 } else { b.len() };
+                executor.run(backend, out, RowWork::new(row, 4), |backend, first, out| {
+                    let offset = first * row;
+                    let x = &a[offset..][..out.len()];
+                    let y = if b.len() == a.len() {
+                        &b[offset..][..out.len()]
+                    } else {
+                        b
+                    };
+                    if !backend.scale_channels(x, y, out, shift, None, rounding) {
+                        for ((o, &v), &w) in out.iter_mut().zip(x).zip(y.iter().cycle()) {
+                            *o = q.apply(i32::from(v) * i32::from(w));
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             AveragePool {
                 src,
@@ -1196,18 +1293,39 @@ impl Op {
                 if product(&[oh, ow, c])? != out.len() {
                     return Err(Error::Length);
                 }
-                for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
-                    let start = (i / ow * sy * w + i % ow * sx) * c;
-                    for (ch, o) in pixel.iter_mut().enumerate() {
-                        let mut sum = 0i64;
-                        for ky in 0..kh {
-                            for kx in 0..kw {
-                                sum += i64::from(x[start + (ky * w + kx) * c + ch]);
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(ow * c, kh * kw),
+                    |_, first, out| {
+                        for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
+                            let start = ((first + i / ow) * sy * w + i % ow * sx) * c;
+                            if [kh, kw] == [2, 2] && factor == 0.25 {
+                                // The four-byte sum and division by four are both exact in f32.
+                                let top = &x[start..][..2 * c];
+                                let bottom = &x[start + w * c..][..2 * c];
+                                for (ch, o) in pixel.iter_mut().enumerate() {
+                                    let sum = i32::from(top[ch])
+                                        + i32::from(top[ch + c])
+                                        + i32::from(bottom[ch])
+                                        + i32::from(bottom[ch + c]);
+                                    *o = crate::quant::requantize(sum, 2, rounding);
+                                }
+                                continue;
+                            }
+                            for (ch, o) in pixel.iter_mut().enumerate() {
+                                let mut sum = 0i64;
+                                for ky in 0..kh {
+                                    for kx in 0..kw {
+                                        sum += i64::from(x[start + (ky * w + kx) * c + ch]);
+                                    }
+                                }
+                                *o = rounding.to_i8(sum as f32 * factor);
                             }
                         }
-                        *o = rounding.to_i8(sum as f32 * factor);
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
             }
             GlobalAverage { src, dst, factor } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -1255,18 +1373,31 @@ impl Op {
                 }
                 let pos = Requant::new(positive, rounding)?;
                 let neg = Requant::new(negative, rounding)?;
-                for (pixel, slopes) in out
-                    .chunks_exact_mut(alpha.len())
-                    .zip(x.chunks_exact(alpha.len()))
-                {
-                    for ((o, &v), &a) in pixel.iter_mut().zip(slopes).zip(alpha) {
-                        *o = if v >= 0 {
-                            pos.apply(i32::from(v))
-                        } else {
-                            neg.apply(i32::from(v) * i32::from(a))
-                        };
-                    }
-                }
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(alpha.len(), 4),
+                    |backend, first, out| {
+                        let x = &x[first * alpha.len()..][..out.len()];
+                        if !backend.scale_channels(
+                            x,
+                            alpha,
+                            out,
+                            negative,
+                            Some(positive),
+                            rounding,
+                        ) {
+                            for ((o, &v), &a) in out.iter_mut().zip(x).zip(alpha.iter().cycle()) {
+                                *o = if v >= 0 {
+                                    pos.apply(i32::from(v))
+                                } else {
+                                    neg.apply(i32::from(v) * i32::from(a))
+                                };
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             Lut { src, dst, table } => {
                 let (inputs, out) = separate(arena, dst)?;

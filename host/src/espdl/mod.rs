@@ -457,12 +457,43 @@ impl Compiler<'_> {
                 for &s in &shifts {
                     scale(i32::from(s as i8), self.rounding)?;
                 }
+                // One scalar affine map over a whole image has only 256
+                // possible inputs. Evaluate the exact quantizer at compile time.
+                if (ic, out, taps) == (1, 1, 1)
+                    && stride == [1, 1]
+                    && pad == [0, 0]
+                    && !subpixel
+                    && fused.is_none()
+                    && !self.joined.contains_key(x)
+                {
+                    let bias = if b.is_some() {
+                        i32::from_le_bytes(constant_bias.as_slice().try_into()?)
+                    } else {
+                        0
+                    };
+                    ensure!(bias.unsigned_abs() <= i32::MAX as u32 - 16384);
+                    let q = scale(i32::from(shifts[0] as i8), self.rounding)?;
+                    let bytes = table(&|v| {
+                        let value = q.apply(bias + i32::from(v) * i32::from(packed[0] as i8));
+                        if relu { value.max(0) } else { value }
+                    });
+                    return Ok(vec![Op::Lut {
+                        src,
+                        dst,
+                        table: self.store_table(&bytes)?,
+                    }]);
+                }
                 let rgb = ic == 3 && [kh, kw] == [3, 3] && out.is_multiple_of(16);
                 let pointwise_tail = [kh, kw] == [1, 1] && ic.is_multiple_of(16) && out % 16 == 8;
+                // Short tails in a dense head otherwise fall back to a
+                // scalar pass for every pixel. Limit padding to large banks.
+                let short_tail = matches!([kh, kw], [3, 3] | [1, 1])
+                    && out >= 48
+                    && (2..8).contains(&(out % 16))
+                    && (taps <= nomi::qgraph::PATCH_CAPACITY || (ic.is_multiple_of(16) && kh == 3));
                 let aligned = !subpixel
                     && groups == 1
-                    && (out <= 16 || rgb || pointwise_tail)
-                    && taps <= 144
+                    && (short_tail || (out <= 16 || rgb || pointwise_tail) && taps <= 144)
                     && (!ic.is_multiple_of(16) || !out.is_multiple_of(16))
                     && !self.joined.contains_key(x);
                 if aligned {

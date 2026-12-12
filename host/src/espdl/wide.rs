@@ -1,10 +1,41 @@
 //! Lower mixed-width tensors to byte-addressed plans with prepacked constants.
 use super::{Compiler, Node, elems, geometry};
 use anyhow::{Context, Result, bail, ensure};
+use nomi::graph::Span;
 use nomi::qgraph::{
-    Op,
+    Lookup, Op,
     wide::{Binary, Operand, WideOp},
 };
+
+/// A valid dilated 1D convolution is a pointwise projection over overlapping
+/// read-only views. Each view advances by one frame per output. Treat frames
+/// as rows so the ordinary dual-core split can divide a single sequence.
+fn temporal_views(
+    src: Span,
+    channels: usize,
+    width: usize,
+    dilation: usize,
+) -> Option<([Span; 4], [u32; 4], u32)> {
+    if !(2..=4).contains(&width) || dilation == 0 || channels == 0 {
+        return None;
+    }
+    let channels = u32::try_from(channels).ok()?;
+    let step = u32::try_from(dilation).ok()?.checked_mul(channels)?;
+    let len = src.len.checked_sub(step.checked_mul(width as u32 - 1)?)?;
+    if len == 0 || !len.is_multiple_of(channels) {
+        return None;
+    }
+    let mut sources = [Span { start: 0, len: 0 }; 4];
+    let mut sizes = [0; 4];
+    for i in 0..width {
+        sources[i] = Span {
+            start: src.start.checked_add(step * i as u32)?,
+            len,
+        };
+        sizes[i] = channels;
+    }
+    Some((sources, sizes, len / channels))
+}
 
 impl Compiler<'_> {
     pub(super) fn wide_op(&mut self, n: &Node) -> Result<Option<Op>> {
@@ -137,25 +168,7 @@ impl Compiler<'_> {
                         }
                 );
                 ensure!(t.exp.len() == 1 || t.exp.len() == oc);
-                let lane = if a16 { 8 } else { 16 };
-                let mut filter = vec![0; t.raw.len()];
-                // Complete output blocks are tap-major. The dense tail stores
-                // each output filter contiguously in the exported model.
-                for ch in 0..oc {
-                    let base = ch / lane * lane;
-                    let local = ch - base;
-                    let lanes = (oc - base).min(lane);
-                    for tap in 0..taps {
-                        let pos = base * taps
-                            + if groups == 1 && lanes < lane {
-                                local * taps + tap
-                            } else {
-                                tap * lanes + local
-                            };
-                        filter[(ch * taps + tap) * ww..][..ww]
-                            .copy_from_slice(&t.raw[pos * ww..][..ww]);
-                    }
-                }
+                ensure!(t.raw.len() == elems(&[taps, oc, ww])?);
                 let bias = n
                     .ins
                     .get(2)
@@ -185,6 +198,67 @@ impl Compiler<'_> {
                     };
                     biases.extend(v.to_le_bytes());
                 }
+                let relu = match n.text("activation")? {
+                    "Linear" => false,
+                    "Relu" => true,
+                    v => bail!("unsupported activation {v}"),
+                };
+                // Complete 16-lane INT8 blocks already have exactly the
+                // joined kernel's filter order. Keep wide arithmetic for
+                // unsupported shifts or any possible INT32 overflow.
+                if !a16
+                    && w8
+                    && groups == 1
+                    && hwc[0] == 1
+                    && k[0] == 1
+                    && p == [0, 0]
+                    && s == [1, 1]
+                    && channels.is_multiple_of(16)
+                    && oc.is_multiple_of(16)
+                    && shifts.iter().all(|&v| v <= 31)
+                    && biases.chunks_exact(8).all(|v| {
+                        let b = i64::from_le_bytes(v.try_into().unwrap());
+                        taps as i64 <= (i64::from(i32::MAX) - b.abs()) / 16384
+                    })
+                    && let Some((sources, sizes, frames)) =
+                        temporal_views(src, channels, k[1], dilation)
+                {
+                    ensure!(elems(&[frames as usize, oc])? == dst.len as usize);
+                    let compact: Vec<u8> = biases
+                        .chunks_exact(8)
+                        .flat_map(|v| v[..4].iter().copied())
+                        .collect();
+                    return Ok(Some(Op::JoinedPointwise {
+                        sources,
+                        channels: sizes,
+                        upsample: 0,
+                        spatial: [frames, 1],
+                        dst,
+                        weights: self.store(&t.raw, 16)?,
+                        bias: self.store(&compact, 4)?,
+                        shifts: self.store(&shifts, 1)?,
+                        lut: relu.then_some(Lookup::RELU),
+                    }));
+                }
+                let lane = if a16 { 8 } else { 16 };
+                let mut filter = vec![0; t.raw.len()];
+                // Complete output blocks are tap-major. The dense tail stores
+                // each output filter contiguously in the exported model.
+                for ch in 0..oc {
+                    let base = ch / lane * lane;
+                    let local = ch - base;
+                    let lanes = (oc - base).min(lane);
+                    for tap in 0..taps {
+                        let pos = base * taps
+                            + if groups == 1 && lanes < lane {
+                                local * taps + tap
+                            } else {
+                                tap * lanes + local
+                            };
+                        filter[(ch * taps + tap) * ww..][..ww]
+                            .copy_from_slice(&t.raw[pos * ww..][..ww]);
+                    }
+                }
                 WideOp::Conv {
                     src,
                     dst,
@@ -196,11 +270,7 @@ impl Compiler<'_> {
                     stride: s.map(|v| v as u32),
                     pad: p.map(|v| v as u32),
                     groups: groups.try_into()?,
-                    relu: match n.text("activation")? {
-                        "Linear" => false,
-                        "Relu" => true,
-                        v => bail!("unsupported activation {v}"),
-                    },
+                    relu,
                     weight8: w8,
                     activation8: !a16,
                     dilation: dilation.try_into()?,
@@ -210,4 +280,20 @@ impl Compiler<'_> {
         };
         Ok(Some(Op::Wide(op)))
     }
+}
+
+#[test]
+fn temporal_views_share_only_input_bytes_and_respect_dilation() {
+    let src = Span {
+        start: 96,
+        len: 11 * 16,
+    };
+    let (spans, channels, frames) = temporal_views(src, 16, 3, 2).unwrap();
+    assert_eq!(frames, 7);
+    assert_eq!(channels, [16, 16, 16, 0]);
+    assert_eq!(spans.map(|s| s.start), [96, 128, 160, 0]);
+    assert_eq!(spans.map(|s| s.len), [112, 112, 112, 0]);
+    assert!(temporal_views(src, 16, 3, 6).is_none());
+    assert!(temporal_views(src, 16, 5, 1).is_none());
+    assert!(temporal_views(src, 16, 3, usize::MAX).is_none());
 }
