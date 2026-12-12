@@ -54,7 +54,7 @@ fn byte_row(
     values: &[i8],
     out: &mut [i8],
     a: &Attention,
-    (table, scores): (&[f32], &[u8]),
+    (table, scores, signed): (&[f32], &[u8; 512], bool),
     backend: &impl BlockKernel,
 ) {
     let width = query.len();
@@ -100,7 +100,7 @@ fn byte_row(
             *factor = scores[idx] as i8;
             subtotal += u32::from(scores[idx]);
         }
-        if factors.iter().any(|&e| e < 0) || !backend.weighted_sum(acc, factors, v) {
+        if !signed || !backend.weighted_sum(acc, factors, v) {
             for (&e, value) in factors.iter().zip(v.chunks_exact(width)) {
                 for (t, &x) in acc.iter_mut().zip(value) {
                     *t += i32::from(e as u8) * i32::from(x);
@@ -132,14 +132,15 @@ fn word_row(
     let unit = 1i64 << shift;
     let logit = a.logit_scale * unit as f32;
     let mut acc = [0f32; 64];
-    let mut scores = [0f32; 64];
+    let mut dots = [0i32; 64];
+    let mut totals = Aligned([0i64; 64]);
     let mut peak = f32::NEG_INFINITY;
     let mut sum = 0.;
     for (k, v) in keys.chunks(q.len() * 64).zip(values.chunks(q.len() * 64)) {
         let mut next = peak;
-        // Reuse the dot buffer for weights after computing the logits. The
-        // rounded dot fits in i32 since width <= unit and |q*k| <= 2^30.
-        let mut dots = [0i32; 64];
+        // Reuse a single tile for dots, floating scores and integer
+        // weights. The rounded dot fits in i32 since width <= unit and
+        // |q*k| <= 2^30.
         let dots = &mut dots[..k.len() / q.len()];
         if !backend.attention_dots(q, k, true, dots) {
             for (result, key) in dots.iter_mut().zip(k.chunks_exact(q.len())) {
@@ -157,9 +158,10 @@ fn word_row(
                     floor as i32 + i32::from(2 * rem > unit || (2 * rem == unit && floor & 1 != 0));
             }
         }
-        for (score, &dot) in scores.iter_mut().zip(dots.iter()) {
-            *score = dot as f32 * logit;
-            next = next.max(*score);
+        for dot in dots.iter_mut() {
+            let score = *dot as f32 * logit;
+            next = next.max(score);
+            *dot = score.to_bits() as i32;
         }
         if peak.is_finite() && next > peak {
             let scale = precise(table, next - peak);
@@ -169,11 +171,11 @@ fn word_row(
             }
         }
         peak = next;
-        let mut totals = Aligned([0i64; 64]);
         let totals = &mut totals.0[..width];
         let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
         let mut sum_scaled = sum * 536870912.;
-        for (&score, weight) in scores.iter().zip(weights.iter_mut()) {
+        for weight in weights.iter_mut() {
+            let score = f32::from_bits(*weight);
             let e = precise(table, peak - score) * 536870912.;
             sum_scaled += e;
             // Keep the original floating-point sum, including weights that
@@ -185,6 +187,7 @@ fn word_row(
             if full > 0 && backend.weighted_sum16(totals, &weights[..full], &v[..full * q.len()]) {
                 full
             } else {
+                totals.fill(0);
                 0
             };
         for (&weight, row) in weights[done..]
@@ -248,16 +251,21 @@ impl Attention {
         let table: &[f32] = bytemuck::try_cast_slice(self.exp_table.read(bank)?)
             .map_err(|_| Error::InvalidModel)?;
         let scores = self.score_table.read(bank)?;
-        if table.len() != 2048
-            || (!self.wide && scores.len() != 512)
-            || (self.wide && table.iter().any(|&e| !(0.0..=1.0).contains(&e)))
-        {
+        if table.len() != 2048 || (self.wide && table.iter().any(|&e| !(0.0..=1.0).contains(&e))) {
             return Err(Error::Length);
         }
-        if !self.wide && scores.iter().any(|&e| e > 127) && tokens > i32::MAX as usize / (255 * 128)
-        {
-            return Err(Error::InvalidQuantization);
-        }
+        // Only the lookup table determines whether all factors fit in
+        // signed bytes. Validate it once for all queries and all tiles.
+        let bytes = if self.wide {
+            None
+        } else {
+            let scores: &[u8; 512] = scores.try_into().map_err(|_| Error::Length)?;
+            let signed = scores.iter().all(|&e| e <= 127);
+            if !signed && tokens > i32::MAX as usize / (255 * 128) {
+                return Err(Error::InvalidQuantization);
+            }
+            Some((table, scores, signed))
+        };
         // Split only independent queries. The online softmax always visits keys
         // in the original order, including the final incomplete tile.
         executor.run(
@@ -271,10 +279,10 @@ impl Attention {
                     let span = h * tokens * pitch..(h + 1) * tokens * pitch;
                     let (k, v) = (&k[span.clone()], &v[span]);
                     let q = &q[row * pitch..][..pitch];
-                    if self.wide {
-                        word_row(q, k, v, o, self, table, backend);
+                    if let Some(lookup) = bytes {
+                        byte_row(q, k, v, o, self, lookup, backend);
                     } else {
-                        byte_row(q, k, v, o, self, (table, scores), backend);
+                        word_row(q, k, v, o, self, table, backend);
                     }
                 }
                 Ok(())

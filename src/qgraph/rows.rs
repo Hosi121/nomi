@@ -1165,6 +1165,8 @@ mod tests {
                 assert!(f.len().is_multiple_of(8));
                 assert_eq!(values.len(), 2 * acc.len() * f.len());
                 assert_eq!(acc.as_ptr() as usize % 16, 0);
+                // Each call produces a new subtotal, even on a reused tile.
+                acc.fill(0);
                 for (&weight, row) in f.iter().zip(values.chunks_exact(acc.len() * 2)) {
                     assert!(weight < 1 << 30);
                     let low = i64::from((weight & 32767) as i16);
@@ -1192,7 +1194,9 @@ mod tests {
             for (i, x) in bank[8192..].iter_mut().enumerate() {
                 *x = peak.saturating_sub((i / 2) as u8);
             }
-            let n = 65 * 3 * width * (1 + usize::from(wide));
+            // Exercise two complete tiles and both vector and scalar tails.
+            let tokens = if wide && width == 24 { 137 } else { 65 };
+            let n = tokens * 3 * width * (1 + usize::from(wide));
             let op = Op::Attention(Attention {
                 qkv: [span(0, n), span(n, n), span(2 * n, n)],
                 dst: span(3 * n, n),

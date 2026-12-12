@@ -675,7 +675,8 @@ nomi_rne_begin \name
             esp.vld.128.ip q3, a0, 16
         .endif
     .endif
-1:  esp.zero.xacc
+    esp.lp.setup 0, a3, 1f
+    esp.zero.xacc
     .if \width == 24 && !\wide
         esp.vld.l.64.ip q4, a1, 8
         esp.vld.h.64.ip q4, a1, 8
@@ -683,15 +684,16 @@ nomi_rne_begin \name
         esp.vld.l.64.ip q4, a1, 8
         esp.vmulas.s8.xacc q1, q4
     .elseif \wide
-        .irp reg,0,1,2
-            esp.vld.128.ip q4, a1, 16
-            esp.vmulas.s16.xacc q\reg, q4
-        .endr
+        esp.vld.128.ip q4, a1, 16
+        esp.vmulas.s16.xacc.ld.ip q5, a1, 16, q0, q4
+        esp.vmulas.s16.xacc.ld.ip q4, a1, 16, q1, q5
+        esp.vmulas.s16.xacc q2, q4
     .else
-        .irp reg,0,1,2,3
-            esp.vld.128.ip q4, a1, 16
-            esp.vmulas.s8.xacc q\reg, q4
-        .endr
+        esp.vld.128.ip q4, a1, 16
+        esp.vmulas.s8.xacc.ld.ip q5, a1, 16, q0, q4
+        esp.vmulas.s8.xacc.ld.ip q4, a1, 16, q1, q5
+        esp.vmulas.s8.xacc.ld.ip q5, a1, 16, q2, q4
+        esp.vmulas.s8.xacc q3, q5
     .endif
     .if \wide
         // The 24-term dot is always representable after division by 32.
@@ -699,10 +701,12 @@ nomi_rne_begin \name
     .else
         esp.movx.r.xacc.l a5
     .endif
+    // The loop end must be a whole number of words from lp.setup.
+    .option push
+    .option norvc
     sw a5, 0(a2)
-    addi a2, a2, 4
-    addi a3, a3, -1
-    bnez a3, 1b
+1:  addi a2, a2, 4
+    .option pop
 nomi_rne_end \name
 .endm
 nomi_key_tile nomi_dots_64, 64, 0
