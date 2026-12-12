@@ -484,6 +484,11 @@ pub trait BlockKernel {
     fn wide_dot(&self, _input: &[u8], _weights: &[u8], _widths: [usize; 2]) -> Option<i64> {
         None
     }
+    /// Clamp a band of signed little-endian halfwords. Decline before writing.
+    #[cfg(feature = "espdl-transformer")]
+    fn clip16(&self, _input: &[u8], _out: &mut [u8], _low: i16, _high: i16) -> bool {
+        false
+    }
     /// Dot one query with a tile of keys. INT8 returns raw dots. INT16
     /// divides by the next power of two of the head width, rounding ties
     /// to even. Decline before writing if the tile is unsupported.

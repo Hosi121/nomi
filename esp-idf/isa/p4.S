@@ -958,6 +958,21 @@ nomi_rne_begin nomi_mul_i16
 1:  esp.vst.128.ip q2, a2, 16
 nomi_rne_end nomi_mul_i16
 
+    .section .text.nomi_clip_i16, "ax", @progbits
+    .p2align 2
+    .global nomi_clip_i16
+    .type nomi_clip_i16, @function
+nomi_clip_i16:
+    esp.vld.128.ip q1, a3, 16
+    esp.vld.128.ip q2, a3, 0
+    esp.lp.setup 0, a2, 1f
+    esp.vld.128.ip q0, a0, 16
+    esp.vmax.s16 q0, q0, q1
+    esp.vmin.s16 q0, q0, q2
+1:  esp.vst.128.ip q0, a1, 16
+    ret
+    .size nomi_clip_i16, .-nomi_clip_i16
+
 nomi_rne_begin nomi_widen_i8
     esp.movi.32.q q2, a3, 0
     li a3, 0

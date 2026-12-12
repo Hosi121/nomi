@@ -1221,6 +1221,44 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn signed_clip_keeps_the_last_halfwords_after_both_bands() {
+        use crate::qgraph::tensor::TensorOp;
+
+        for samples in [1, 7, 8, 17, 32, 53, 256] {
+            let size = samples * 2;
+            let op = Op::Tensor(TensorOp::Clip {
+                src: span(1, size),
+                dst: span(2 + size, size),
+                low: -113,
+                high: 1093,
+            });
+            let mut data = [77i8; 1028];
+            for i in 0..samples {
+                let x = [i16::MIN, -114, -113, -1, 0, 1092, 1093, 1094, i16::MAX][i % 9];
+                data[1 + 2 * i..][..2].copy_from_slice(&x.to_le_bytes().map(|b| b as i8));
+            }
+            let mut serial = data;
+            op.execute_with(&[], Rounding::HalfEven, &mut serial, &Portable, &Serial)
+                .unwrap();
+            if samples >= 16 {
+                op.execute_with(&[], Rounding::HalfEven, &mut data, &Portable, &Threads)
+                    .unwrap();
+                assert_eq!(data, serial);
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(&serial);
+            let sample = |off: usize| i16::from_le_bytes([bytes[off], bytes[off + 1]]);
+            for i in 0..samples {
+                assert_eq!(
+                    sample(2 + size + 2 * i),
+                    sample(1 + 2 * i).clamp(-113, 1093)
+                );
+            }
+            assert_eq!((bytes[1 + size], bytes[2 + 2 * size]), (77, 77));
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn tensor_bands_keep_broadcast_strides_and_bilinear_pixel_positions() {
         use crate::qgraph::{
             tensor::TensorOp,

@@ -80,6 +80,8 @@ unsafe extern "C" {
     fn nomi_sub_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
     #[cfg(target_arch = "riscv32")]
     fn nomi_mul_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize, shift: u32);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_clip_i16(input: *const u8, out: *mut u8, blocks: usize, bounds: *const i16);
     fn nomi_widen_i8(input: *const u8, out: *mut i8, blocks: usize, factor: u32);
     fn nomi_narrow_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
     #[cfg(target_arch = "riscv32")]
@@ -834,6 +836,29 @@ impl BlockKernel for Pie {
             }
             _ => None,
         }
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn clip16(&self, input: &[u8], out: &mut [u8], low: i16, high: i16) -> bool {
+        if input.is_empty()
+            || input.len() != out.len()
+            || (input.as_ptr() as usize | out.as_ptr() as usize | out.len()) & 15 != 0
+        {
+            return false;
+        }
+        #[repr(align(16))]
+        struct Bounds([[i16; 8]; 2]);
+        let limits = Bounds([[low; 8], [high; 8]]);
+        // Both bounds are aligned, and every load and store covers a complete vector.
+        unsafe {
+            nomi_clip_i16(
+                input.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() / 16,
+                limits.0.as_ptr().cast(),
+            );
+        }
+        true
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]

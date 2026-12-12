@@ -1,6 +1,6 @@
 //! Portable tensor operations used between quantized transformer blocks.
 use super::{
-    RowExecutor, RowWork, product,
+    BlockKernel, RowExecutor, RowWork, product,
     wide::{Binary, Operand, round_f32, shifted},
 };
 use crate::{
@@ -87,7 +87,7 @@ fn coord(i: usize, size: usize, target: usize, round: Rounding) -> (usize, usize
     )
 }
 impl TensorOp {
-    pub(super) fn execute<K>(
+    pub(super) fn execute<K: BlockKernel>(
         self,
         bank: &[u8],
         round: Rounding,
@@ -276,9 +276,23 @@ impl TensorOp {
                 if x.len() != out.len() || !out.len().is_multiple_of(2) || low > high {
                     return Err(Error::InvalidShape);
                 }
-                for (i, o) in out.chunks_exact_mut(2).enumerate() {
-                    o.copy_from_slice(&(read(x, i, true) as i16).clamp(low, high).to_le_bytes())
+                let vectors = out.len() / 16 * 16;
+                if vectors != 0 {
+                    executor.run(
+                        backend,
+                        bytemuck::cast_slice_mut(&mut out[..vectors]),
+                        RowWork::new(16, 1),
+                        |backend, first, band| {
+                            let input = &x[first * 16..][..band.len()];
+                            let dest = bytemuck::cast_slice_mut(band);
+                            if !backend.clip16(input, dest, low, high) {
+                                clip(input, dest, low, high);
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
+                clip(&x[vectors..], &mut out[vectors..], low, high);
             }
             Self::Logit {
                 src,
@@ -357,5 +371,12 @@ impl TensorOp {
             }
         }
         Ok(())
+    }
+}
+
+fn clip(input: &[u8], out: &mut [u8], low: i16, high: i16) {
+    for (src, dst) in input.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+        let value = i16::from_le_bytes([src[0], src[1]]);
+        dst.copy_from_slice(&value.clamp(low, high).to_le_bytes());
     }
 }
