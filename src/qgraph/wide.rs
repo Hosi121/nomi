@@ -207,7 +207,8 @@ pub enum WideOp {
         factor: f32,
     },
     /// Dense INT16 1×1 or temporal 1×K convolution. Weights are tap-major
-    /// inside each block of eight output channels, without padding.
+    /// inside each full block of eight output channels. Pointwise layers
+    /// may end with individual contiguous filters, without padding.
     PackedConv {
         src: Span,
         dst: Span,
@@ -231,6 +232,7 @@ pub enum WideOp {
         relu: bool,
     },
     /// Eight tap-major INT8 filters per block, INT16 inputs and outputs.
+    /// A final incomplete pointwise block is channel-major as in PackedConv.
     PackedConvW8 {
         src: Span,
         dst: Span,
@@ -680,7 +682,8 @@ impl WideOp {
                     || kw > w
                     || (kw != 1 && h != 1)
                     || !c.is_multiple_of(4 * ww)
-                    || !oc.is_multiple_of(8)
+                    || oc < 8
+                    || !oc.is_multiple_of(if kw == 1 { 2 } else { 8 })
                 {
                     return Err(Error::InvalidShape);
                 }
@@ -698,7 +701,7 @@ impl WideOp {
                     || (!weight8 && fits_40bit_projection(weights, biases));
                 // A single-vector fully connected layer has no positions to
                 // divide. Split it across complete output blocks instead.
-                let split_channels = positions == 1;
+                let split_channels = positions == 1 && oc.is_multiple_of(8);
                 let row = if split_channels { 16 } else { oc * 2 };
                 executor.run(
                     backend,
@@ -713,7 +716,8 @@ impl WideOp {
                         };
                         let n = band.len() / (count * 2);
                         let input = &input[x * c * 2..][..((n - 1) * c + taps) * 2];
-                        for offset in (0..count).step_by(8) {
+                        let full = count / 8 * 8;
+                        for offset in (0..full).step_by(8) {
                             let ch = base + offset;
                             let block = Projection16 {
                                 input,
@@ -733,6 +737,35 @@ impl WideOp {
                             let dst = &mut band[offset * 2..][..(n - 1) * count * 2 + 16];
                             if !can_project || !backend.projection16(&block, dst) {
                                 block.portable(dst);
+                            }
+                        }
+                        // The export places each leftover filter in one
+                        // contiguous row. Avoid a padded load or store at
+                        // either end of these tightly packed tensors.
+                        for ch in full..count {
+                            let w = &weights[ch * taps * ww..][..taps * ww];
+                            let bias =
+                                i64::from_le_bytes(biases[ch * 8..][..8].try_into().unwrap());
+                            for (x, dst) in input
+                                .chunks_exact(taps * 2)
+                                .zip(band.chunks_exact_mut(count * 2))
+                            {
+                                let dot = backend.wide_dot(x, w, [2, ww]).unwrap_or_else(|| {
+                                    (0..taps)
+                                        .map(|i| {
+                                            let k = if weight8 {
+                                                i16::from(w[i] as i8)
+                                            } else {
+                                                sample(w, i)
+                                            };
+                                            i64::from(sample(x, i)) * i64::from(k)
+                                        })
+                                        .sum()
+                                });
+                                let y = shifted(bias + dot, scales[ch] as i8, round);
+                                dst[ch * 2..][..2].copy_from_slice(
+                                    &if relu { y.max(0) } else { y }.to_le_bytes(),
+                                );
                             }
                         }
                         Ok(())

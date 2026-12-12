@@ -95,6 +95,15 @@ unsafe extern "C" {
     #[cfg(target_arch = "riscv32")]
     fn nomi_project_s16_w8(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     #[cfg(target_arch = "riscv32")]
+    fn nomi_project_s16_words(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_project_s16_w8_words(
+        params: &Projection,
+        x: *const u8,
+        weights: *const u8,
+        out: *mut u8,
+    );
+    #[cfg(target_arch = "riscv32")]
     fn nomi_project_rows_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     fn nomi_dot_s16(x: *const u8, w: *const u8, tiles: usize) -> i64;
     #[cfg(target_arch = "riscv32")]
@@ -508,17 +517,15 @@ impl BlockKernel for Pie {
         if b.rounding != nomi::quant::Rounding::HalfEven {
             return false;
         }
+        let output = out.as_ptr() as usize | b.output_stride;
+        let words = cfg!(target_arch = "riscv32") && b.rows == 1 && output & 15 != 0;
         if b.shifts.iter().any(|&s| s > 31)
             || (b.weight8 && b.rows != 1)
             || (b.input.as_ptr() as usize | b.row_bytes | b.input_row_stride | b.input_stride)
                 & (unit - 1)
                 != 0
-            || (b.weights.as_ptr() as usize
-                | out.as_ptr() as usize
-                | b.weight_row_stride
-                | b.output_stride)
-                & 15
-                != 0
+            || (b.weights.as_ptr() as usize | b.weight_row_stride) & 15 != 0
+            || output & (if words { 3 } else { 15 }) != 0
         {
             return false;
         }
@@ -545,7 +552,11 @@ impl BlockKernel for Pie {
         // positions() checked the last row of the last window, including
         // gaps, and the final 16-byte store at the end of the band.
         #[cfg(target_arch = "riscv32")]
-        let project = if b.weight8 {
+        let project = if words && b.weight8 {
+            nomi_project_s16_w8_words
+        } else if words {
+            nomi_project_s16_words
+        } else if b.weight8 {
             nomi_project_s16_w8
         } else if b.rows == 1 {
             nomi_project_s16

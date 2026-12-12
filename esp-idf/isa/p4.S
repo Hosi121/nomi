@@ -764,7 +764,20 @@ nomi_weighted_sum_24:
     .endr
 .endm
 
-.macro nomi_packed_s16 name, spatial
+// Some class counts give the output a word pitch. Keep the original
+// aligned loop branch-free and write the other rows as four exact words.
+.macro nomi_store_s16 words
+    .if \words
+        .irp i,0,1,2,3
+            esp.movi.32.a q0, t4, \i
+            sw t4, (4 * \i)(a3)
+        .endr
+    .else
+        esp.vst.128.ip q0, a3, 0
+    .endif
+.endm
+
+.macro nomi_packed_s16 name, spatial, words=0
 nomi_rne_begin \name
     lw t2, 80(a0)
     lw a4, 84(a0)
@@ -809,7 +822,7 @@ nomi_rne_begin \name
     esp.srcmb.s16.q.qacc q0, q3, 1
     beqz a5, 4f
     esp.vmax.s16 q0, q0, q4
-4:  esp.vst.128.ip q0, a3, 0
+4:  nomi_store_s16 \words
     add a1, t3, t0
     add a3, a3, t1
     addi t2, t2, -1
@@ -819,7 +832,8 @@ nomi_rne_end \name
 
 // INT16 samples times INT8 coefficients. Expand two sets of eight
 // coefficients per load. No expanded copy is needed in flash or RAM.
-nomi_rne_begin nomi_project_s16_w8
+.macro nomi_packed_s16_w8 name, words
+nomi_rne_begin \name
     lw t2, 80(a0)
     lw a4, 84(a0)
     lw t0, 100(a0)
@@ -841,14 +855,18 @@ nomi_rne_begin nomi_project_s16_w8
     esp.srcmb.s16.q.qacc q0, q3, 1
     beqz a5, 3f
     esp.vmax.s16 q0, q0, q4
-3:  esp.vst.128.ip q0, a3, 0
+3:  nomi_store_s16 \words
     add a1, t3, t0
     add a3, a3, t1
     addi t2, t2, -1
     bnez t2, 1b
-nomi_rne_end nomi_project_s16_w8
+nomi_rne_end \name
+.endm
 
 nomi_packed_s16 nomi_project_s16, 0
+nomi_packed_s16 nomi_project_s16_words, 0, 1
+nomi_packed_s16_w8 nomi_project_s16_w8, 0
+nomi_packed_s16_w8 nomi_project_s16_w8_words, 1
 nomi_packed_s16 nomi_project_rows_s16, 1
 
 // Convert signed input directly to a centered nearest-even index.

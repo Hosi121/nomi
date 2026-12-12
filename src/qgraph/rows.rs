@@ -444,6 +444,9 @@ mod tests {
             (1, 1, 4, 1, 1, 16, 1, 1),
             (1, 9, 20, 1, 3, 24, 1, 1),
             (3, 5, 16, 1, 1, 8, 1, 1),
+            (1, 7, 80, 1, 1, 26, 1, 2),
+            (1, 1, 16, 1, 1, 14, 1, 2),
+            (3, 5, 12, 1, 1, 20, 1, 1),
         ] {
             let pad = usize::from(kh == 3);
             let input = h * w * ic * 2;
@@ -460,7 +463,11 @@ mod tests {
                     let v =
                         (((tap * 47 + ch * 71 + tap * ch * 13) % 1531) as i16 - 765).to_le_bytes();
                     let i = ww * (ch * taps + tap);
-                    let j = ww * ((ch / 8 * taps + tap) * 8 + ch % 8);
+                    let j = if ch < oc / 8 * 8 {
+                        ww * ((ch / 8 * taps + tap) * 8 + ch % 8)
+                    } else {
+                        i
+                    };
                     dense[i..i + ww].copy_from_slice(&v[..ww]);
                     packed[j..j + ww].copy_from_slice(&v[..ww]);
                 }
@@ -532,7 +539,7 @@ mod tests {
                     }
                 });
                 normal.execute(&dense, Rounding::HalfEven, &mut a).unwrap();
-                if kh == 3 && oh == 1 {
+                if (kh == 3 && oh == 1) || (oh * ow == 1 && !oc.is_multiple_of(8)) {
                     fast.execute(&packed, Rounding::HalfEven, &mut b).unwrap();
                 } else {
                     fast.execute_with(&packed, Rounding::HalfEven, &mut b, &Portable, &Threads)

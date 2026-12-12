@@ -246,7 +246,13 @@ impl Compiler<'_> {
                     && groups == 1
                     && dilation == 1
                     && channels.is_multiple_of(4 * ww)
-                    && oc.is_multiple_of(8)
+                    // P4 pointwise layers can write on a word pitch. Keep
+                    // the exported channel-major tail for a final short block.
+                    && (oc.is_multiple_of(8)
+                        || (self.rounding == nomi::quant::Rounding::HalfEven
+                            && k == [1, 1]
+                            && oc > 8
+                            && oc.is_multiple_of(2)))
                     && shifts.iter().all(|&s| s <= 31)
                     && (self.rounding == nomi::quant::Rounding::HalfEven
                         || (!w8
