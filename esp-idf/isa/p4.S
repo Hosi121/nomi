@@ -618,7 +618,7 @@ nomi_join16:
     ret
     .size nomi_join16, .-nomi_join16
 
-.macro nomi_binary name, instruction
+.macro nomi_binary name, instruction, shifted=0
     .section .text.\name, "ax", @progbits
     .p2align 2
     .global \name
@@ -626,7 +626,14 @@ nomi_join16:
 \name:
     esp.lp.setup 0, a3, 1f
     esp.vld.128.ip q0, a0, 16
-    esp.vld.128.ip q1, a1, 16
+    .if \shifted
+        // Both aligned reads are wholly inside the current operand.
+        esp.ld.128.usar.ip q3, a1, 16
+        esp.ld.128.usar.ip q4, a1, 0
+        esp.src.q q1, q3, q4
+    .else
+        esp.vld.128.ip q1, a1, 16
+    .endif
     \instruction q2, q0, q1
 1:  esp.vst.128.ip q2, a2, 16
 2:  ret
@@ -635,6 +642,9 @@ nomi_join16:
 nomi_binary nomi_add_i8, esp.vadd.s8
 nomi_binary nomi_add_i16, esp.vadd.s16
 nomi_binary nomi_sub_i16, esp.vsub.s16
+nomi_binary nomi_add_i8_shifted, esp.vadd.s8, 1
+nomi_binary nomi_add_i16_shifted, esp.vadd.s16, 1
+nomi_binary nomi_sub_i16_shifted, esp.vsub.s16, 1
 nomi_binary nomi_max_i8, esp.vmax.s8
 
 // Use the same nearest-even mode as the dense projections and restore

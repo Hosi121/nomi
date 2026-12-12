@@ -349,6 +349,27 @@ mod tests {
     }
 
     #[test]
+    fn constant_add_splits_at_broadcast_boundaries_and_saturates() {
+        for width in [1, 2, 15, 16, 19, 32, 6906] {
+            let n = width * 5;
+            let bank: Vec<_> = (0..width).map(|i| (i * 71 + 97) as u8).collect();
+            let mut arena: Vec<_> = (0..n * 2 + 1).map(|i| (i * 93 + 29) as i8).collect();
+            let op = Op::AddConstant {
+                src: span(0, n),
+                dst: span(n, n),
+                values: span(0, width),
+            };
+            let guard = arena[2 * n];
+            op.execute_with(&bank, Rounding::HalfEven, &mut arena, &Portable, &Threads)
+                .unwrap();
+            for i in 0..n {
+                assert_eq!(arena[n + i], arena[i].saturating_add(bank[i % width] as i8));
+            }
+            assert_eq!(arena[2 * n], guard);
+        }
+    }
+
+    #[test]
     fn int16_windows_match_scalar_at_padded_edges_and_across_temporal_splits() {
         use crate::qgraph::{
             BlockKernel,

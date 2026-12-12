@@ -1584,9 +1584,31 @@ impl Op {
                 {
                     return Err(Error::Length);
                 }
-                for ((o, &x), &v) in out.iter_mut().zip(x).zip(values.iter().cycle()) {
-                    *o = x.saturating_add(v);
-                }
+                let width = values.len();
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(width, 1),
+                    |backend, first, out| {
+                        let x = &x[first * width..][..out.len()];
+                        if width >= 16 {
+                            for (dest, input) in
+                                out.chunks_exact_mut(width).zip(x.chunks_exact(width))
+                            {
+                                if !backend.add(input, values, dest) {
+                                    for ((o, &a), &b) in dest.iter_mut().zip(input).zip(values) {
+                                        *o = a.saturating_add(b);
+                                    }
+                                }
+                            }
+                        } else {
+                            for ((o, &a), &b) in out.iter_mut().zip(x).zip(values.iter().cycle()) {
+                                *o = a.saturating_add(b);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             UpsampleNearest {
                 src,

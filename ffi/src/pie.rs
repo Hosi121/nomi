@@ -1,5 +1,7 @@
 //! ESP-IDF supplies the chip's short PIE multiply-accumulate entry point.
 use nomi::qgraph::{BlockKernel, Lookup};
+#[cfg(target_arch = "riscv32")]
+mod binary;
 #[cfg(target_arch = "xtensa")]
 mod s3;
 
@@ -53,6 +55,12 @@ unsafe extern "C" {
         output_stride: usize,
     );
     fn nomi_add_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_add_i8_shifted(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_add_i16_shifted(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_sub_i16_shifted(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
     #[cfg(target_arch = "riscv32")]
     fn nomi_add_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
     #[cfg(target_arch = "riscv32")]
@@ -264,37 +272,94 @@ impl BlockKernel for Pie {
         true
     }
     fn add(&self, a: &[i8], b: &[i8], out: &mut [i8]) -> bool {
-        if a.len() != out.len()
-            || b.len() != out.len()
-            || out.len() < 16
-            || (a.as_ptr() as usize | b.as_ptr() as usize | out.as_ptr() as usize) & 15 != 0
-        {
+        if a.len() != out.len() || b.len() != out.len() || out.len() < 16 {
             return false;
         }
-        let bulk = out.len() / 16 * 16;
-        // The kernel accesses exactly bulk bytes from each aligned slice.
+        let (x, y, z) = (
+            a.as_ptr() as usize,
+            b.as_ptr() as usize,
+            out.as_ptr() as usize,
+        );
+        #[cfg(target_arch = "xtensa")]
+        let (start, blocks, op) = {
+            if (x | y | z) & 15 != 0 {
+                return false;
+            }
+            (0, out.len() / 16, nomi_add_i8)
+        };
+        #[cfg(target_arch = "riscv32")]
+        let (start, blocks, op) = {
+            let Some((start, blocks, shifted)) = binary::interior(x, y, z, out.len()) else {
+                return false;
+            };
+            (
+                start,
+                blocks,
+                if shifted {
+                    nomi_add_i8_shifted
+                } else {
+                    nomi_add_i8
+                },
+            )
+        };
+        let end = start + blocks * 16;
+        // The aligned stores and both source vectors stay within each row.
         unsafe {
-            nomi_add_i8(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), bulk / 16);
+            op(
+                a.as_ptr().add(start),
+                b.as_ptr().add(start),
+                out.as_mut_ptr().add(start),
+                blocks,
+            );
         }
-        for ((o, &l), &r) in out[bulk..].iter_mut().zip(&a[bulk..]).zip(&b[bulk..]) {
-            *o = l.saturating_add(r);
+        for i in (0..start).chain(end..out.len()) {
+            out[i] = a[i].saturating_add(b[i]);
         }
         true
     }
     #[cfg(target_arch = "riscv32")]
     fn add_sub16(&self, a: &[u8], b: &[u8], out: &mut [u8], subtract: bool) -> usize {
-        if out.len() < 16
-            || a.len() != out.len()
-            || b.len() != out.len()
-            || (a.as_ptr() as usize | b.as_ptr() as usize | out.as_ptr() as usize) & 15 != 0
-        {
+        if out.len() < 16 || a.len() != out.len() || b.len() != out.len() {
             return 0;
         }
-        let blocks = out.len() / 16;
-        let op = if subtract { nomi_sub_i16 } else { nomi_add_i16 };
-        // All three slices hold the same number of complete aligned vectors.
-        unsafe { op(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), blocks) };
-        blocks * 16
+        let Some((start, blocks, shifted)) = binary::interior(
+            a.as_ptr() as usize,
+            b.as_ptr() as usize,
+            out.as_ptr() as usize,
+            out.len(),
+        ) else {
+            return 0;
+        };
+        if !start.is_multiple_of(2) {
+            return 0;
+        }
+        let op = match (subtract, shifted) {
+            (true, true) => nomi_sub_i16_shifted,
+            (true, false) => nomi_sub_i16,
+            (false, true) => nomi_add_i16_shifted,
+            (false, false) => nomi_add_i16,
+        };
+        for i in (0..start).step_by(2) {
+            let x = i16::from_le_bytes([a[i], a[i + 1]]);
+            let y = i16::from_le_bytes([b[i], b[i + 1]]);
+            let v = if subtract {
+                x.saturating_sub(y)
+            } else {
+                x.saturating_add(y)
+            };
+            out[i..i + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        // The prefix and suffix cover the aligned reads around b. The
+        // caller handles any remaining whole samples after the last vector.
+        unsafe {
+            op(
+                a.as_ptr().add(start),
+                b.as_ptr().add(start),
+                out.as_mut_ptr().add(start),
+                blocks,
+            )
+        };
+        start + blocks * 16
     }
     #[cfg(target_arch = "riscv32")]
     fn mul16(&self, a: &[u8], b: &[u8], out: &mut [u8], shift: u8) -> bool {
