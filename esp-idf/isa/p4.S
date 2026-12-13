@@ -96,6 +96,37 @@ nomi_wide_dot nomi_dot_s16, 16
 nomi_wide_dot nomi_dot_s16_s8, 16, 1
 nomi_wide_dot nomi_dot_s8, 8
 
+// A vector of -1 coefficients gives the negative sum. The second
+// pass returns the full dot product of the row with itself.
+.macro nomi_moments name, width
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    mv a3, a0
+    esp.zero.q q1
+    esp.notq q1, q1
+    esp.zero.xacc
+    esp.lp.setup 0, a1, 1f
+    esp.vld.128.ip q0, a3, 16
+1:  esp.vmulas.s\width\().xacc q0, q1
+    esp.movx.r.xacc.l t4
+    neg t4, t4
+    sw t4, 0(a2)
+    esp.zero.xacc
+    esp.lp.setup 0, a1, 2f
+    esp.vld.128.ip q0, a0, 16
+2:  esp.vmulas.s\width\().xacc q0, q0
+    esp.movx.r.xacc.l a0
+    esp.movx.r.xacc.h a1
+    andi a1, a1, 255
+    ret
+    .size \name, .-\name
+.endm
+nomi_moments nomi_moments_s8, 8
+nomi_moments nomi_moments_s16, 16
+
 // a0: running sums, a1: signed coefficients, a2: value matrix, a3: width,
 // a4: number of 16-row tiles. Walk one group of output channels at a time.
     .section .text.nomi_weighted_sum, "ax", @progbits

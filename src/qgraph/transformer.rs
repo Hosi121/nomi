@@ -37,6 +37,30 @@ fn load(data: &[u8], i: usize) -> i32 {
     i32::from(i16::from_le_bytes([data[2 * i], data[2 * i + 1]]))
 }
 
+fn moments(row: &[i8], wide: bool) -> (i32, i64) {
+    // At most 65535 samples. The signed sum fits i32 even
+    // for INT16. Only the wider squares require i64.
+    let mut sum = 0i32;
+    let squares = if wide {
+        let mut total = 0i64;
+        for v in row.chunks_exact(2) {
+            let z = i32::from(i16::from_le_bytes([v[0] as u8, v[1] as u8]));
+            sum += z;
+            total += i64::from(z * z);
+        }
+        total
+    } else {
+        let mut total = 0i32;
+        for &v in row {
+            let z = i32::from(v);
+            sum += z;
+            total += z * z;
+        }
+        i64::from(total)
+    };
+    (sum, squares)
+}
+
 impl TransformerOp {
     pub(super) fn execute<K: BlockKernel>(
         self,
@@ -79,56 +103,46 @@ impl TransformerOp {
                 }
                 let inv = 1. / n as f32;
                 let pitch = n * bytes;
-                executor.run(backend, out, RowWork::new(pitch, 6), |_, first, band| {
-                    let input = &x[first * pitch..][..band.len()];
-                    for (row, y) in input.chunks_exact(pitch).zip(band.chunks_exact_mut(pitch)) {
-                        // At most 65535 samples. The signed sum fits i32 even
-                        // for INT16. Only the wider squares require i64.
-                        let mut sum = 0i32;
-                        let squares = if wide {
-                            let mut total = 0i64;
-                            for v in row.chunks_exact(2) {
-                                let z = i32::from(i16::from_le_bytes([v[0] as u8, v[1] as u8]));
-                                sum += z;
-                                total += i64::from(z * z);
-                            }
-                            total
-                        } else {
-                            let mut total = 0i32;
-                            for &v in row {
-                                let z = i32::from(v);
-                                sum += z;
-                                total += z * z;
-                            }
-                            i64::from(total)
-                        };
-                        let mean = sum as f32 * inv;
-                        let sum = i64::from(sum);
-                        let var = crate::quant::accumulator_f32(n as i64 * squares - sum * sum)
-                            * (inv * inv);
-                        let norm = (1. / libm::sqrtf(var * (input_scale * input_scale) + epsilon))
-                            * input_scale;
-                        if wide {
-                            let row = bytemuck::cast_slice(row);
-                            for (j, o) in y.chunks_exact_mut(2).enumerate() {
-                                let v = ((load(row, j) as f32 - mean) * norm)
-                                    * (load(a, j) as f32 * gain_scale)
-                                    + load(b, j) as f32 * bias_scale;
-                                o.copy_from_slice(bytemuck::cast_slice(
-                                    &round_f32(v, round).to_le_bytes(),
-                                ));
-                            }
-                        } else {
-                            for (((&v, &gain), &bias), o) in row.iter().zip(a).zip(b).zip(y) {
-                                let z = ((f32::from(v) - mean) * norm)
-                                    * (f32::from(gain as i8) * gain_scale)
-                                    + f32::from(bias as i8) * bias_scale;
-                                *o = round.to_i8(z);
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(pitch, 6),
+                    |kernel, first, band| {
+                        let input = &x[first * pitch..][..band.len()];
+                        for (row, y) in input.chunks_exact(pitch).zip(band.chunks_exact_mut(pitch))
+                        {
+                            let (sum, squares) = kernel
+                                .row_moments(row, wide)
+                                .unwrap_or_else(|| moments(row, wide));
+                            let mean = sum as f32 * inv;
+                            let sum = i64::from(sum);
+                            let var = crate::quant::accumulator_f32(n as i64 * squares - sum * sum)
+                                * (inv * inv);
+                            let norm = (1.
+                                / libm::sqrtf(var * (input_scale * input_scale) + epsilon))
+                                * input_scale;
+                            if wide {
+                                let row = bytemuck::cast_slice(row);
+                                for (j, o) in y.chunks_exact_mut(2).enumerate() {
+                                    let v = ((load(row, j) as f32 - mean) * norm)
+                                        * (load(a, j) as f32 * gain_scale)
+                                        + load(b, j) as f32 * bias_scale;
+                                    o.copy_from_slice(bytemuck::cast_slice(
+                                        &round_f32(v, round).to_le_bytes(),
+                                    ));
+                                }
+                            } else {
+                                for (((&v, &gain), &bias), o) in row.iter().zip(a).zip(b).zip(y) {
+                                    let z = ((f32::from(v) - mean) * norm)
+                                        * (f32::from(gain as i8) * gain_scale)
+                                        + f32::from(bias as i8) * bias_scale;
+                                    *o = round.to_i8(z);
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
             }
             Self::Rotary {
                 src,

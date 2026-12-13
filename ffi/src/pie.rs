@@ -153,6 +153,10 @@ unsafe extern "C" {
     #[cfg(target_arch = "riscv32")]
     fn nomi_dot_s16_s8(x: *const u8, w: *const u8, tiles: usize) -> i64;
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_moments_s8(x: *const i8, tiles: usize, sum: *mut i32) -> i64;
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_moments_s16(x: *const i8, tiles: usize, sum: *mut i32) -> i64;
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_dots_64(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_dots_24(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
@@ -870,6 +874,24 @@ impl BlockKernel for Pie {
             );
         }
         true
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn row_moments(&self, row: &[i8], wide: bool) -> Option<(i32, i64)> {
+        if row.is_empty() || (row.as_ptr() as usize | row.len()) & 15 != 0 {
+            return None;
+        }
+        // Each square is at most 2^30 (INT16) or 2^14 (INT8). Use the
+        // 40-bit XACC only when the entire nonnegative sum fits.
+        let kernel = match wide {
+            true if row.len() / 2 < 512 => nomi_moments_s16,
+            false if row.len() <= 65535 => nomi_moments_s8,
+            _ => return None,
+        };
+        let mut sum = 0;
+        // Two passes over the same aligned, complete vectors.
+        let squares = unsafe { kernel(row.as_ptr(), row.len() / 16, &mut sum) };
+        Some((sum, squares))
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
