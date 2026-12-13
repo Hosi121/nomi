@@ -24,13 +24,26 @@ from profile_matrix import (
     run_matrix,
     summarize,
 )
-from run_profile_matrix import run_one, workloads
+from run_profile_matrix import run, run_one, workloads
 from test_verify_profile import paired_fixture, reference_uart, uart
 from verify_espdl_catalog import CATALOG
 from verify_profile import reuse
 
 
 class MatrixTests(unittest.TestCase):
+    def test_tuning_limits_fail_before_preparation(self):
+        args = Namespace(
+            jobs=1, timeout=60, rounds=3, tune=False, max_arena_bytes=100,
+            min_worker_stack_bytes=None, max_pack_bytes=None, max_regret_pct=None,
+        )
+        with self.assertRaisesRegex(ValueError, "require --tune"):
+            run(args)
+        args.tune = True
+        for value in (-1, float("nan"), float("inf")):
+            args.max_regret_pct = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "nonnegative|finite"):
+                run(args)
+
     def test_every_catalog_export_has_the_expected_real_inputs(self):
         models = json.loads(CATALOG.read_text())["models"]
         pins = real_inputs(CATALOG.parent)
@@ -405,6 +418,14 @@ class MatrixTests(unittest.TestCase):
             with patch("run_profile_matrix.image_input", return_value=tensor):
                 tasks = workloads(args, [self.model], pins)
                 self.assertEqual(len({t.output for t, _, _ in tasks}), 5)
+                tuning = Namespace(**(vars(args) | {"tune": True, "chip": "s3", "output": root / "tune"}))
+                tuning.reuse_from = root / "previous"
+                (tuning.reuse_from / "s3-model").mkdir(parents=True)
+                (task, export, held_out), = workloads(tuning, [self.model], pins)
+                self.assertEqual(task.holdout, [tensor])
+                self.assertEqual(task.output, tuning.output / "s3-model")
+                self.assertEqual(task.reuse_from, tuning.reuse_from / "s3-model")
+                self.assertEqual((export, held_out), (self.model, pins[digest]))
                 with (
                     patch(
                         "run_profile_matrix.capture",

@@ -50,7 +50,7 @@ def compile_candidates(args, plans):
     return candidates, aliases
 
 
-def tune(args):
+def tune(args, *, pinned_export=None):
     """Selection always uses fixed. Optional holdouts can reject, never replace, the winner."""
     require(not args.output.exists() or not any(args.output.iterdir()), "choose an empty output directory")
     require(args.holdout or args.max_regret_pct is None, "--max-regret-pct requires --holdout")
@@ -65,6 +65,8 @@ def tune(args):
     reference = sha(args.reference_image.read_bytes()) if args.reference_image else None
     rows = json.loads(CATALOG.read_text())["models"]
     model = next((r for r in rows if r["model_sha256"] == source), None)
+    if pinned_export is not None:
+        require(model == pinned_export, "catalog export changed during tuning")
     require(
         not model or Path(model["path"]).parent.name == args.chip, "catalog model belongs to another chip"
     )
@@ -75,13 +77,16 @@ def tune(args):
     fixed = sha(pattern_bytes("fixed", size, first["input_element_bytes"]))
     inputs = [(None, fixed)]
     reusing = args.reuse_full or args.reuse_from
-    pins = real_inputs(CATALOG.parent).get(source, {}) if reusing else {}
+    pinned = reusing or pinned_export is not None
+    pins = real_inputs(CATALOG.parent).get(source, {}) if pinned else {}
     for path in args.holdout:
         require(path.stat().st_size == size, f"expected {size} input bytes: {path}")
         digest = sha(path.read_bytes())
         require(digest not in {key for _, key in inputs}, f"repeated selection or holdout input: {path}")
-        require(not reusing or digest in pins, f"cannot reuse an unpinned holdout: {path}")
+        require(not pinned or digest in pins, f"unexpected unpinned holdout: {path}")
         inputs.append((path, digest))
+    if pinned_export is not None:
+        require(pins and len(args.holdout) == len(pins), "incomplete pinned holdouts")
 
     # Replay the reference only once per input. choose() checks the exact same
     # inputs and outputs for the remaining plans before allowing publication.
@@ -89,7 +94,7 @@ def tune(args):
     for index, (pack, (plan, graph)) in enumerate(candidates.items()):
         for n, (path, key) in enumerate(inputs):
             run = Namespace(**vars(args))
-            run.plan, run.input = plan, path
+            run.plan, run.input, run.pattern = plan, path, "fixed"
             run.output = args.output / plan / (f"holdout-{n}" if n else "fixed")
             run.reference_image = args.reference_image if index == 0 else None
             print(f"{plan} {run.output.name} {key[:12]}", flush=True)
@@ -115,6 +120,9 @@ def tune(args):
             if run.reference_image:
                 require(report["espdl"]["firmware_sha256"] == reference, "reference changed during tuning")
             require(report["input_sha256"] == key, "input changed during tuning")
+            if pinned_export is not None:
+                expected = pins[key][1] if n else model["output_sha256"]
+                require(report["output_sha256"] == expected, "pinned output changed during tuning")
             require(report["pack_sha256"] == pack and report["graph"] == graph, "pack changed during tuning")
             (test if n else train).append(report)
 

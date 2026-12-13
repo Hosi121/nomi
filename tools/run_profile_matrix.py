@@ -1,7 +1,9 @@
 """Reproduce the pinned real and synthetic workload for one ESP target."""
 
 import argparse
+import csv
 import json
+import math
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -9,6 +11,7 @@ from pathlib import Path
 import prepare_profile_audio as audio
 import prepare_profile_photo as photo
 from profile_matrix import PATTERNS, captures, collect, real_inputs, summarize
+from profile_tune import tune
 from verify_profile import (
     CATALOG,
     ERRORS,
@@ -75,6 +78,16 @@ def workloads(args, models, pins):
                 src = speaker_input(args, name, digest, folder)
             require(sha(src.read_bytes()) == digest, f"{path} {name}: raw tensor differs from pinned input")
             cases.append((name, src, (digest, output)))
+        if getattr(args, "tune", False):
+            task = argparse.Namespace(**vars(args))
+            task.model = model
+            task.holdout = [src for _, src, _ in cases if src is not None]
+            task.output = args.output / f"{args.chip}-{path.stem}"
+            if task.reuse_from:
+                previous = task.reuse_from / task.output.name
+                task.reuse_from = previous if previous.exists() else None
+            tasks.append((task, row, real))
+            continue
         for name, src, pin in cases:
             task = argparse.Namespace(**vars(args))
             task.model, task.input, task.pattern = model, src, name
@@ -84,6 +97,9 @@ def workloads(args, models, pins):
 
 
 def run_one(task, row, pin):
+    if getattr(task, "tune", False):
+        plan, cores = tune(task, pinned_export=row)
+        return f"selected {plan} {cores}c"
     previous = task.reuse_from / task.output.name if task.reuse_from else None
     if previous and (previous / "report.json").is_file():
         reuse(task, previous, row, real_pin=pin)
@@ -96,9 +112,67 @@ def run_one(task, row, pin):
     return "resumed" if task.resume_from else "measured"
 
 
+def summarize_selections(tasks, destination):
+    """Summarize only freshly exported, verified choices, one row per held-out tensor."""
+    rows = []
+    cohort = None
+    for task, model, pins in tasks:
+        folder = task.output / "selected"
+        result = json.loads((folder / "selection.json").read_text())
+        identity = [result[k] for k in (
+            "target", "firmware_sha256", "reference_firmware_sha256", "host_sha256", "emulator_sha256", "rounds", "limits"
+        )]
+        require(cohort is None or cohort == identity, "tuning builds or constraints differ")
+        cohort = identity
+        require(result["model_sha256"] == model["model_sha256"], "different tuning export")
+        require(sha((folder / "model.q8").read_bytes()) == result["pack_sha256"], "selected pack changed")
+        candidates = result["candidates"]
+        eligible = [c for c in candidates if not c["rejected"]]
+        best = eligible[0]
+        require(
+            all(best[k] == result[k] for k in ("plan", "cores", "pack_sha256")),
+            "selection differs from fastest eligible fixed run",
+        )
+        scores = result["holdouts"]
+        require(
+            len(scores) == len(pins) and {s["input_sha256"] for s in scores} == pins.keys(),
+            "incomplete tuning holdouts",
+        )
+        for score in scores:
+            name, expected = pins[score["input_sha256"]]
+            require(score["output_sha256"] == expected, "wrong tuning output")
+            rows.append({
+                "model": model["path"], "input": name, "configurations": len(candidates),
+                "eligible": len(eligible), "min_arena_bytes": min(c["arena_bytes"] for c in eligible),
+                **{k: best[k] for k in ("plan", "cores", "arena_bytes", "pack_bytes", "worker_free_bytes")},
+                "fixed_us": best["median_including_input_us"],
+                **{k: score[k] for k in (
+                    "selected_us", "best_plan", "best_cores", "best_us", "regret_pct",
+                    "full_us", "full_arena_bytes", "full_eligible",
+                )},
+                "arena_saved_bytes": score["full_arena_bytes"] - best["arena_bytes"],
+                "full_over_selected": score["full_us"] / score["selected_us"],
+            })
+    with destination.open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+    worst = max(rows, key=lambda row: row["regret_pct"])
+    print(
+        f"models {len(tasks)}, held-out inputs {len(rows)} | worst regret {worst['regret_pct']:.3f}% "
+        f"on {worst['model']} {worst['input']} | {destination}"
+    )
+
+
 def run(args):
     require(args.jobs > 0 and args.timeout > 0, "jobs and timeout must be positive")
     require(3 <= args.rounds <= 100, "expected 3..100 rounds")
+    limits = (args.max_arena_bytes, args.max_pack_bytes, args.min_worker_stack_bytes, args.max_regret_pct)
+    require(args.tune or all(value is None for value in limits), "selection limits require --tune")
+    require(all(value is None or value >= 0 for value in limits), "limits must be nonnegative")
+    require(args.max_regret_pct is None or math.isfinite(args.max_regret_pct), "expected finite regret")
+    if args.cores is None:
+        args.cores = "both" if args.tune else 2
     if not args.prepare_only:
         require(args.image and args.reference_image, "provide --image and --reference-image")
         for binary in (args.image, args.reference_image, args.host):
@@ -114,7 +188,8 @@ def run(args):
     pins = real_inputs(CATALOG.parent)
     args.output.mkdir(parents=True, exist_ok=False)
     tasks = workloads(args, models, pins)
-    print(f"{len(models)} models, {len(tasks)} inputs, chip {args.chip}", flush=True)
+    count = sum(1 + len(task.holdout) for task, _, _ in tasks) if args.tune else len(tasks)
+    print(f"{len(models)} models, {count} inputs, chip {args.chip}", flush=True)
     if args.prepare_only:
         return
     failed = 0
@@ -127,6 +202,9 @@ def run(args):
                 print("failed", jobs[future], error_message(exc), flush=True)
                 failed += 1
     require(not failed, f"{failed}/{len(tasks)} measurements failed")
+    if args.tune:
+        summarize_selections(tasks, args.output / "choices.csv")
+        return
     rows = collect(models, pins, captures([args.output]), args.cores)
     summarize(rows, 5)
 
@@ -141,8 +219,14 @@ def main():
     parser.add_argument("--audio-image", type=Path, help="tests/speaker_input merged binary")
     parser.add_argument("--bus", type=Path, help="pinned bus.jpg")
     parser.add_argument("--filter", default="", help="substring in catalog paths")
-    parser.add_argument("--plan", choices=("full", "small", "stream"), default="full")
-    parser.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--plan", choices=("full", "small", "stream"), default="full")
+    mode.add_argument("--tune", action="store_true", help="choose on fixed input, test on all pinned real inputs")
+    parser.add_argument("--cores", type=int, choices=(1, 2), help="default: 2, or both with --tune")
+    parser.add_argument("--max-arena-bytes", type=int)
+    parser.add_argument("--max-pack-bytes", type=int)
+    parser.add_argument("--min-worker-stack-bytes", type=int)
+    parser.add_argument("--max-regret-pct", type=float, help="maximum delay on any real input with --tune")
     parser.add_argument("--esp-emu", default="esp-emu")
     parser.add_argument("--host", type=Path, default=ROOT / "target/release/nomi-host")
     parser.add_argument("--rounds", type=int, default=3)
@@ -154,7 +238,7 @@ def main():
     parser.add_argument(
         "--reuse-from", type=Path, help="copy compatible verified runs from an earlier matrix"
     )
-    parser.set_defaults(op=None, expected=None, check_ops=True, reference_ops=False)
+    parser.set_defaults(op=None, expected=None, check_ops=True, reference_ops=False, plans=None, reuse_full=None)
     try:
         run(parser.parse_args())
     except (*ERRORS, EOFError, wave.Error, ImportError) as exc:

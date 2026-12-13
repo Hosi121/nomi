@@ -1,5 +1,6 @@
 """Host-only tests for profile-driven pack selection."""
 
+import csv
 import io
 import json
 import tempfile
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from int8_inputs import pattern_bytes
 from profile_tune import plans_for, tune
+from run_profile_matrix import run_one, summarize_selections
 from test_verify_profile import fixture
 from verify_profile import sha
 
@@ -62,6 +64,7 @@ class TuningTest(unittest.TestCase):
         return path, self.graph(plan), {}
 
     def measure(self, run):
+        self.assertEqual(run.pattern, "fixed")
         data = run.input.read_bytes() if run.input else self.fixed
         self.measurements.append((run.plan, data, bool(run.reference_image)))
         r = fixture()
@@ -111,6 +114,8 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(record["reference_firmware_sha256"], sha(b"reference"))
         self.assertEqual(record["equivalent_plans"], {"small": "full"})
         self.assertEqual(record["holdouts"][0]["input_sha256"], sha(b"real"))
+        self.assertEqual(record["holdouts"][0]["full_arena_bytes"], 512)
+        self.assertGreater(record["holdouts"][0]["full_us"], record["holdouts"][0]["selected_us"])
 
     def test_recheck_tune_reuses_only_completed_cases_and_resumes_one_pair(self):
         root = self.args.model.parent
@@ -160,6 +165,48 @@ class TuningTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unpinned holdout"):
                 self.run_selection()
             self.assertEqual(len(self.exported), 1)
+
+    def test_catalog_selection_requires_every_real_input_and_pinned_output(self):
+        root = self.args.model.parent
+        self.args.tune = True
+        catalog = root / "catalog.json"
+        model = {
+            "model_sha256": sha(b"model.espdl"), "path": "models/s3/model.espdl",
+            "host_plans": self.args.plans, "output_sha256": "c" * 64,
+        }
+        catalog.write_text(json.dumps({"models": [model]}))
+        pins = {sha(b"real"): ("photo", "c" * 64)}
+        tasks = [(self.args, model, pins)]
+        with (
+            redirect_stdout(io.StringIO()),
+            patch("profile_tune.CATALOG", catalog),
+            patch("profile_tune.real_inputs", return_value={model["model_sha256"]: pins}),
+            patch("profile_tune.compile_pack", self.compile),
+            patch("verify_profile.compile_pack", self.compile),
+            patch("profile_tune.capture", self.measure),
+        ):
+            pins[sha(b"more")] = ("another", "d" * 64)
+            with self.assertRaisesRegex(ValueError, "incomplete pinned holdouts"):
+                run_one(*tasks[0])
+            self.assertFalse(self.measurements)
+            del pins[sha(b"more")]
+            pins[sha(b"real")] = ("photo", "e" * 64)
+            with self.assertRaisesRegex(ValueError, "pinned output"):
+                run_one(*tasks[0])
+            self.assertFalse(self.args.output.exists())
+            pins[sha(b"real")] = ("photo", "c" * 64)
+            self.assertEqual(run_one(*tasks[0]), "selected stream 2c")
+            summarize_selections(tasks, root / "choices.csv")
+            with (root / "choices.csv").open() as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row["plan"], row["input"], row["configurations"]), ("stream", "photo", "4"))
+            self.assertEqual(float(row["regret_pct"]), 0)
+            self.assertEqual(row["arena_saved_bytes"], "112")
+            self.assertEqual(row["full_eligible"], "True")
+            (self.args.output / "selected/model.q8").write_bytes(b"different")
+            with self.assertRaisesRegex(ValueError, "selected pack changed"):
+                summarize_selections(tasks, root / "bad.csv")
+            self.assertFalse((root / "bad.csv").exists())
 
     def test_invalid_plans_or_holdouts_do_not_start_the_emulator(self):
         with self.assertRaisesRegex(ValueError, "unsupported plan"):

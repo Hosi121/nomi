@@ -452,3 +452,22 @@ python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
 すべての出力先に新しいディレクトリを指定する。中断した場合は新しい出力先で同じコマンドに `--reuse-from "$b/runs"` を追加する。完了している計測はバイナリ、入力、出力と UART ログを照合してコピーし、未完了の分を実行する。ファームなどが変わったときは再利用を外して再測定する。全件では時間がかかるので `--jobs` で同時実行数を調整する。表示する時間はシミュレータ内の経過時間で、並列実行の待ち時間を含まない。
 
 ESP-DL と対にした計測で、Nomi の検証後にプロセスが中断すると `nomi.checkpoint` と `nomi.log` が残る。`run_profile_matrix.py` と `catalog` の `--reuse-from` はこの場合も使える。単体の `run` では出力先を変え、`--resume-from 中断した計測ディレクトリ` を付ける。ホストで再コンパイル・再推論し、入力や出力、ファーム、UART ログなどが一致した場合に ESP-DL だけを再実行する。途中の記録は集計に含めず、`failure.json` がある計測からは再開しない。
+
+### モデルごとにプランとコア数を選ぶ
+
+`--tune` では、各モデルの `full`、`small` と対応している場合の `stream` をコンパイルし、同じバイト列のパックをまとめる。既定では 1 コアと 2 コアを両方測る。`--cores 2` で絞り込める。`--plan` とは併用できない。
+
+次の例は P4 の 6 秒の話者照合を対象に、作業領域を 2,000,000 バイトに制限する。2 コアのときはワーカーのスタックに最低 512 バイトの空きが必要になる。パック自体のサイズも制限する場合は `--max-pack-bytes` を追加する。これらは選択時の制約なので、比較のために上限を超える候補も測定する。
+
+```sh
+b="$PWD/target/profile-p4"
+python3 tools/run_profile_matrix.py p4 "$espdl" "$b/plans" \
+  --image "$b/nomi/merged-binary.bin" --reference-image "$b/espdl/merged-binary.bin" \
+  --audio-image "$b/wav/merged-binary.bin" --filter sv_tdnn_tiny_6s --tune \
+  --max-arena-bytes 2000000 --min-worker-stack-bytes 512 --max-regret-pct 5
+```
+
+固定した合成入力で、入力コピー込みの中央値が最小の候補を選ぶ。その後、選択に使わなかった写真または各 WAV 由来のテンソルで、同じ制約を満たす最速候補に対する遅れを調べる。音声から特徴量を作る時間は含まない。この例では、1 件でも遅れが 5% を超えたり、選択した候補が制約を外れたりすると、そのモデルを出力しない。全モデルで試すときは、新しい出力先を指定し、`--filter` と `--max-arena-bytes` を外して `--bus "$bus"` を追加する。前回の計測は `--reuse-from "$b/plans"` で照合して再利用できる。
+
+- モデルごとに検証を通過すると `<チップ>-<モデル名>/selected/` に `model.q8`、`arena.json`、`selection.json` を保存する。候補を除外した理由や同じパックになったプランは `selection.json` で確認できる。
+- 全件が成功すると `choices.csv` に採点用入力ごとの結果が残る。`selected_us` と `best_us` は選んだ候補と採点時の最速候補の時間、`regret_pct` はその差を最速候補の時間で割った百分率。`full_us` と `arena_saved_bytes` は選んだ候補と同じコア数での `full` の時間と、そこから削減できた作業領域を示す。`full_eligible` が偽なら、その `full` は指定条件では使えない。

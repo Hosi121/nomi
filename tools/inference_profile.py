@@ -1279,6 +1279,11 @@ def choose(reports, max_arena, min_stack, holdout=(), max_regret=None, core=None
                 "best_us": optimum,
                 "regret_pct": regret,
             })
+            # Keep a same-core resident baseline, even when the arena budget
+            # rules it out. Only eligible runs participate in the optimum.
+            for elapsed, arena, cores, plan, why in times:
+                if plan == "full" and cores == best[1]:
+                    scores[-1].update(full_us=elapsed, full_arena_bytes=arena, full_eligible=not why)
             print(
                 f"   {runs[0]['input']}@{key[:8]}  {measured / 1000:.3f} ms | "
                 f"best {fastest[0]} {fastest[1]}c {optimum / 1000:.3f} ms | +{regret:.3f}%"
