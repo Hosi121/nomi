@@ -190,9 +190,13 @@ class MatrixTests(unittest.TestCase):
     def test_repacking_uses_staged_times_and_skips_operator_matching(self):
         rows = self.measure()
         baseline = {(r["model_sha256"], r["input_sha256"]): (p, r) for p, r in self.series}
+        for _, r in baseline.values():
+            r["graph"]["ops"][0] = {"Attention": {"wide": False}}
         other = deepcopy(baseline)
         for _, r in other.values():
             r["pack_sha256"] = "7" * 64
+            # The large, unchanged calculation must not mask the lookup delta.
+            r["graph"]["ops"][0] = {"BlockedKeyValueAttention": {"wide": False}}
             for frame in r["nomi"]["samples"]:
                 frame["input_us"] += 8
                 if frame["kind"] == "ops":

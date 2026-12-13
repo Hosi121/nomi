@@ -13,7 +13,7 @@ from inference_profile import (
     comparable,
     describe,
     durations,
-    groups,
+    group_deltas,
     load,
     operator_samples,
     profile,
@@ -220,9 +220,7 @@ def timing_change(before, after, core, same_pack, include_input):
     old, new = median(left), median(right)
     # Compare real instrumented frames. Operator indices are meaningful
     # only for the exact same graph. Categories survive fusion/repacking.
-    a, b = groups(before, core), groups(after, core)
-    changes = {k: b.get(k, 0) - a.get(k, 0) for k in sorted(a.keys() | b.keys())}
-    category = max(changes, key=lambda k: abs(changes[k]))
+    category, change = group_deltas(before, after, core)[0]
     op = delta = ""
     if same_pack:
         x, y = (profile(r, core)["ops_us"] for r in (before, after))
@@ -238,8 +236,8 @@ def timing_change(before, after, core, same_pack, include_input):
         "change_pct": 100 * (new - old) / old,
         "baseline_speedup": old / new,
         "ranges_overlap": min(left) <= max(right) and min(right) <= max(left),
-        "changed_category": category if changes[category] else "",
-        "category_change_us": changes[category],
+        "changed_category": category if change else "",
+        "category_change_us": change,
         "changed_op": op,
         "op_change_us": delta,
         "arena_change_bytes": after["graph"]["arena_bytes"] - before["graph"]["arena_bytes"],
