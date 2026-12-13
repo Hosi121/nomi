@@ -142,6 +142,7 @@ def measure(model, series, core):
                 "espdl_staged_us": ref_total,
                 "staged_speedup": ref_total / nomi_total,
                 "arena_bytes": r["graph"]["arena_bytes"],
+                "pack_bytes": r["graph"]["file_bytes"],
                 "worker_free_bytes": stack_free(r) if core == 2 else "",
                 "hot_op": hot,
                 "hot_category": describe(r["graph"]["ops"][hot])[1],
@@ -279,7 +280,25 @@ def show_estimates(estimates, top):
         )
 
 
-def matrix_dataset(rows, candidate, baseline, estimates):
+def memory_peaks(rows, limits):
+    """The stack low-water mark can occur on any input, including synthetic cases."""
+    result = []
+    for key, limit in limits.items():
+        minimum = key == "worker_free_bytes"
+        if minimum and rows[0]["cores"] != 2:
+            continue
+        peak = (min if minimum else max)(rows, key=lambda row: row[key])
+        missed = 0
+        if limit is not None:
+            missed = sum((r[key] < limit if minimum else r[key] > limit) for r in rows)
+        result.append({
+            "field": key, "limit": limit, "missed": missed, "bytes": peak[key],
+            "model": Path(peak["model"]).stem, "input": peak["input"],
+        })
+    return result
+
+
+def matrix_dataset(rows, candidate, baseline, estimates, memory=None):
     """Group inputs for navigation. Only real inputs contribute to the model list and score."""
     from profile_report import model_summary
 
@@ -321,6 +340,7 @@ def matrix_dataset(rows, candidate, baseline, estimates):
         "chip": first["chip"], "core": first["cores"], "plan": first["plan"], "rounds": first["rounds"],
         "target": report["nomi"]["target"], "emu": report["emulator"],
         "models": models, "excluded": [], "inputs": len(rows), "real": len(real),
+        "memory": memory or [],
         "priorities": [
             [r["mean_share_pct"], r["category"], r["affected_models"], r["example_share_pct"] / 100,
              Path(r["example_model"]).stem, r["example_op"], r["example_input"]]
@@ -454,6 +474,12 @@ def summarize(rows, top):
 
 
 def run_matrix(args):
+    limits = {
+        "arena_bytes": args.max_arena_bytes,
+        "pack_bytes": args.max_pack_bytes,
+        "worker_free_bytes": args.min_worker_stack_bytes,
+    }
+    require(all(n is None or n >= 0 for n in limits.values()), "memory limits must be nonnegative")
     for value, label in (
         (args.min_speedup, "--min-speedup"),
         (args.min_win_rate, "--min-win-rate"),
@@ -495,6 +521,7 @@ def run_matrix(args):
         _, baseline = audit(models, pins, args.baseline, args.cores)
         compare_matrices(rows, baseline, candidate, args.allow_plan_change, args.require_new_firmware)
     subsets = {chip: [r for r in rows if r["chip"] == chip] for chip in sorted({r["chip"] for r in rows})}
+    memory = {chip: memory_peaks(subset, limits) for chip, subset in subsets.items()}
     estimates = {}
     if factor is not None or args.html:
         estimates = {chip: estimate_categories(subset, candidate, factor or 2) for chip, subset in subsets.items()}
@@ -502,7 +529,7 @@ def run_matrix(args):
         from profile_report import write_html
 
         write_html([
-            matrix_dataset(subset, candidate, baseline, estimates[chip]) for chip, subset in subsets.items()
+            matrix_dataset(subset, candidate, baseline, estimates[chip], memory[chip]) for chip, subset in subsets.items()
         ], args.html)
     for path, data in ((args.csv, rows), (args.estimates_csv, [r for group in estimates.values() for r in group])):
         if path:
@@ -510,16 +537,29 @@ def run_matrix(args):
                 writer = csv.DictWriter(f, fieldnames=data[0].keys())
                 writer.writeheader()
                 writer.writerows(data)
-    failed = []
+    failed, problems = [], []
     for chip, subset in subsets.items():
         wins, speedup = summarize(subset, args.top)
+        for item in memory[chip]:
+            low = item["field"] == "worker_free_bytes"
+            extreme = "min" if low else "max"
+            message = (
+                f"{chip} {extreme} {item['field']} {item['bytes']} B | {item['model']} {item['input']}"
+            )
+            print("  " + message)
+            if item["missed"]:
+                problems.append(
+                    f"{message} | {item['missed']}/{len(subset)} inputs "
+                    f"{'below' if low else 'above'} {item['limit']} B"
+                )
         if factor is not None:
             show_estimates(estimates[chip], args.top)
         if args.baseline:
             summarize_changes(subset, args.top)
         if wins < args.min_win_rate or speedup < args.min_speedup:
             failed.append(chip)
-    problems = ["real-input target missed on " + ", ".join(failed)] if failed else []
+    if failed:
+        problems.append("real-input target missed on " + ", ".join(failed))
     if limit is not None:
         slower = [r for r in rows if r["change_pct"] > limit]
         if slower:

@@ -20,6 +20,7 @@ from profile_matrix import (
     compare_matrices,
     estimate_categories,
     matrix_dataset,
+    memory_peaks,
     pattern_hashes,
     real_inputs,
     run_matrix,
@@ -239,6 +240,9 @@ class MatrixTests(unittest.TestCase):
             filter="model.espdl",
             min_speedup=0,
             min_win_rate=0,
+            max_arena_bytes=None,
+            max_pack_bytes=None,
+            min_worker_stack_bytes=None,
             csv=root / "matrix.csv",
             html=None,
             baseline=None,
@@ -355,6 +359,43 @@ class MatrixTests(unittest.TestCase):
                 (old / self.photo / "nomi.log").unlink()
                 with self.assertRaises((ValueError, FileNotFoundError)):
                     run_matrix(args)
+
+    def test_memory_limits_cover_synthetic_cases_and_the_selected_core_count(self):
+        rows = self.measure()
+        edge = next(row for row in rows if row["input"] == "edges")
+        edge["worker_free_bytes"] = 1
+        limits = {"arena_bytes": edge["arena_bytes"], "pack_bytes": edge["pack_bytes"], "worker_free_bytes": 2}
+        arena, pack, stack = memory_peaks(rows, limits)
+        self.assertEqual((arena["missed"], pack["missed"]), (0, 0))
+        self.assertEqual((stack["input"], stack["bytes"], stack["missed"]), ("edges", 1, 1))
+        single = collect([self.model], self.pins, self.series, 1)
+        self.assertEqual([m["field"] for m in memory_peaks(single, limits)], ["arena_bytes", "pack_bytes"])
+
+    def test_over_budget_matrix_preserves_measured_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            self.write(root)
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"models": [self.model]}))
+            args = self.options(root)
+            args.html = root / "memory.html"
+            args.max_pack_bytes = -1
+            with (
+                patch("profile_matrix.CATALOG", catalog),
+                patch("profile_matrix.real_inputs", return_value=self.pins),
+            ):
+                with self.assertRaisesRegex(ValueError, "nonnegative"):
+                    run_matrix(args)
+                self.assertFalse(args.html.exists())
+                args.max_pack_bytes = args.max_arena_bytes = 0
+                args.min_worker_stack_bytes = 4097
+                with self.assertRaisesRegex(ValueError, "worker_free_bytes.*5/5 inputs below 4097 B"):
+                    run_matrix(args)
+                rows = list(csv.DictReader(args.csv.read_text().splitlines()))
+                self.assertEqual(int(rows[0]["pack_bytes"]), self.series[0][1]["graph"]["file_bytes"])
+                text = args.html.read_text().split('type="application/json">')[1].split("</script>")[0]
+                data, = json.loads(text)
+                self.assertEqual([m["missed"] for m in data["memory"]], [5, 5, 5])
 
     def test_thresholds_after_validation_and_exclusive_csv(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):

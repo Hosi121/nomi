@@ -56,7 +56,9 @@ aside>div:first-child { padding: 16px; border-bottom: 1px solid var(--line) }
 #models i { font-style: normal; font-weight: 600; color: var(--accent) }
 article>section { padding: 20px 24px; border-bottom: 1px solid var(--line) }
 #scope { margin-top: 4px; color: var(--accent) }
-#inputNote { margin: 0 0 12px }
+#inputNote, #limits { margin: 0 0 12px }
+#limits button { background: none; padding: 0; border: 0; text-decoration: underline; color: var(--accent); text-align: left }
+#limits button[data-missed=true] { color: #9a3412; font-weight: 600 }
 #cases { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0 8px }
 #cases button { flex: 1 0 100px; border: 1px solid var(--line); border-radius: 6px; padding: 6px; background: white }
 #cases button:hover { background: var(--pale) }
@@ -138,6 +140,7 @@ footer { padding: 16px 0 24px }
 <main>
   <div id="overview" class="line"><span id="target" class="note"></span><div id="totals" class="line"></div></div>
   <p id="inputNote" class="note" hidden></p>
+  <div id="limits" class="line note" hidden></div>
   <details id="issues" hidden><summary></summary><div></div></details>
   <details id="priorities">
     <summary>モデル全体で効果の大きい改善候補を見る</summary>
@@ -262,9 +265,22 @@ function showSet() {
   const d = current(), t = d.target;
   $("target").textContent = `ESP-EMU ${d.emu}　 ESP32-${d.chip.toUpperCase()}　 ${t.cpu_mhz} MHz　 ${t.psram_bytes/1048576} MiB　 ${d.core} コア　 ${d.plan}　 各 ${d.rounds} 回`;
   $("totals").replaceChildren();
+  $("limits").replaceChildren();
+  $("limits").hidden = !d.memory?.length;
+  const labels = {arena_bytes:"最大アリーナ", pack_bytes:"最大パック", worker_free_bytes:"最小空きスタック"};
+  for (const m of d.memory || []) {
+    const limit = m.limit === null ? "" :
+      "（" + (m.field === "worker_free_bytes" ? "下限 " : "上限 ") + bytes(m.limit) + " B、" +
+      (m.missed ? m.missed + " 件が範囲外" : "全件通過") + "）";
+    const button = node($("limits"), "button", labels[m.field] + " " + bytes(m.bytes) + " B" + limit);
+    button.dataset.missed = String(m.missed > 0);
+    button.title = m.model + " / " + m.input;
+    button.setAttribute("aria-label", button.textContent + "　" + button.title);
+    button.onclick = () => selectCase(m.model, m.input);
+  }
   $("inputNote").hidden = !d.inputs;
   if (d.inputs) {
-    node($("totals"), "b", `検証通過 ${d.inputs} 入力`);
+    node($("totals"), "b", `出力一致 ${d.inputs} 入力`);
     $("inputNote").textContent = `実入力 ${d.real} 件と合成入力 ${d.inputs-d.real} 件。モデル一覧と集計は実入力のみ。複数の音声はモデルごとに幾何平均を取ります。　`;
     const runs = d.models.flatMap(m => m.inputs);
     const saved = runs.filter(r => r.reused_reference).length;

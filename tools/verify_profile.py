@@ -903,7 +903,7 @@ def main():
     priority = commands.add_parser("rank", help="rank operator costs across a verified fixed-input catalog")
     priority.add_argument("catalog", type=Path)
     priority.add_argument("--cores", type=int, choices=(1, 2), default=2)
-    for command in (run, batch, show, diff, pick, tune):
+    for command in (run, batch, show, diff, pick, tune, matrix):
         command.add_argument("--max-arena-bytes", type=int, help="fail above this Nomi activation arena budget")
         command.add_argument("--max-pack-bytes", type=int, help="maximum bytes in the compiled Nomi pack")
         command.add_argument(
