@@ -85,6 +85,7 @@ struct ByteScores<'a> {
     signed: bool,
     words: Option<[u32; 256]>,
     zero_distance: u32,
+    blocked: bool,
 }
 
 fn zero_distance(scores: &[u8; 512], shift: u8) -> u32 {
@@ -109,6 +110,16 @@ fn zero_distance_requires_an_all_zero_suffix() {
     assert_eq!(zero_distance(&scores, 0), u32::MAX);
 }
 
+fn scalar_sum(acc: &mut [i32], factors: &[i8], values: &[i8]) {
+    for (&e, value) in factors.iter().zip(values.chunks_exact(acc.len())) {
+        if e != 0 {
+            for (t, &x) in acc.iter_mut().zip(value) {
+                *t += i32::from(e as u8) * i32::from(x);
+            }
+        }
+    }
+}
+
 fn byte_row(
     query: &[i8],
     keys: &[i8],
@@ -125,7 +136,7 @@ fn byte_row(
     let acc = &mut acc.0[..width];
     let mut dots = Aligned([0i32; 64]);
     let mut factors = Aligned([0i8; 64]);
-    for (k, v) in keys.chunks(width * 64).zip(values.chunks(width * 64)) {
+    for (tile, k) in keys.chunks(width * 64).enumerate() {
         let dots = &mut dots.0[..k.len() / width];
         if !backend.attention_dots(query, k, false, dots) {
             for (dot, key) in dots.iter_mut().zip(k.chunks_exact(width)) {
@@ -180,13 +191,28 @@ fn byte_row(
         // The subtotal uses unsigned magnitudes. A zero subtotal proves
         // every factor vanished, even for unsigned tables. Keep the peak
         // update above and the floating-point recurrence below unchanged.
-        if subtotal != 0 && (!lookup.signed || !backend.weighted_sum(acc, factors, v)) {
-            for (&e, value) in factors.iter().zip(v.chunks_exact(width)) {
-                if e == 0 {
-                    continue;
+        if subtotal != 0 {
+            if lookup.blocked {
+                // Each strip holds 16 adjacent channels for all keys. This
+                // is precisely the dense 16-output filter layout, including
+                // the short final tile which can use the portable path.
+                let strip = values.len() / width * 16;
+                let offset = tile * 64 * 16;
+                for (sums, group) in acc
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(values.chunks_exact(strip))
+                {
+                    let v = &group[offset..][..factors.len() * 16];
+                    if !lookup.signed || !backend.accumulate(sums, factors, v) {
+                        scalar_sum(sums, factors, v);
+                    }
                 }
-                for (t, &x) in acc.iter_mut().zip(value) {
-                    *t += i32::from(e as u8) * i32::from(x);
+            } else {
+                let v = &values[tile * width * 64..][..k.len()];
+                if !lookup.signed || !backend.weighted_sum(acc, factors, v) {
+                    scalar_sum(acc, factors, v);
                 }
             }
         }
@@ -312,6 +338,7 @@ impl Attention {
         arena: &mut [i8],
         backend: &K,
         executor: &impl RowExecutor<K>,
+        blocked: bool,
     ) -> Result<(), Error> {
         let (sources, out) = separate(arena, self.dst)?;
         let [q, k, v] = self.qkv.map(|s| sources.get(s));
@@ -321,6 +348,7 @@ impl Attention {
         let pitch = product(&[width, if self.wide { 2 } else { 1 }])?;
         let batch = product(&[pitch, heads])?;
         if round != Rounding::HalfEven
+            || (blocked && (self.wide || !width.is_multiple_of(16)))
             || !(1..=64).contains(&width)
             || q.is_empty()
             || !q.len().is_multiple_of(batch)
@@ -365,6 +393,7 @@ impl Attention {
                 signed,
                 words,
                 zero_distance: zero_distance(scores, self.index_shift),
+                blocked,
             })
         };
         // Split only independent queries. The online softmax always visits keys

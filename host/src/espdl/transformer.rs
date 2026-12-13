@@ -3,6 +3,23 @@ use anyhow::{Context, Result, ensure};
 use nomi::qgraph::{Op, transformer::TransformerOp};
 
 impl Compiler<'_> {
+    pub(super) fn private_attention_value(&self, value: &str) -> bool {
+        if self.g.outputs.iter().any(|o| o == value) {
+            return false;
+        }
+        let mut consumers = self
+            .g
+            .nodes
+            .iter()
+            .filter(|n| n.ins.iter().any(|s| s == value));
+        let Some(user) = consumers.next() else {
+            return false;
+        };
+        user.op == "Attention"
+            && matches!(user.ins.as_slice(), [q, k, v] if v == value && q != value && k != value)
+            && consumers.next().is_none()
+    }
+
     pub(super) fn transformer_op(&mut self, n: &Node) -> Result<Option<Op>> {
         if n.op == "Attention" {
             let x = &n.ins[0];
@@ -67,7 +84,7 @@ impl Compiler<'_> {
                     })
                     .collect()
             };
-            return Ok(Some(Op::Attention(nomi::qgraph::attention::Attention {
+            let attention = nomi::qgraph::attention::Attention {
                 qkv: [self.spans[x], self.spans[&n.ins[1]], self.spans[&n.ins[2]]],
                 dst: self.spans[y],
                 heads,
@@ -79,7 +96,13 @@ impl Compiler<'_> {
                 logit_scale: logit,
                 value_scale: 2f32.powi(self.exp(&n.ins[2])?),
                 output_scale: 2f32.powi(-self.exp(y)?),
-            })));
+            };
+            return Ok(Some(if self.blocked_values.contains(&n.ins[2]) {
+                ensure!(!wide && width == 64 && self.shapes[&n.ins[2]] == self.shapes[x]);
+                Op::BlockedAttention(attention)
+            } else {
+                Op::Attention(attention)
+            }));
         }
         if !matches!(n.op.as_str(), "LayerNormalization" | "RotaryEmbedding") {
             return Ok(None);

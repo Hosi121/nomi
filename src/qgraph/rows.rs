@@ -1567,8 +1567,18 @@ mod tests {
         use core::sync::atomic::{AtomicUsize, Ordering};
         struct Dots(AtomicUsize);
         impl BlockKernel for Dots {
-            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
-                false
+            fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
+                assert!(x.iter().all(|&e| e >= 0));
+                assert_eq!(x.len() * 16, weights.len());
+                if !x.len().is_multiple_of(16) {
+                    return false;
+                }
+                for (&e, row) in x.iter().zip(weights.chunks_exact(16)) {
+                    for (sum, &v) in sums.iter_mut().zip(row) {
+                        *sum += i32::from(e) * i32::from(v);
+                    }
+                }
+                true
             }
             fn wide_dot(&self, a: &[u8], b: &[u8], widths: [usize; 2]) -> Option<i64> {
                 assert!(matches!(widths, [1, 1] | [2, 2]));
@@ -1735,6 +1745,32 @@ mod tests {
                 0
             };
             assert_eq!(dots.0.load(Ordering::Relaxed), tiles);
+            let Op::Attention(params) = op else {
+                unreachable!()
+            };
+            let blocked = Op::BlockedAttention(params);
+            if wide || width % 16 != 0 {
+                assert!(
+                    blocked
+                        .execute(bank, Rounding::HalfEven, &mut actual)
+                        .is_err()
+                );
+                continue;
+            }
+            for h in 0..3 {
+                let base = 2 * n + h * width * tokens;
+                for t in 0..tokens {
+                    for i in 0..width {
+                        actual[base + (i / 16 * tokens + t) * 16 + i % 16] =
+                            expected[base + t * width + i];
+                    }
+                }
+            }
+            actual[3 * n..].fill(-128);
+            blocked
+                .execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
+                .unwrap();
+            assert_eq!(actual[3 * n..], expected[3 * n..]);
         }
     }
 }

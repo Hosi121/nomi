@@ -184,6 +184,9 @@ pub enum Op {
     Tensor(tensor::TensorOp),
     #[cfg(feature = "espdl-transformer")]
     Detector(detector::DetectorOp),
+    /// INT8 self-attention with V stored as [heads, width / 16, tokens, 16].
+    #[cfg(feature = "espdl-transformer")]
+    BlockedAttention(attention::Attention),
 }
 
 fn product(shape: &[usize]) -> Result<usize, Error> {
@@ -859,7 +862,7 @@ impl Op {
                 | W::Average { dst, .. },
             ) => dst,
             #[cfg(feature = "espdl-transformer")]
-            Attention(op) => op.dst,
+            Attention(op) | BlockedAttention(op) => op.dst,
             #[cfg(feature = "espdl-transformer")]
             Transformer(op) => {
                 use transformer::TransformerOp::*;
@@ -913,7 +916,16 @@ impl Op {
             #[cfg(feature = "espdl-transformer")]
             Tensor(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]
-            Attention(op) => return op.execute(data, rounding, arena, backend, executor),
+            Attention(op) | BlockedAttention(op) => {
+                return op.execute(
+                    data,
+                    rounding,
+                    arena,
+                    backend,
+                    executor,
+                    matches!(self, BlockedAttention(_)),
+                );
+            }
             #[cfg(feature = "espdl-transformer")]
             Transformer(op) => return op.execute(data, rounding, arena, backend, executor),
             Wide(op) => return op.execute(data, rounding, arena, backend, executor),

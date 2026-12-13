@@ -167,6 +167,7 @@ struct Compiler<'a> {
     tables: HashMap<[u8; 256], Span>,
     table_group: u32,
     attention_exp: Option<Span>,
+    blocked_values: HashSet<String>,
     sigmoid_tables: HashMap<i32, Span>,
     rounding: Rounding,
     joined: HashMap<String, Joined>,
@@ -808,7 +809,28 @@ impl Compiler<'_> {
                     .map(|&i| axis(i, s.len()).map(|i| s[i]))
                     .collect::<Result<Vec<_>>>()?;
                 let d = &self.shapes[y];
-                self.add_copy(&mut ops, (x, y), d, &p, &strides(d)?, (0, 0))?;
+                // Split the value channels into vectors during the existing
+                // transpose. Only the consuming attention may observe this
+                // private layout, including through aliases and graph outputs.
+                if let [1, heads, tokens, 64] = d.as_slice()
+                    && self.g.vals[x].dtype == 3
+                    && shape == [1, *tokens, *heads, 64]
+                    && p == [elems(d)?, 64, heads * 64, 1]
+                    && self.private_attention_value(y)
+                {
+                    let dims = [heads * 4, *tokens, 16];
+                    self.add_copy(
+                        &mut ops,
+                        (x, y),
+                        &dims,
+                        &[16, heads * 64, 1],
+                        &strides(&dims)?,
+                        (0, 0),
+                    )?;
+                    self.blocked_values.insert(y.clone());
+                } else {
+                    self.add_copy(&mut ops, (x, y), d, &p, &strides(d)?, (0, 0))?;
+                }
             }
             "Slice" => {
                 let starts = self.g.constants[&n.ins[1]].ints()?;
@@ -1229,6 +1251,7 @@ fn compile_graph(
         tables: HashMap::new(),
         table_group: 0,
         attention_exp: None,
+        blocked_values: HashSet::new(),
         sigmoid_tables: HashMap::new(),
         rounding,
         joined,
@@ -1350,6 +1373,74 @@ fn compile_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transpose_can_pack_only_private_attention_values() {
+        use reader::{Attr, Value};
+        let run = |exposed: bool| {
+            let quant = || ("quant_type".into(), Attr::Text("S8".into()));
+            let transpose = |y: &str| Node {
+                name: y.into(),
+                op: "Transpose".into(),
+                ins: vec!["x".into()],
+                outs: vec![y.into()],
+                attrs: HashMap::from([quant(), ("perm".into(), Attr::Ints(vec![0, 2, 1, 3]))]),
+            };
+            let mut outputs = vec!["out".into()];
+            if exposed {
+                outputs.push("v".into());
+            }
+            let graph = Graph {
+                nodes: vec![
+                    transpose("q"),
+                    transpose("v"),
+                    Node {
+                        name: "attention".into(),
+                        op: "Attention".into(),
+                        ins: vec!["q".into(), "q".into(), "v".into()],
+                        outs: vec!["out".into()],
+                        attrs: HashMap::from([quant()]),
+                    },
+                ],
+                input: "x".into(),
+                outputs,
+                constants: HashMap::new(),
+                vals: ["x", "q", "v", "out"]
+                    .map(|name| {
+                        let dims = if name == "x" {
+                            vec![1, 65, 3, 64]
+                        } else {
+                            vec![1, 3, 65, 64]
+                        };
+                        (
+                            name.to_owned(),
+                            Value {
+                                dtype: 3,
+                                exp: -6,
+                                dims,
+                            },
+                        )
+                    })
+                    .into(),
+            };
+            let bytes = compile_graph(graph, "p4", PlanMode::Full, None).unwrap();
+            let model = nomi::qgraph::Model::load(&bytes).unwrap();
+            assert_eq!(
+                model
+                    .operations()
+                    .any(|op| matches!(op, Ok(Op::BlockedAttention(_)))),
+                !exposed
+            );
+            let mut arena = vec![0; model.arena_bytes()];
+            for (i, x) in model.input_mut(&mut arena).unwrap().iter_mut().enumerate() {
+                *x = (i * 37 + i / 11) as i8;
+            }
+            model.run(&mut arena).unwrap();
+            let (out, _) = model.output(0).unwrap();
+            arena[out.start as usize..][..out.len as usize].to_vec()
+        };
+        assert_eq!(run(true), run(false));
+    }
 
     #[test]
     fn small_plan_shares_equal_casts_but_keeps_distinct_or_observable_results() {
