@@ -1,0 +1,156 @@
+"""Rebuild SD measurements from the actual boot logs and output bytes."""
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import bench_model_sd as bench
+
+UART = """I (10) nomi: starting model=depth
+I (20) nomi: phase=attention visits=2 elapsed_us=600 read_us=30 write_us=0
+I (20) nomi: phase=feed_forward visits=2 elapsed_us=380 read_us=10 write_us=5
+I (20) nomi: cores=2 parallel_jobs=3
+I (20) nomi: file=0 read_bytes=100 write_bytes=0 read_us=32 write_us=0
+I (20) nomi: file=1 read_bytes=12 write_bytes=0 read_us=8 write_us=0
+I (20) nomi: file=2 read_bytes=0 write_bytes=6 read_us=0 write_us=5
+I (20) nomi: model=depth rc=0 elapsed_us=1000 peak_rust_heap=32 model_read=100 input_read=12 output_written=6
+I (20) nomi: model output ready
+"""
+
+
+class Captures(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.capture = self.root / "saved"
+        for name in (
+            "model.bin",
+            "input.bin",
+            "merged-binary.bin",
+            "sdkconfig",
+            "output.bin",
+        ):
+            (self.root / name).write_bytes(name[:6].encode())
+        self.calls = []
+
+    def emulate(self, args, **_):
+        cores = int(args[args.index("--cores") + 1])
+        self.calls.append(cores)
+        base = Path(args[3]) / ("esp32p4" if cores == 1 else "esp32p4-2c")
+        base.with_suffix(".log").write_text(UART.replace("cores=2", f"cores={cores}"))
+        base.with_suffix(".bin").write_bytes(b"output")
+
+    def run_bench(self, run=None):
+        cmd = [
+            "bench_model_sd.py",
+            "depth",
+            self.root,
+            "esp32p4",
+            self.root,
+            "--rounds",
+            "2",
+            "--esp-emu",
+            sys.executable,
+            "--capture",
+            self.capture,
+        ]
+        stdout = io.StringIO()
+        with (
+            patch.object(sys, "argv", list(map(str, cmd))),
+            patch.object(bench.subprocess, "run", side_effect=run or self.emulate),
+            redirect_stdout(stdout),
+            redirect_stderr(io.StringIO()),
+        ):
+            bench.main()
+        return json.loads(stdout.getvalue())
+
+    def test_resume_only_complete_boots(self):
+        def fail(args, **kwargs):
+            if len(self.calls) == 1:
+                raise InterruptedError
+            self.emulate(args, **kwargs)
+
+        with self.assertRaises(InterruptedError):
+            self.run_bench(fail)
+        with self.assertRaises(FileNotFoundError):
+            bench.load_capture(self.capture)
+        report = self.run_bench()
+        self.assertEqual(self.calls, [1, 2, 2, 1])
+        self.assertEqual(bench.load_capture(self.capture), report)
+        self.assertEqual(self.run_bench(), report)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(report["median_elapsed_us"], {"1": 1000, "2": 1000})
+        for name in (
+            "model.bin",
+            "input.bin",
+            "merged-binary.bin",
+            "sdkconfig",
+            "output.bin",
+        ):
+            path = self.root / name
+            original = path.read_bytes()
+            path.write_bytes(b"changed")
+            with self.assertRaises(SystemExit):
+                self.run_bench()
+            path.write_bytes(original)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_replay_requires_original_uart_summary_output_and_manifest(self):
+        self.run_bench()
+        folder = self.capture / "round-2-2c"
+        for name in ("guest.log", "sample.json", "guest.bin"):
+            path = folder / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"changed")
+            with self.assertRaises(ValueError):
+                bench.load_capture(self.capture)
+            with self.assertRaises(ValueError):
+                self.run_bench()
+            path.write_bytes(original)
+        path = self.capture / "manifest.json"
+        path.write_text(path.read_text().replace("esp32p4", "esp32s3"))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            bench.load_capture(self.capture)
+
+    def test_bad_boot_is_never_published(self):
+        def wrong_output(args, **kwargs):
+            self.emulate(args, **kwargs)
+            (Path(args[3]) / "esp32p4.bin").write_bytes(b"wrong!")
+
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            self.run_bench(wrong_output)
+        self.assertFalse(list(self.capture.glob("round-*")))
+
+    def test_reject_inconsistent_profiles(self):
+        for change in (
+            ("parallel_jobs=3", "parallel_jobs=-1"),
+            ("cores=2", "cores=1"),
+            ("model_read=100", "model_read=101"),
+            ("file=0", "file=1"),
+            ("visits=2", "visits=0"),
+            ("phase=feed_forward", "phase=attention"),
+            ("elapsed_us=600", "elapsed_us=700"),
+            ("elapsed_us=600", "elapsed_us=10"),
+            ("read_us=30", "read_us=31"),
+            ("model=depth rc=0", "model=other rc=0"),
+            ("rc=0", "rc=1 rc=0"),
+            ("model output ready", "failed"),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bench.measurement(UART.replace(*change), "depth", 2)
+        with self.assertRaises(ValueError):
+            bench.measurement(UART * 2, "depth", 2)
+        plain = "\n".join(
+            s for s in UART.splitlines() if "phase=" not in s and "file=" not in s
+        )
+        self.assertEqual(bench.measurement(plain, "depth", 2)["elapsed_us"], 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

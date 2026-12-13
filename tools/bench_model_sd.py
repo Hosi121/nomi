@@ -18,33 +18,198 @@ def digest(path):
 
 
 def counters(line):
-    return {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", line)}
+    pairs = re.findall(r"(\w+)=(-?\d+)(?=\s|$)", line)
+    values = {key: int(value) for key, value in pairs}
+    if len(pairs) != len(values):
+        raise ValueError("duplicate counter in SD log")
+    return values
+
+
+def validate_sample(sample):
+    """Check the nested intervals and byte counters, including non-median boots."""
+
+    def require(values, keys):
+        if not isinstance(values, dict) or any(
+            type(values.get(k)) is not int or values[k] < 0 for k in keys.split()
+        ):
+            raise ValueError(f"missing or invalid SD counters in {keys}")
+
+    require(
+        sample,
+        "elapsed_us peak_rust_heap model_read input_read output_written parallel_jobs",
+    )
+    total = sample["elapsed_us"]
+    if total == 0:
+        raise ValueError("expected a positive inference time")
+    files = sample.get("files", [])
+    if not isinstance(files, list):
+        raise TypeError("expected a list of file counters")
+    traffic = {}
+    for f in files:
+        require(f, "file read_bytes write_bytes read_us write_us")
+        if f["file"] in traffic:
+            raise ValueError("duplicate file counters")
+        traffic[f["file"]] = f
+    if files:
+        for index, field, summary in (
+            (0, "read_bytes", "model_read"),
+            (1, "read_bytes", "input_read"),
+            (2, "write_bytes", "output_written"),
+        ):
+            if traffic.get(index, {}).get(field) != sample[summary]:
+                raise ValueError(f"file counters disagree with {summary}")
+    stages = sample.get("stages", {})
+    if not isinstance(stages, dict):
+        raise TypeError("expected named SD phases")
+    for name, phase in stages.items():
+        require(phase, "elapsed_us read_us write_us visits")
+        if (
+            not name
+            or not phase["visits"]
+            or phase["read_us"] + phase["write_us"] > phase["elapsed_us"]
+        ):
+            raise ValueError(f"inconsistent counters in phase {name}")
+    if sum(p["elapsed_us"] for p in stages.values()) > total:
+        raise ValueError("named phases exceed the inference interval")
+    if sum(f["read_us"] + f["write_us"] for f in files) > total:
+        raise ValueError("file callbacks exceed the inference interval")
+    for kind in ("read_us", "write_us"):
+        if sum(p[kind] for p in stages.values()) > sum(f[kind] for f in files):
+            raise ValueError(f"phases exceed total {kind}")
 
 
 def measurement(log, name, cores):
-    lines = log.splitlines()
-    result = next((s for s in lines if f"nomi: model={name} rc=" in s), "")
-    dispatch = next((s for s in lines if "nomi: cores=" in s), "")
-    counts = counters(result)
+    lines = re.sub(r"\x1b\[[\d;]*m", "", log).splitlines()
+
+    def one(marker):
+        hits = [i for i, line in enumerate(lines) if marker in line]
+        if len(hits) != 1:
+            raise ValueError(f"expected a single {marker} record")
+        return hits[0]
+
+    result = one("nomi: model=")
+    dispatch = one("nomi: cores=")
+    counts = counters(lines[result])
+    workers = counters(lines[dispatch])
     if (
-        counts.get("rc") != 0
-        or counters(dispatch).get("cores") != cores
-        or not any("nomi: model output ready" in s for s in lines)
+        not dispatch < result < one("nomi: model output ready")
+        or f"nomi: model={name} rc=" not in lines[result]
+        or counts.get("rc") != 0
+        or workers.get("cores") != cores
+        or sum("nomi: starting model=" in s for s in lines) > 1
     ):
         raise ValueError("incomplete inference or unexpected worker configuration")
     del counts["rc"]
-    counts["parallel_jobs"] = counters(dispatch)["parallel_jobs"]
+    counts["parallel_jobs"] = workers.get("parallel_jobs")
     profile = [counters(s) for s in lines if "nomi: file=" in s]
     if profile:
         counts["files"] = profile
-    stages = {
-        re.search(r"nomi: phase=(\S+)", s)[1]: counters(s)
-        for s in lines
-        if "nomi: phase=" in s
-    }
+    stages = {}
+    for line in lines:
+        if "nomi: phase=" in line:
+            phase = line.split("nomi: phase=", 1)[1].partition(" ")[0]
+            if phase in stages:
+                raise ValueError(f"duplicate phase {phase}")
+            stages[phase] = counters(line)
     if stages:
         counts["stages"] = stages
+    validate_sample(counts)
     return counts
+
+
+def sample_from(base, info, cores, number):
+    output = base.with_suffix(".bin")
+    if (
+        output.stat().st_size != info["bytes"]["output.bin"]
+        or digest(output) != info["sha256"]["output.bin"]
+    ):
+        raise ValueError(f"{base} output disagrees with host")
+    uart = base.with_suffix(".log")
+    counts = measurement(uart.read_text(), info["model"], cores)
+    if counts["output_written"] < output.stat().st_size:
+        raise ValueError("output length exceeds reported writes")
+    return {
+        "round": number,
+        "cores": cores,
+        "manifest_sha256": fingerprint(info),
+        "uart_sha256": digest(uart),
+        **counts,
+    }
+
+
+def fingerprint(info):
+    return hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()
+
+
+def schedule(info):
+    cores = info["cores"]
+    if (
+        type(info["rounds"]) is not int
+        or info["rounds"] <= 0
+        or not (
+            isinstance(cores, list)
+            and cores
+            and all(type(c) is int and c in (1, 2) for c in cores)
+            and len(set(cores)) == len(cores)
+        )
+    ):
+        raise ValueError("invalid round count or core list")
+    for r in range(info["rounds"]):
+        for count in cores[:: 1 if r % 2 == 0 else -1]:
+            yield r + 1, count
+
+
+def completed(info, samples):
+    timings = {
+        str(c): statistics.median(s["elapsed_us"] for s in samples if s["cores"] == c)
+        for c in info["cores"]
+    }
+    return {**info, "samples": samples, "median_elapsed_us": timings}
+
+
+def replay(folder, info, cores, number):
+    sample = sample_from(folder / "guest", info, cores, number)
+    if sample != json.loads((folder / "sample.json").read_text()):
+        raise ValueError(f"changed SD capture in {folder}")
+    return sample
+
+
+def load_capture(path):
+    """Recompute every boot from its UART and the actual output file."""
+    info = json.loads((path / "manifest.json").read_text())
+    if info.get("format") != "nomi-sd-profile-v1":
+        raise ValueError("unknown SD capture format")
+    samples = [replay(path / f"round-{r}-{c}c", info, c, r) for r, c in schedule(info)]
+    return completed(info, samples)
+
+
+def save_boot(folder, base, sample):
+    # Publish only complete boots. A cancelled copy cannot be reused.
+    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+        partial = Path(tmp) / "boot"
+        partial.mkdir()
+        for ext in (".log", ".bin"):
+            shutil.copyfile(base.with_suffix(ext), partial / ("guest" + ext))
+        (partial / "sample.json").write_text(json.dumps(sample, indent=2) + "\n")
+        partial.rename(folder)
+
+
+def settings(build):
+    config = build / "sdkconfig"
+    cache = build / "CMakeCache.txt"
+    options = {}
+    if cache.is_file():
+        for line in cache.read_text().splitlines():
+            key, _, value = line.partition("=")
+            key = key.partition(":")[0]
+            if key.startswith("NOMI_MODEL"):
+                options[key] = value
+            if key == "SDKCONFIG" and value:
+                config = build / value
+    return {
+        "sdkconfig_sha256": digest(config) if config.is_file() else None,
+        "options": options,
+    }
 
 
 def main():
@@ -61,69 +226,98 @@ def main():
         "--timeout", type=int, default=14400, help="per inference, wall seconds"
     )
     p.add_argument("--esp-emu", default="esp-emu")
+    p.add_argument(
+        "--capture",
+        type=Path,
+        help="retain raw logs and outputs, reusing only matching verified boots",
+    )
     args = p.parse_args()
     if args.rounds < 1 or len(set(args.cores)) != len(args.cores) or args.timeout <= 0:
         p.error("choose positive --rounds and --timeout and distinct --cores")
     fixture = args.fixture.resolve()
-    expected = fixture / "output.bin"
+    emulator = shutil.which(args.esp_emu)
+    if not emulator:
+        p.error(f"emulator not found: {args.esp_emu}")
+    emulator = Path(emulator).resolve()
     inputs = ["model.bin", "input.bin"]
     if (fixture / "cache.bin").is_file():
         inputs.append("cache.bin")
     files = [*inputs, "output.bin"]
-    report = {
+    info = {
+        "format": "nomi-sd-profile-v1",
         "model": args.model,
         "chip": args.chip,
+        "rounds": args.rounds,
+        "cores": args.cores,
+        "emulator_sha256": digest(emulator),
+        **settings(args.build),
         "bytes": {f: (fixture / f).stat().st_size for f in files},
         "sha256": {f: digest(fixture / f) for f in files},
-        "samples": [],
     }
+    samples = []
     with tempfile.TemporaryDirectory(prefix=".nomi-bench-", dir=fixture) as temp:
         work = Path(temp)
         for name in inputs:
             (work / name).symlink_to(fixture / name)
         fw = work / "merged-binary.bin"
         shutil.copyfile(args.build / fw.name, fw)
-        report["firmware_sha256"] = digest(fw)
-        for round_index in range(args.rounds):
-            for cores in args.cores[:: 1 if round_index % 2 == 0 else -1]:
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(Path(__file__).with_name("run_model_sd.py")),
-                        args.model,
-                        str(work),
-                        args.chip,
-                        str(work),
-                        "--cores",
-                        str(cores),
-                        "--timeout",
-                        str(args.timeout),
-                        "--esp-emu",
-                        args.esp_emu,
-                    ],
-                    check=True,
-                    stdout=sys.stderr,
-                )
-                base = args.chip if cores == 1 else f"{args.chip}-2c"
-                output = work / f"{base}.bin"
-                if digest(output) != report["sha256"]["output.bin"]:
-                    raise ValueError(f"{base} output disagrees with {expected}")
-                sample = measurement(
-                    (work / f"{base}.log").read_text(), args.model, cores
-                )
-                if sample["output_written"] < output.stat().st_size:
-                    raise ValueError("output length exceeds reported writes")
-                report["samples"].append(
-                    {"round": round_index + 1, "cores": cores, **sample}
-                )
-    report["median_elapsed_us"] = {
-        str(c): statistics.median(
-            s["elapsed_us"] for s in report["samples"] if s["cores"] == c
-        )
-        for c in args.cores
-    }
-    print(json.dumps(report, indent=2))
+        info["firmware_sha256"] = digest(fw)
+        if args.capture:
+            manifest = args.capture / "manifest.json"
+            if args.capture.exists():
+                if not manifest.is_file() or json.loads(manifest.read_text()) != info:
+                    p.error("capture does not match this run, choose a fresh directory")
+            else:
+                args.capture.mkdir(parents=True)
+                manifest.write_text(json.dumps(info, indent=2) + "\n")
+        for number, cores in schedule(info):
+            if args.capture:
+                folder = args.capture / f"round-{number}-{cores}c"
+                if folder.exists():
+                    samples.append(replay(folder, info, cores, number))
+                    print(f"reused verified {folder.name}", file=sys.stderr)
+                    continue
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("run_model_sd.py")),
+                    args.model,
+                    str(work),
+                    args.chip,
+                    str(work),
+                    "--cores",
+                    str(cores),
+                    "--timeout",
+                    str(args.timeout),
+                    "--esp-emu",
+                    emulator,
+                ],
+                check=True,
+                stdout=sys.stderr,
+            )
+            if (
+                digest(emulator) != info["emulator_sha256"]
+                or digest(fw) != info["firmware_sha256"]
+            ):
+                p.error("emulator or firmware changed during inference")
+            if any(digest(fixture / f) != info["sha256"][f] for f in files):
+                p.error("fixture changed during inference")
+            base = work / (args.chip if cores == 1 else f"{args.chip}-2c")
+            sample = sample_from(base, info, cores, number)
+            if args.capture:
+                save_boot(folder, base, sample)
+            samples.append(sample)
+    print(json.dumps(completed(info, samples), indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (
+        KeyError,
+        OSError,
+        TypeError,
+        ValueError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        sys.exit(f"bench_model_sd.py: {exc}")
