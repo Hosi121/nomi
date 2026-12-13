@@ -151,6 +151,11 @@ fn blocked_dots(backend: &impl BlockKernel, query: &[i8], keys: &[i8], dots: &mu
             }
         }
     }
+    // Rows left after whole 16-key groups are still contiguous, so the
+    // ordinary key dot kernel can handle even a single trailing token.
+    if !tail.is_empty() && backend.attention_dots(query, rows, false, tail) {
+        return;
+    }
     for (dot, row) in tail.iter_mut().zip(rows.chunks_exact(width)) {
         *dot = query
             .iter()
@@ -158,6 +163,33 @@ fn blocked_dots(backend: &impl BlockKernel, query: &[i8], keys: &[i8], dots: &mu
             .map(|(&q, &k)| i32::from(q) * i32::from(k))
             .sum();
     }
+}
+
+#[test]
+fn blocked_keys_send_only_unpacked_rows_to_the_tail_kernel() {
+    struct LastKey(core::cell::Cell<bool>);
+    impl BlockKernel for LastKey {
+        fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+            false
+        }
+        fn attention_dots(&self, query: &[i8], keys: &[i8], wide: bool, dots: &mut [i32]) -> bool {
+            assert!(!wide);
+            assert_eq!(query.len(), 64);
+            assert_eq!(keys, &[-3; 64]);
+            assert_eq!(dots.len(), 1);
+            self.0.set(true);
+            dots[0] = -192;
+            true
+        }
+    }
+    let mut keys = [2; 17 * 64];
+    keys[16 * 64..].fill(-3);
+    let mut dots = [0; 17];
+    let backend = LastKey(core::cell::Cell::new(false));
+    blocked_dots(&backend, &[1; 64], &keys, &mut dots);
+    assert!(backend.0.get());
+    assert_eq!(dots[..16], [128; 16]);
+    assert_eq!(dots[16], -192);
 }
 
 fn byte_row(

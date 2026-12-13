@@ -216,6 +216,8 @@ unsafe extern "C" {
         add: u32,
     );
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_attention_add_one(factor: i32, weights: *const i8, sums: *mut i32, stride: usize);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_byte_scores(
         previous: i32,
         dots: *const i32,
@@ -1107,6 +1109,25 @@ impl BlockKernel for Pie {
         sums: &mut [i32],
         add: bool,
     ) -> bool {
+        if add
+            && x.len() == 1
+            && sums.len() == 64
+            && weights.len() >= 16
+            && stride >= 16
+            && stride <= (weights.len() - 16) / 3
+            && (weights.as_ptr() as usize | sums.as_ptr() as usize | stride) & 15 == 0
+        {
+            // Four complete, aligned 16-byte strips and 16 sums per strip.
+            unsafe {
+                nomi_attention_add_one(
+                    i32::from(x[0]),
+                    weights.as_ptr(),
+                    sums.as_mut_ptr(),
+                    stride,
+                );
+            }
+            return true;
+        }
         if x.len() != 64
             || sums.len() != 64
             || stride < 1024

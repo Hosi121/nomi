@@ -934,6 +934,32 @@ nomi_attention_project64:
     ret
     .size nomi_attention_project64, .-nomi_attention_project64
 
+// Accumulate a final single key's value across four 16-channel strips.
+    .section .text.nomi_attention_add_one, "ax", @progbits
+    .p2align 2
+    .global nomi_attention_add_one
+    .type nomi_attention_add_one, @function
+nomi_attention_add_one:
+    esp.movi.32.q q0, a0, 0
+    li a4, 4
+    .option push
+    .option norvc
+    esp.lp.setup 0, a4, 1f
+    mv t4, a2
+    esp.vld.128.xp q1, a1, a3
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 0
+    esp.vsmulas.s8.qacc q1, q0, 0
+    esp.st.qacc.l.l.128.ip a2, 16
+    esp.st.qacc.l.h.128.ip a2, 16
+    esp.st.qacc.h.l.128.ip a2, 16
+1:  esp.st.qacc.h.h.128.ip a2, 16
+    .option pop
+    ret
+    .size nomi_attention_add_one, .-nomi_attention_add_one
+
 // A one-channel 2x2 head uses four resident signed-byte weight vectors.
 // Each window has exactly 64 products and one signed 32-bit bias.
 nomi_rne_begin nomi_single_2x2
