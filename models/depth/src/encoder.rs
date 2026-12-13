@@ -150,7 +150,7 @@ impl<I: ModelIo> Model<'_, I> {
             let inputs = norm.apply_range(x, first..first + len)?;
             let mut hidden = self.point(&inputs, EMBED * 4)?;
             drop(inputs);
-            gelu(&mut hidden.data);
+            gelu(self.io, &mut hidden.data);
             let delta = self.point(&hidden, EMBED)?;
             drop(hidden);
             let scales = self.vector(EMBED)?;
@@ -178,7 +178,7 @@ impl<I: ModelIo> Model<'_, I> {
             let wide = &mut wide[..4 * EMBED * len];
             norm.fill(x, first..first + len, narrow);
             expand.project(self.io, narrow, len, wide)?;
-            gelu(wide);
+            gelu(self.io, wide);
             contract.project(self.io, wide, len, narrow)?;
             x.add_scaled_tile(first, len, narrow, &scales);
         }

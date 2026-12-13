@@ -38,10 +38,15 @@ fn s3_layout(io: &impl ModelIo) -> bool {
         || (!cfg!(target_arch = "riscv32") && io.external_ram_bytes() < 16 << 20)
 }
 
-fn gelu(data: &mut [f32]) {
-    for v in data {
-        *v *= 0.5 * (1.0 + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
-    }
+fn gelu(io: &impl ModelIo, data: &mut [f32]) {
+    // Each erff costs several arithmetic operations. Split the flat
+    // activation buffer once, including when the MLP runs on a token tile.
+    let cost = data.len().saturating_mul(16);
+    io.planes().for_ranges(data, cost, &mut || {}, &|_, chunk| {
+        for v in chunk {
+            *v *= 0.5 * (1.0 + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
+        }
+    });
 }
 
 struct Map {
@@ -256,7 +261,7 @@ impl<I: ModelIo> Model<'_, I> {
         let norm = self.norm_params()?.apply(x)?;
         let mut mlp = self.point(&norm, EMBED * 4)?;
         drop(norm);
-        gelu(&mut mlp.data);
+        gelu(self.io, &mut mlp.data);
         let projected = self.point(&mlp, EMBED)?;
         self.scaled_residual(x, projected)
     }
