@@ -913,12 +913,22 @@ impl BlockKernel for Pie {
             column: u32::from(b.relu),
             ..Projection::default()
         };
+        #[cfg(target_arch = "xtensa")]
         for (lane, bytes) in b.biases.chunks_exact(8).enumerate() {
             p.set_lane16(
                 lane,
                 i64::from_le_bytes(bytes.try_into().unwrap()),
                 b.shifts[lane],
             );
+        }
+        #[cfg(target_arch = "riscv32")]
+        {
+            // P4 loads eight little-endian i64 biases as sixteen words.
+            // All bit patterns are valid and both arrays have 64 bytes.
+            p.bias = unsafe { b.biases.as_ptr().cast::<[u32; 16]>().read_unaligned() };
+            for (lane, &shift) in b.shifts.iter().enumerate() {
+                p.shifts[lane * 2] = shift as i8;
+            }
         }
         #[cfg(target_arch = "xtensa")]
         let project = nomi_project_s16;
