@@ -700,6 +700,10 @@ def main():
     )
     vary = commands.add_parser("inputs", help="find input-sensitive operators in one firmware and pack")
     vary.add_argument("reports", nargs="+", type=Path, help="reports for different inputs")
+    locate = commands.add_parser("locate", help="find lost ESP-DL matches using a different verified input")
+    locate.add_argument("capture", type=Path, help="capture directory, including a failed ESP-DL replay")
+    locate.add_argument("--control", type=Path, required=True, help="verified --reference-ops directory")
+    locate.add_argument("--csv", type=Path, help="new per-module diagnostic CSV without timings")
     html = commands.add_parser(
         "html", help="build a standalone interactive report from verified captures or catalogs"
     )
@@ -776,6 +780,11 @@ def main():
             return
         if args.command == "inputs":
             compare_inputs([load(path) for path in args.reports], args.top)
+            return
+        if args.command == "locate":
+            from profile_locate import locate
+
+            locate(args.control, args.capture, args.csv)
             return
         for budget in (args.max_arena_bytes, args.min_worker_stack_bytes):
             require(budget is None or budget >= 0, "memory limits must be nonnegative")

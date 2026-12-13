@@ -400,6 +400,15 @@ def validate(report):
     return report
 
 
+def check_uart(path, report, filename):
+    for name in ("nomi", "espdl"):
+        if name in report:
+            logged = parse_uart((path / f"{name}.log").read_text(errors="replace"))
+            recorded = {k: v for k, v in report[name].items() if k != "firmware_sha256"}
+            recorded.setdefault("watchdogs", 0)
+            require(recorded == logged, f"{name} UART and {filename} disagree")
+
+
 def load(path):
     path = Path(path)
     if path.is_dir() and not (path / "report.json").exists() and (path / "failure.json").is_file():
@@ -408,12 +417,7 @@ def load(path):
         raise ValueError(f"failed {failure['stage']} capture, timing invalid: {failure['error']}{detail}")
     report = validate(json.loads((path / "report.json" if path.is_dir() else path).read_text()))
     if path.is_dir():
-        for name in ("nomi", "espdl"):
-            if name in report:
-                logged = parse_uart((path / f"{name}.log").read_text(errors="replace"))
-                recorded = {k: v for k, v in report[name].items() if k != "firmware_sha256"}
-                recorded.setdefault("watchdogs", 0)
-                require(recorded == logged, f"{name} UART and report.json disagree")
+        check_uart(path, report, "report.json")
     return report
 
 
@@ -861,6 +865,12 @@ def operator_csv(report, output):
 
 def same_plan(first, r, core=None):
     """Only the input/output data may vary between these captures."""
+    same_build(first, r, core)
+    require(first["rounds"] == r["rounds"], "incomparable rounds")
+
+
+def same_build(first, r, core=None):
+    """Match executable, graph and target without comparing sample distributions."""
     for key in ("index", "source_pack_sha256"):
         require(
             first.get("isolated", {}).get(key) == r.get("isolated", {}).get(key), "incomparable operator scope"
@@ -872,7 +882,6 @@ def same_plan(first, r, core=None):
     for key in (
         "format",
         "chip",
-        "rounds",
         "model_sha256",
         "plan",
         "pack_sha256",
