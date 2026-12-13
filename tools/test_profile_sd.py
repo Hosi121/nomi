@@ -1,15 +1,18 @@
 """Rebuild SD measurements from the actual boot logs and output bytes."""
 
+import csv
 import io
 import json
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
 import bench_model_sd as bench
+import profile_sd as profile
 
 UART = """I (10) nomi: starting model=depth
 I (20) nomi: phase=attention visits=2 elapsed_us=600 read_us=30 write_us=0
@@ -126,6 +129,115 @@ class Captures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagrees"):
             self.run_bench(wrong_output)
         self.assertFalse(list(self.capture.glob("round-*")))
+
+    def test_validate_every_boot_in_json(self):
+        report = self.run_bench()
+        path = self.root / "report.json"
+        path.write_text(json.dumps(report))
+        self.assertEqual(profile.load(path), profile.load(self.capture))
+        for field in ("elapsed_us", "parallel_jobs"):
+            changed = deepcopy(report)
+            changed["samples"][-1][field] = -1
+            path.write_text(json.dumps(changed))
+            with self.assertRaises(ValueError):
+                profile.load(path)
+        shortened = deepcopy(report)
+        shortened["samples"].pop()
+        path.write_text(json.dumps(shortened))
+        with self.assertRaisesRegex(ValueError, "cover"):
+            profile.load(path)
+        report["median_elapsed_us"]["1"] += 10
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "medians"):
+            profile.load(path)
+
+    def test_reject_incompatible_baselines(self):
+        report = self.run_bench()
+        for key in ("model", "chip", "emulator_sha256", "sdkconfig_sha256", "options"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                profile.compare_inputs(report, {**report, key: "other"})
+        for name in ("cache.bin", "input.bin", "output.bin", "model.bin"):
+            other = deepcopy(report)
+            other["sha256"][name] = "a" * 64
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                profile.compare_inputs(report, other)
+            if name == "model.bin":
+                with redirect_stdout(io.StringIO()):
+                    profile.compare_inputs(report, other, allow_model_change=True)
+
+    def test_csv_uses_the_boot_nearest_each_median(self):
+        current = self.run_bench()
+        previous = self.root / "previous.json"
+        csv_path = self.root / "rows.csv"
+        for sample in current["samples"]:
+            phase = sample["stages"]["attention"]
+            phase["elapsed_us"] -= 100
+            phase["read_us"] -= 15
+            sample["elapsed_us"] -= 100
+        current["median_elapsed_us"] = {"1": 900, "2": 900}
+        previous.write_text(json.dumps(current))
+        cmd = [
+            "profile_sd.py",
+            self.capture,
+            "--baseline",
+            previous,
+            "--cores",
+            "2",
+            "--csv",
+            csv_path,
+            "--max-regression-pct",
+            "10",
+        ]
+        stderr = io.StringIO()
+        with (
+            patch.object(sys, "argv", list(map(str, cmd))),
+            redirect_stderr(stderr),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            profile.main()
+        self.assertIn("slowed by 11.111%", stderr.getvalue())
+        with csv_path.open() as stream:
+            attention, mlp = list(csv.DictReader(stream))
+        self.assertEqual(attention["phase"], "attention")
+        self.assertEqual(attention["cores"], "2")
+        self.assertEqual(attention["delta_wall_us"], "100")
+        self.assertEqual(attention["delta_file_us"], "15")
+        self.assertEqual(attention["delta_outside_us"], "85")
+        self.assertEqual(mlp["delta_outside_us"], "0")
+
+    def test_median_is_not_a_synthetic_boot(self):
+        samples = [{"cores": 1, "elapsed_us": t} for t in [2, 40, 90, 3]]
+        chosen, median, n = profile.representative({"samples": samples}, 1)
+        self.assertEqual((median, n), (21.5, 4))
+        self.assertIn(chosen["elapsed_us"], (3, 40))
+
+    def test_peak_limit_includes_the_slowest_boot(self):
+        report = self.run_bench()
+        report["samples"][-1]["peak_rust_heap"] = 42
+        report["samples"][-1]["elapsed_us"] = 2000
+        report["median_elapsed_us"]["1"] = 1500
+        path = self.root / "report.json"
+        path.write_text(json.dumps(report))
+        stderr = io.StringIO()
+        cmd = ["profile_sd.py", str(path), "--max-heap-bytes", "41"]
+        with (
+            patch.object(sys, "argv", cmd),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
+        ):
+            profile.main()
+        self.assertIn("42 B of Rust heap", stderr.getvalue())
+
+    def test_missing_phases_are_not_timed_as_zero(self):
+        sample = self.run_bench()["samples"][0]
+        old = deepcopy(sample)
+        old["stages"]["other"] = old["stages"].pop("attention")
+        rows = {r["phase"]: r for r in profile.phase_rows(sample, old)}
+        self.assertIsNone(rows["other"]["delta_wall_us"])
+        self.assertIsNone(rows["attention"]["delta_wall_us"])
+        self.assertEqual(rows["feed_forward"]["delta_wall_us"], 0)
 
     def test_reject_inconsistent_profiles(self):
         for change in (

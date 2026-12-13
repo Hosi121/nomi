@@ -1,20 +1,83 @@
-"""Rank the work outside SD callbacks in a saved bench_model_sd.py report."""
+"""Compare guest time, named phases and file I/O in verified SD runs."""
 
 import argparse
+import csv
 import json
+import math
+import re
 import statistics
 from pathlib import Path
 
+from bench_model_sd import (
+    completed,
+    fingerprint,
+    load_capture,
+    schedule,
+    validate_sample,
+)
+
+
+def load(path):
+    report = load_capture(path) if path.is_dir() else json.loads(path.read_text())
+    for key in ("model.bin", "input.bin", "output.bin", "cache.bin"):
+        if (
+            key == "cache.bin"
+            and key not in report["sha256"]
+            and key not in report["bytes"]
+        ):
+            continue
+        size = report["bytes"][key]
+        if (
+            type(size) is not int
+            or size < 0
+            or not re.fullmatch("[0-9a-f]{64}", report["sha256"][key])
+        ):
+            raise ValueError(f"invalid size or digest for {key}")
+    samples = report["samples"]
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("report has no samples")
+    seen = set()
+    for sample in samples:
+        validate_sample(sample)
+        pair = sample["round"], sample["cores"]
+        if (
+            type(pair[0]) is not int
+            or pair[0] < 1
+            or type(pair[1]) is not int
+            or pair[1] not in (1, 2)
+            or pair in seen
+        ):
+            raise ValueError("duplicate or invalid round and core count")
+        seen.add(pair)
+        if sample["output_written"] < report["bytes"]["output.bin"]:
+            raise ValueError("output length exceeds reported writes")
+    if "format" in report:
+        if report["format"] != "nomi-sd-profile-v1":
+            raise ValueError("unknown SD report format")
+        info = {
+            k: v for k, v in report.items() if k not in ("samples", "median_elapsed_us")
+        }
+        pin = fingerprint(info)
+        if any(s.get("manifest_sha256") != pin for s in samples):
+            raise ValueError("sample metadata disagrees with the manifest")
+        if (
+            len(samples) != info["rounds"] * len(info["cores"])
+            or set(schedule(info)) != seen
+        ):
+            raise ValueError("report does not cover every requested boot")
+        if completed(info, samples) != report:
+            raise ValueError("reported medians disagree with samples")
+    elif any("manifest_sha256" in s for s in samples):
+        raise ValueError("missing SD report format")
+    return report
+
 
 def representative(report, cores):
-    samples = [sample for sample in report["samples"] if sample["cores"] == cores]
+    samples = [s for s in report["samples"] if s["cores"] == cores]
     if not samples:
         raise ValueError(f"no {cores}-core samples in the report")
-    elapsed = [sample["elapsed_us"] for sample in samples]
-    if min(elapsed) <= 0:
-        raise ValueError("expected positive inference times")
-    median = statistics.median(elapsed)
-    # With an even sample count the median need not describe an actual boot.
+    median = statistics.median(s["elapsed_us"] for s in samples)
+    # Keep a complete boot so the phase and callback times remain additive.
     sample = min(samples, key=lambda s: abs(s["elapsed_us"] - median))
     return sample, median, len(samples)
 
@@ -25,30 +88,72 @@ def speedup(total, part):
     return total / (total - part / 2)
 
 
-def compare_inputs(before, after):
-    for key in ["model", "chip"]:
-        if before[key] != after[key]:
+def compare_inputs(before, after, allow_model_change=False):
+    for key in ("model", "chip", "emulator_sha256", "sdkconfig_sha256", "options"):
+        if before.get(key) != after.get(key):
             raise ValueError(f"baseline uses a different {key}")
-    for name in ["input.bin", "output.bin"]:
-        if before["sha256"][name] != after["sha256"][name]:
-            raise ValueError(f"baseline differs in {name}")
-    if before["sha256"].get("cache.bin") != after["sha256"].get("cache.bin"):
-        raise ValueError("baseline differs in cache.bin")
+    for key in ("sha256", "bytes"):
+        for name in ("input.bin", "output.bin", "cache.bin"):
+            if before[key].get(name) != after[key].get(name):
+                raise ValueError(f"baseline differs in {name}")
+    if any(
+        before[k]["model.bin"] != after[k]["model.bin"] for k in ("sha256", "bytes")
+    ):
+        if not allow_model_change:
+            raise ValueError(
+                "model.bin differs, use --allow-model-change for a repacked archive"
+            )
+        print(
+            "Warning: model archives differ. Only the request and reference output match."
+        )
+    if not after.get("emulator_sha256") or not after.get("sdkconfig_sha256"):
+        print("Warning: emulator or SDK configuration identity unavailable.")
+
+
+def phase_rows(sample, other):
+    current = sample.get("stages", {})
+    old = other.get("stages", {}) if other else {}
+    for name in dict.fromkeys([*current, *old]):
+        row = {
+            "cores": sample["cores"],
+            "phase": name,
+            "round": sample["round"],
+            "baseline_round": other["round"] if other else None,
+        }
+        for phases, prefix in ((current, ""), (old, "baseline_")):
+            phase = phases.get(name)
+            wall = phase["elapsed_us"] if phase else None
+            io = phase["read_us"] + phase["write_us"] if phase else None
+            row[prefix + "wall_us"] = wall
+            row[prefix + "file_us"] = io
+            row[prefix + "outside_us"] = wall - io if phase else None
+        for key in ("wall_us", "file_us", "outside_us"):
+            row["delta_" + key] = (
+                row[key] - row["baseline_" + key]
+                if name in current and name in old
+                else None
+            )
+        yield row
 
 
 def display(report, cores, baseline):
     sample, median, count = representative(report, cores)
     total = sample["elapsed_us"]
     print(f"{report['model']} on {report['chip']}, {cores} cores")
-    print(f"Median {median / 1e6:.3f} s across {count} boots")
+    print(f"Median {median / 1e6:.3f} s across {count} boot{'s' if count != 1 else ''}")
+    other = None
+    change = None
     if baseline:
-        other, old_median, _ = representative(baseline, cores)
+        other, old_median, n = representative(baseline, cores)
+        change = (median - old_median) * 100 / old_median
         print(
             f"Measured change {old_median / 1e6:.3f} -> {median / 1e6:.3f} s, "
-            f"{old_median / median:.3f}x speedup"
+            f"{old_median / median:.3f}x speedup ({change:+.3f}%)"
         )
-        if baseline["sha256"]["model.bin"] != report["sha256"]["model.bin"]:
-            print("Model archives have different SHA-256 digests.")
+        print(
+            f"Baseline profile from round {other['round']} of {n}, "
+            f"elapsed {other['elapsed_us'] / 1e6:.3f} s"
+        )
         print(
             f"Model bytes read {other['model_read']:,} -> {sample['model_read']:,} B, "
             f"peak Rust heap {other['peak_rust_heap']:,} -> {sample['peak_rust_heap']:,} B"
@@ -60,52 +165,111 @@ def display(report, cores, baseline):
             f"All timed file callbacks {io / 1e6:.3f} s ({io / total:.1%}), "
             f"2x faster callbacks would give {speedup(total, io):.3f}x overall"
         )
-    stages = sample.get("stages", {})
-    if not stages:
+    rows = sorted(phase_rows(sample, other), key=lambda r: -(r["outside_us"] or 0))
+    if not rows:
         print("Enable NOMI_MODEL_IO_PROFILE to collect named phase timings.")
-        return
-
-    rows = []
-    covered = 0
-    for name, stage in stages.items():
-        wall = stage["elapsed_us"]
-        io = stage["read_us"] + stage["write_us"]
-        if not 0 <= io <= wall:
-            raise ValueError(f"inconsistent I/O time in phase {name}")
-        rows.append((wall - io, name, wall, io))
-        covered += wall
-    if covered > total:
-        raise ValueError("named phases exceed the inference interval")
-    print(
-        "Phase                      Wall ms    File ms   Outside ms   Overall at 2x outside"
-    )
-    for outside, name, wall, io in sorted(rows, key=lambda r: -r[0]):
-        print(
+        return rows, change
+    header = "Phase                      Wall ms    File ms   Outside ms   Overall at 2x outside"
+    if other:
+        header += "    Δwall ms    Δfile ms  Δoutside ms"
+    print(header)
+    for row in rows:
+        name = row["phase"]
+        wall, io, outside = row["wall_us"], row["file_us"], row["outside_us"]
+        if wall is None:
+            print(f"{name:<24} absent in current boot")
+            continue
+        text = (
             f"{name:<24} {wall / 1000:9.2f} {io / 1000:10.2f} {outside / 1000:12.2f} "
             f"{speedup(total, outside):19.3f}x"
         )
+        if other:
+            if row["delta_wall_us"] is None:
+                text += "   absent in baseline"
+            else:
+                text += (
+                    f"{row['delta_wall_us'] / 1000:+12.2f}"
+                    f"{row['delta_file_us'] / 1000:+12.2f}"
+                    f"{row['delta_outside_us'] / 1000:+13.2f}"
+                )
+        print(text)
+    covered = sum(r["wall_us"] or 0 for r in rows)
     print(f"Time outside named phases {(total - covered) / 1000:.2f} ms")
+    return rows, change
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("report", type=Path)
     parser.add_argument(
-        "--baseline", type=Path, help="compare matching inputs and output"
+        "report", type=Path, help="benchmark JSON or raw capture directory"
     )
+    parser.add_argument("--baseline", type=Path, help="compare matching requests")
     parser.add_argument("--cores", type=int, choices=(1, 2))
+    parser.add_argument(
+        "--csv", type=Path, help="export phase times and differences in microseconds"
+    )
+    parser.add_argument(
+        "--max-regression-pct",
+        type=float,
+        help="fail if any selected median exceeds this slowdown",
+    )
+    parser.add_argument(
+        "--allow-model-change",
+        action="store_true",
+        help="compare repacked archives with the same request and host output",
+    )
+    parser.add_argument(
+        "--max-heap-bytes",
+        type=int,
+        help="check peak live Rust heap in every selected boot",
+    )
     args = parser.parse_args()
+    if args.max_heap_bytes is not None and args.max_heap_bytes < 0:
+        parser.error("expected a nonnegative heap limit")
+    if args.allow_model_change and not args.baseline:
+        parser.error("--allow-model-change needs --baseline")
+    limit = args.max_regression_pct
+    if limit is not None and (
+        not args.baseline or not math.isfinite(limit) or limit < 0
+    ):
+        parser.error(
+            "a regression limit needs --baseline and a finite nonnegative percentage"
+        )
     try:
-        report = json.loads(args.report.read_text())
-        baseline = json.loads(args.baseline.read_text()) if args.baseline else None
+        report = load(args.report)
+        baseline = load(args.baseline) if args.baseline else None
+        modes = {s["cores"] for s in report["samples"]}
         if baseline:
-            compare_inputs(baseline, report)
-        modes = sorted({s["cores"] for s in report["samples"]})
-        if not modes:
-            raise ValueError("report has no samples")
-        for mode in [args.cores] if args.cores else modes:
-            display(report, mode, baseline)
-    except (KeyError, OSError, ValueError) as exc:
+            compare_inputs(baseline, report, args.allow_model_change)
+            if not args.cores and modes != {s["cores"] for s in baseline["samples"]}:
+                raise ValueError("core sets differ, choose a shared --cores value")
+        rows = []
+        failures = []
+        for mode in [args.cores] if args.cores else sorted(modes):
+            phases, change = display(report, mode, baseline)
+            rows.extend(phases)
+            peak = max(
+                s["peak_rust_heap"] for s in report["samples"] if s["cores"] == mode
+            )
+            print(f"Maximum live Rust heap across boots {peak:,} B")
+            if args.max_heap_bytes is not None and peak > args.max_heap_bytes:
+                failures.append(
+                    f"{mode} cores need {peak} B of Rust heap (limit {args.max_heap_bytes} B)"
+                )
+            if limit is not None and change > limit:
+                failures.append(
+                    f"{mode} cores slowed by {change:.3f}% (limit {limit:g}%)"
+                )
+        if args.csv:
+            if not rows:
+                raise ValueError("no named phases to export")
+            with args.csv.open("x", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+        if failures:
+            raise ValueError(", ".join(failures))
+    except (KeyError, OSError, ValueError, TypeError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
 
 

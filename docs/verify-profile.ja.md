@@ -348,6 +348,27 @@ target/release/nomi-host compile-budget target/fixtures/yolo11n_320.onnx \
 python3 tools/verify_arena.py "$b/arena.json" --max-arena-bytes 8388608
 ```
 
+## SD 上のモデルを工程別に比較する
+
+Depth Anything などの SD 版には[専用のファームウェア](../examples/model-sd/README.md#profile)を使う。`NOMI_MODEL_IO_PROFILE=ON` でビルドし、モデル、入力、ホストの期待出力を同じディレクトリに用意する。
+
+```sh
+python3 tools/bench_model_sd.py depth target/depth esp32p4 target/models/build-esp32p4 \
+  --cores 2 --rounds 3 --capture target/depth-before > target/depth-before.json
+python3 tools/profile_sd.py target/depth-before
+```
+
+中断したら同じコマンドで再開できる。完了した各回の UART ログを再解析し、実際の出力ファイルをホストの期待値と照合する。変更版は `--capture target/depth-after` と別の JSON 出力先で計測する。
+
+```sh
+python3 tools/profile_sd.py target/depth-after --baseline target/depth-before \
+  --cores 2 --max-regression-pct 2 --csv target/depth-change.csv
+```
+
+- `Δwall` は工程全体、`Δfile` はファイルの読み書き、`Δoutside` は残り時間の増減を示す。正の値は時間の増加。待ち時間や転置も `outside` に含まれる。表の単位は ms、CSV は µs。片方だけにある工程の差分は空欄になる。
+- 速度の判定には起動ごとの経過時間の中央値を使う。工程の内訳は、変更前後それぞれで中央値に最も近い1回を選ぶ。`--max-heap-bytes` は比較対象のコア数で計測した変更版の全回を検査する。対象は Rust の生存中の割り当てで、RTOS スタックは含まない。
+- 入力、キャッシュ、ホスト出力、チップ、エミュレータ、SDK 設定、モデルのビルドオプションを揃える。モデルの格納形式を変えた比較だけは `--allow-model-change` でアーカイブの違いを明示する。JSON 単体を指定した場合は集計値を検査できる。ログと出力まで再検証するには記録ディレクトリを指定する。
+
 ## 複数モデルの順位
 
 ```sh

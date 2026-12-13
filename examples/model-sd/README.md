@@ -23,8 +23,18 @@ done
 Build with `-D NOMI_MODEL_IO_PROFILE=ON` and prepare a host `output.bin`.
 
 ```sh
-python3 tools/bench_model_sd.py depth target/depth esp32s3 target/models/build-esp32s3 --cores 2 > target/run.json
-python3 tools/profile_sd.py target/run.json --cores 2
+python3 tools/bench_model_sd.py depth target/depth esp32s3 target/models/build-esp32s3 \
+  --cores 2 --capture target/depth-before > target/run.json
+python3 tools/profile_sd.py target/depth-before --cores 2
 ```
 
-Add `--baseline previous.json` to compare matched requests. Results include guest time, file traffic and peak live Rust heap (excludes RTOS stacks).
+Repeat the benchmark command to resume. Each completed boot keeps its UART log and output bytes. The tool rechecks both and requires the same fixture, firmware, emulator, build settings, rounds and core list. Choose a fresh directory for a different build. A JSON report alone can be read without the raw files.
+
+After measuring a new build under `target/depth-after`, compare it with the first run.
+
+```sh
+python3 tools/profile_sd.py target/depth-after --baseline target/depth-before \
+  --cores 2 --csv target/phase-change.csv --max-regression-pct 2
+```
+
+The time limit applies to each core count's median guest time. Phase deltas compare one actual boot nearest each median. Positive deltas mean more time. CSV times are in microseconds. The optional `--max-heap-bytes` limit covers every measured peak of live Rust allocations and excludes RTOS stacks. For a repacked model, `--allow-model-change` permits a different archive while retaining the input, cache and host output checks.
