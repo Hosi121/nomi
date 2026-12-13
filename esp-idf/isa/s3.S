@@ -769,6 +769,80 @@ nomi_strip16:
     retw
     .size nomi_strip16, .-nomi_strip16
 
+// Rust bounded the change of each accumulator within a row by 393215.
+// Resume only when every current lane lies in [-131072, 131071]. Its
+// signed value v after shifting by 17 must be -1 or 0. Sum v*(v+1)
+// in ACCX: every term is nonnegative and only these two values vanish.
+// SRCMB shifts QACC itself, so restore all 320 bits before continuing
+// (ESP32-S3 Technical Reference Manual, EE.SRCMB.S8.QACC).
+    .section .rodata.nomi_row_ones, "a", @progbits
+    .p2align 4
+.Lnomi_row_ones:
+    .fill 16, 1, 1
+    .section .text.nomi_checked_strip16, "ax", @progbits
+    .align 4
+    .global nomi_checked_strip16
+    .type nomi_checked_strip16, @function
+nomi_checked_strip16:
+    entry sp, 80
+    nomi_prepare_lut
+    movi a8, .Lnomi_row_ones
+    ee.vld.128.ip q6, a8, 0
+    mov a15, a4
+    l32i a14, a2, 100
+    l32i a11, a2, 88
+    l32i a12, a2, 92
+    l32i a8, a2, 84
+    slli a8, a8, 4
+    sub a11, a11, a8
+    slli a8, a8, 4
+    sub a12, a12, a8
+.Lchecked_pixel:
+    nomi_load_bias
+    l32i a6, a2, 80
+    mov a9, a3
+.Lchecked_row:
+    l32i a7, a2, 84
+    nomi_dense_row a7, a9
+    addi a6, a6, -1
+    beqz a6, .Lchecked_final
+    mov a10, sp
+    ee.st.qacc_l.l.128.ip a10, 16
+    ee.st.qacc_l.h.32.ip a10, 16
+    ee.st.qacc_h.l.128.ip a10, 16
+    ee.st.qacc_h.h.32.ip a10, -48
+    movi a8, 17
+    ee.srcmb.s8.qacc q0, a8, 0
+    ee.zero.accx
+    ee.vmulas.s8.accx q0, q0
+    ee.vmulas.s8.accx q0, q6
+    movi a8, 0
+    ee.srs.accx a7, a8, 0
+    bnez a7, .Lchecked_retry
+    ee.ld.qacc_l.l.128.ip a10, 16
+    ee.ld.qacc_l.h.32.ip a10, 16
+    ee.ld.qacc_h.l.128.ip a10, 16
+    ee.ld.qacc_h.h.32.ip a10, 0
+    add a9, a9, a11
+    add a4, a4, a12
+    j .Lchecked_row
+.Lchecked_final:
+    nomi_finish
+    l32i a8, a2, 108
+    beq a5, a8, .Lchecked_done
+    add a3, a3, a14
+    mov a4, a15
+    l32i a8, a2, 104
+    add a5, a5, a8
+    j .Lchecked_pixel
+.Lchecked_done:
+    movi a2, 1
+    retw
+.Lchecked_retry:
+    movi a2, 0
+    retw
+    .size nomi_checked_strip16, .-nomi_checked_strip16
+
 
     .section .text.nomi_prefix16, "ax", @progbits
     .p2align 2

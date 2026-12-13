@@ -308,12 +308,18 @@ unsafe extern "C" {
     fn nomi_pixel_energy(x: *const i8, pixels: usize, vectors: usize) -> u32;
     fn nomi_three_pixel_energy(x: *const i8, pixels: usize, vectors: usize) -> u32;
     fn nomi_weight_squares(w: *const i8, taps: usize, output: *mut Packed);
+    fn nomi_checked_strip16(
+        params: *const Projection,
+        input: *const i8,
+        weights: *const i8,
+        dest: *mut i8,
+    ) -> u32;
 }
 
 // A single bright row can exceed the whole-window budget. The compiler's
 // bound uses the full filter norm, which also dominates every prefix of
-// every clipped row. Accumulate certified rows independently in QACC and
-// combine the exact partial sums with the rounded bias only once.
+// every clipped row. A tighter per-row bound may let us carry QACC across
+// rows. Otherwise combine exact row sums in i32 and round only once.
 #[inline(never)]
 pub(super) fn spatial_parts(block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
     let [3, 3, channels] = block.filter_geometry() else {
@@ -337,11 +343,30 @@ pub(super) fn spatial_parts(block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
     };
     let mut params = Projection::with_bias(&block.channels, packed);
     let shift = block.channels.shifts[0];
+    // The first row starts with the rounded bias. Each subsequent row
+    // starts with a signed 18-bit sum verified by nomi_checked_strip16.
+    // Every prefix of a clipped row has at most the full row's norm.
+    let reserve = bias.map(|v| v.abs().max(1 << 17));
+    let checked = block
+        .channels
+        .weights
+        .chunks_exact(3 * channels * 16)
+        .all(|row| within_energy_budget(row, reserve, energy / 3));
     block.visit_batched_strips(out, |strip, dest| {
-        // Horizontal strips cover groups of contiguous aligned pixels.
-        // Bound each row independently before falling back to partial sums.
-        let mut energy = 0u32;
-        if strip.columns == 3 {
+        let done = if checked {
+            params.set_strip(&strip, dest, false);
+            // The checked loop stops before an unsafe continuation. Its writes
+            // are disjoint from all inputs, so retrying the entire run is safe.
+            unsafe {
+                nomi_checked_strip16(
+                    &params,
+                    strip.input.as_ptr(),
+                    strip.weights.as_ptr(),
+                    dest.as_mut_ptr(),
+                ) != 0
+            }
+        } else if strip.columns == 3 {
+            let mut energy = 0u32;
             let pixels = 3 + (strip.pixels - 1) * (strip.input_pixel_stride / channels);
             for row in 0..strip.rows {
                 let input = &strip.input[row * strip.input_row_stride..][..pixels * channels];
@@ -353,15 +378,22 @@ pub(super) fn spatial_parts(block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
                 params.set_strip(&strip, dest, false);
                 // Same validated dense geometry as the whole-band case.
                 unsafe { params.dense_strip(&strip, dest) };
-                if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
-                    for pixel in dest.chunks_mut(strip.output_pixel_stride) {
-                        for v in &mut pixel[..16] {
-                            *v = table.apply(*v);
-                        }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if done {
+            if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
+                for pixel in dest.chunks_mut(strip.output_pixel_stride) {
+                    for v in &mut pixel[..16] {
+                        *v = table.apply(*v);
                     }
                 }
-                return;
             }
+            return;
         }
         let tiles = strip.columns * channels / 16;
         for (pixel, cell) in dest.chunks_mut(strip.output_pixel_stride).enumerate() {
