@@ -7,7 +7,7 @@ import math
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
-from statistics import geometric_mean, median
+from statistics import fmean, geometric_mean, median
 
 from inference_profile import (
     comparable,
@@ -204,6 +204,80 @@ def ratios(rows, field):
     return {key: geometric_mean(values) for key, values in per_model.items()}
 
 
+def estimate_categories(rows, captures, factor):
+    """Apply one hypothetical speedup at a time, preserving the real-input model weights."""
+    per_model = defaultdict(list)
+    examples = {}
+    for row in rows:
+        if not row["real"]:
+            continue
+        key = row["model_sha256"]
+        _, report = captures[key, row["input_sha256"]]
+        # Keep the untimed part of the graph in the denominator. Independent
+        # per-operator medians can sum to more than the measured frame.
+        frame = profile(report, row["cores"])
+        total = frame["us"]
+        require(total > 0, "unresolved operator timer")
+        times = defaultdict(int)
+        for i, (op, us) in enumerate(zip(report["graph"]["ops"], frame["ops_us"], strict=True)):
+            category = describe(op)[1]
+            times[category] += us
+            share = us / total
+            if category not in examples or share > examples[category][0]:
+                examples[category] = (share, row, i, frame["trial"], us)
+        per_model[key].append((row["speedup"], {k: us / total for k, us in times.items()}))
+    result = []
+    measured = geometric_mean(ratios([r for r in rows if r["real"]], "speedup").values())
+    for category, (share, example, index, trial, us) in examples.items():
+        scores, shares = [], []
+        affected = 0
+        for inputs in per_model.values():
+            affected += any(category in fractions for _, fractions in inputs)
+            projected = []
+            for ratio, fractions in inputs:
+                part = fractions.get(category, 0)
+                projected.append(ratio / (1 - part + part / factor))
+            scores.append(geometric_mean(projected))
+            shares.append(fmean(f.get(category, 0) for _, f in inputs))
+        estimate = geometric_mean(scores)
+        require(math.isfinite(estimate), "estimated speedup out of range")
+        result.append(
+            {
+                "chip": example["chip"],
+                "cores": example["cores"],
+                "plan": example["plan"],
+                "category": category,
+                "models": len(per_model),
+                "affected_models": affected,
+                "mean_share_pct": 100 * fmean(shares),
+                "measured_speedup": measured,
+                "assumed_op_speedup": factor,
+                "estimated_speedup": estimate,
+                "estimated_gain_pct": 100 * (estimate / measured - 1),
+                "estimated_wins": sum(score > 1 for score in scores),
+                "example_model": example["model"],
+                "example_input": example["input"],
+                "example_op": index,
+                "example_trial": trial,
+                "example_us": us,
+                "example_share_pct": 100 * share,
+                "example_directory": example["directory"],
+            }
+        )
+    return sorted(result, key=lambda r: (-r["estimated_speedup"], r["category"]))
+
+
+def show_estimates(estimates, top):
+    print(f"  Estimates only, one category at {estimates[0]['assumed_op_speedup']:g}x, real inputs")
+    for r in estimates[:top]:
+        print(
+            f"    {r['category']} | mean share {r['mean_share_pct']:.1f}% | "
+            f"estimated ESP-DL/Nomi {r['estimated_speedup']:.4f}x, "
+            f"{r['estimated_wins']}/{r['models']} wins | "
+            f"{r['example_model']} {r['example_input']} --op {r['example_op']}"
+        )
+
+
 def audit(models, pins, sources, core):
     """Index only after checking coverage and duplicates on each side separately."""
     selected = {m["model_sha256"] for m in models}
@@ -333,6 +407,14 @@ def run_matrix(args):
             f"{label} must be finite and nonnegative",
         )
     require(args.min_win_rate <= 1, "--min-win-rate is a fraction from 0 to 1")
+    factor = args.estimate_op_speedup
+    if factor is not None:
+        require(math.isfinite(factor) and factor > 1, "--estimate-op-speedup must be finite and greater than 1")
+    if args.estimates_csv:
+        require(factor is not None, "--estimates-csv requires --estimate-op-speedup")
+        require(not args.csv or args.csv.resolve() != args.estimates_csv.resolve(), "choose distinct CSV paths")
+        if args.estimates_csv.exists():
+            raise FileExistsError(args.estimates_csv)
     limit = args.max_regression_pct
     require(
         args.baseline or not (limit is not None or args.allow_plan_change or args.require_new_firmware),
@@ -353,15 +435,21 @@ def run_matrix(args):
     if args.baseline:
         _, baseline = audit(models, pins, args.baseline, args.cores)
         compare_matrices(rows, baseline, candidate, args.allow_plan_change, args.require_new_firmware)
-    if args.csv:
-        with args.csv.open("x", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
-            writer.writeheader()
-            writer.writerows(rows)
+    subsets = {chip: [r for r in rows if r["chip"] == chip] for chip in sorted({r["chip"] for r in rows})}
+    estimates = {}
+    if factor is not None:
+        estimates = {chip: estimate_categories(subset, candidate, factor) for chip, subset in subsets.items()}
+    for path, data in ((args.csv, rows), (args.estimates_csv, [r for group in estimates.values() for r in group])):
+        if path:
+            with path.open("x", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=data[0].keys())
+                writer.writeheader()
+                writer.writerows(data)
     failed = []
-    for chip in sorted({r["chip"] for r in rows}):
-        subset = [r for r in rows if r["chip"] == chip]
+    for chip, subset in subsets.items():
         wins, speedup = summarize(subset, args.top)
+        if estimates:
+            show_estimates(estimates[chip], args.top)
         if args.baseline:
             summarize_changes(subset, args.top)
         if wins < args.min_win_rate or speedup < args.min_speedup:

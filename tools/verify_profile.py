@@ -720,6 +720,11 @@ def main():
     matrix.add_argument("--cores", type=int, choices=(1, 2), default=2)
     matrix.add_argument("--csv", type=Path, help="new per-input CSV")
     matrix.add_argument(
+        "--estimate-op-speedup", type=float, metavar="FACTOR",
+        help="estimate the real-input score if one operator category at a time runs FACTOR times faster",
+    )
+    matrix.add_argument("--estimates-csv", type=Path, help="new per-category CSV of hypothetical results")
+    matrix.add_argument(
         "--baseline", nargs="+", type=Path, help="compare to a complete earlier matrix by model and input digest"
     )
     for command in (diff, html, matrix):

@@ -18,6 +18,7 @@ from profile_matrix import (
     captures,
     collect,
     compare_matrices,
+    estimate_categories,
     pattern_hashes,
     real_inputs,
     run_matrix,
@@ -168,6 +169,26 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(win_rate, 0.5)
         self.assertAlmostEqual(speed, 2)
 
+    def test_estimates_count_absent_categories_and_preserve_model_weights(self):
+        rows = self.measure()
+        photo = next(row for row in rows if row["real"])
+        reports = {(photo["model_sha256"], self.photo): self.series[-1]}
+        # The photo uses 120 us of a 140 us instrumented frame for the
+        # convolution. All three clips spend zero time in this category.
+        for clip in "abc":
+            row = dict(photo, model_sha256="f" * 64, input_sha256=clip * 64, input=clip, speedup=0.9)
+            rows.append(row)
+            report = paired_fixture()
+            report["graph"]["ops"][0] = {"Copy": {}}
+            reports[row["model_sha256"], row["input_sha256"]] = (Path(clip), report)
+        by_name = {r["category"]: r for r in estimate_categories(rows, reports, 2)}
+        conv = by_name["Conv 3x3 depthwise"]
+        self.assertEqual((conv["models"], conv["affected_models"], conv["estimated_wins"]), (2, 1, 1))
+        self.assertEqual((conv["example_input"], conv["example_op"], conv["example_us"]), ("photo", 0, 120))
+        self.assertAlmostEqual(conv["mean_share_pct"], 50 * 120 / 140)
+        self.assertAlmostEqual(conv["measured_speedup"], 0.9**0.5)
+        self.assertAlmostEqual(conv["estimated_speedup"], (0.9 * 140 / 80) ** 0.5)
+
     def options(self, root):
         return Namespace(
             sources=[root],
@@ -182,6 +203,8 @@ class MatrixTests(unittest.TestCase):
             require_new_firmware=False,
             allow_plan_change=False,
             max_regression_pct=None,
+            estimate_op_speedup=None,
+            estimates_csv=None,
         )
 
     def test_comparison_requires_unchanged_reference_and_matching_protocol(self):
@@ -289,13 +312,30 @@ class MatrixTests(unittest.TestCase):
             catalog.write_text(json.dumps({"models": [self.model]}))
             args = self.options(root)
             args.min_speedup, args.min_win_rate = 1.2, 0.9
+            args.estimates_csv = root / "estimates.csv"
             with (
                 patch("profile_matrix.CATALOG", catalog),
                 patch("profile_matrix.real_inputs", return_value=self.pins),
             ):
+                with self.assertRaisesRegex(ValueError, "requires --estimate-op-speedup"):
+                    run_matrix(args)
+                for factor in (1, 0, -1, float("nan"), float("inf")):
+                    args.estimate_op_speedup = factor
+                    with self.assertRaisesRegex(ValueError, "greater than 1"):
+                        run_matrix(args)
+                args.estimate_op_speedup = 2
+                with patch.object(args, "estimates_csv", args.csv), self.assertRaisesRegex(ValueError, "distinct"):
+                    run_matrix(args)
+                # The estimate exceeds the target. The measured result must still fail.
                 with self.assertRaisesRegex(ValueError, "target missed on s3"):
                     run_matrix(args)
+                predictions = list(csv.DictReader(args.estimates_csv.read_text().splitlines()))
+                self.assertEqual(predictions[0]["category"], "Conv 3x3 depthwise")
+                self.assertAlmostEqual(float(predictions[0]["estimated_speedup"]), 1.75)
                 self.assertEqual(len(list(csv.DictReader(args.csv.read_text().splitlines()))), 5)
+                with self.assertRaises(FileExistsError):
+                    run_matrix(args)
+                args.estimates_csv = None
                 with self.assertRaises(FileExistsError):
                     run_matrix(args)
                 args.csv = root / "invalid.csv"
