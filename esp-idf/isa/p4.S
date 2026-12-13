@@ -1330,7 +1330,7 @@ nomi_weighted_sum_24:
 
 // All pixels in a block use the same shifts and activation. A floor
 // of -32768 leaves the signed linear result unchanged.
-.macro nomi_proj16_params
+.macro nomi_proj16_params words=0
     lw t2, 80(a0)
     lw a4, 84(a0)
     lw t0, 100(a0)
@@ -1345,6 +1345,13 @@ nomi_weighted_sum_24:
         esp.movi.32.q q4, t4, \lane
     .endr
 .Lproj16_ready\@:
+    .if \words
+        // The low four halfwords are consecutive word indices.
+        li t4, 0x00010000
+        esp.movi.32.q q7, t4, 0
+        li t4, 0x00030002
+        esp.movi.32.q q7, t4, 1
+    .endif
 .endm
 
 // Some class counts give the output a word pitch. Store four exact
@@ -1355,8 +1362,7 @@ nomi_weighted_sum_24:
     add a1, a1, t0
     .if \words
         .irp i,0,1,2,3
-            esp.movi.32.a q0, t4, \i
-            sw t4, (4 * \i)(a3)
+            esp.stxq.32 q0, q7, a3, \i, \i
         .endr
 4:      add a3, a3, a5
     .else
@@ -1366,7 +1372,7 @@ nomi_weighted_sum_24:
 
 .macro nomi_packed_s16 name, words
 nomi_rne_begin \name
-    nomi_proj16_params
+    nomi_proj16_params \words
     slli t4, a4, 4
     sub t0, t0, t4
     esp.vld.128.ip q5, a2, 16
@@ -1413,7 +1419,7 @@ nomi_rne_end \name
 
 .macro nomi_packed_s16_w8 name, words
 nomi_rne_begin \name
-    nomi_proj16_params
+    nomi_proj16_params \words
     slli t4, a4, 3
     sub t0, t0, t4
     mv t6, a2
