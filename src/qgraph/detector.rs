@@ -291,7 +291,7 @@ impl DetectorOp {
                                 let d = v - mean;
                                 sum + d * d
                             });
-                            let inv = 1. / libm::sqrtf(sq * inv_c + epsilon);
+                            let inv = 1. / super::sqrtf(sq * inv_c + epsilon);
                             for (j, o) in y.chunks_exact_mut(2).enumerate() {
                                 let gain = read(gamma, j, true) as f32 * scales[2];
                                 let bias = read(beta, j, true) as f32 * scales[3];

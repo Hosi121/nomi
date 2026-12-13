@@ -175,6 +175,32 @@ unsafe extern "C" {
     fn nomi_moments_s8(x: *const i8, tiles: usize, sum: *mut i32) -> i64;
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_moments_s16(x: *const i8, tiles: usize, sum: *mut i32) -> i64;
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn nomi_norm_s8(
+        x: *const i8,
+        gain: *const u8,
+        bias: *const u8,
+        out: *mut i8,
+        params: &[f32; 4],
+        blocks: usize,
+    );
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn nomi_norm_s16(
+        x: *const i8,
+        gain: *const u8,
+        bias: *const u8,
+        out: *mut i8,
+        params: &[f32; 4],
+        blocks: usize,
+    );
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_dots_64(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
@@ -960,6 +986,58 @@ impl BlockKernel for Pie {
         // Two passes over the same aligned, complete vectors.
         let squares = unsafe { kernel(row.as_ptr(), row.len() / 16, &mut sum) };
         Some((sum, squares))
+    }
+
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn normalize_row(
+        &self,
+        row: &[i8],
+        gain: &[u8],
+        bias: &[u8],
+        out: &mut [i8],
+        wide: bool,
+        params: [f32; 4],
+    ) -> bool {
+        // Rule out NaNs once per row. With |params| <= 2^32 and signed
+        // samples <= 2^15 in magnitude, the product is at most
+        // 2^33 * 2^32 * 2^15 * 2^32 = 2^112. Adding the scaled bias
+        // cannot overflow FP32. The portable path handles all other cases.
+        const LIMIT: f32 = (1u64 << 32) as f32;
+        let block = if wide { 8 } else { 4 };
+        if row.is_empty()
+            || !row.len().is_multiple_of(block)
+            || gain.len() != row.len()
+            || bias.len() != row.len()
+            || out.len() != row.len()
+            || !params.iter().all(|x| x.abs() <= LIMIT)
+            || (wide
+                && (row.as_ptr() as usize
+                    | gain.as_ptr() as usize
+                    | bias.as_ptr() as usize
+                    | out.as_ptr() as usize)
+                    & 1
+                    != 0)
+        {
+            return false;
+        }
+        let normalize = if wide { nomi_norm_s16 } else { nomi_norm_s8 };
+        // Four signed bytes or four aligned halfwords per iteration.
+        // All four buffers cover the same number of complete blocks.
+        unsafe {
+            normalize(
+                row.as_ptr(),
+                gain.as_ptr(),
+                bias.as_ptr(),
+                out.as_mut_ptr(),
+                &params,
+                row.len() / block,
+            );
+        }
+        true
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]

@@ -129,8 +129,20 @@ impl TransformerOp {
                             let var = crate::quant::accumulator_f32(n as i64 * squares - sum * sum)
                                 * (inv * inv);
                             let norm = (1.
-                                / libm::sqrtf(var * (input_scale * input_scale) + epsilon))
+                                / super::sqrtf(var * (input_scale * input_scale) + epsilon))
                                 * input_scale;
+                            if round == Rounding::HalfEven
+                                && kernel.normalize_row(
+                                    row,
+                                    a,
+                                    b,
+                                    y,
+                                    wide,
+                                    [mean, norm, gain_scale, bias_scale],
+                                )
+                            {
+                                continue;
+                            }
                             if wide {
                                 let row = bytemuck::cast_slice(row);
                                 for (j, o) in y.chunks_exact_mut(2).enumerate() {

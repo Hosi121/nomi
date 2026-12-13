@@ -18,6 +18,18 @@ pub use block::{
 };
 pub use rows::{RowExecutor, RowWork, Serial};
 
+#[cfg(all(
+    feature = "espdl-transformer",
+    not(all(feature = "esp32p4-fp", target_arch = "riscv32"))
+))]
+use libm::sqrtf;
+#[cfg(all(
+    feature = "espdl-transformer",
+    feature = "esp32p4-fp",
+    target_arch = "riscv32"
+))]
+use nomi_esp_kernels::sqrtf;
+
 use crate::{
     Error, Image,
     conv::Conv2d,
@@ -506,6 +518,20 @@ pub trait BlockKernel {
     #[cfg(feature = "espdl-transformer")]
     fn row_moments(&self, _row: &[i8], _wide: bool) -> Option<(i32, i64)> {
         None
+    }
+    /// Apply a layer normalization row using [mean, norm, gain scale, bias scale].
+    /// Keep FP32 products and sums separate. Round to nearest even, mapping NaN to zero.
+    #[cfg(feature = "espdl-transformer")]
+    fn normalize_row(
+        &self,
+        _row: &[i8],
+        _gain: &[u8],
+        _bias: &[u8],
+        _out: &mut [i8],
+        _wide: bool,
+        _params: [f32; 4],
+    ) -> bool {
+        false
     }
     /// Rotate a split INT8 row using signed INT16 cosines and sines.
     /// Round both products together to nearest even, then saturate.

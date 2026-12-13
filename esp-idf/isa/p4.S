@@ -127,6 +127,55 @@ nomi_wide_dot nomi_dot_s8, 8
 nomi_moments nomi_moments_s8, 8
 nomi_moments nomi_moments_s16, 16
 
+// Apply the same FP32 operations as LayerNorm. Round each product before
+// addition. The caller bounds the result to be finite. Clamping to the
+// exactly representable output endpoints commutes with rounding to even.
+.macro nomi_norm name, load, store, bytes, bound
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    flw ft0, 0(a4)
+    flw ft1, 4(a4)
+    flw ft2, 8(a4)
+    flw ft3, 12(a4)
+    li t0, -\bound
+    li t1, (\bound-1)
+    fcvt.s.w ft4, t0
+    fcvt.s.w ft5, t1
+    .option push
+    .option norvc
+    esp.lp.setup 0, a5, 1f
+    .irp lane,0,1,2,3
+        \load t0, (\lane*\bytes)(a0)
+        \load t1, (\lane*\bytes)(a1)
+        \load t2, (\lane*\bytes)(a2)
+        fcvt.s.w ft6, t0
+        fcvt.s.w ft7, t1
+        fcvt.s.w ft8, t2
+        fsub.s ft6, ft6, ft0
+        fmul.s ft7, ft7, ft2
+        fmul.s ft8, ft8, ft3
+        fmul.s ft6, ft6, ft1
+        fmul.s ft6, ft6, ft7
+        fadd.s ft6, ft6, ft8
+        fmax.s ft6, ft6, ft4
+        fmin.s ft6, ft6, ft5
+        fcvt.w.s t0, ft6, rne
+        \store t0, (\lane*\bytes)(a3)
+    .endr
+    addi a0, a0, (4*\bytes)
+    addi a1, a1, (4*\bytes)
+    addi a2, a2, (4*\bytes)
+1:  addi a3, a3, (4*\bytes)
+    .option pop
+    ret
+    .size \name, .-\name
+.endm
+nomi_norm nomi_norm_s8, lb, sb, 1, 128
+nomi_norm nomi_norm_s16, lh, sh, 2, 32768
+
 // a0: running sums, a1: signed coefficients, a2: value matrix, a3: width,
 // a4: number of 16-row tiles. Walk one group of output channels at a time.
     .section .text.nomi_weighted_sum, "ax", @progbits

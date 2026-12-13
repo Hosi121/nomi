@@ -145,6 +145,20 @@ pub fn mul_add(w: f32, x: f32, sum: f32) -> f32 {
     result
 }
 
+/// Correctly rounded single-precision square root for P4 normalization.
+#[cfg(all(feature = "p4", target_arch = "riscv32"))]
+#[inline(always)]
+pub fn sqrtf(value: f32) -> f32 {
+    let result: f32;
+    // Both operands are FP registers. Select round-to-nearest-even explicitly.
+    unsafe {
+        core::arch::asm!("fsqrt.s {result}, {value}, rne",
+            result = lateout(freg) result, value = in(freg) value,
+            options(pure, nomem, nostack));
+    }
+    result
+}
+
 /// Round once to the nearest signed word, with ties to even. RV32F
 /// saturates overflows, but would map NaN to the largest positive integer.
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]
