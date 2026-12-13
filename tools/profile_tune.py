@@ -8,7 +8,15 @@ from pathlib import Path
 from inference_profile import choose, require
 from int8_inputs import pattern_bytes
 from profile_matrix import real_inputs
-from verify_profile import CATALOG, capture, compile_pack, export_selection, reuse, sha
+from verify_profile import (
+    CATALOG,
+    capture,
+    compile_pack,
+    export_selection,
+    interrupted_pair,
+    reuse,
+    sha,
+)
 
 
 def plans_for(args, model):
@@ -50,6 +58,8 @@ def tune(args):
         not args.reuse_full or len(args.reuse_full) == len(args.holdout) + 1,
         "--reuse-full needs the fixed run followed by one run per holdout",
     )
+    if args.reuse_from:
+        require(args.reuse_from.is_dir(), "--reuse-from needs a previous tune directory")
     source, host = sha(args.model.read_bytes()), sha(args.host.read_bytes())
     firmware = sha(args.image.read_bytes())
     reference = sha(args.reference_image.read_bytes()) if args.reference_image else None
@@ -58,17 +68,19 @@ def tune(args):
     require(
         not model or Path(model["path"]).parent.name == args.chip, "catalog model belongs to another chip"
     )
+    require(not args.reuse_from or model, "--reuse-from needs a pinned model")
     candidates, aliases = compile_candidates(args, plans_for(args, model))
     first = next(iter(candidates.values()))[1]
     size = first["input_bytes"]
     fixed = sha(pattern_bytes("fixed", size, first["input_element_bytes"]))
     inputs = [(None, fixed)]
-    pins = real_inputs(CATALOG.parent).get(source, {}) if args.reuse_full else {}
+    reusing = args.reuse_full or args.reuse_from
+    pins = real_inputs(CATALOG.parent).get(source, {}) if reusing else {}
     for path in args.holdout:
         require(path.stat().st_size == size, f"expected {size} input bytes: {path}")
         digest = sha(path.read_bytes())
         require(digest not in {key for _, key in inputs}, f"repeated selection or holdout input: {path}")
-        require(not args.reuse_full or digest in pins, f"cannot reuse an unpinned holdout: {path}")
+        require(not reusing or digest in pins, f"cannot reuse an unpinned holdout: {path}")
         inputs.append((path, digest))
 
     # Replay the reference only once per input. choose() checks the exact same
@@ -81,11 +93,20 @@ def tune(args):
             run.output = args.output / plan / (f"holdout-{n}" if n else "fixed")
             run.reference_image = args.reference_image if index == 0 else None
             print(f"{plan} {run.output.name} {key[:12]}", flush=True)
+            previous = None
+            if args.reuse_from:
+                previous = args.reuse_from / plan / run.output.name
+                require(not (previous / "failure.json").exists(), f"cannot reuse a failed capture: {previous}")
             if args.reuse_full and plan == "full":
+                previous = args.reuse_full[n]
+                require((previous / "report.json").is_file(), f"missing full capture: {previous}")
+            if previous and (previous / "report.json").is_file():
                 run.output.parent.mkdir(parents=True, exist_ok=True)
                 pin = (key, pins[key][1]) if n else None
-                report = reuse(run, args.reuse_full[n], model, real_pin=pin)
+                report = reuse(run, previous, model, real_pin=pin)
+                print("   reused verified capture", flush=True)
             else:
+                run.resume_from = interrupted_pair(previous)
                 report = capture(run)
             require(
                 report["model_sha256"] == source and report["host_sha256"] == host, "model or host changed"

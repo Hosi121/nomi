@@ -1,6 +1,7 @@
 """Host-only tests for profile-driven pack selection."""
 
 import io
+import json
 import tempfile
 import unittest
 from argparse import Namespace
@@ -28,6 +29,7 @@ class TuningTest(unittest.TestCase):
             holdout=[root / "real.i8"],
             plans=["small", "full", "stream"],
             reuse_full=None,
+            reuse_from=None,
             output=root / "profile",
             max_regret_pct=5,
             max_arena_bytes=None,
@@ -109,6 +111,55 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(record["reference_firmware_sha256"], sha(b"reference"))
         self.assertEqual(record["equivalent_plans"], {"small": "full"})
         self.assertEqual(record["holdouts"][0]["input_sha256"], sha(b"real"))
+
+    def test_recheck_tune_reuses_only_completed_cases_and_resumes_one_pair(self):
+        root = self.args.model.parent
+        previous = root / "earlier"
+        self.args.reuse_from = previous
+        source = sha(self.args.model.read_bytes())
+        catalog = root / "catalog.json"
+        model = {"path": "s3/model.espdl", "model_sha256": source, "host_plans": self.args.plans}
+        catalog.write_text(json.dumps({"models": [model]}))
+        pins = {source: {sha(b"real"): ("photo", "e" * 64)}}
+        for name in ("full/fixed", "stream/holdout-1"):
+            (previous / name).mkdir(parents=True)
+            (previous / name / "report.json").touch()
+        paused = previous / "full/holdout-1"
+        paused.mkdir()
+        (paused / "nomi.checkpoint").touch()
+        reused, resumed = [], []
+
+        def recheck(run, path, row, *, real_pin):
+            self.assertEqual(row, model)
+            reused.append((path, real_pin))
+            return self.measure(run)
+
+        def inspect(run, record):
+            if getattr(run, "resume_from", None):
+                resumed.append(run.resume_from)
+
+        self.alter = inspect
+        with (
+            patch("profile_tune.CATALOG", catalog),
+            patch("profile_tune.real_inputs", return_value=pins),
+            patch("profile_tune.reuse", recheck),
+        ):
+            self.assertEqual(self.run_selection(), ("stream", 2))
+            self.assertEqual(reused, [
+                (previous / "full/fixed", None),
+                (previous / "stream/holdout-1", (sha(b"real"), "e" * 64)),
+            ])
+            self.assertEqual(resumed, [paused])
+            self.assertEqual(len(self.measurements), 4)
+            (previous / "full/fixed/failure.json").touch()
+            self.args.output = root / "retry"
+            with self.assertRaisesRegex(ValueError, "failed capture"):
+                self.run_selection()
+            self.assertEqual(len(self.measurements), 4)
+            self.args.holdout[0].write_bytes(b"fake")
+            with self.assertRaisesRegex(ValueError, "unpinned holdout"):
+                self.run_selection()
+            self.assertEqual(len(self.exported), 1)
 
     def test_invalid_plans_or_holdouts_do_not_start_the_emulator(self):
         with self.assertRaisesRegex(ValueError, "unsupported plan"):

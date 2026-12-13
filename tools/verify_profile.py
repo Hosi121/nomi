@@ -698,7 +698,9 @@ def main():
     tune.set_defaults(pattern="fixed", expected=None, op=None, check_ops=True, reference_ops=False)
     tune.add_argument("--plans", nargs="+", choices=("full", "small", "stream"), help="default: catalog plans or full small")
     tune.add_argument("--holdout", nargs="+", default=[], type=Path, help="other raw tensors to test the fixed choice")
-    tune.add_argument("--reuse-full", nargs="+", type=Path, help="verified full runs for fixed then each pinned holdout")
+    previous = tune.add_mutually_exclusive_group()
+    previous.add_argument("--reuse-full", nargs="+", type=Path, help="verified full runs for fixed then each pinned holdout")
+    previous.add_argument("--reuse-from", type=Path, help="recheck a previous tune directory and measure missing runs")
     tune.add_argument("--max-regret-pct", type=float, help="maximum delay vs. the fastest eligible plan on each holdout")
     for command in (run, batch, sweep, tune):
         command.add_argument("chip", choices=["s3", "p4"])
