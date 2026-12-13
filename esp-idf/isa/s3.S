@@ -522,6 +522,48 @@ nomi_depth3_strip16:
 4:  retw
     .size nomi_depth3_strip16, .-nomi_depth3_strip16
 
+// Unroll two to seven visible columns. Keep the depthwise row loop
+// in hardware and reuse the shift and activation floor across pixels.
+    .section .text.nomi_depth_rows16, "ax", @progbits
+    .align 4
+    .global nomi_depth_rows16
+    .type nomi_depth_rows16, @function
+nomi_depth_rows16:
+    entry sp, 16
+    ee.zero.q q3
+    l32i a8, a2, 116
+    bnez a8, 1f
+    movi a8, .Lnomi_lut_flip
+    ee.vld.128.ip q3, a8, 0
+1:  l32i a7, a2, 80
+    l32i a9, a2, 96
+    l32i a10, a2, 88
+    l32i a11, a2, 92
+    l32i a12, a2, 100
+    l32i a13, a2, 104
+    addi a13, a13, 16
+    mov a14, a4
+    l8ui a15, a2, 64
+    l32i a8, a2, 84
+    .irp cols,2,3,4,5,6,7
+        .if \cols != 7
+            bnei a8, \cols, 3f
+        .endif
+1:      nomi_load_bias
+        mov a4, a14
+        loopnez a7, 2f
+        nomi_depth_row ee, \cols, a3, a4, a9, a10, a11
+2:      ee.srcmb.s8.qacc q0, a15, 0
+        ee.vmax.s8 q0, q0, q3
+        add a3, a3, a12
+        ee.vst.128.xp q0, a5, a13
+        addi a6, a6, -1
+        bnez a6, 1b
+        retw
+3:
+    .endr
+    .size nomi_depth_rows16, .-nomi_depth_rows16
+
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.
 .macro nomi_strip_tiles count, once=0

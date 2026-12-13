@@ -149,6 +149,13 @@ unsafe extern "C" {
         row_steps: *const usize,
     );
     fn nomi_depth_s16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_depth_rows16(
+        param: &Projection,
+        x: *const i8,
+        w: *const i8,
+        out: *mut i8,
+        pixels: usize,
+    );
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16_unaligned(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip8(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -1536,12 +1543,7 @@ impl BlockKernel for Pie {
                         );
                     } else {
                         debug_assert_eq!(grid.count, 1);
-                        nomi_depth_strip16(
-                            &params,
-                            strip.input.as_ptr(),
-                            strip.weights.as_ptr(),
-                            dest.as_mut_ptr(),
-                        );
+                        params.depth_strip(&strip, dest);
                     }
                 }
             });
@@ -1552,12 +1554,7 @@ impl BlockKernel for Pie {
             // Each step starts at the same clipped filter geometry.
             unsafe {
                 if depthwise {
-                    nomi_depth_strip16(
-                        &params,
-                        strip.input.as_ptr(),
-                        strip.weights.as_ptr(),
-                        dest.as_mut_ptr(),
-                    );
+                    params.depth_strip(&strip, dest);
                 } else if half_vector {
                     nomi_point8in_strip16(
                         &params,
@@ -2242,6 +2239,29 @@ impl Projection {
         self.input_step = strip.input_pixel_stride as u32;
         self.output_gap = (strip.output_pixel_stride - 16) as u32;
         self.output_end = dest.as_ptr_range().end;
+    }
+
+    // The caller provides a checked, aligned 16-channel depthwise strip.
+    #[inline(always)]
+    unsafe fn depth_strip(&mut self, strip: &nomi::qgraph::ConvStrip<'_>, dest: &mut [i8]) {
+        let (x, w, y) = (
+            strip.input.as_ptr(),
+            strip.weights.as_ptr(),
+            dest.as_mut_ptr(),
+        );
+        if self.lookup.is_null() && (2..=7).contains(&strip.columns) {
+            // Every filter row, including the last, moves the activation
+            // cursor down one row. Subtract those advances from the step
+            // to the next window. The final tap of a row skips the gap.
+            self.input_step = self
+                .input_step
+                .wrapping_sub(self.rows.wrapping_mul(self.input_row_stride));
+            self.input_row_stride -= (self.tiles - 1) * self.channels;
+            self.weight_row_stride -= (self.tiles - 1) * 16;
+            unsafe { nomi_depth_rows16(self, x, w, y, strip.pixels) };
+        } else {
+            unsafe { nomi_depth_strip16(self, x, w, y) };
+        }
     }
 
     // The caller sets strip geometry for a full aligned dense block and

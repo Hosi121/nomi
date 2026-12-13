@@ -993,6 +993,50 @@ nomi_key_tile nomi_dots_64, 64, 0
 nomi_key_tile nomi_dots_24, 24, 0
 nomi_key_tile nomi_dots_24_s16, 24, 1
 
+// Unroll the visible columns. The nested loops cover the filter height
+// and the output pixels without resetting the row cursors between taps.
+nomi_rne_begin nomi_depth_rows16
+    addi t4, a0, 64
+    esp.vld.128.ip q3, t4, 0
+    lw t4, 116(a0)
+    esp.zero.q q4
+    bnez t4, 1f
+    li t4, 0x80808080
+    .irp lane,0,1,2,3
+        esp.movi.32.q q4, t4, \lane
+    .endr
+1:  lw t2, 80(a0)
+    lw t4, 88(a0)
+    lw a5, 92(a0)
+    lw t3, 96(a0)
+    lw t1, 100(a0)
+    lw t6, 104(a0)
+    addi t6, t6, 16
+    lw t0, 84(a0)
+    mv a6, a2
+    .option push
+    .option norvc
+    .irp cols,2,3,4,5,6,7
+        .if \cols != 7
+            li a7, \cols
+            bne t0, a7, 3f
+        .endif
+        esp.lp.setup 1, a4, 2f
+        nomi_repeat_bias
+        mv a2, a6
+        esp.lp.setup 0, t2, 9f
+        nomi_depth_row esp, \cols, a1, a2, t3, t4, a5
+        esp.srcmb.s8.q.qacc q0, q3, 1
+        esp.vmax.s8 q0, q0, q4
+        add a1, a1, t1
+2:      esp.vst.128.xp q0, a3, t6
+        j 4f
+3:
+    .endr
+    .option pop
+4:
+nomi_rne_end nomi_depth_rows16
+
 // 64 signed factors and four 64x16 matrices, one per output vector.
 // Reuse the same registers for query/key dots and the weighted values.
 // a3 skips any remaining rows between complete matrices. Neither load

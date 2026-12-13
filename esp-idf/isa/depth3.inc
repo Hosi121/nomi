@@ -18,3 +18,18 @@
     \isa\().vld.128.xp q0, \row2, \step
     \isa\().vmulas.s8.qacc q0, q2
 .endm
+
+// The first n-1 activation loads advance one pixel each. The last
+// activation and weight loads step to the start of the next visible row,
+// including any clipped columns. No reads beyond the final tap.
+.macro nomi_depth_row isa, n, x, w, channels, xstep, wstep
+    \isa\().vld.128.xp q0, \x, \channels
+    \isa\().vld.128.ip q1, \w, 16
+    .rept \n - 2
+        \isa\().vmulas.s8.qacc.ld.xp q0, \x, \channels, q0, q1
+        \isa\().vld.128.ip q1, \w, 16
+    .endr
+    \isa\().vmulas.s8.qacc.ld.xp q0, \x, \xstep, q0, q1
+    \isa\().vld.128.xp q1, \w, \wstep
+9:  \isa\().vmulas.s8.qacc q0, q1
+.endm
