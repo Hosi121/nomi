@@ -58,6 +58,9 @@ from verify_profile import (
     sha,
     verify_host,
 )
+from verify_profile import (
+    prepare as prepare_profile,
+)
 
 
 def uart():
@@ -150,6 +153,52 @@ def paired_fixture():
 
 
 class ProfileTests(unittest.TestCase):
+    def test_packed_replay_uses_the_supplied_bytes_without_conversion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            args = Namespace(
+                packed=True, model=root / "export.q8", host=root / "host", chip="s3", plan="full",
+                reference_image=None, expected=None, input=None, pattern="edges", op=None,
+                check_ops=True, esp_emu="esp-emu", rounds=3, cores="both",
+            )
+            args.model.write_bytes(bytes(range(80)))
+            args.host.write_bytes(b"host")
+            graph = fixture()["graph"]
+
+            def probes(command, ops):
+                self.assertEqual(command[:2], [args.host, "run-quant"])
+                self.assertEqual(ops, graph["ops"])
+                self.assertEqual(command[2].read_bytes(), args.model.read_bytes())
+                command[-1].write_bytes(bytes(4))
+                return ["d" * 64] * len(ops)
+
+            with (
+                patch("verify_profile.execute", side_effect=[json.dumps(graph), "esp-emu 1.5.0"]),
+                patch("verify_profile.shutil.which", return_value=str(args.host)),
+                patch("verify_profile.host_probes", side_effect=probes),
+                patch("verify_profile.compile_pack", side_effect=AssertionError("unexpected compilation")),
+            ):
+                report, pack, values = prepare_profile(args, root)
+            self.assertNotEqual(pack, args.model)
+            self.assertEqual(report["pack_sha256"], sha(args.model.read_bytes()))
+            self.assertEqual(report["model_sha256"], report["pack_sha256"])
+            self.assertEqual(values, pattern_bytes("edges", 4, 1))
+            self.assertEqual(report["checks"], ["host"])
+            self.assertNotIn("placement", report)
+            self.assertEqual(report["op_sha256"], ["d" * 64] * 2)
+
+            for changes, message in (
+                ({"reference_image": "espdl.bin"}, "--reference-image"),
+                ({"plan": "stream"}, "input mode"),
+                ({"chip": "p4"}, "rounding"),
+            ):
+                with (
+                    self.subTest(changes),
+                    patch("verify_profile.execute", return_value=json.dumps(graph)),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    prepare_profile(Namespace(**(vars(args) | changes)), root)
+
     def test_layout_changes_do_not_count_as_removed_computation(self):
         a = fixture()
         b = copy.deepcopy(a)

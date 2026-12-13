@@ -1,4 +1,4 @@
-"""Profile quantized ESP-DL models on ESP-EMU, check every output and compare verified runs."""
+"""Profile quantized ESP-DL models and Nomi packs on ESP-EMU, check outputs and compare verified runs."""
 
 import argparse
 import csv
@@ -129,17 +129,22 @@ def host_probes(command, ops):
     return hashes
 
 
+def inspect_pack(host, pack):
+    meta = json.loads(execute(host, "inspect", pack, "--json"))
+    require(meta["format"] == "nomi-quant-v1", "unsupported host inspection format")
+    require(meta["file_bytes"] == pack.stat().st_size, "pack size differs from inspection")
+    require(0 < len(meta["ops"]) <= 65535, "unsupported operator count")
+    return meta
+
+
 def compile_pack(host, model, chip, plan, work):
     command = "compile-espdl" if plan == "full" else f"compile-espdl-{plan}"
     pack = work / "model.q8"
     layout = work / "arena.json"
     execute(host, command, chip, model, pack, "--arena-report", layout)
-    meta = json.loads(execute(host, "inspect", pack, "--json"))
-    require(meta["format"] == "nomi-quant-v1", "unsupported host inspection format")
-    require(meta["file_bytes"] == pack.stat().st_size, "pack size differs from inspection")
+    meta = inspect_pack(host, pack)
     placement = json.loads(layout.read_text())
     placement_info(placement, meta)
-    require(0 < len(meta["ops"]) <= 65535, "unsupported operator count")
     return pack, meta, placement
 
 
@@ -181,8 +186,20 @@ def export_selection(args, report, decision):
 
 def prepare(args, work):
     host_digest = sha(args.host.read_bytes())
-    source_digest = sha(args.model.read_bytes())
-    pack, meta, placement = compile_pack(args.host, args.model, args.chip, args.plan, work)
+    if getattr(args, "packed", False):
+        require(not args.reference_image, "--packed requires a Nomi pack, omit --reference-image")
+        # Snapshot once so inspection, host replay and target execution all
+        # consume the same bytes even if a build replaces the source file.
+        pack = work / "model.q8"
+        pack.write_bytes(args.model.read_bytes())
+        source_digest = sha(pack.read_bytes())
+        meta = inspect_pack(args.host, pack)
+        require(meta["rounding"] == ("HalfUp" if args.chip == "s3" else "HalfEven"), "pack rounding differs from chip")
+        require(meta["streams_input"] is (args.plan == "stream"), "pack input mode differs from --plan")
+        placement = None
+    else:
+        source_digest = sha(args.model.read_bytes())
+        pack, meta, placement = compile_pack(args.host, args.model, args.chip, args.plan, work)
     src, dst = work / "input.bin", work / "output.bin"
     values = (
         args.input.read_bytes()
@@ -207,7 +224,7 @@ def prepare(args, work):
             "source_input_sha256": sha(values),
         }
         pack, src = single / "model.q8", single / "input.bin"
-        meta = json.loads(execute(args.host, "inspect", pack, "--json"))
+        meta = inspect_pack(args.host, pack)
         require(meta["ops"] == [original], "isolated operator does not match source")
         values = src.read_bytes()
         require(len(values) == meta["input_bytes"] == meta["arena_bytes"], "invalid operator snapshot")
@@ -251,7 +268,7 @@ def prepare(args, work):
         if layout := attention_layout(original, packed, values):
             isolated["attention"] = layout
         report["isolated"] = isolated
-    else:
+    elif placement is not None:
         report["placement"] = placement
     report["checks"] = verify_host(args, report, output)
     if args.check_ops:
@@ -706,6 +723,9 @@ def main():
         command.add_argument("chip", choices=["s3", "p4"])
         if command == batch:
             command.add_argument("upstream", type=Path, help="pinned ESP-DL checkout")
+        elif command in (run, sweep):
+            command.add_argument("model", type=Path, help="single-input .espdl model or .q8 file with --packed")
+            command.add_argument("--packed", action="store_true", help="verify an existing Nomi .q8 pack directly")
         else:
             command.add_argument("model", type=Path, help="single-input .espdl model")
         command.add_argument("image", type=Path, help="tests/catalog Nomi merged-binary.bin")
