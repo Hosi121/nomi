@@ -4,6 +4,7 @@ import copy
 import csv
 import io
 import json
+import struct
 import tempfile
 import unittest
 from argparse import Namespace
@@ -37,6 +38,7 @@ from inference_profile import (
     validate,
 )
 from prepare_profile_audio import parse_capture
+from profile_pack import convolution_digest
 from profile_report import export_html, model_summary
 from verify_espdl_catalog import CATALOG
 from verify_profile import (
@@ -142,6 +144,60 @@ def paired_fixture():
 
 
 class ProfileTests(unittest.TestCase):
+    def test_isolated_conv_padding_requires_identical_live_constants(self):
+        def make(padded):
+            # Two complete taps of 16+4 filters. Offset both biases and
+            # shifts so the test also covers repacking a preceding layer.
+            weights = bytes(range(40))
+            if padded:
+                weights = weights[:32].ljust(256, b"\0") + weights[32:36].ljust(16, b"\0") + weights[36:].ljust(240, b"\0")
+            offset = 16 if padded else 0
+            bank = bytes(offset) + weights + bytes(range(100))
+            pack = struct.pack("<8s16xIIII", b"NOMIQ801", 1, 4, len(bank), 2).ljust(64, b"\0") + bank
+            op = {
+                "hwc": [1, 2, 2], "kernel": [1, 1], "pad": [0, 0], "stride": [1, 1], "groups": 1, "lut": None,
+                "src": {"start": 0, "len": 4}, "dst": {"start": 16, "len": 40},
+                "weights": {"start": offset, "len": len(weights)},
+                "bias": {"start": offset + len(weights), "len": 80},
+                "shifts": {"start": offset + len(weights) + 80, "len": 20},
+            }
+            graph_op = {"AlignedConv" if padded else "Conv": op}
+            report = fixture()
+            report["pack_sha256"] = ("1" if padded else "2") * 64
+            report["graph"]["ops"] = [graph_op]
+            report["isolated"] = {
+                "index": 38, "source_pack_sha256": report["pack_sha256"], "source_input_sha256": "9" * 64,
+                "conv_sha256": convolution_digest(graph_op, pack),
+            }
+            return report, pack
+
+        left, _ = make(False)
+        right, pack = make(True)
+        with self.assertRaisesRegex(ValueError, "scope"):
+            comparable(left, right)
+        self.assertFalse(comparable(left, right, True))
+        old = copy.deepcopy(left)
+        del old["isolated"]["conv_sha256"]
+        self.assertTrue(comparable(old, left))
+        with self.assertRaisesRegex(ValueError, "scope"):
+            comparable(old, right, True)
+        with patch.dict(right["graph"], rounding="HalfEven"), self.assertRaisesRegex(ValueError, "scope"):
+            comparable(left, right, True)
+        op = right["graph"]["ops"][0]
+        for location in (80, 80 + 256 + 16, -100, -1):
+            changed = bytearray(pack)
+            changed[location] ^= 1
+            key = convolution_digest(op, changed)
+            with patch.dict(right["isolated"], conv_sha256=key), self.assertRaisesRegex(ValueError, "scope"):
+                comparable(left, right, True)
+        for location in (80 + 32, 80 + 256 + 4):
+            changed = bytearray(pack)
+            changed[location] = 1
+            with self.assertRaisesRegex(ValueError, "padding"):
+                convolution_digest(op, changed)
+        with self.assertRaisesRegex(ValueError, "parameter bank"):
+            convolution_digest(op, pack[:-1])
+
     def test_measured_arena_must_fit_the_compiler_report(self):
         r = fixture()
         r["placement"] = {

@@ -4,6 +4,7 @@ import math
 import struct
 
 from inference_profile import describe, require
+from profile_pack import operator_bank
 
 
 def round_shift(x, shift, mode):
@@ -15,13 +16,10 @@ def round_shift(x, shift, mode):
 
 
 def halfwords(pack, span):
-    # The isolated NOMIQ801 pack has one output and ends in the unchanged parameter bank.
-    require(len(pack) >= 52 and pack[:8] == b"NOMIQ801", "expected a NOMIQ801 operator pack")
-    outputs, ops_size, bank_size = struct.unpack_from("<III", pack, 24)
-    require(outputs == 1 and ((52 + ops_size + 15) & ~15) + bank_size == len(pack), "invalid parameter bank")
+    bank = operator_bank(pack)
     start, size = span["start"], span["len"]
-    require(0 <= start <= bank_size - size and size % 2 == 0, "invalid lookup bounds")
-    return struct.unpack_from(f"<{size // 2}h", pack, len(pack) - bank_size + start)
+    require(0 <= start <= len(bank) - size and size % 2 == 0, "invalid lookup bounds")
+    return struct.unpack_from(f"<{size // 2}h", bank, start)
 
 
 def lookup_table(pack, span):

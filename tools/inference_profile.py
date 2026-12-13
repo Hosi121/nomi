@@ -330,6 +330,7 @@ def validate(report):
             integer(scope["index"])
             and digest(scope["source_pack_sha256"])
             and digest(scope["source_input_sha256"])
+            and ("conv_sha256" not in scope or digest(scope["conv_sha256"]))
             and len(meta["ops"]) == 1
             and "espdl" not in report
             and meta["input_bytes"] == meta["arena_bytes"]
@@ -419,6 +420,20 @@ def load(path):
 def isolated_operation(report):
     """Normalize storage-only differences for a single replayed convolution."""
     op, _, attrs = describe(report["graph"]["ops"][0])
+    if "conv_sha256" in report["isolated"]:
+        parameters = report["isolated"]["conv_sha256"]
+        require(
+            digest(parameters) and op in ("Conv", "AlignedConv") and attrs["groups"] == 1 and attrs["lut"] is None,
+            "invalid isolated convolution digest",
+        )
+        # The live parameter bytes, including output channel count, were
+        # hashed on capture. Keep rounding, all tensor spans and geometry.
+        return "Conv", {
+            **{key: value for key, value in attrs.items() if key not in ("weights", "bias", "shifts")},
+            "channels": attrs["shifts"]["len"],
+            "rounding": report["graph"]["rounding"],
+            "conv_sha256": parameters,
+        }
     if op == "Wide.PackedConv3x3" and attrs["hwc"][-1] == 3:
         # Each eight-filter RGB block appends five zero taps to the 27
         # samples. Only rebase the adjacent constants of this exact layout.
@@ -454,7 +469,14 @@ def isolated_operation(report):
 
 def comparable(base, candidate, allow_plan_change=False):
     """Refuse to attribute a change in workload or measurement protocol to a kernel."""
-    if base.get("isolated") != candidate.get("isolated") or (
+    left, right = (r.get("isolated", {}) for r in (base, candidate))
+    if base["pack_sha256"] == candidate["pack_sha256"]:
+        # Older captures of the exact same binary predate the optional
+        # parameter digest. Never ignore conflicting digests.
+        if "conv_sha256" in left and "conv_sha256" in right:
+            require(left["conv_sha256"] == right["conv_sha256"], "conflicting convolution digests")
+        left, right = ({k: v for k, v in scope.items() if k != "conv_sha256"} for scope in (left, right))
+    if left != right or (
         "isolated" in base and base["pack_sha256"] != candidate["pack_sha256"]
     ):
         # Repacking a filter changes the parent pack. The model, original

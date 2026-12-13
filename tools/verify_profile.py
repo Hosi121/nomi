@@ -42,6 +42,7 @@ from inference_profile import (
     validate,
 )
 from int8_inputs import pattern_bytes
+from profile_pack import convolution_digest
 from verify_espdl_catalog import CATALOG, ROOT, execute
 
 MODEL = 0x310000
@@ -177,13 +178,14 @@ def prepare(args, work):
     require(emulator, f"cannot find esp-emu: {args.esp_emu}")
     version = re.search(r"esp-emu\s+(\S+)", execute(emulator, "--version"))
     require(version, "unknown esp-emu version")
+    packed = pack.read_bytes()
     report = {
         "format": "nomi-profile-v2",
         "chip": args.chip,
         "plan": args.plan,
         "model": args.model.name,
         "model_sha256": source_digest,
-        "pack_sha256": sha(pack.read_bytes()),
+        "pack_sha256": sha(packed),
         "input": args.input.name if args.input else args.pattern,
         "input_sha256": sha(values),
         "output_bytes": len(output),
@@ -197,6 +199,8 @@ def prepare(args, work):
     }
     if isolated:
         require(output == (single / "output.bin").read_bytes(), "host replay differs from original operator")
+        if parameters := convolution_digest(original, packed):
+            isolated["conv_sha256"] = parameters
         report["isolated"] = isolated
     else:
         report["placement"] = placement
