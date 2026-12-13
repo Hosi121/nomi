@@ -380,7 +380,7 @@ def sweep_operator(args):
             (args.output / "failure.json").write_text(json.dumps(failure, separators=(",", ":")) + "\n")
             raise
         (args.output / "sweep.json").write_text(json.dumps(report, separators=(",", ":")) + "\n")
-        domain = "INT8 pairs across positions" if info["op"] == "Transformer.Rotary" else "signed inputs"
+        domain = "INT8 pairs across positions" if "row_width" in info else "signed inputs"
         print(
             f"verified #{args.op} {info['op']} | all {info['domain']} {domain} | "
             f"{mode} | integer reference, host and ESP-EMU {args.chip} {args.cores} core modes"

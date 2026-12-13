@@ -5,6 +5,33 @@ from profile_sweep import check_sweep, lookup_table, round_shift, sweep_data
 
 
 class SweepTests(unittest.TestCase):
+    def test_rotary_keys_reorder_only_full_groups_and_report_the_original_pair(self):
+        # Identity rotation with a one-row remainder in every head.
+        tokens = 1025
+        count = 2 * tokens * 64
+        data = struct.pack("<8s16xIII", b"NOMIQ801", 1, 1, count).ljust(64, b"\0")
+        data += b"\x01\x00" * (tokens * 32) + bytes(tokens * 64)
+        rotation = {
+            "src": {"start": 0, "len": count},
+            "dst": {"start": count, "len": count},
+            "cos": {"start": 0, "len": tokens * 64},
+            "sin": {"start": tokens * 64, "len": tokens * 64},
+            "width": 64,
+            "shift": 0,
+        }
+        op = {"Transformer": {"RotaryKeys": rotation}}
+        info, snapshot, expected = sweep_data(op, "HalfEven", data, bytes(2 * count))
+        for base in (0, tokens * 64):
+            for start in range(base, base + 1024 * 64, 1024):
+                rows = [snapshot[i:i + 64] for i in range(start, start + 1024, 64)]
+                self.assertEqual(expected[start:start + 1024], b"".join(bytes(col) for col in zip(*rows)))
+            end = base + tokens * 64
+            self.assertEqual(expected[end - 64:end], snapshot[end - 64:end])
+        mismatch = bytearray(expected)
+        mismatch[tokens * 64 + 32 * 16 + 5] ^= 1
+        with self.assertRaisesRegex(ValueError, "row 1030 column 32"):
+            check_sweep(info, expected, mismatch)
+
     def test_rotary_covers_pairs_and_wraps_the_coefficient_rows(self):
         data = struct.pack("<8s4x12xIII", b"NOMIQ801", 1, 1, 16).ljust(64, b"\0")
         data += struct.pack("<8h", 0, 1, 2, -2, -32768, 0, 0, 0)

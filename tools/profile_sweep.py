@@ -36,11 +36,12 @@ def checked_source(source, dst, size):
     return start, end
 
 
-def rotary_data(attrs, mode, pack, snapshot):
+def rotary_data(attrs, mode, pack, snapshot, *, packed=False):
     """Cover every signed INT8 pair once across the model's actual position table."""
     start, end = checked_source(attrs["src"], attrs["dst"], len(snapshot))
     width, shift = attrs["width"], attrs["shift"]
     require(width > 0 and width % 2 == 0 and -128 <= shift <= 127, "invalid rotary geometry")
+    require(not packed or width == 64, "invalid packed key width")
     half = width // 2
     cos, sin = (halfwords(pack, attrs[key]) for key in ("cos", "sin"))
     count = end - start
@@ -52,6 +53,7 @@ def rotary_data(attrs, mode, pack, snapshot):
         "inconsistent rotary tables",
     )
     require(count >= 2 * 65536, "need 65536 INT8 pairs to cover the signed domain")
+    tokens = len(cos) // half
     data = bytearray(snapshot)
     expected = bytearray(count)
     for i in range(count // 2):
@@ -63,14 +65,21 @@ def rotary_data(attrs, mode, pack, snapshot):
         real = a * cos[j] - b * sin[j]
         imag = a * sin[j] + b * cos[j]
         for value, pos in ((real, left), (imag, left + half)):
+            if packed:
+                head, within = divmod(pos, tokens * width)
+                block, offset = divmod(within, 16 * width)
+                if block < tokens // 16:
+                    row, channel = divmod(offset, width)
+                    pos = (head * tokens + block * 16) * width + channel * 16 + row
             expected[pos] = min(127, max(-128, round_shift(value, shift, mode))) & 255
     info = {
-        "op": "Transformer.Rotary",
+        "op": "Transformer.RotaryKeys" if packed else "Transformer.Rotary",
         "domain": 65536,
         "samples": count // 2,
         "input_width": 1,
         "output_width": 1,
         "row_width": width,
+        "tokens": tokens,
     }
     return info, bytes(data), bytes(expected)
 
@@ -79,8 +88,8 @@ def sweep_data(op, mode, pack, snapshot):
     """Replace only the selected source. Compute every expected result using unbounded Python integers."""
     name, _, attrs = describe(op)
     require(mode in ("HalfEven", "HalfUp"), "unknown rounding mode")
-    if name == "Transformer.Rotary":
-        return rotary_data(attrs, mode, pack, snapshot)
+    if name in ("Transformer.Rotary", "Transformer.RotaryKeys"):
+        return rotary_data(attrs, mode, pack, snapshot, packed=name.endswith("Keys"))
     iw = ow = 2
     if name == "Wide.Requant":
         iw, ow = 1 + attrs["input16"], 1 + attrs["output16"]
@@ -119,7 +128,7 @@ def sweep_data(op, mode, pack, snapshot):
 
     else:
         raise ValueError(
-            "sweep supports Transformer.Rotary, Tensor.Clip, Wide.Requant, Wide.Lookup "
+            "sweep supports Transformer.Rotary, Transformer.RotaryKeys, Tensor.Clip, Wide.Requant, Wide.Lookup "
             "and a Wide.Binary square with identical operands"
         )
 
@@ -150,8 +159,14 @@ def check_sweep(info, expected, actual):
     offset = first * width
     want = int.from_bytes(expected[offset : offset + width], "little", signed=True)
     got = int.from_bytes(actual[offset : offset + width], "little", signed=True)
-    if info["op"] == "Transformer.Rotary":
+    if info["op"] in ("Transformer.Rotary", "Transformer.RotaryKeys"):
         row, column = divmod(first, info["row_width"])
+        if info["op"] == "Transformer.RotaryKeys":
+            head, within = divmod(first, info["tokens"] * info["row_width"])
+            block, offset = divmod(within, 16 * info["row_width"])
+            if block < info["tokens"] // 16:
+                column, lane = divmod(offset, 16)
+                row = head * info["tokens"] + block * 16 + lane
         half = info["row_width"] // 2
         pair = (row * half + column % half) % n
         raise ValueError(
