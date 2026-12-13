@@ -84,6 +84,29 @@ struct ByteScores<'a> {
     scores: &'a [u8; 512],
     signed: bool,
     words: Option<[u32; 256]>,
+    zero_distance: u32,
+}
+
+fn zero_distance(scores: &[u8; 512], shift: u8) -> u32 {
+    // A nonzero final entry persists for every clamped index.
+    match scores.iter().rposition(|&x| x != 0) {
+        Some(511) => u32::MAX,
+        Some(last) => (last as u32 + 1) << shift,
+        None => 0,
+    }
+}
+
+#[test]
+fn zero_distance_requires_an_all_zero_suffix() {
+    let mut scores = [0; 512];
+    assert_eq!(zero_distance(&scores, 21), 0);
+    scores[0] = 127;
+    scores[88] = 1;
+    assert_eq!(zero_distance(&scores, 3), 89 << 3);
+    scores[510] = 1;
+    assert_eq!(zero_distance(&scores, 21), 511 << 21);
+    scores[511] = 1;
+    assert_eq!(zero_distance(&scores, 0), u32::MAX);
 }
 
 fn byte_row(
@@ -126,7 +149,16 @@ fn byte_row(
         let (next, subtotal) = lookup
             .words
             .as_ref()
-            .and_then(|words| backend.attention_scores(dots, peak, a.index_shift, words, factors))
+            .and_then(|words| {
+                backend.attention_scores_sparse(
+                    dots,
+                    peak,
+                    a.index_shift,
+                    words,
+                    factors,
+                    lookup.zero_distance,
+                )
+            })
             .unwrap_or_else(|| {
                 let next = dots.iter().copied().fold(peak, i32::max);
                 let mut subtotal = 0u32;
@@ -332,6 +364,7 @@ impl Attention {
                 scores,
                 signed,
                 words,
+                zero_distance: zero_distance(scores, self.index_shift),
             })
         };
         // Split only independent queries. The online softmax always visits keys

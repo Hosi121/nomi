@@ -189,6 +189,7 @@ unsafe extern "C" {
         factors: *mut i8,
         tiles: usize,
         shift: u32,
+        zero_distance: u32,
     ) -> u64;
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum_24(acc: *mut i32, factors: *const i8, values: *const i8, tiles: usize);
@@ -1006,13 +1007,14 @@ impl BlockKernel for Pie {
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
-    fn attention_scores(
+    fn attention_scores_sparse(
         &self,
         dots: &[i32],
         previous: i32,
         shift: u8,
         scores: &[u32; 256],
         factors: &mut [i8],
+        zero_distance: u32,
     ) -> Option<(i32, u32)> {
         if dots.is_empty()
             || dots.len() > 64
@@ -1032,6 +1034,7 @@ impl BlockKernel for Pie {
                 factors.as_mut_ptr(),
                 dots.len() / 16,
                 u32::from(shift),
+                zero_distance,
             )
         };
         Some((result as i32, (result >> 32) as u32))

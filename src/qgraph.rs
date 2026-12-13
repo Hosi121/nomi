@@ -534,6 +534,21 @@ pub trait BlockKernel {
     ) -> Option<(i32, u32)> {
         None
     }
+    /// As above, with a precomputed distance in raw dot-product units
+    /// beyond which all scores are zero. When the returned subtotal
+    /// is zero, the caller does not read the factor buffer.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_scores_sparse(
+        &self,
+        dots: &[i32],
+        previous: i32,
+        shift: u8,
+        scores: &[u32; 256],
+        factors: &mut [i8],
+        _zero_distance: u32,
+    ) -> Option<(i32, u32)> {
+        self.attention_scores(dots, previous, shift, scores, factors)
+    }
     /// Add a weighted sum of complete row-major value vectors to an attention row.
     #[cfg(feature = "espdl-transformer")]
     fn weighted_sum(&self, _acc: &mut [i32], _factors: &[i8], _values: &[i8]) -> bool {

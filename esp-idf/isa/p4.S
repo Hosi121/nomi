@@ -1567,7 +1567,8 @@ nomi_point8in nomi_point8in_partial8, 8
 
 // Reduce signed dots to a running maximum and emit 16 softmax factors
 // per pass. a0 = previous peak, a1 = dots, a2 = 256 word scores,
-// a3 = factors, a4 = tile count, a5 = right shift. a1 returns the sum.
+// a3 = factors, a4 = tile count, a5 = right shift, a6 = zero distance.
+// a1 returns the sum. Factors are unused for a zero subtotal.
     .section .text.nomi_byte_scores, "ax", @progbits
     .p2align 2
     .global nomi_byte_scores
@@ -1575,20 +1576,21 @@ nomi_point8in nomi_point8in_partial8, 8
 nomi_byte_scores:
     mv t3, a1
     esp.vld.128.ip q0, t3, 0
-    mv t4, a4
-1:
-    .rept 4
+    esp.lp.setup 0, a4, 1f
+    .rept 3
         esp.vld.128.ip q1, t3, 16
         esp.vmax.s32 q0, q0, q1
     .endr
-    addi t4, t4, -1
-    bnez t4, 1b
-    .irp lane,0,1,2,3
-        esp.movi.32.a q0, t3, \lane
-        bge a0, t3, 2f
-        mv a0, t3
-2:
-    .endr
+    esp.vld.128.ip q1, t3, 16
+1:  esp.vmax.s32 q0, q0, q1
+    esp.max.s32.a q0, t3
+    blt a0, t3, 2f
+    sub t4, a0, t3
+    bltu t4, a6, 4f
+    li a1, 0
+    ret
+2:  mv a0, t3
+4:
     esp.movx.r.cfg t5
     andi t4, t5, -241
     esp.movx.w.cfg t4
@@ -1601,7 +1603,7 @@ nomi_byte_scores:
     li t4, 255
     li t6, 0
     esp.zero.xacc
-3:
+    esp.lp.setup 0, a4, 3f
     .irp group,q0,q1,q2,q3
         esp.vld.128.ip q4, a1, 16
         esp.vsub.s32 q4, q5, q4
@@ -1615,9 +1617,7 @@ nomi_byte_scores:
     esp.vunzip.16 q2, q3
     esp.vunzip.8 q0, q2
     esp.vmulas.s8.xacc q6, q0
-    esp.vst.128.ip q0, a3, 16
-    addi a4, a4, -1
-    bnez a4, 3b
+3:  esp.vst.128.ip q0, a3, 16
     esp.movx.r.xacc.l a1
     esp.movx.w.cfg t5
     ret
