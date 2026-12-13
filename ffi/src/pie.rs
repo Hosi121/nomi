@@ -146,6 +146,7 @@ unsafe extern "C" {
         w: *const i8,
         out: *mut i8,
         pixels: usize,
+        row_steps: *const usize,
     );
     fn nomi_depth_s16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -1504,25 +1505,37 @@ impl BlockKernel for Pie {
             return false;
         };
         let depthwise = block.is_depthwise();
-        block.visit_batched_strips(out, |strip, dest| {
-            params.set_strip(&strip, dest, depthwise);
-            // The strip ends exactly after the last sixteen output lanes.
-            // Each step starts at the same clipped filter geometry.
-            unsafe {
-                if depthwise {
-                    if strip.rows == 3
-                        && strip.columns == 3
-                        && strip.weight_row_stride == 48
-                        && params.lookup.is_null()
-                    {
+        let direct3 = depthwise
+            && block.filter_geometry()[..2] == [3, 3]
+            && params.lookup.is_null()
+            && (block.channels.lut.is_none() || !params.needs_software_lut());
+        if direct3 {
+            return block.visit_strip_rows(out, |strip, dest, grid| {
+                params.set_strip(&strip, dest, true);
+                // Only complete 3x3 windows can repeat across rows.
+                // Each clipped edge is one horizontal or vertical run.
+                unsafe {
+                    if strip.rows == 3 && strip.columns == 3 {
+                        // Each inner loop already advances both cursors by
+                        // a row of pixels. Pass the residual byte steps in
+                        // the target's native address arithmetic.
+                        let steps = [
+                            grid.count,
+                            grid.input_stride
+                                .wrapping_sub(strip.pixels.wrapping_mul(strip.input_pixel_stride)),
+                            grid.output_stride
+                                .wrapping_sub(strip.pixels.wrapping_mul(strip.output_pixel_stride)),
+                        ];
                         nomi_depth3_strip16(
                             &params,
                             strip.input.as_ptr(),
                             strip.weights.as_ptr(),
                             dest.as_mut_ptr(),
                             strip.pixels,
+                            steps.as_ptr(),
                         );
                     } else {
+                        debug_assert_eq!(grid.count, 1);
                         nomi_depth_strip16(
                             &params,
                             strip.input.as_ptr(),
@@ -1530,6 +1543,21 @@ impl BlockKernel for Pie {
                             dest.as_mut_ptr(),
                         );
                     }
+                }
+            });
+        }
+        block.visit_batched_strips(out, |strip, dest| {
+            params.set_strip(&strip, dest, depthwise);
+            // The strip ends exactly after the last sixteen output lanes.
+            // Each step starts at the same clipped filter geometry.
+            unsafe {
+                if depthwise {
+                    nomi_depth_strip16(
+                        &params,
+                        strip.input.as_ptr(),
+                        strip.weights.as_ptr(),
+                        dest.as_mut_ptr(),
+                    );
                 } else if half_vector {
                     nomi_point8in_strip16(
                         &params,

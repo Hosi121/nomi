@@ -658,6 +658,9 @@ nomi_depth3_strip16:
     esp.vld.128.ip q6, a2, 16
     esp.vld.128.ip q7, a2, 16
     mv t0, a4
+    lw a6, 0(a5)
+    lw a7, 4(a5)
+    lw t1, 8(a5)
     lw t2, 88(a0)
     add a4, a1, t2
     add a5, a4, t2
@@ -673,12 +676,15 @@ nomi_depth3_strip16:
     sub t3, t3, t4
     lw t6, 104(a0)
     addi t6, t6, 16
-    lw a7, 116(a0)
-    beqz a7, 2f
+    lw t2, 116(a0)
+    beqz t2, 2f
+    .option push
+    .option norvc
     .irp relu,1,0
         .if !\relu
 2:
         .endif
+        esp.lp.setup 1, a6, 4f
         esp.lp.setup 0, t0, 1f
         nomi_repeat_bias
         nomi_depth3_taps esp, a1, a4, a5, t4, a2, t3
@@ -688,10 +694,15 @@ nomi_depth3_strip16:
             esp.vmax.s8 q0, q0, q1
         .endif
 1:      esp.vst.128.xp q0, a3, t6
+        add a1, a1, a7
+        add a4, a4, a7
+        add a5, a5, a7
+4:      add a3, a3, t1
         .if \relu
             j 3f
         .endif
     .endr
+    .option pop
 3:  esp.movx.w.cfg t5
     ret
     .size nomi_depth3_strip16, .-nomi_depth3_strip16

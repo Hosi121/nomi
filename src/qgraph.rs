@@ -14,7 +14,8 @@ mod transpose;
 pub mod wide;
 pub use block::{
     ChannelBlock, ConvBlock, ConvStrip, Depthwise16, GatheredBlock, JoinedBlock, LaneBounds,
-    PATCH_CAPACITY, PointwiseBand, RangeCache, RgbStrip, SmallStrip, pack_s3_bias, rounded_bias,
+    PATCH_CAPACITY, PointwiseBand, RangeCache, RgbStrip, SmallStrip, StripRows, pack_s3_bias,
+    rounded_bias,
 };
 pub use rows::{RowExecutor, RowWork, Serial};
 

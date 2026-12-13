@@ -440,6 +440,23 @@ pub struct ConvStrip<'a> {
     pub output_pixel_stride: usize,
 }
 
+/// Parallel strips with identical filter extents. Strides in bytes
+/// connect the first pixels of consecutive strips.
+#[derive(Clone, Copy)]
+pub struct StripRows {
+    pub count: usize,
+    pub input_stride: usize,
+    pub output_stride: usize,
+}
+
+impl StripRows {
+    const ONE: Self = Self {
+        count: 1,
+        input_stride: 0,
+        output_stride: 0,
+    };
+}
+
 impl ConvBlock<'_> {
     pub fn is_depthwise(&self) -> bool {
         self.spec.groups != 1
@@ -586,6 +603,18 @@ impl ConvBlock<'_> {
         self.supports_aligned_strips(output) && self.strips(output, 16, true, visit)
     }
 
+    /// Like visit_batched_strips, combining full-width filter
+    /// runs across output rows. Slices then extend through the last row's
+    /// last live lane. Clipped border columns still form single strips.
+    pub fn visit_strip_rows(
+        &self,
+        output: &mut [i8],
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8], StripRows),
+    ) -> bool {
+        self.supports_aligned_strips(output)
+            && self.strip_source().strips(output, 16, true, true, visit)
+    }
+
     /// Number of live activation and weight lanes per tap.
     pub fn lanes(&self) -> usize {
         (self.spec.output().channels - self.base).min(16)
@@ -624,8 +653,13 @@ impl ConvBlock<'_> {
         output: &mut [i8],
         lanes: usize,
         batch: bool,
-        visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+        mut visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
     ) -> bool {
+        self.strip_source()
+            .strips(output, lanes, batch, false, |s, dst, _| visit(s, dst))
+    }
+
+    fn strip_source(&self) -> StripSource<'_> {
         StripSource {
             spec: self.spec,
             first_row: self.first_row,
@@ -633,7 +667,6 @@ impl ConvBlock<'_> {
             input: self.input,
             weights: self.channels.weights,
         }
-        .strips(output, lanes, batch, visit)
     }
 }
 
@@ -663,7 +696,7 @@ impl Depthwise16<'_> {
         first_channel: usize,
         weights: &[i8; 144],
         out: &mut [i8],
-        visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+        mut visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
     ) -> bool {
         if first_channel >= self.bytes.input().channels / 2 || !first_channel.is_multiple_of(8) {
             return false;
@@ -675,7 +708,7 @@ impl Depthwise16<'_> {
             input: self.input,
             weights: &weights[..16 * self.taps()],
         }
-        .strips(out, 16, true, visit)
+        .strips(out, 16, true, false, |s, dst, _| visit(s, dst))
     }
 }
 
@@ -695,7 +728,8 @@ impl StripSource<'_> {
         output: &mut [i8],
         lanes: usize,
         batch: bool,
-        mut visit: impl FnMut(ConvStrip<'_>, &mut [i8]),
+        combine: bool,
+        mut visit: impl FnMut(ConvStrip<'_>, &mut [i8], StripRows),
     ) -> bool {
         let shape = self.spec.output();
         let row_bytes = shape.width * shape.channels;
@@ -732,6 +766,7 @@ impl StripSource<'_> {
                     output_pixel_stride: o.channels,
                 },
                 &mut output[self.base..][..(pixels - 1) * o.channels + written],
+                StripRows::ONE,
             );
             return true;
         }
@@ -787,7 +822,21 @@ impl StripSource<'_> {
                 let out_len = (pixels - 1) * output_stride + written;
                 let weights = &self.weights[weight_start..][..weight_len];
                 let strips = if column { 1 } else { band };
-                for dy in 0..strips {
+                let (runs, grid) = if combine && strips > 1 {
+                    (
+                        1,
+                        StripRows {
+                            count: strips,
+                            input_stride: sy * i.width * i.channels,
+                            output_stride: row_bytes,
+                        },
+                    )
+                } else {
+                    (strips, StripRows::ONE)
+                };
+                let input_len = input_len + (grid.count - 1) * grid.input_stride;
+                let out_len = out_len + (grid.count - 1) * grid.output_stride;
+                for dy in 0..runs {
                     let src = input_start + dy * sy * i.width * i.channels;
                     let dst = output_start + dy * row_bytes;
                     visit(
@@ -804,6 +853,7 @@ impl StripSource<'_> {
                             output_pixel_stride: output_stride,
                         },
                         &mut output[dst..][..out_len],
+                        grid,
                     );
                 }
                 x += if column { 1 } else { pixels };
@@ -986,46 +1036,60 @@ mod tests {
                     let mut output = Aligned([0; 11 * 9 * 32]);
                     let dest = &mut output.0[..(end - first_row) * o.width * 32];
                     let start = dest.as_ptr() as usize;
-                    let mut collect = |batch| {
+                    let mut collect = |batch, combine| {
                         let mut visited = Vec::new();
                         let mut calls = 0;
-                        let mut visit = |s: ConvStrip<'_>, y: &mut [i8]| {
+                        let mut visit = |s: ConvStrip<'_>, y: &mut [i8], grid: StripRows| {
                             calls += 1;
-                            for p in 0..s.pixels {
-                                let x = p * s.input_pixel_stride;
-                                let d = p * s.output_pixel_stride;
-                                let channels = if groups == 1 { 32 } else { 16 };
-                                assert!(
-                                    x + (s.rows - 1) * s.input_row_stride
-                                        + (s.columns - 1) * 32
-                                        + channels
-                                        <= s.input.len()
-                                );
-                                assert!(
-                                    (s.rows - 1) * s.weight_row_stride
-                                        + s.columns * 32 / groups * 16
-                                        <= s.weights.len()
-                                );
-                                assert!(d + 16 <= y.len());
-                                visited.push((
-                                    y.as_ptr() as usize + d - start,
-                                    s.input.as_ptr() as usize + x,
-                                    s.weights.as_ptr(),
-                                    s.rows,
-                                    s.columns,
-                                ));
+                            assert!(grid.count > 0);
+                            if grid.count > 1 {
+                                assert_eq!([s.rows, s.columns], kernel);
+                            }
+                            for dy in 0..grid.count {
+                                for p in 0..s.pixels {
+                                    let x = dy * grid.input_stride + p * s.input_pixel_stride;
+                                    let d = dy * grid.output_stride + p * s.output_pixel_stride;
+                                    let channels = if groups == 1 { 32 } else { 16 };
+                                    assert!(
+                                        x + (s.rows - 1) * s.input_row_stride
+                                            + (s.columns - 1) * 32
+                                            + channels
+                                            <= s.input.len()
+                                    );
+                                    assert!(
+                                        (s.rows - 1) * s.weight_row_stride
+                                            + s.columns * 32 / groups * 16
+                                            <= s.weights.len()
+                                    );
+                                    assert!(d + 16 <= y.len());
+                                    visited.push((
+                                        y.as_ptr() as usize + d - start,
+                                        s.input.as_ptr() as usize + x,
+                                        s.weights.as_ptr(),
+                                        s.rows,
+                                        s.columns,
+                                    ));
+                                }
                             }
                         };
-                        assert!(if batch {
-                            block.visit_batched_strips(dest, &mut visit)
+                        assert!(if combine {
+                            block.visit_strip_rows(dest, &mut visit)
+                        } else if batch {
+                            block.visit_batched_strips(dest, |s, y| visit(s, y, StripRows::ONE))
                         } else {
-                            block.visit_strips(dest, &mut visit)
+                            block.visit_strips(dest, |s, y| visit(s, y, StripRows::ONE))
                         });
                         visited.sort_unstable();
                         (visited, calls)
                     };
-                    let (ordered, rows) = collect(false);
-                    let (batched, calls) = collect(true);
+                    let (ordered, rows) = collect(false, false);
+                    let (batched, calls) = collect(true, false);
+                    let (grid, rectangles) = collect(true, true);
+                    assert_eq!(grid, ordered);
+                    assert!(rectangles <= calls);
+                    if first_row == 0 && end == o.height && kernel == [3, 3] {
+                        assert!(rectangles < calls);
+                    }
                     assert_eq!(batched, ordered);
                     assert_eq!(batched.len(), (end - first_row) * o.width);
                     assert!(batched.iter().enumerate().all(|(i, p)| p.0 == i * 32 + 16));

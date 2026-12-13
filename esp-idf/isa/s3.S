@@ -486,7 +486,7 @@ nomi_depth3_strip16:
     ee.vld.128.ip q5, a4, 16
     ee.vld.128.ip q6, a4, 16
     ee.vld.128.ip q7, a4, 16
-    mov a7, a6
+    mov a15, a6
     l32i a12, a2, 96
     l32i a11, a2, 88
     l32i a14, a2, 100
@@ -503,13 +503,23 @@ nomi_depth3_strip16:
     ee.vld.128.ip q3, a8, 0
 1:  add a9, a3, a11
     add a10, a9, a11
-    loopnez a7, 2f
+    l32i a11, a7, 0
+3:  loopnez a15, 2f
     nomi_load_bias
     nomi_depth3_taps ee, a3, a9, a10, a12, a4, a14
     ee.srcmb.s8.qacc q0, a6, 0
     ee.vmax.s8 q0, q0, q3
     ee.vst.128.xp q0, a5, a13
-2:  retw
+2:  addi a11, a11, -1
+    beqz a11, 4f
+    l32i a8, a7, 4
+    add a3, a3, a8
+    add a9, a9, a8
+    add a10, a10, a8
+    l32i a8, a7, 8
+    add a5, a5, a8
+    j 3b
+4:  retw
     .size nomi_depth3_strip16, .-nomi_depth3_strip16
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
