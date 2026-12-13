@@ -44,7 +44,7 @@ from inference_profile import (
     validate,
 )
 from int8_inputs import pattern_bytes
-from profile_pack import attention_layout, convolution_digest
+from profile_pack import attention_layout, convolution_digest, lookup_digest
 from verify_espdl_catalog import CATALOG, ROOT, execute
 
 MODEL = 0x310000
@@ -246,6 +246,8 @@ def prepare(args, work):
         require(output == (single / "output.bin").read_bytes(), "host replay differs from original operator")
         if parameters := convolution_digest(original, packed, meta["rounding"]):
             isolated["conv_sha256"] = parameters
+        if parameters := lookup_digest(original, packed):
+            isolated["lookup_sha256"] = parameters
         if layout := attention_layout(original, packed, values):
             isolated["attention"] = layout
         report["isolated"] = isolated

@@ -42,7 +42,7 @@ from inference_profile import (
     validate,
 )
 from prepare_profile_audio import parse_capture
-from profile_pack import convolution_digest
+from profile_pack import convolution_digest, lookup_digest
 from profile_report import export_html, model_summary
 from verify_espdl_catalog import CATALOG
 from verify_profile import (
@@ -230,6 +230,67 @@ class ProfileTests(unittest.TestCase):
                 convolution_digest(op, changed)
         with self.assertRaisesRegex(ValueError, "parameter bank"):
             convolution_digest(op, pack[:-1])
+
+    def test_lookup_layout_comparison_covers_inactive_indices_and_fused_constants(self):
+        def capture(name, interleaved):
+            table = bytes(range(256))
+            if interleaved:
+                bank = bytearray(1024)
+                bank[2::4] = table[128:] + table[:128]
+                span = {"start": 2, "len": 1021}
+            else:
+                bank = bytearray(table)
+                span = {"start": 0, "len": 256}
+            attrs = {"src": {"start": 0, "len": 16}, "dst": {"start": 32, "len": 16}}
+            if name == "Lut":
+                attrs["table"] = span
+            else:
+                attrs.update(lut=span, hwc=[1, 1, 16], kernel=[1, 1], groups=1)
+                for key, size in (("weights", 256), ("bias", 68), ("shifts", 16)):
+                    attrs[key] = {"start": len(bank), "len": size}
+                    bank.extend(bytes(size))
+            pack = struct.pack("<8s16xIII", b"NOMIQ801", 1, 1, len(bank)).ljust(64, b"\0") + bank
+            op = {name: attrs}
+            r = fixture()
+            r["graph"]["ops"] = [op]
+            r["pack_sha256"] = sha(pack)
+            r["isolated"] = {
+                "index": 1, "source_input_sha256": "b" * 64, "source_pack_sha256": r["pack_sha256"],
+                "lookup_sha256": lookup_digest(op, pack),
+            }
+            return r, pack
+
+        for name in ("Lut", "Conv", "AlignedConv", "JoinedPointwise"):
+            old, _ = capture(name, False)
+            new, pack = capture(name, True)
+            self.assertFalse(comparable(old, new, allow_plan_change=True))
+            op = new["graph"]["ops"][0]
+            scope = new["isolated"]
+            original = scope["lookup_sha256"]
+            conflict = copy.deepcopy(new)
+            conflict["isolated"]["lookup_sha256"] = "f" * 64
+            with self.assertRaisesRegex(ValueError, "conflicting lookup digests"):
+                comparable(new, conflict, allow_plan_change=True)
+            del conflict["isolated"]["lookup_sha256"]
+            self.assertTrue(comparable(new, conflict))
+            # An unused column is outside this operation. Every selected
+            # index and every fused parameter must still be identical.
+            other = bytearray(pack)
+            other[64 + 1] ^= 1
+            self.assertEqual(lookup_digest(op, other), original)
+            for index in [64 + 2, 64 + 1022] + ([] if name == "Lut" else [64 + 1024, -17, -1]):
+                changed = bytearray(pack)
+                changed[index] ^= 1
+                scope["lookup_sha256"] = lookup_digest(op, changed)
+                with self.assertRaisesRegex(ValueError, "incomparable operator scope"):
+                    comparable(old, new, allow_plan_change=True)
+            scope.pop("lookup_sha256")
+            with self.assertRaisesRegex(ValueError, "incomparable operator scope"):
+                comparable(old, new, allow_plan_change=True)
+            scope["lookup_sha256"] = original
+            op[name]["dst"]["start"] += 1
+            with self.assertRaisesRegex(ValueError, "incomparable operator scope"):
+                comparable(old, new, allow_plan_change=True)
 
     def test_isolated_s3_convolution_hashes_complete_bias_records(self):
         for kernel in ([1, 1], [3, 3]):

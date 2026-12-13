@@ -16,6 +16,37 @@ def operator_bank(pack):
     return memoryview(pack)[offset:]
 
 
+def signed_lut(pack, span):
+    """All 256 output bytes in input order -128..127, independent of bank layout."""
+    start, size = span["start"], span["len"]
+    bank = operator_bank(pack)
+    require(integer(start) and integer(size), "invalid INT8 lookup descriptor")
+    if size == start == 0:
+        return bytes(128) + bytes(range(128))
+    if size == 256:
+        require(start + size <= len(bank), "truncated compact INT8 table")
+        return bytes(bank[start : start + size])
+    require(size == 1021 and (start & ~3) + 1024 <= len(bank), "invalid INT8 word bank")
+    return bytes(bank[start + 4 * (x & 255)] for x in range(-128, 128))
+
+
+def lookup_digest(op, pack):
+    """Cover every lookup result and all associated projection constants."""
+    name, _, attrs = describe(op)
+    if name == "Lut":
+        return hashlib.sha256(signed_lut(pack, attrs["table"])).hexdigest()
+    if name not in ("Conv", "AlignedConv", "JoinedPointwise") or not attrs.get("lut"):
+        return None
+    result = hashlib.sha256(signed_lut(pack, attrs["lut"]))
+    bank = operator_bank(pack)
+    for key in ("weights", "bias", "shifts"):
+        start, size = (attrs[key][k] for k in ("start", "len"))
+        require(integer(start) and integer(size, 1) and start + size <= len(bank), f"invalid lookup {key} span")
+        result.update(struct.pack("<I", size))
+        result.update(bank[start : start + size])
+    return result.hexdigest()
+
+
 def attention_layout(op, pack, arena):
     """Restore private K/V permutations, retaining every other byte of the snapshot."""
     name, _, attrs = describe(op)

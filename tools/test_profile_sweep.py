@@ -5,6 +5,30 @@ from profile_sweep import check_sweep, lookup_table, round_shift, sweep_data
 
 
 class SweepTests(unittest.TestCase):
+    def test_int8_lookup_covers_all_columns_compact_relu_and_the_scalar_tail(self):
+        def sweep(bank, start, size):
+            pack = struct.pack("<8s16xIII", b"NOMIQ801", 1, 1, len(bank)).ljust(64, b"\0") + bank
+            op = {"Lut": {
+                "src": {"start": 0, "len": 257},
+                "dst": {"start": 257, "len": 257},
+                "table": {"start": start, "len": size},
+            }}
+            info, values, expected = sweep_data(op, "HalfUp", pack, bytes(514))
+            self.assertEqual(info["domain"], 256)
+            self.assertEqual(values[:257], bytes((i + 128) % 256 for i in range(257)))
+            return expected
+
+        bank = bytes((i * (2 * j + 1) + 13 * j) % 256 for i in range(256) for j in range(4))
+        for column in range(4):
+            compact = bytes(bank[4 * (i ^ 128) + column] for i in range(256))
+            self.assertEqual(sweep(bank, column, 1021), compact + compact[:1])
+            self.assertEqual(sweep(compact, 0, 256), compact + compact[:1])
+        self.assertEqual(sweep(b"", 0, 0), bytes(128) + bytes(range(128)) + b"\0")
+        with self.assertRaisesRegex(ValueError, "word bank"):
+            sweep(bank[:-1], 0, 1021)
+        with self.assertRaisesRegex(ValueError, "compact"):
+            sweep(bank, 769, 256)
+
     def test_prelu_exercises_signed_slopes_and_shifts_in_every_lane(self):
         data = struct.pack("<8s16xIII", b"NOMIQ801", 1, 1, 4).ljust(64, b"\0") + bytes([5, 1, 255, 128])
         count = 257 * 3

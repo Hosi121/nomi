@@ -339,6 +339,8 @@ def validate(report):
         )
         if "attention" in scope:
             attention_identity(report)
+        if "lookup_sha256" in scope:
+            lookup_identity(report)
     require(
         report["plan"] in ("full", "small", "stream")
         and meta["streams_input"] is (report["plan"] == "stream" and not isolated),
@@ -437,11 +439,37 @@ def attention_identity(report):
     return "Attention", attrs, evidence["rows_sha256"], evidence["bank_sha256"]
 
 
+def lookup_identity(report):
+    """An isolated lookup can move in the bank without changing its function."""
+    op, _, attrs = describe(report["graph"]["ops"][0])
+    scope = report["isolated"]
+    field = "table" if op == "Lut" else "lut"
+    span = attrs.get(field) if isinstance(attrs, dict) else None
+    require(
+        op in ("Lut", "Conv", "AlignedConv", "JoinedPointwise")
+        and isinstance(span, dict) and integer(span["start"]) and integer(span["len"])
+        and span["len"] in (0, 256, 1021)
+        and (span["len"] or span["start"] == 0)
+        and digest(scope["lookup_sha256"]) and "conv_sha256" not in scope and "attention" not in scope,
+        "invalid isolated lookup evidence",
+    )
+    # The digest covers the selected column and every byte of the three
+    # projection spans, including S3 limit words. Retain all tensor offsets.
+    normalized = {k: v for k, v in attrs.items() if k != field}
+    if op != "Lut":
+        for key in ("weights", "bias", "shifts"):
+            require(integer(attrs[key]["start"]) and integer(attrs[key]["len"], 1), f"invalid lookup {key}")
+            normalized[key] = {"len": attrs[key]["len"]}
+    return op, normalized, scope["lookup_sha256"]
+
+
 def isolated_operation(report):
     """Normalize verified storage-only differences for a replayed operator."""
     op, _, attrs = describe(report["graph"]["ops"][0])
     if "attention" in report["isolated"]:
         return attention_identity(report)
+    if "lookup_sha256" in report["isolated"]:
+        return lookup_identity(report)
     if "conv_sha256" in report["isolated"]:
         parameters = report["isolated"]["conv_sha256"]
         require(
@@ -499,11 +527,12 @@ def comparable(base, candidate, allow_plan_change=False):
         # parameter digest. Never ignore conflicting digests.
         if "conv_sha256" in left and "conv_sha256" in right:
             require(left["conv_sha256"] == right["conv_sha256"], "conflicting convolution digests")
+        if "lookup_sha256" in left and "lookup_sha256" in right:
+            require(left["lookup_sha256"] == right["lookup_sha256"], "conflicting lookup digests")
         if "attention" in left and "attention" in right:
             require(left["attention"] == right["attention"], "conflicting attention snapshots")
-        left, right = (
-            {k: v for k, v in scope.items() if k not in ("conv_sha256", "attention")} for scope in (left, right)
-        )
+        optional = ("conv_sha256", "lookup_sha256", "attention")
+        left, right = ({k: v for k, v in scope.items() if k not in optional} for scope in (left, right))
     if left != right or ("isolated" in base and not same):
         # Repacking changes the parent pack. The model, original input,
         # operator, entire pre-op arena and output must still match.

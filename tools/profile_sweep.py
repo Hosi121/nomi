@@ -4,7 +4,7 @@ import math
 import struct
 
 from inference_profile import describe, require
-from profile_pack import operator_bank
+from profile_pack import operator_bank, signed_lut
 
 
 def round_shift(x, shift, mode):
@@ -145,6 +145,14 @@ def sweep_data(op, mode, pack, snapshot):
         def apply(x):
             return min(high, max(low, x))
 
+    elif name == "Lut":
+        iw = ow = 1
+        source = attrs["src"]
+        table = struct.unpack("256b", signed_lut(pack, attrs["table"]))
+
+        def apply(x):
+            return table[x + 128]
+
     elif name == "Wide.Lookup":
         source = attrs["src"]
         table = lookup_table(pack, attrs["table"])
@@ -155,7 +163,7 @@ def sweep_data(op, mode, pack, snapshot):
 
     else:
         raise ValueError(
-            "sweep supports PRelu, Transformer.Rotary, Transformer.RotaryKeys, Tensor.Clip, Wide.Requant, Wide.Lookup "
+            "sweep supports Lut, PRelu, Transformer.Rotary, Transformer.RotaryKeys, Tensor.Clip, Wide.Requant, Wide.Lookup "
             "and a Wide.Binary square with identical operands"
         )
 
