@@ -514,8 +514,10 @@ nomi_depth3_strip16:
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.
-.macro nomi_strip_tiles count
-    loopnez \count, .Lstrip_last_tile\@
+.macro nomi_strip_tiles count, once=0
+    .if !\once
+        loopnez \count, .Lstrip_last_tile\@
+    .endif
     nomi_mac12
     ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
     ee.vsmulas.s8.qacc.ld.incp q0, a3, q2, q0, 15
@@ -992,6 +994,14 @@ nomi_weight_squares:
 
 // All taps within a single input row are contiguous. Carry the input cursor
 // forward from the last vector and keep the strip geometry across pixels.
+.macro nomi_point_store
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
+    ee.srcmb.s8.qacc q0, a7, 0
+    ee.vmax.s8 q0, q0, q7
+    ee.vst.128.xp q0, a5, a13
+.endm
+
 .macro nomi_point_kernel name, partial
     .section .text.\name, "ax", @progbits
     .align 4
@@ -1010,9 +1020,8 @@ nomi_weight_squares:
     addi a11, a11, -1
     mov a15, a4
     .if !\partial
-        bnez a11, 5f
-        l32i a8, a2, 116
-        beqi a8, 4, .Lpoint16_relu\@
+        l32i a8, a2, 112
+        beqz a8, .Lpoint_dense\@
     .endif
 5:  nomi_load_bias
     nomi_strip_first
@@ -1039,26 +1048,51 @@ nomi_weight_squares:
     j 5b
 6:  retw
     .if !\partial
-// Hoist the shift, output stride and ReLU zero for the single-tile loop.
-.Lpoint16_relu\@:
-    addi a13, a12, 16
-    l32i a12, a2, 104
-    addi a12, a12, 16
+// A floor of -128 leaves linear outputs unchanged. Keep the floor,
+// common shift and both strides across the entire strip.
+.Lpoint_dense\@:
+    l32i a13, a2, 104
+    addi a13, a13, 16
     l8ui a7, a2, 64
-    ee.zero.q q3
+    l32i a8, a2, 116
+    beqz a8, .Lpoint_floor\@
+    ee.zero.q q7
+.Lpoint_floor\@:
+    beqz a11, .Lpoint_single\@
+    beqi a11, 1, .Lpoint_double\@
+.Lpoint_pixel\@:
+    nomi_load_bias
+    mov a4, a15
+    nomi_strip_first
+    nomi_strip_tiles a11
+    add a3, a3, a12
+    nomi_point_store
+    addi a6, a6, -1
+    bnez a6, .Lpoint_pixel\@
+    retw
+.Lpoint_single\@:
+    addi a12, a12, 16
     loopnez a6, .Lpoint16_done\@
     nomi_load_bias
     mov a4, a15
-    ee.vld.128.xp q0, a3, a13
+    ee.vld.128.xp q0, a3, a12
     ee.vsmulas.s8.qacc.ld.incp q1, a4, q4, q0, 0
     ee.vsmulas.s8.qacc.ld.incp q2, a4, q5, q0, 1
     nomi_mac12
-    ee.vsmulas.s8.qacc q1, q0, 14
-    ee.vsmulas.s8.qacc q2, q0, 15
-    ee.srcmb.s8.qacc q0, a7, 0
-    ee.vmax.s8 q0, q0, q3
-    ee.vst.128.xp q0, a5, a12
+    nomi_point_store
 .Lpoint16_done\@:
+    retw
+// With exactly two tiles the channel loop runs once. Use the S3's
+// hardware loop for pixels instead.
+.Lpoint_double\@:
+    loopnez a6, .Lpoint32_done\@
+    nomi_load_bias
+    mov a4, a15
+    nomi_strip_first
+    nomi_strip_tiles a11, 1
+    add a3, a3, a12
+    nomi_point_store
+.Lpoint32_done\@:
     retw
     .endif
     .size \name, .-\name
