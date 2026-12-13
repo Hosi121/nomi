@@ -432,10 +432,14 @@ fn word_row(
                     floor as i32 + i32::from(2 * rem > unit || (2 * rem == unit && floor & 1 != 0));
             }
         }
-        for dot in dots.iter_mut() {
-            let score = *dot as f32 * logit;
-            next = next.max(score);
-            *dot = score.to_bits() as i32;
+        if let Some(maximum) = backend.attention_logits(dots, logit, peak) {
+            next = maximum;
+        } else {
+            for dot in dots.iter_mut() {
+                let score = *dot as f32 * logit;
+                next = next.max(score);
+                *dot = score.to_bits() as i32;
+            }
         }
         if peak.is_finite() && next > peak {
             let scale = precise(table, next - peak);

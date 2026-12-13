@@ -553,6 +553,13 @@ pub trait BlockKernel {
     fn attention_dots(&self, _query: &[i8], _keys: &[i8], _wide: bool, _dots: &mut [i32]) -> bool {
         false
     }
+    /// Scale rounded INT16 attention dots into FP32 score bits in place
+    /// and return the maximum including the peak of previous tiles.
+    /// On None leave the dots unchanged.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_logits(&self, _dots: &mut [i32], _scale: f32, _previous: f32) -> Option<f32> {
+        None
+    }
     /// Multiply a row by consecutive groups of 16 filters. Each group
     /// starts at a byte multiple of `stride`. Replace or add to sums,
     /// or decline without modifying them.

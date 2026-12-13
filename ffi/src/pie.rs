@@ -233,6 +233,12 @@ unsafe extern "C" {
         feature = "esp32p4-fp"
     ))]
     fn nomi_attention_rescale(acc: *mut i32, bits: u32, blocks: usize);
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn nomi_attention_logits(dots: *mut i32, scale: u32, peak: u32, blocks: usize) -> u32;
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum_24(acc: *mut i32, factors: *const i8, values: *const i8, tiles: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
@@ -1098,6 +1104,27 @@ impl BlockKernel for Pie {
         // Even 24 products of 2^30 fit in the signed 40-bit accumulator.
         unsafe { dot(query.as_ptr(), keys.as_ptr(), dots.as_mut_ptr(), dots.len()) };
         true
+    }
+
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn attention_logits(&self, dots: &mut [i32], scale: f32, previous: f32) -> Option<f32> {
+        if dots.is_empty() || !dots.len().is_multiple_of(4) || !scale.is_finite() {
+            return None;
+        }
+        // Each iteration converts four aligned words, replacing their
+        // contents with the corresponding FP32 bits before advancing.
+        Some(f32::from_bits(unsafe {
+            nomi_attention_logits(
+                dots.as_mut_ptr(),
+                scale.to_bits(),
+                previous.to_bits(),
+                dots.len() / 4,
+            )
+        }))
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]

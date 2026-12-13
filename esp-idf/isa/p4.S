@@ -207,6 +207,37 @@ nomi_attention_rescale:
     ret
     .size nomi_attention_rescale, .-nomi_attention_rescale
 
+// Scale four signed QK dots at a time into floating-point logits.
+// a0: in-place tile, a1: scale bits, a2: previous peak bits, a3: blocks.
+    .section .text.nomi_attention_logits, "ax", @progbits
+    .p2align 2
+    .global nomi_attention_logits
+    .type nomi_attention_logits, @function
+nomi_attention_logits:
+    fmv.w.x ft4, a1
+    fmv.w.x ft5, a2
+    .option push
+    .option norvc
+    esp.lp.setup 0, a3, 1f
+    .irp i,0,1,2,3
+        lw t\i, (4*\i)(a0)
+    .endr
+    .irp i,0,1,2,3
+        fcvt.s.w ft\i, t\i, rne
+    .endr
+    .irp i,0,1,2,3
+        fmul.s ft\i, ft\i, ft4, rne
+    .endr
+    .irp i,0,1,2,3
+        fmax.s ft5, ft5, ft\i
+        fsw ft\i, (4*\i)(a0)
+    .endr
+1:  addi a0, a0, 16
+    .option pop
+    fmv.x.w a0, ft5
+    ret
+    .size nomi_attention_logits, .-nomi_attention_logits
+
 // a0: running sums, a1: signed coefficients, a2: value matrix, a3: width,
 // a4: number of 16-row tiles. Walk one group of output channels at a time.
     .section .text.nomi_weighted_sum, "ax", @progbits
