@@ -68,6 +68,18 @@ python3 "$v" run "$chip" "$pack" "$nomi" "$b/pack-op0" --packed --op 0 --check-o
 
 実際のパックに合わせて `--plan small` または `--plan stream` を指定する。チップの丸め方式とストリーム入力の有無を実行前に確認する。常駐入力の `full` と `small` の区別は利用者が指定する。ホストとゲストには同じパックを渡す。元の ESP-DL モデルとの比較には `.espdl` と `--reference-image` を使う。配置表は変換時にのみ生成されるため、パックを直接検証した記録には含まれない。
 
+### ESP のカーネルを単独で検査する
+
+[検査用グラフ](../host/examples/kernel_fixture.rs) は ESP-DL のモデルを用意せずに実行できる。行列積の端数と積和の上限、行の先頭が揃わない畳み込み、Softmax の丸め、複数入力の連結、画像端で切れる窓を合わせて 312 演算。各出力の前後にガード領域を設け、入力やガード領域を含む作業領域全体を最終出力として照合する。
+
+```sh
+cargo run --locked -p nomi-host --example kernel_fixture -- "$chip" "$b/cases"
+python3 "$v" run "$chip" "$b/cases/model.q8" "$nomi" "$b/guard" \
+  --packed --input "$b/cases/input.i8" --check-ops --rounds 1 --cores both
+```
+
+追加の検査には出力先を変え、`--input` を `--pattern edges` または `--pattern random` に置き換える。失敗した演算は同じ入力に `--op 番号` を付けて切り出せる。比較先はホストのポータブル実装。対象は出力の一致と範囲外の書き込みで、実モデルの性能評価からは除外する。
+
 ### 正しさをどこまで確かめたか
 
 - ホストで得た連結出力のバイト数と SHA-256 をウォームアップも含めて毎回照合する。既定入力の既知モデルではカタログ、既知のモデルと写真入力の組では [写真の固定値](../tests/fixtures/int8_photos.json) も検査する。元の `.espdl` と量子化後の入力で識別するので、パックの形式を変えても検査できる。手元に正解の連結バイト列があれば `--expected OUTPUT.bin` で追加できる。

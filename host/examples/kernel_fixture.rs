@@ -1,0 +1,333 @@
+//! Make a small, self-contained input for verify_profile run --packed.
+//! Every result has its own guarded region. Returning the whole arena also
+//! catches writes to input pixels, alignment gaps and neighbouring operators.
+use anyhow::{Context, Result, ensure};
+use nomi::{
+    graph::Span,
+    qgraph::{Lookup, MAGIC, Op},
+};
+use std::{env, fs, path::PathBuf};
+
+#[derive(Default)]
+struct Cases {
+    arena: Vec<u8>,
+    bank: Vec<u8>,
+    ops: Vec<u8>,
+}
+
+fn span(start: usize, len: usize) -> Span {
+    Span {
+        start: start as u32,
+        len: len as u32,
+    }
+}
+
+impl Cases {
+    fn region(&mut self, len: usize, skew: usize) -> Span {
+        let start = self.arena.len() + 16 + skew;
+        let end = (start + len + 16).next_multiple_of(16);
+        self.arena.extend((self.arena.len()..end).map(|i| {
+            // Nonuniform guards and distinct neighbours, including -128 and 127.
+            let bits = (i as u32).wrapping_mul(0x9e37_79b9);
+            ((bits >> 24) ^ (bits >> 11)) as u8
+        }));
+        span(start, len)
+    }
+
+    fn data(&mut self, s: Span) -> &mut [u8] {
+        &mut self.arena[s.start as usize..][..s.len as usize]
+    }
+
+    fn constant(&mut self, bytes: &[u8]) -> Span {
+        self.bank.resize(self.bank.len().next_multiple_of(16), 0);
+        let s = span(self.bank.len(), bytes.len());
+        self.bank.extend_from_slice(bytes);
+        s
+    }
+
+    fn push(&mut self, op: Op) {
+        self.ops.extend(postcard::to_allocvec(&op).unwrap());
+    }
+
+    fn matrices(&mut self) {
+        // Two batches per shape. Cover partial panels, odd input and output
+        // addresses, and the 400- and 100-wide attention heads.
+        for (m, k, n) in [
+            (5, 32, 32),
+            (9, 400, 400),
+            (11, 100, 100),
+            (7, 24, 16),
+            (3, 16, 35),
+            (5, 17, 51),
+            (9, 35, 32),
+            (8, 128, 16),
+            (2, 64, 19),
+            (17, 512, 32),
+            (16, 32, 16),
+            (3, 17, 16),
+            (7, 64, 16),
+            (9, 40, 128),
+            (3, 32, 17),
+            (13, 64, 100),
+        ] {
+            for (shift, skew) in [(8, 0), (14, 0), (13, 1), (7, 3)] {
+                let left = self.region(2 * m * k, skew);
+                let right = self.region(2 * k * n, 0);
+                let dst = self.region(2 * m * n, skew);
+                if shift == 14 {
+                    // 32 * (-128)^2 = 524288, one beyond positive S3 QACC.
+                    self.data(left).fill(128);
+                    self.data(right).fill(128);
+                }
+                self.push(Op::MatMul {
+                    left,
+                    right,
+                    dst,
+                    m: m as u32,
+                    k: k as u32,
+                    n: n as u32,
+                    shift,
+                    packed: true,
+                });
+            }
+        }
+    }
+
+    fn odd_rows(&mut self) {
+        // Exercise all word-bank columns, compact lookup, linear and ReLU.
+        let table: Vec<_> = (0..1024)
+            .map(|i| ((i / 4) as u8).rotate_left(i % 4) ^ (i % 4 * 27) as u8)
+            .collect();
+        let bank = self.constant(&table);
+        let legacy = self.constant(&(0..256).map(|i| table[(i ^ 128) * 4]).collect::<Vec<_>>());
+        let bias = self.constant(
+            &(0..32i32)
+                .flat_map(|i| (17 - 2 * i).to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let shifts = self.constant(&[6; 32]);
+        for (k, c) in [(1, 17), (1, 51), (3, 17), (3, 51), (3, 65), (7, 3)] {
+            let src = self.region(8 * 19 * c, 0);
+            let taps = k * k * c;
+            let pitch = taps.next_multiple_of(16);
+            let filters = self.constant(
+                &(0..pitch * 32)
+                    .map(|i| {
+                        if i / 16 % pitch < taps {
+                            (((i * 3 + i / 16 * 11) % 5) as u8).wrapping_sub(2)
+                        } else {
+                            0
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for (i, channels) in [17usize, 19, 16, 19, 17, 19, 17].into_iter().enumerate() {
+                let lut = match i {
+                    0..=3 => Some(span(bank.start as usize + i, 1021)),
+                    4 => None,
+                    5 => Some(Lookup::RELU),
+                    _ => Some(legacy),
+                };
+                let dst = self.region(8 * 19 * channels, 0);
+                self.push(Op::AlignedConv {
+                    src,
+                    dst,
+                    weights: span(
+                        filters.start as usize,
+                        pitch * channels.next_multiple_of(16),
+                    ),
+                    bias: span(bias.start as usize, 4 * channels),
+                    shifts: span(shifts.start as usize, channels),
+                    hwc: [8, 19, c as u32],
+                    kernel: [k as u32; 2],
+                    stride: [1; 2],
+                    pad: [(k / 2) as u32; 2],
+                    groups: 1,
+                    lut,
+                });
+            }
+        }
+    }
+
+    fn softmax(&mut self) {
+        // A constant table gives exact half ties. The negative entries in the
+        // last table and a negative scale exercise the scalar fallback.
+        for kind in 0..4 {
+            let mut table = Vec::new();
+            for j in 0..256 {
+                let value = match (kind, j) {
+                    (0, _) | (_, 0) => 1.,
+                    (1, _) => (-(j as f32) / 4.).exp(),
+                    (2, _) => ((j * 3) % 113) as f32 / 112.,
+                    _ if j % 2 == 1 => -0.01,
+                    _ => 0.75,
+                };
+                table.extend(value.to_le_bytes());
+            }
+            let exp_table = self.constant(&table);
+            for width in [16, 32, 33, 64, 100, 128, 256, 400] {
+                let w = width as f32;
+                let scales = [0.5 * w, 1.5 * w, 126.5 * w, 2048., 1_073_741_824., -1.];
+                for (i, inv_output_scale) in scales.into_iter().enumerate() {
+                    let src = self.region(7 * width, usize::from(i == 3));
+                    let dst = self.region(7 * width, i);
+                    for (y, row) in self.data(src).chunks_exact_mut(width).enumerate() {
+                        row.fill(128);
+                        row[(i * 3 + y * 5 + kind) % width] = [128, 129, 255, 0, 1, 126, 127][y];
+                    }
+                    self.push(Op::Softmax {
+                        src,
+                        dst,
+                        width: width as u32,
+                        exp_table,
+                        inv_output_scale,
+                    });
+                }
+            }
+        }
+    }
+
+    fn joined(&mut self) {
+        let weights = self.constant(&vec![192; 384 * 16]);
+        let bias = self.constant(&[0; 64]);
+        let shifts = self.constant(&[12; 16]);
+        for (channels, upsample) in [
+            ([128, 128, 128, 0], 0),
+            ([128, 256, 0, 0], 1),
+            ([256, 128, 0, 0], 2),
+        ] {
+            for dense in [false, true] {
+                let mut sources = [span(0, 0); 4];
+                for (i, &c) in channels.iter().enumerate().take_while(|(_, n)| **n != 0) {
+                    let pixels = if upsample & (1 << i) == 0 { 96 } else { 24 };
+                    let s = self.region(pixels * c as usize, 0);
+                    sources[i] = s;
+                    for (p, x) in self.data(s).chunks_exact_mut(c as usize).enumerate() {
+                        // Same extrema. Only the sparse rows admit the energy proof.
+                        x.fill(if dense { 128 } else { 0 });
+                        x[p % 16] = 128;
+                    }
+                }
+                let dst = self.region(96 * 16, 0);
+                self.push(Op::JoinedPointwise {
+                    sources,
+                    channels,
+                    upsample,
+                    spatial: [8, 12],
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    lut: None,
+                });
+            }
+        }
+    }
+
+    fn windows(&mut self, even: bool) {
+        // 16 filters, 3x3x128 taps of weight -16, no bias, shift 11.
+        // Every row fits S3 QACC. A full bright window needs wider sums.
+        let weights = self.constant(&vec![240; 9 * 128 * 16]);
+        let mut words = vec![0; 64];
+        if !even {
+            let limit = (524287u64 - 1024).pow(2) / (9 * 128 * 16 * 16);
+            words.extend((limit as u32).to_le_bytes());
+        }
+        let bias = self.constant(&words);
+        let shifts = self.constant(&[11; 16]);
+        for stride in [1usize, 2] {
+            for w in [13, 16, 19, 22] {
+                let src = self.region(8 * w * 128, 0);
+                let dst = self.region(8 / stride * w.div_ceil(stride) * 16, 0);
+                for (i, pixel) in self.data(src).chunks_exact_mut(128).enumerate() {
+                    pixel.fill(if (3..7).contains(&(i % w)) { 36 } else { 4 });
+                }
+                self.push(Op::Conv {
+                    src,
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    hwc: [8, w as u32, 128],
+                    kernel: [3; 2],
+                    stride: [stride as u32; 2],
+                    pad: [1; 2],
+                    groups: 1,
+                    lut: None,
+                });
+            }
+        }
+    }
+
+    fn pack(&self, even: bool) -> Vec<u8> {
+        let size = self.arena.len();
+        let mut out = MAGIC.to_vec();
+        for word in [
+            size,
+            0,
+            size,
+            0,
+            1,
+            self.ops.len(),
+            self.bank.len(),
+            2 | usize::from(even),
+            0,
+            size,
+            0,
+        ] {
+            out.extend((word as u32).to_le_bytes());
+        }
+        out.extend(&self.ops);
+        out.resize(out.len().next_multiple_of(16), 0);
+        out.extend(&self.bank);
+        out
+    }
+}
+
+fn cases(even: bool) -> Cases {
+    let mut cases = Cases::default();
+    cases.matrices();
+    cases.odd_rows();
+    cases.softmax();
+    cases.joined();
+    cases.windows(even);
+    cases
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let chip = args.next().context("expected s3 or p4")?;
+    let out = PathBuf::from(args.next().context("expected output directory")?);
+    ensure!(matches!(chip.as_str(), "s3" | "p4") && args.next().is_none());
+    let c = cases(chip == "p4");
+    fs::create_dir(&out)?;
+    fs::write(out.join("model.q8"), c.pack(chip == "p4"))?;
+    fs::write(out.join("input.i8"), c.arena)?;
+    Ok(())
+}
+
+#[test]
+fn portable_run_preserves_all_guards_and_inputs() {
+    for even in [false, true] {
+        let c = cases(even);
+        let pack = c.pack(even);
+        let model = nomi::qgraph::Model::load(&pack).unwrap();
+        let mut arena: Vec<_> = c.arena.iter().map(|&x| x as i8).collect();
+        model.run(&mut arena).unwrap();
+        let mut untouched = 0;
+        for op in model.operations() {
+            let dst = op.unwrap().destination();
+            let start = dst.start as usize;
+            assert!(start >= untouched + 16);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&arena[untouched..start]),
+                &c.arena[untouched..start]
+            );
+            untouched = start + dst.len as usize;
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&arena[untouched..]),
+            &c.arena[untouched..]
+        );
+    }
+}
