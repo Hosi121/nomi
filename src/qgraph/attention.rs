@@ -273,6 +273,28 @@ fn half(bytes: &[i8]) -> i32 {
     i32::from(i16::from_le_bytes([bytes[0] as u8, bytes[1] as u8]))
 }
 
+// P4 combines the weighted value as two signed words, each converted to
+// FP32 before the final multiply-add. Casting the whole i64 rounds once
+// and can differ by one ulp. Only this tiled P·V kernel uses that split.
+#[inline(always)]
+fn weighted_value(total: i64) -> f32 {
+    let low = total as i32;
+    // At most 64 u32 weights times signed 16-bit values fit in 54 bits.
+    let high = (total >> 32) as i32 + i32::from(low < 0);
+    fused(high as f32, 4294967296., low as f32)
+}
+
+#[test]
+fn weighted_values_round_signed_words_before_combining() {
+    for x in [i32::MIN, -1, 0, 1, i32::MAX] {
+        assert_eq!(weighted_value(i64::from(x)), x as f32);
+    }
+    let total = 5_368_709_377i64;
+    assert_eq!((total as f32).to_bits(), 0x4fa00001);
+    assert_eq!(weighted_value(total).to_bits(), 0x4fa00000);
+    assert_eq!(weighted_value(-total).to_bits(), 0xcfa00000);
+}
+
 fn word_row(
     q: &[i8],
     keys: &[i8],
@@ -364,7 +386,7 @@ fn word_row(
         }
         sum = sum_scaled * (1. / 536870912.);
         for (v, &total) in acc[..width].iter_mut().zip(totals.iter()) {
-            let total = crate::quant::accumulator_f32(total);
+            let total = weighted_value(total);
             *v = fused(total, a.value_scale * (1. / 536870912.), *v);
         }
     }
