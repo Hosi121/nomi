@@ -882,6 +882,77 @@ nomi_join16:
 nomi_binary nomi_add_i8, ee.vadds.s8
 nomi_binary nomi_max_i8, ee.vmax.s8
 
+// Start with one maximum per byte lane. Four pairwise reductions
+// leave the maximum signed score in the first byte.
+    .section .text.nomi_softmax_peak, "ax", @progbits
+    .p2align 2
+    .global nomi_softmax_peak
+    .type nomi_softmax_peak, @function
+nomi_softmax_peak:
+    entry sp, 16
+    ee.vld.128.ip q0, a2, 16
+    addi a3, a3, -1
+    loopnez a3, 1f
+    ee.vld.128.ip q1, a2, 16
+    ee.vmax.s8 q0, q0, q1
+1:  .rept 4
+        ee.vunzip.8 q0, q1
+        ee.vmax.s8 q0, q0, q1
+    .endr
+    ee.movi.32.a q0, a2, 0
+    sext a2, a2, 7
+    retw
+    .size nomi_softmax_peak, .-nomi_softmax_peak
+
+// A byte subtraction modulo 256 is the exact distance to the peak.
+// Sum from left to right, with one FP32 rounding at each addition.
+    .section .text.nomi_softmax_sum, "ax", @progbits
+    .p2align 2
+    .global nomi_softmax_sum
+    .type nomi_softmax_sum, @function
+nomi_softmax_sum:
+    entry sp, 16
+    movi a6, 0
+    wfr f0, a6
+    loopnez a4, 1f
+    l8ui a6, a2, 0
+    sub a6, a5, a6
+    extui a6, a6, 0, 8
+    addx4 a6, a6, a3
+    lsi f1, a6, 0
+    addi a2, a2, 1
+    add.s f0, f0, f1
+1:  rfr a2, f0
+    retw
+    .size nomi_softmax_sum, .-nomi_softmax_sum
+
+    .section .text.nomi_softmax_write, "ax", @progbits
+    .p2align 2
+    .global nomi_softmax_write
+    .type nomi_softmax_write, @function
+nomi_softmax_write:
+    entry sp, 16
+    lsi f0, a7, 0
+    lsi f1, a7, 4
+    lsi f2, a7, 8
+    movi a8, 127
+    loopnez a5, 1f
+    l8ui a9, a2, 0
+    sub a9, a6, a9
+    extui a9, a9, 0, 8
+    addx4 a9, a9, a3
+    lsi f3, a9, 0
+    addi a2, a2, 1
+    mul.s f3, f3, f0
+    mul.s f3, f3, f1
+    add.s f3, f3, f2
+    trunc.s a9, f3, 0
+    min a9, a9, a8
+    s8i a9, a4, 0
+    addi a4, a4, 1
+1:  retw
+    .size nomi_softmax_write, .-nomi_softmax_write
+
 // Apply a channel multiplier to every pixel. PReLU scales only the negative
 // part and shifts the nonnegative part with saturating doublings.
 // Reserve the hardware loop for channels when the shift is 0, 1 or 2.

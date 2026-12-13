@@ -221,6 +221,51 @@ fn packed_s3_bias_accounts_for_rounding_and_every_signed_lane() {
 }
 
 #[test]
+fn softmax_preserves_signed_distances_and_separate_rounding_steps() {
+    let mut data = [0f32; 256];
+    for (i, t) in data.iter_mut().enumerate() {
+        *t = if i == 0 {
+            1.0
+        } else {
+            ((i * 3) % 113) as f32 / 112.0
+        };
+    }
+    let scores: [i8; 512] =
+        core::array::from_fn(|i| if i < 256 { i as i8 } else { i as i8 | -128 });
+    let mut arena = [0i8; 1024];
+    arena[..512].copy_from_slice(&scores);
+    for mode in [Rounding::HalfEven, Rounding::HalfUp] {
+        let softmax = |scale| Op::Softmax {
+            src: span(0, 512),
+            dst: span(512, 512),
+            width: 256,
+            exp_table: span(0, 1024),
+            inv_output_scale: scale,
+        };
+        for scale in [2048.0, -512.0] {
+            softmax(scale)
+                .execute(bytemuck::cast_slice(&data), mode, &mut arena)
+                .unwrap();
+            for (row, out) in scores.chunks_exact(256).zip(arena[512..].chunks_exact(256)) {
+                let max = i16::from(*row.iter().max().unwrap());
+                let exp = |v| data[(max - i16::from(v)) as usize];
+                let sum = row.iter().fold(0.0, |s, &v| s + exp(v));
+                for (&v, &actual) in row.iter().zip(out) {
+                    assert_eq!(actual, mode.to_i8(exp(v) * (1.0 / sum) * scale));
+                }
+            }
+        }
+        // A flat row at this scale gives exactly 0.5 in every lane.
+        let uniform = [1.0f32; 256];
+        softmax(128.0)
+            .execute(bytemuck::cast_slice(&uniform), mode, &mut arena)
+            .unwrap();
+        assert_eq!(arena[512..], [i8::from(mode == Rounding::HalfUp); 512]);
+        assert_eq!(arena[..512], scores);
+    }
+}
+
+#[test]
 fn packed_matrix_covers_unaligned_rows_dynamic_panels_and_scalar_column_tails() {
     for (m, k, n) in [
         (3usize, 19usize, 35usize),

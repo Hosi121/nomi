@@ -420,6 +420,19 @@ pub struct PointwiseLayer<'a> {
 /// to select the portable implementation.
 pub trait BlockKernel {
     fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool;
+    /// Softmax over complete rows. Preserve the scalar order of the FP32
+    /// sum and rescaling. Decline before writing for unsupported tables.
+    fn softmax(
+        &self,
+        _src: &[i8],
+        _out: &mut [i8],
+        _width: usize,
+        _table: &[f32; 256],
+        _scale: f32,
+        _rounding: Rounding,
+    ) -> bool {
+        false
+    }
     /// Apply a prepared lookup table to a contiguous signed activation.
     fn lookup(&self, _table: Lookup<'_>, _x: &[i8], _out: &mut [i8]) -> bool {
         false
@@ -2066,29 +2079,40 @@ impl Op {
                 let (inputs, out) = separate(arena, dst)?;
                 let x = inputs.get(src)?;
                 let width = width as usize;
-                let table: &[f32] = bytemuck::try_cast_slice(exp_table.read(data)?)
-                    .map_err(|_| Error::InvalidModel)?;
+                let table: &[f32; 256] = bytemuck::try_cast_slice(exp_table.read(data)?)
+                    .map_err(|_| Error::InvalidModel)?
+                    .try_into()
+                    .map_err(|_| Error::Length)?;
                 if width == 0
                     || x.len() != out.len()
                     || !x.len().is_multiple_of(width)
-                    || table.len() != 256
                     || !inv_output_scale.is_finite()
                 {
                     return Err(Error::Length);
                 }
-                executor.run(backend, out, RowWork::new(width, 8), |_, first, out| {
-                    let x = &x[first * width..][..out.len()];
-                    for (row, o) in x.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
-                        let max = i16::from(*row.iter().max().unwrap());
-                        let e = |v| table[(max - i16::from(v)) as usize];
-                        let inv = 1. / row.iter().map(|&v| e(v)).sum::<f32>();
-                        for (v, &x) in o.iter_mut().zip(row) {
-                            let y = e(x) * inv * inv_output_scale;
-                            *v = rounding.to_i8(y);
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(width, 8),
+                    |backend, first, out| {
+                        let x = &x[first * width..][..out.len()];
+                        if backend.softmax(x, out, width, table, inv_output_scale, rounding) {
+                            return Ok(());
                         }
-                    }
-                    Ok(())
-                })?;
+                        for (row, o) in x.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
+                            let max = *row.iter().max().unwrap() as u8;
+                            // A signed byte never lies more than 255 below this
+                            // row's maximum. Subtract modulo 256 to index directly.
+                            let e = |v| table[max.wrapping_sub(v as u8) as usize];
+                            let inv = 1. / row.iter().map(|&v| e(v)).sum::<f32>();
+                            for (v, &x) in o.iter_mut().zip(row) {
+                                let y = e(x) * inv * inv_output_scale;
+                                *v = rounding.to_i8(y);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())

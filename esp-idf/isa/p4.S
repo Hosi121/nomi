@@ -935,6 +935,71 @@ nomi_binary nomi_add_i16_shifted, esp.vadd.s16, 1
 nomi_binary nomi_sub_i16_shifted, esp.vsub.s16, 1
 nomi_binary nomi_max_i8, esp.vmax.s8
 
+    .section .text.nomi_softmax_peak, "ax", @progbits
+    .p2align 2
+    .global nomi_softmax_peak
+    .type nomi_softmax_peak, @function
+nomi_softmax_peak:
+    esp.vld.128.ip q0, a0, 16
+    addi a1, a1, -1
+    esp.lp.setup 0, a1, 1f
+    esp.vld.128.ip q1, a0, 16
+1:  esp.vmax.s8 q0, q0, q1
+    .rept 4
+        esp.vunzip.8 q0, q1
+        esp.vmax.s8 q0, q0, q1
+    .endr
+    esp.movi.32.a q0, a0, 0
+    sext.b a0, a0
+    ret
+    .size nomi_softmax_peak, .-nomi_softmax_peak
+
+// Bias the table address by the signed peak. Subtracting each signed
+// input selects one of the 256 floats. Preserve the order of additions.
+    .section .text.nomi_softmax_sum, "ax", @progbits
+    .p2align 2
+    .global nomi_softmax_sum
+    .type nomi_softmax_sum, @function
+nomi_softmax_sum:
+    slli a3, a3, 2
+    add a1, a1, a3
+    fmv.w.x ft0, zero
+    esp.lp.setup 0, a2, 1f
+    lb t0, 0(a0)
+    slli t0, t0, 2
+    sub t0, a1, t0
+    flw ft1, 0(t0)
+    addi a0, a0, 1
+1:  fadd.s ft0, ft0, ft1
+    fmv.x.w a0, ft0
+    ret
+    .size nomi_softmax_sum, .-nomi_softmax_sum
+
+    .section .text.nomi_softmax_write, "ax", @progbits
+    .p2align 2
+    .global nomi_softmax_write
+    .type nomi_softmax_write, @function
+nomi_softmax_write:
+    slli a4, a4, 2
+    add a1, a1, a4
+    flw ft0, 0(a5)
+    flw ft1, 4(a5)
+    flw ft2, 8(a5)
+    esp.lp.setup 0, a3, 1f
+    lb t0, 0(a0)
+    slli t0, t0, 2
+    sub t0, a1, t0
+    flw ft3, 0(t0)
+    addi a0, a0, 1
+    fmul.s ft3, ft3, ft0
+    fmul.s ft3, ft3, ft1
+    fmin.s ft3, ft3, ft2
+    fcvt.w.s t0, ft3, rne
+    sb t0, 0(a2)
+1:  addi a2, a2, 1
+    ret
+    .size nomi_softmax_write, .-nomi_softmax_write
+
 // Use the same nearest-even mode as the dense projections and restore
 // the previous vector configuration before returning to the caller.
 .macro nomi_rne_begin name

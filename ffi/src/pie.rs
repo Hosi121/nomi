@@ -108,6 +108,16 @@ unsafe extern "C" {
     fn nomi_shift_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
     fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    fn nomi_softmax_peak(x: *const i8, blocks: usize) -> i32;
+    fn nomi_softmax_sum(x: *const i8, table: *const f32, width: usize, peak: i32) -> u32;
+    fn nomi_softmax_write(
+        x: *const i8,
+        table: *const f32,
+        out: *mut i8,
+        width: usize,
+        peak: i32,
+        factors: *const f32,
+    );
     fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_unaligned_strip(param: &Projection, strip: &SmallStrip, w: *const i8);
     #[cfg(target_arch = "riscv32")]
@@ -280,6 +290,22 @@ unsafe extern "C" {
     );
     fn nomi_dot_s8(x: *const u8, w: *const u8, tiles: usize) -> i32;
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
+}
+
+// A pitch such as 100 changes the leading fragment on every row.
+// Reduce only complete aligned vectors, without reading adjacent rows.
+#[inline(never)]
+fn partial_peak(row: &[i8]) -> i32 {
+    let start = row.as_ptr().align_offset(16);
+    let blocks = row.len().saturating_sub(start) / 16;
+    if blocks < 2 {
+        return i32::from(*row.iter().max().unwrap());
+    }
+    let peak = unsafe { nomi_softmax_peak(row[start..].as_ptr(), blocks) };
+    row[..start]
+        .iter()
+        .chain(&row[start + blocks * 16..])
+        .fold(peak, |m, &v| m.max(i32::from(v)))
 }
 
 // Both chips can gather unsigned indices from aligned four-column
@@ -704,6 +730,58 @@ impl BlockKernel for Pie {
         // The final vector ends at the slice boundary. All possible i16
         // sums on a 32-bit target fit in the eight signed 64-bit QACC lanes.
         unsafe { nomi_sum8_s16(sums.as_mut_ptr(), input.as_ptr(), stride, pixels) };
+        true
+    }
+
+    fn softmax(
+        &self,
+        src: &[i8],
+        out: &mut [i8],
+        width: usize,
+        table: &[f32; 256],
+        scale: f32,
+        rounding: nomi::quant::Rounding,
+    ) -> bool {
+        #[cfg(target_arch = "xtensa")]
+        let (mode, limit) = (nomi::quant::Rounding::HalfUp, 0.5);
+        #[cfg(target_arch = "riscv32")]
+        let (mode, limit) = (nomi::quant::Rounding::HalfEven, 127.);
+        // The peak contributes 1. Thus every rescaled value is nonnegative
+        // and the S3 conversion (including the half) fits a signed word.
+        if width < 32
+            || src.len() != out.len()
+            || !src.len().is_multiple_of(width)
+            || rounding != mode
+            || !(0.0..=1_073_741_824.).contains(&scale)
+            || table[0] != 1.
+            || !table.iter().all(|x| (0.0..=1.).contains(x))
+        {
+            return false;
+        }
+        let aligned = (src.as_ptr() as usize | width) & 15 == 0;
+        for (row, dest) in src.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
+            let peak = if aligned {
+                // Every row spans at least two complete aligned vectors.
+                unsafe { nomi_softmax_peak(row.as_ptr(), width / 16) }
+            } else {
+                partial_peak(row)
+            };
+            // Both loops visit the same signed bytes. The distance to their
+            // maximum indexes a complete 256-word table. Use the same Rust
+            // division as the portable path, including on Xtensa.
+            unsafe {
+                let sum = nomi_softmax_sum(row.as_ptr(), table.as_ptr(), width, peak);
+                let factors = [1. / f32::from_bits(sum), scale, limit];
+                nomi_softmax_write(
+                    row.as_ptr(),
+                    table.as_ptr(),
+                    dest.as_mut_ptr(),
+                    width,
+                    peak,
+                    factors.as_ptr(),
+                );
+            }
+        }
         true
     }
 
