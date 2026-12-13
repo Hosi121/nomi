@@ -328,7 +328,7 @@ impl BlockKernel for Pie {
         };
         if rows == 0
             || width == 0
-            || width > 128
+            || width > 256
             || (x.as_ptr() as usize | out.as_ptr() as usize | width | read | write) & 15 != 0
             || !fits(x.len(), read)
             || !fits(out.len(), write)

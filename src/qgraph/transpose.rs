@@ -1,5 +1,43 @@
 //! Complete matrix transposes embedded in a five-dimensional copy. Folding
 //! axes removes singleton dimensions and treats shared leading axes as batches.
+
+/// Transpose a complete matrix of contiguous channel vectors. Use the
+/// larger axis for the hardware loop, including the inverse permutation.
+/// A backend may decline any strip. The generic copy can then overwrite
+/// every destination from the disjoint input.
+pub(super) fn blocks(
+    input: &[i8],
+    out: &mut [i8],
+    [a, b, width]: [usize; 3],
+    read: [usize; 2],
+    write: [usize; 2],
+    backend: &impl super::BlockKernel,
+) -> bool {
+    if a < 2 || b < 2 || width == 0 || !width.is_multiple_of(16) {
+        return false;
+    }
+    let Some(bytes) = a.checked_mul(b).and_then(|n| n.checked_mul(width)) else {
+        return false;
+    };
+    if bytes > input.len()
+        || bytes > out.len()
+        || read != [width, a * width]
+        || write != [b * width, width]
+    {
+        return false;
+    }
+    let (strips, rows, step, stride) = if a < b { (a, b, 0, 1) } else { (b, a, 1, 0) };
+    (0..strips).all(|i| {
+        backend.copy_rows(
+            &input[i * read[step]..bytes],
+            &mut out[i * write[step]..bytes],
+            rows,
+            width,
+            [read[stride], write[stride]],
+        )
+    })
+}
+
 pub(super) fn shape(
     dims: &[usize; 5],
     read: &[usize; 5],
@@ -85,6 +123,57 @@ pub(super) fn copy(input: &[i8], output: &mut [i8], [batch, rows, cols]: [usize;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn channel_blocks_use_the_longer_axis_without_touching_padding() {
+        struct Rows;
+        impl super::super::BlockKernel for Rows {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                unreachable!()
+            }
+            fn copy_rows(
+                &self,
+                input: &[i8],
+                out: &mut [i8],
+                n: usize,
+                width: usize,
+                [read, write]: [usize; 2],
+            ) -> bool {
+                assert_eq!(n, 7);
+                for i in 0..n {
+                    out[i * write..][..width].copy_from_slice(&input[i * read..][..width]);
+                }
+                true
+            }
+        }
+        let input = core::array::from_fn::<_, { 7 * 3 * 32 }, _>(|i| (37 * i) as i8);
+        for (a, b) in [(3, 7), (7, 3)] {
+            let mut out = [77; 7 * 3 * 32 + 2];
+            let shape = [a, b, 32];
+            let read = [32, a * 32];
+            let write = [b * 32, 32];
+            assert!(!blocks(&input[1..], &mut out, shape, read, write, &Rows));
+            assert!(!blocks(&input, &mut out, shape, read, [1, 32], &Rows));
+            assert!(!blocks(
+                &input,
+                &mut out,
+                [a, usize::MAX, 32],
+                read,
+                write,
+                &Rows
+            ));
+            assert!(blocks(&input, &mut out[1..], shape, read, write, &Rows));
+            for i in 0..a {
+                for j in 0..b {
+                    assert_eq!(
+                        &out[1 + (i * b + j) * 32..][..32],
+                        &input[(j * a + i) * 32..][..32]
+                    );
+                }
+            }
+            assert_eq!([out[0], out[out.len() - 1]], [77, 77]);
+        }
+    }
+
     #[test]
     fn matrix_tiles_match_padded_batch_destinations_and_reject_nontransposes() {
         let dims = [2, 1, 3, 8, 12];

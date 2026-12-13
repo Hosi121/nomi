@@ -1643,18 +1643,29 @@ impl Op {
             } => {
                 let (inputs, out) = separate(arena, dst)?;
                 let input = inputs.get(src)?;
-                if dims[..3] == [1, 1, 1]
+                if dims[..2] == [1, 1]
                     && read[4] == 1
                     && write[4] == 1
                     && let Some(x) = input.get(from as usize..)
                     && let Some(o) = out.get_mut(to as usize..)
-                    && backend.copy_rows(
-                        x,
-                        o,
-                        dims[3] as usize,
-                        dims[4] as usize,
-                        [read[3] as usize, write[3] as usize],
-                    )
+                    && (if dims[2] == 1 {
+                        backend.copy_rows(
+                            x,
+                            o,
+                            dims[3] as usize,
+                            dims[4] as usize,
+                            [read[3] as usize, write[3] as usize],
+                        )
+                    } else {
+                        transpose::blocks(
+                            x,
+                            o,
+                            [dims[2] as usize, dims[3] as usize, dims[4] as usize],
+                            [read[2] as usize, read[3] as usize],
+                            [write[2] as usize, write[3] as usize],
+                            backend,
+                        )
+                    })
                 {
                     return Ok(());
                 }
