@@ -1452,8 +1452,12 @@ impl BlockKernel for Pie {
         if weights.as_ptr() as usize & 15 != 0 {
             return false;
         }
+        #[cfg(target_arch = "riscv32")]
+        let band = block.pointwise_band_small(out);
+        #[cfg(target_arch = "xtensa")]
+        let band = block.pointwise_band(out);
         if block.channels.lut.is_none_or(Lookup::is_relu)
-            && let Some(band) = block.pointwise_band(out)
+            && let Some(band) = band
         {
             let cache = nomi::qgraph::RangeCache::new();
             let sources = [band.input];
@@ -1464,7 +1468,7 @@ impl BlockKernel for Pie {
                 params.output_gap = (band.output_stride - band.lanes) as u32;
                 params.output_end = band.output.as_ptr_range().end;
                 // The padded filter has sixteen weights per tap. Each pixel
-                // stores only the eight or sixteen channels owned by this block.
+                // stores only the aligned, live channels owned by this block.
                 unsafe {
                     nomi_point_partial16(
                         &params,

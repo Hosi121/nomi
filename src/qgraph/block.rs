@@ -97,6 +97,23 @@ impl GatheredBlock<'_> {
     /// Offer a contiguous input band and a possibly strided output block for
     /// pointwise filters. The last pixel ends at its final live channel.
     pub fn pointwise_band<'a, 'b>(&'a self, out: &'b mut [i8]) -> Option<PointwiseBand<'a, 'b>> {
+        self.pointwise_band_impl(out, false)
+    }
+
+    /// Also accept one- and two-channel rows, and four-byte stores for
+    /// filters whose channel count is four modulo eight.
+    pub fn pointwise_band_small<'a, 'b>(
+        &'a self,
+        out: &'b mut [i8],
+    ) -> Option<PointwiseBand<'a, 'b>> {
+        self.pointwise_band_impl(out, true)
+    }
+
+    fn pointwise_band_impl<'a, 'b>(
+        &'a self,
+        out: &'b mut [i8],
+        small: bool,
+    ) -> Option<PointwiseBand<'a, 'b>> {
         let i = self.spec.input();
         let oc = self.spec.output().channels;
         if self.spec.kernel != [1, 1]
@@ -109,9 +126,12 @@ impl GatheredBlock<'_> {
             return None;
         }
         let lanes = (oc - self.first_channel).min(16);
-        if !oc.is_multiple_of(8) || !matches!(lanes, 8 | 16) {
-            return None;
-        }
+        let align = match (oc % 8, lanes) {
+            (0, 8 | 16) => 8,
+            (4, 4 | 16) if small => 4,
+            (_, 1 | 2) if small && oc == lanes => lanes,
+            _ => return None,
+        };
         let pixels = out.len() / oc;
         let start = self.first_row * i.width * i.channels;
         let input = self
@@ -120,7 +140,7 @@ impl GatheredBlock<'_> {
             .get(..pixels.checked_mul(i.channels)?)?;
         let dest = &mut out[self.first_channel..][..(pixels - 1) * oc + lanes];
         if !(input.as_ptr() as usize).is_multiple_of(16)
-            || !(dest.as_ptr() as usize).is_multiple_of(8)
+            || !(dest.as_ptr() as usize).is_multiple_of(align)
         {
             return None;
         }
@@ -1141,6 +1161,51 @@ mod tests {
                 );
                 assert_eq!(direct > 0, offset == 0);
                 assert_eq!(actual.as_slice(), expected.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn small_pointwise_bands_cover_only_the_live_aligned_stores() {
+        let image = Image {
+            channels: 16,
+            height: 1,
+            width: 3,
+        };
+        let input = super::super::Aligned([1; 3 * 16]);
+        for (oc, first, align) in [(1, 0, 1), (2, 0, 2), (4, 0, 4), (20, 0, 4), (20, 16, 4)] {
+            let block = GatheredBlock {
+                spec: Conv2d::new(image, oc, [1, 1], [1, 1], [0, 0], 1).unwrap(),
+                first_channel: first,
+                first_row: 0,
+                input: &input.0,
+                padded: 16,
+                channels: ChannelBlock {
+                    weights: &[],
+                    bias: &[0; 16],
+                    shifts: &[0; 16],
+                    rounding: Rounding::HalfEven,
+                    lut: None,
+                },
+            };
+            let mut dest = super::super::Aligned([77; 64]);
+            assert!(block.pointwise_band(&mut dest.0[..3 * oc]).is_none());
+            if align > 1 {
+                assert!(
+                    block
+                        .pointwise_band_small(&mut dest.0[1..][..3 * oc])
+                        .is_none()
+                );
+            }
+            let band = block.pointwise_band_small(&mut dest.0[..3 * oc]).unwrap();
+            assert_eq!(band.output.len(), 2 * oc + band.lanes);
+            for pixel in band.output.chunks_mut(band.output_stride) {
+                assert_eq!(pixel.as_ptr() as usize % align, 0);
+                pixel[..band.lanes].fill(0);
+            }
+            for (i, &byte) in dest.0.iter().enumerate() {
+                let live = i < 3 * oc && (first..first + 16).contains(&(i % oc));
+                assert_eq!(byte, if live { 0 } else { 77 });
             }
         }
     }

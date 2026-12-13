@@ -1424,11 +1424,35 @@ nomi_copy_rows:
         esp.zero.q q1
         esp.vmax.s8 q0, q0, q1
 .Lpartial_linear\@:
-        esp.vst.l.64.ip q0, a3, 8
         lw t4, 96(a0)
         li a4, 8
-        beq t4, a4, .Lpartial_done\@
-        esp.vst.h.64.ip q0, a3, 8
+        blt t4, a4, .Lsmall_store\@
+        bne t4, a4, .Lword_store\@
+        esp.vst.l.64.ip q0, a3, 8
+        j .Lpartial_done\@
+.Lword_store\@:
+        // Full blocks can share a row with a four-channel tail. In
+        // that case only four-byte alignment persists across pixels.
+        .irp lane,0,1,2,3
+            esp.movi.32.a q0, a4, \lane
+            sw a4, (4 * \lane)(a3)
+        .endr
+        addi a3, a3, 16
+        j .Lpartial_done\@
+.Lsmall_store\@:
+        esp.movi.32.a q0, a4, 0
+        add a3, a3, t4
+        andi a5, t4, 1
+        bnez a5, .Lbyte_store\@
+        andi a5, t4, 2
+        bnez a5, .Lhalf_store\@
+        sw a4, -4(a3)
+        j .Lpartial_done\@
+.Lbyte_store\@:
+        sb a4, -1(a3)
+        j .Lpartial_done\@
+.Lhalf_store\@:
+        sh a4, -2(a3)
 .Lpartial_done\@:
     .elseif \halfwords
         // A complete block can start two bytes into a row. Do not write
