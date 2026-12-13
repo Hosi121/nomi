@@ -152,7 +152,7 @@ fn word_row(
     let unit = 1i64 << shift;
     let logit = a.logit_scale * unit as f32;
     let mut acc = [0f32; 64];
-    let mut dots = [0i32; 64];
+    let mut dots = Aligned([0i32; 64]);
     let mut totals = Aligned([0i64; 64]);
     let mut peak = f32::NEG_INFINITY;
     let mut sum = 0.;
@@ -161,7 +161,7 @@ fn word_row(
         // Reuse a single tile for dots, floating scores and integer
         // weights. The rounded dot fits in i32 since width <= unit and
         // |q*k| <= 2^30.
-        let dots = &mut dots[..k.len() / q.len()];
+        let dots = &mut dots.0[..k.len() / q.len()];
         if !backend.attention_dots(q, k, true, dots) {
             for (result, key) in dots.iter_mut().zip(k.chunks_exact(q.len())) {
                 let dot: i64 = backend

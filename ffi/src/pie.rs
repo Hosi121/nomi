@@ -201,6 +201,8 @@ unsafe extern "C" {
         tiles: usize,
     );
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_split_weights(factors: *const u32, low: *mut i16, high: *mut i16, tiles: usize) -> u32;
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum_s16(
         totals: *mut i64,
         factors: *const i16,
@@ -1084,20 +1086,29 @@ impl BlockKernel for Pie {
             || !(8..=64).contains(&totals.len())
             || !totals.len().is_multiple_of(8)
             || totals.len() * 2 * factors.len() != values.len()
-            || (totals.as_ptr() as usize | values.as_ptr() as usize) & 15 != 0
+            || (totals.as_ptr() as usize | values.as_ptr() as usize | factors.as_ptr() as usize)
+                & 15
+                != 0
         {
             return false;
         }
-        // Split a nonnegative weight into two signed halfwords without
-        // rounding. Even 64 products of magnitude 2^30 fit in each sum.
+        // For a negative low halfword, add one to the upper halfword:
+        // w = low + high * 65536. For w < 2^30 the adjusted high fits i16.
+        // Even 64 products of magnitude 2^30 fit in each sum.
         let mut low = Buffer([0i16; 64]);
         let mut high = Buffer([0i16; 64]);
-        for (i, &weight) in factors.iter().enumerate() {
-            if weight >= 1 << 30 {
-                return false;
-            }
-            low.0[i] = (weight & 32767) as i16;
-            high.0[i] = (weight >> 15) as i16;
+        // Two input vectors per tile, one output vector in each scratch
+        // buffer. Reject any out-of-range coefficient before touching totals.
+        let used = unsafe {
+            nomi_split_weights(
+                factors.as_ptr(),
+                low.0.as_mut_ptr(),
+                high.0.as_mut_ptr(),
+                factors.len() / 8,
+            )
+        };
+        if used >= 1 << 30 {
+            return false;
         }
         let pitch = totals.len() * 2;
         let mut upper = Buffer([0i64; 8]);
@@ -1122,7 +1133,7 @@ impl BlockKernel for Pie {
                 );
             }
             for (v, &u) in group.iter_mut().zip(&upper.0) {
-                *v += u << 15;
+                *v += u << 16;
             }
         }
         true

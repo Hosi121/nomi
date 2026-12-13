@@ -159,6 +159,33 @@ nomi_weighted_sum:
     ret
     .size nomi_weighted_sum, .-nomi_weighted_sum
 
+// Deinterleave low and high halfwords, carrying the low sign into the
+// upper word. Return the bitwise OR of all input coefficients for bounds.
+    .section .text.nomi_split_weights, "ax", @progbits
+    .p2align 2
+    .global nomi_split_weights
+    .type nomi_split_weights, @function
+nomi_split_weights:
+    esp.zero.q q2
+    esp.zero.q q4
+    esp.lp.setup 0, a3, 1f
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q1, a0, 16
+    esp.orq q4, q4, q0
+    esp.orq q4, q4, q1
+    esp.vunzip.16 q0, q1
+    esp.vcmp.lt.s16 q3, q0, q2
+    esp.vsub.s16 q1, q1, q3
+    esp.vst.128.ip q0, a1, 16
+1:  esp.vst.128.ip q1, a2, 16
+    esp.movi.32.a q4, a0, 0
+    .irp i,1,2,3
+        esp.movi.32.a q4, a1, \i
+        or a0, a0, a1
+    .endr
+    ret
+    .size nomi_split_weights, .-nomi_split_weights
+
 // Eight INT16 value channels across a multiple of eight key rows. One
 // signed 64-bit accumulator per channel, no scaling or saturation.
     .section .text.nomi_weighted_sum_s16, "ax", @progbits

@@ -1648,15 +1648,17 @@ mod tests {
                 assert!(f.len().is_multiple_of(8));
                 assert_eq!(values.len(), 2 * acc.len() * f.len());
                 assert_eq!(acc.as_ptr() as usize % 16, 0);
+                assert_eq!(f.as_ptr() as usize % 16, 0);
                 // Each call produces a new subtotal, even on a reused tile.
                 acc.fill(0);
                 for (&weight, row) in f.iter().zip(values.chunks_exact(acc.len() * 2)) {
                     assert!(weight < 1 << 30);
-                    let low = i64::from((weight & 32767) as i16);
-                    let high = i64::from((weight >> 15) as i16);
+                    let low = i64::from(weight as i16);
+                    let high = i64::from((weight >> 16) as i16) + i64::from(low < 0);
+                    assert_eq!(low + (high << 16), i64::from(weight));
                     for (a, x) in acc.iter_mut().zip(row.chunks_exact(2)) {
                         let x = i64::from(i16::from_le_bytes([x[0] as u8, x[1] as u8]));
-                        *a += low * x + ((high * x) << 15);
+                        *a += low * x + ((high * x) << 16);
                     }
                 }
                 true
