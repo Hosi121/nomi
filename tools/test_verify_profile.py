@@ -40,8 +40,10 @@ from prepare_profile_audio import parse_capture
 from profile_report import export_html, model_summary
 from verify_espdl_catalog import CATALOG
 from verify_profile import (
+    CHECKPOINT,
     capture,
     catalog_rows,
+    interrupted_pair,
     pattern_bytes,
     reuse,
     run_engine,
@@ -290,6 +292,62 @@ class ProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed after host verification"):
                     run_engine(args, root, r, "espdl", source, b"data", image)
                 self.assertEqual(run.call_count, 2)
+
+    def test_interrupted_pair_rechecks_host_and_uart_and_runs_only_the_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack, model, image, ref = [root / name for name in ("pack", "model", "image", "ref")]
+            for path in (pack, model, image, ref):
+                path.write_bytes(path.name.encode())
+            pending = root / "pending"
+            args = Namespace(
+                output=pending, chip="s3", image=image, reference_image=ref, model=model,
+                esp_emu="esp-emu", timeout=30, reference_ops=True, check_ops=True,
+            )
+            host = fixture()
+            del host["nomi"]
+            host["model_sha256"] = sha(model.read_bytes())
+            host["pack_sha256"] = sha(pack.read_bytes())
+            def prepare(*_):
+                return copy.deepcopy(host), pack, b"data"
+
+            def interrupt(_, log, *rest):
+                if log.name == "espdl.log":
+                    raise KeyboardInterrupt
+                log.write_text(uart().replace("a" * 64, host["pack_sha256"]))
+
+            def finish(_, log, *rest):
+                self.assertEqual(log.name, "espdl.log")
+                log.write_text(reference_uart().replace("e" * 64, host["model_sha256"]))
+
+            with patch("verify_profile.prepare", side_effect=prepare):
+                with patch("verify_profile.run_guest", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    capture(args)
+                self.assertEqual(interrupted_pair(pending), pending)
+                self.assertFalse((pending / "report.json").exists())
+                args.resume_from = pending
+                with patch("verify_profile.run_guest", side_effect=finish) as guest:
+                    for file in (pending / "nomi.log", image, ref):
+                        args.output = root / ("different-" + file.name)
+                        data = file.read_bytes()
+                        file.write_bytes(data + b"changed")
+                        with self.assertRaisesRegex(ValueError, "checkpoint differs"):
+                            capture(args)
+                        self.assertIsNone(interrupted_pair(args.output))
+                        file.write_bytes(data)
+                    args.output = root / "different-host"
+                    with patch.dict(host, {"host_sha256": "a" * 64}), self.assertRaisesRegex(
+                        ValueError, "checkpoint differs"
+                    ):
+                        capture(args)
+                    guest.assert_not_called()
+                    args.output = root / "finished"
+                    capture(args)
+                    self.assertEqual(guest.call_count, 1)
+                self.assertTrue(load(args.output)["resumed_nomi"])
+                self.assertFalse((args.output / CHECKPOINT).exists())
+                (pending / "failure.json").write_text("{}")
+                self.assertIsNone(interrupted_pair(pending))
 
     def test_photo_output_is_bound_to_source_and_input_even_after_repacking(self):
         by_hash = {row["model_sha256"]: row for row in json.loads(CATALOG.read_text())["models"]}

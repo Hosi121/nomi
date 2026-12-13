@@ -16,6 +16,7 @@ from verify_profile import (
     SPEAKER,
     capture,
     error_message,
+    interrupted_pair,
     require,
     reuse,
     sha,
@@ -87,11 +88,12 @@ def run_one(task, row, pin):
     if previous and (previous / "report.json").is_file():
         reuse(task, previous, row, real_pin=pin)
         return "reused"
+    task.resume_from = interrupted_pair(previous)
     report = capture(task)
     require(report["model_sha256"] == row["model_sha256"], "catalog export changed during run")
     if pin:
         require((report["input_sha256"], report["output_sha256"]) == pin, "pinned input or output changed")
-    return "measured"
+    return "resumed" if task.resume_from else "measured"
 
 
 def run(args):

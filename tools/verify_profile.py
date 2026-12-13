@@ -206,6 +206,41 @@ def prepare(args, work):
     return report, pack, values
 
 
+CHECKPOINT = "nomi.checkpoint"
+
+
+def interrupted_pair(directory):
+    """Never resume a failed capture or use a checkpoint in place of a report."""
+    if (
+        directory
+        and (directory / CHECKPOINT).is_file()
+        and not any((directory / name).exists() for name in ("failure.json", "report.json"))
+    ):
+        return directory
+    return None
+
+
+def firmware_snapshot(image):
+    with image.open("rb") as file:
+        snapshot = file.read(MODEL + 1)
+    require(0 < len(snapshot) <= MODEL, "use a merged catalog image without an embedded model")
+    return snapshot
+
+
+def checkpoint(args, report, firmware_sha, log):
+    # Bind the log to the freshly checked host request including the pack,
+    # graph, input, outputs, probes, rounds, cores and emulator.
+    request = {k: v for k, v in report.items() if k != "nomi"}
+    return {
+        "format": "nomi-interrupted-pair-v1",
+        "request_sha256": sha(json.dumps(request, sort_keys=True).encode()),
+        "firmware_sha256": firmware_sha,
+        "reference_sha256": sha(firmware_snapshot(args.reference_image)),
+        "reference_ops": bool(getattr(args, "reference_ops", False)),
+        "log_sha256": sha(log),
+    }
+
+
 def run_engine(args, work, report, name, source, values, image):
     data = source.read_bytes()
     require(
@@ -215,9 +250,10 @@ def run_engine(args, work, report, name, source, values, image):
     prefix = struct.pack("<I12x", len(data)) if name == "nomi" else b""
     # A rebuild can replace the original image while the simulator is running.
     # Hash exactly the snapshot that is about to receive this request.
-    with image.open("rb") as file:
-        snapshot = file.read(MODEL + 1)
-    require(0 < len(snapshot) <= MODEL, "use a merged catalog image without an embedded model")
+    snapshot = firmware_snapshot(image)
+    if name == "espdl" and (args.output / CHECKPOINT).exists():
+        stamp = json.loads((args.output / CHECKPOINT).read_text())
+        require(sha(snapshot) == stamp["reference_sha256"], "ESP-DL firmware changed during paired capture")
     require(len(prefix) + len(data) <= PROFILE - MODEL, "model exceeds 16 MiB partition")
     require(REQUEST.size + len(values) <= 12 * 1024**2, "input exceeds profile partition")
     firmware = work / "merged-binary.bin"
@@ -240,10 +276,26 @@ def run_engine(args, work, report, name, source, values, image):
         )
         f.write(values)
     log = args.output / (name + ".log")
-    run_guest(work, log, args.chip, args.esp_emu, args.timeout, "nomi: profile done", "nomi: catalog bytes=")
+    previous = getattr(args, "resume_from", None) if name == "nomi" else None
+    if previous:
+        require(args.reference_image and interrupted_pair(previous), "need an interrupted paired capture")
+        raw = (previous / "nomi.log").read_bytes()
+        recorded = json.loads((previous / CHECKPOINT).read_text())
+        require(
+            recorded == checkpoint(args, report, sha(snapshot), raw),
+            "checkpoint differs from request, firmware or UART log",
+        )
+        log.write_bytes(raw)
+    else:
+        run_guest(work, log, args.chip, args.esp_emu, args.timeout, "nomi: profile done", "nomi: catalog bytes=")
     report[name] = parse_uart(log.read_text(errors="replace"))
     report[name]["firmware_sha256"] = sha(snapshot)
     check_engine(report, name)
+    if name == "nomi" and args.reference_image and not report[name]["watchdogs"]:
+        stamp = recorded if previous else checkpoint(args, report, report[name]["firmware_sha256"], log.read_bytes())
+        pending = args.output / (CHECKPOINT + ".tmp")
+        pending.write_text(json.dumps(stamp) + "\n")
+        pending.replace(args.output / CHECKPOINT)
     if name == "espdl":
         require(
             ("modules" in report[name]) == getattr(args, "reference_ops", False),
@@ -344,6 +396,8 @@ def capture(args):
                 stage = "espdl"
                 run_engine(args, work, report, "espdl", args.model, values, args.reference_image)
                 report["checks"].append("ESP-DL flash")
+                if getattr(args, "resume_from", None):
+                    report["resumed_nomi"] = True
                 if pairs := getattr(args, "require_match", None):
                     report["required_matches"] = pairs
                     check_matches(report, pairs)
@@ -357,6 +411,7 @@ def capture(args):
             reason = error_message(exc)
             failure = {"stage": stage, "error": reason, "capture": report}
             (args.output / "failure.json").write_text(json.dumps(failure, separators=(",", ":")) + "\n")
+            (args.output / CHECKPOINT).unlink(missing_ok=True)
             if stage != "nomi":
                 for core in report["cores"]:
                     trace(report, core, args.output / f"diagnostic-{core}c.json", reason)
@@ -426,6 +481,7 @@ def save_report(report, output):
     pending = output / "report.tmp"
     pending.write_text(json.dumps(report, separators=(",", ":")) + "\n")
     pending.replace(output / "report.json")
+    (output / CHECKPOINT).unlink(missing_ok=True)
 
 
 def check_budget(args, report):
@@ -457,8 +513,9 @@ def catalog_rows(args, row):
             report = reuse(task, previous, row)
             base["reused"] = "yes"
         else:
+            task.resume_from = interrupted_pair(previous)
             report = capture(task)
-            base["reused"] = "no"
+            base["reused"] = "nomi" if task.resume_from else "no"
         check_budget(args, report)
         results = []
         for core in report["cores"]:
@@ -602,6 +659,9 @@ def main():
     inputs.add_argument("--input", type=Path, help="raw quantized input, little-endian for INT16")
     run.add_argument("--expected", type=Path, help="additional trusted concatenated raw outputs")
     run.add_argument("--op", type=int, help="replay only this zero-based operator on its host arena snapshot")
+    run.add_argument(
+        "--resume-from", type=Path, help="recheck Nomi's completed log and rerun ESP-DL after interruption"
+    )
     show = commands.add_parser("show", help="recheck and display a saved measurement")
     show.add_argument("report", type=Path)
     for command in (run, show):

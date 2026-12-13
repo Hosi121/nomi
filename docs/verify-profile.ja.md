@@ -291,3 +291,5 @@ python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
 まず `--filter human_face_detect_msr` で 1 件を試せる。話者照合を含まない場合は `--audio-image` を省略できる。`--prepare-only` で推論の比較を始める前にモデルと入力を確認できる。話者照合の前処理だけはこの段階でも ESP-EMU で実行する。音声の特徴量は ESP-DL の公式 WAV から、画像は固定した bus.jpg または ESP-DL のサンプルから [変換手順](../tools/prepare_profile_photo.py) に沿って作る。画像は一部に切り出しを含む。同じテンソルを使う速度比較であり、検出精度や話者の識別率は評価しない。
 
 すべての出力先に新しいディレクトリを指定する。中断した場合は新しい出力先で同じコマンドに `--reuse-from "$b/runs"` を追加する。完了している計測はバイナリ、入力、出力と UART ログを照合してコピーし、未完了の分を実行する。ファームなどが変わったときは再利用を外して再測定する。全件では時間がかかるので `--jobs` で同時実行数を調整する。表示する時間はシミュレータ内の経過時間で、並列実行の待ち時間を含まない。
+
+ESP-DL と対にした計測で、Nomi の検証後にプロセスが中断すると `nomi.checkpoint` と `nomi.log` が残る。`run_profile_matrix.py` と `catalog` の `--reuse-from` はこの場合も使える。単体の `run` では出力先を変え、`--resume-from 中断した計測ディレクトリ` を付ける。ホストで再コンパイル・再推論し、入力や出力、ファーム、UART ログなどが一致した場合に ESP-DL だけを再実行する。途中の記録は集計に含めず、`failure.json` がある計測からは再開しない。
