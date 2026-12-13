@@ -255,6 +255,10 @@ def run_engine(args, work, report, name, source, values, image):
     # A rebuild can replace the original image while the simulator is running.
     # Hash exactly the snapshot that is about to receive this request.
     snapshot = firmware_snapshot(image)
+    if name == "nomi" and getattr(args, "pc_elf", None):
+        elf = args.pc_elf.read_bytes()
+        require(hashlib.sha256(elf).digest() in snapshot, "ELF hash missing from catalog firmware")
+        (work / "app.elf").write_bytes(elf)
     if name == "espdl" and (args.output / CHECKPOINT).exists():
         stamp = json.loads((args.output / CHECKPOINT).read_text())
         require(sha(snapshot) == stamp["reference_sha256"], "ESP-DL firmware changed during paired capture")
@@ -425,6 +429,10 @@ def capture(args):
             hint = reference_diagnostic(report, args.output / "diagnostic-reference.csv") if stage == "espdl" else ""
             raise ValueError(f"{reason}{hint} (see {args.output}/failure.json)") from exc
         save_report(report, args.output)
+        if getattr(args, "pc_elf", None):
+            from profile_pc import sample_operator
+
+            sample_operator(args, work, report)
         return report
 
 
@@ -665,6 +673,8 @@ def main():
     inputs.add_argument("--input", type=Path, help="raw quantized input, little-endian for INT16")
     run.add_argument("--expected", type=Path, help="additional trusted concatenated raw outputs")
     run.add_argument("--op", type=int, help="replay only this zero-based operator on its host arena snapshot")
+    run.add_argument("--pc-elf", type=Path, help="sample PCs in a separate --op replay using the firmware ELF")
+    run.add_argument("--pc-period", type=int, help="sample every N trace ticks with --pc-elf (default 3)")
     run.add_argument(
         "--resume-from", type=Path, help="recheck Nomi's completed log and rerun ESP-DL after interruption"
     )
@@ -815,6 +825,12 @@ def main():
             catalog(args)
             return
         if args.command == "run":
+            if args.pc_period is not None:
+                require(args.pc_elf and args.pc_period > 0, "positive --pc-period requires --pc-elf")
+            if args.pc_elf:
+                require(args.op is not None and args.cores != "both", "--pc-elf needs --op and --cores 1 or 2")
+                require(args.pc_elf.is_file(), f"missing application ELF: {args.pc_elf}")
+                args.check_ops = True
             report = capture(args)
         elif args.command == "show":
             report = load(args.report)
