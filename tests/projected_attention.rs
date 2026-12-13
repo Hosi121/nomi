@@ -1,8 +1,26 @@
 use nomi::{
     Error,
     attention::{ProjectedHead, QUERY_TILE, Shape},
-    conv::SerialPlanes,
+    conv::{PlaneExecutor, PlaneJob, SerialPlanes},
 };
+
+struct Reversed;
+
+impl PlaneExecutor for Reversed {
+    fn for_each(
+        &self,
+        output: &mut [f32],
+        plane: usize,
+        _: usize,
+        checkpoint: &mut dyn FnMut(),
+        job: &PlaneJob<'_>,
+    ) {
+        for (i, dst) in output.chunks_exact_mut(plane).enumerate().rev() {
+            checkpoint();
+            job(i, dst);
+        }
+    }
+}
 
 #[test]
 fn strided_projection_matches_true_rectangular_attention_and_preserves_output_padding() {
@@ -11,7 +29,15 @@ fn strided_projection_matches_true_rectangular_attention_and_preserves_output_pa
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         ((state >> 8) as f32 / 16777216. - 0.5) * 2.
     };
-    for (queries, keys, tile) in [(1, 1, 8), (17, 23, 16), (113, 37, 56)] {
+    for (queries, keys, tile) in [
+        (1, 1, 8),
+        (5, 3, 2),
+        (4, 4, 4),
+        (17, 23, 16),
+        (48, 64, 48),
+        (49, 66, 48),
+        (113, 37, 56),
+    ] {
         let h = ProjectedHead {
             queries,
             keys,
@@ -55,19 +81,23 @@ fn strided_projection_matches_true_rectangular_attention_and_preserves_output_pa
         let required = h.scratch_elements().unwrap();
         let mut scratch = vec![f32::NAN; required];
         let mut output = vec![123.5; h.channels * h.out_stride];
-        h.run([&q, &k, &v], &mut output, &mut scratch, 0.3, &SerialPlanes)
-            .unwrap();
-        for (a, b) in output
-            .chunks_exact(h.out_stride)
-            .zip(expected.chunks_exact(queries))
-        {
-            assert!(
-                a[..queries]
-                    .iter()
-                    .zip(b)
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-            );
-            assert!(a[queries..].iter().all(|&x| x == 123.5));
+        for executor in [&SerialPlanes as &dyn PlaneExecutor, &Reversed] {
+            scratch.fill(f32::NAN);
+            output.fill(123.5);
+            h.run([&q, &k, &v], &mut output, &mut scratch, 0.3, executor)
+                .unwrap();
+            for (a, b) in output
+                .chunks_exact(h.out_stride)
+                .zip(expected.chunks_exact(queries))
+            {
+                assert!(
+                    a[..queries]
+                        .iter()
+                        .zip(b)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+                assert!(a[queries..].iter().all(|&x| x == 123.5));
+            }
         }
         assert_eq!(
             h.run(

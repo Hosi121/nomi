@@ -114,11 +114,7 @@ impl ProjectedHead {
                     }
                 },
             );
-            for (j, row) in scores.chunks_exact(self.k_stride).enumerate() {
-                for (column, &score) in probabilities.chunks_exact_mut(self.tile).zip(row) {
-                    column[j] = score;
-                }
-            }
+            self.transpose(scores, probabilities, executor);
             project(probabilities, v, values, self.tile, executor)?;
             for (dst, src) in output
                 .chunks_exact_mut(self.out_stride)
@@ -128,6 +124,40 @@ impl ProjectedHead {
             }
         }
         Ok(())
+    }
+
+    // Give each worker whole key columns. Four adjacent reads per score
+    // row keep the stores contiguous within four independent destinations.
+    // A short final query tile only fills the live prefix of each column.
+    fn transpose(self, scores: &[f32], probabilities: &mut [f32], executor: &dyn PlaneExecutor) {
+        let grouped = self.keys / 4 * 4;
+        let (body, tail) = probabilities.split_at_mut(grouped * self.tile);
+        if !body.is_empty() {
+            executor.for_each(
+                body,
+                self.tile * 4,
+                self.tile.saturating_mul(8),
+                &mut || {},
+                &|group, out| {
+                    let (a, out) = out.split_at_mut(self.tile);
+                    let (b, out) = out.split_at_mut(self.tile);
+                    let (c, d) = out.split_at_mut(self.tile);
+                    let columns = a.iter_mut().zip(b).zip(c).zip(d);
+                    for (row, (((a, b), c), d)) in scores.chunks_exact(self.k_stride).zip(columns) {
+                        let values = &row[group * 4..][..4];
+                        *a = values[0];
+                        *b = values[1];
+                        *c = values[2];
+                        *d = values[3];
+                    }
+                },
+            );
+        }
+        for (i, column) in tail.chunks_exact_mut(self.tile).enumerate() {
+            for (out, row) in column.iter_mut().zip(scores.chunks_exact(self.k_stride)) {
+                *out = row[grouped + i];
+            }
+        }
     }
 }
 
