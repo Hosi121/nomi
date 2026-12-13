@@ -56,8 +56,8 @@ nomi_worker_t *nomi_worker_create(void) {
     return w;
 }
 
-// Called only during one locked inference. The queue publishes the remote
-// descriptor; the semaphore joins its output and result before Rust returns.
+// Called only while holding the worker lock. The queue publishes the remote
+// descriptor and the semaphore joins its output before the caller returns.
 void nomi_fork(nomi_worker_t *w, void (*run)(void *), void *remote) {
     const band_t band = {run, remote};
     xQueueSend(w->queue, &band, portMAX_DELAY);
@@ -66,6 +66,17 @@ void nomi_fork(nomi_worker_t *w, void (*run)(void *), void *remote) {
 void nomi_join(nomi_worker_t *w) {
     xSemaphoreTake(w->done, portMAX_DELAY);
     ++w->calls;
+}
+
+int32_t nomi_worker_pair(nomi_worker_t *w, void (*run)(void *), void *local, void *remote) {
+    if (!w || !run) return -1;
+    xSemaphoreTake(w->lock, portMAX_DELAY);
+    w->calls = 0;
+    nomi_fork(w, run, remote);
+    run(local);
+    nomi_join(w);
+    xSemaphoreGive(w->lock);
+    return 0;
 }
 
 extern int32_t nomi_i8_run_dispatched(nomi_worker_t *, const uint8_t *, size_t, int8_t *,

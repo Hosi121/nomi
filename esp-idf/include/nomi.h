@@ -61,10 +61,15 @@ int32_t nomi_i8_run_from_reader(const uint8_t *model, size_t bytes, int8_t *aren
 
 // CONFIG_NOMI_DUAL_CORE. Create on the inference task; the persistent worker
 // is pinned to the opposite core and reserves a 4096-byte stack. Independent
-// callers can share a worker; callbacks run on the caller and must not reenter
-// the same worker. Destroy only after all uses have returned.
+// callers can share a worker. Inference callbacks run on the caller. Do not
+// reenter the same worker. Destroy only after all uses have returned.
 typedef struct nomi_worker nomi_worker_t;
 nomi_worker_t *nomi_worker_create(void);
+// Run two independent jobs, one on the caller and one on the worker. Both
+// calls finish before returning. The worker callback shares the 4096-byte
+// stack used by inference. No callback may acquire this worker recursively.
+// Returns -1 for a missing worker or function, otherwise zero.
+int32_t nomi_worker_pair(nomi_worker_t *worker, void (*run)(void *), void *local, void *remote);
 // Diagnostic replay with a fresh reader. Pass NULL worker for serial execution.
 // observe borrows each operator's output only during the callback. Do not
 // modify or retain it. Clear the arena first for repeatable partial writes.
