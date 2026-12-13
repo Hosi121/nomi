@@ -164,20 +164,34 @@ pub fn nearest_i32(value: f32) -> i32 {
 }
 
 /// Convert a signed accumulator with one final RNE conversion on RV32F.
-/// Discard at most six bits per step. When a value no longer fits i32,
-/// it has at least 32 significant bit positions, so at least 26 remain.
+/// Select the first multiple of six that makes the value fit i32.
+/// The previous shift would leave at least 32 significant bit positions,
+/// so at least 26 remain. All shifts are constant on RV32.
 /// The low bit is sticky, strictly below the 24-bit significand and its
 /// rounding bit. This preserves both sides of every tie, including for
 /// negative values. Multiplication by a power of two is exact here.
 #[cfg(any(test, all(feature = "p4", target_arch = "riscv32")))]
 #[inline(always)]
-pub fn accumulator_f32(mut x: i64) -> f32 {
-    let mut scale = 1.0;
-    while i64::from(x as i32) != x {
-        x = (x >> 6) | i64::from(x & 63 != 0);
-        scale *= 64.0;
+pub fn accumulator_f32(x: i64) -> f32 {
+    #[inline(always)]
+    fn scaled<const N: u32>(x: i64) -> f32 {
+        let sticky = i32::from(x & ((1i64 << N) - 1) != 0);
+        ((x >> N) as i32 | sticky) as f32 * (1u64 << N) as f32
     }
-    (x as i32 as f32) * scale
+    if i64::from(x as i32) == x {
+        return x as i32 as f32;
+    }
+    let high = (x >> 32) as i32;
+    // Mask out sign extension. A shift by N is sufficient when fewer
+    // than N bits of the high word differ from the sign.
+    match high ^ (high >> 31) {
+        0..=31 => scaled::<6>(x),
+        32..=2047 => scaled::<12>(x),
+        2048..=131071 => scaled::<18>(x),
+        131072..=8388607 => scaled::<24>(x),
+        8388608..=536870911 => scaled::<30>(x),
+        _ => scaled::<36>(x),
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +201,13 @@ fn accumulator_rounds_once() {
     check(i64::MIN);
     check(i64::MAX);
     check(0);
+    for shift in [0, 6, 12, 18, 24, 30] {
+        for d in -3..=3 {
+            let edge = 1i64 << (31 + shift);
+            check(edge + d);
+            check(-edge + d);
+        }
+    }
     for exponent in 23..63 {
         let base = 1i64 << exponent;
         let ulp = base >> 23;
