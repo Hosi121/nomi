@@ -84,12 +84,39 @@ def rotary_data(attrs, mode, pack, snapshot, *, packed=False):
     return info, bytes(data), bytes(expected)
 
 
+def prelu_data(attrs, mode, pack, snapshot):
+    """Exercise all signed inputs at every actual slope, with distinct adjacent lanes."""
+    start, end = checked_source(attrs["src"], attrs["dst"], len(snapshot))
+    bank = operator_bank(pack)
+    offset, channels = (attrs["alpha"][k] for k in ("start", "len"))
+    require(channels > 0 and 0 <= offset <= len(bank) - channels, "invalid PReLU slopes")
+    positive, negative = attrs["positive"], attrs["negative"]
+    require(-31 <= positive <= 31 and -31 <= negative <= 31, "invalid PReLU shifts")
+    count = end - start
+    require(count == attrs["dst"]["len"] and count % channels == 0, "inconsistent PReLU dimensions")
+    require(count >= 256 * channels, "need 256 pixels to exercise every PReLU channel")
+    slopes = bank[offset : offset + channels].cast("b")
+    inputs, outputs = bytearray(), bytearray()
+    for row in range(256):
+        for channel, slope in enumerate(slopes):
+            x = (row + channel) % 256 - 128
+            y = round_shift(x, positive, mode) if x >= 0 else round_shift(x * slope, negative, mode)
+            inputs.append(x & 255)
+            outputs.append(min(127, max(-128, y)) & 255)
+    copies = (count + len(inputs) - 1) // len(inputs)
+    info = {"op": "PRelu", "domain": 256, "samples": count, "channels": channels, "input_width": 1, "output_width": 1}
+    values = snapshot[:start] + (inputs * copies)[:count] + snapshot[end:]
+    return info, values, bytes((outputs * copies)[:count])
+
+
 def sweep_data(op, mode, pack, snapshot):
     """Replace only the selected source. Compute every expected result using unbounded Python integers."""
     name, _, attrs = describe(op)
     require(mode in ("HalfEven", "HalfUp"), "unknown rounding mode")
     if name in ("Transformer.Rotary", "Transformer.RotaryKeys"):
         return rotary_data(attrs, mode, pack, snapshot, packed=name.endswith("Keys"))
+    if name == "PRelu":
+        return prelu_data(attrs, mode, pack, snapshot)
     iw = ow = 2
     if name == "Wide.Requant":
         iw, ow = 1 + attrs["input16"], 1 + attrs["output16"]
@@ -128,7 +155,7 @@ def sweep_data(op, mode, pack, snapshot):
 
     else:
         raise ValueError(
-            "sweep supports Transformer.Rotary, Transformer.RotaryKeys, Tensor.Clip, Wide.Requant, Wide.Lookup "
+            "sweep supports PRelu, Transformer.Rotary, Transformer.RotaryKeys, Tensor.Clip, Wide.Requant, Wide.Lookup "
             "and a Wide.Binary square with identical operands"
         )
 
@@ -159,6 +186,10 @@ def check_sweep(info, expected, actual):
     offset = first * width
     want = int.from_bytes(expected[offset : offset + width], "little", signed=True)
     got = int.from_bytes(actual[offset : offset + width], "little", signed=True)
+    if info["op"] == "PRelu":
+        row, channel = divmod(first, info["channels"])
+        x = (row + channel) % n - n // 2
+        raise ValueError(f"pixel {row} channel {channel} with x={x} expected {want}, host returned {got}")
     if info["op"] in ("Transformer.Rotary", "Transformer.RotaryKeys"):
         row, column = divmod(first, info["row_width"])
         if info["op"] == "Transformer.RotaryKeys":

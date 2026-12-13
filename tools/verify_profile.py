@@ -381,6 +381,8 @@ def sweep_operator(args):
             raise
         (args.output / "sweep.json").write_text(json.dumps(report, separators=(",", ":")) + "\n")
         domain = "INT8 pairs across positions" if "row_width" in info else "signed inputs"
+        if info["op"] == "PRelu":
+            domain += f" in each of {info['channels']} channels"
         print(
             f"verified #{args.op} {info['op']} | all {info['domain']} {domain} | "
             f"{mode} | integer reference, host and ESP-EMU {args.chip} {args.cores} core modes"

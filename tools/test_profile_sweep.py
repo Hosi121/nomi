@@ -5,6 +5,39 @@ from profile_sweep import check_sweep, lookup_table, round_shift, sweep_data
 
 
 class SweepTests(unittest.TestCase):
+    def test_prelu_exercises_signed_slopes_and_shifts_in_every_lane(self):
+        data = struct.pack("<8s16xIII", b"NOMIQ801", 1, 1, 4).ljust(64, b"\0") + bytes([5, 1, 255, 128])
+        count = 257 * 3
+        params = {
+            "src": {"start": 2, "len": count},
+            "dst": {"start": 2 + count, "len": count},
+            "alpha": {"start": 1, "len": 3},
+            "positive": -1,
+            "negative": 1,
+        }
+        op = {"PRelu": params}
+        original = b"z" * (2 + 2 * count)
+        info, values, expected = sweep_data(op, "HalfEven", data, original)
+        self.assertEqual(values[:2] + values[2 + count :], b"z" * (2 + count))
+        for i in range(3):
+            self.assertEqual(len(set(values[2 + i : 2 + count : 3])), 256)
+        self.assertEqual(struct.unpack_from("3b", expected), (-64, 64, 127))
+        self.assertEqual(struct.unpack_from("3b", expected, 127 * 3), (0, 0, 2))
+        self.assertEqual(expected[255 * 3 : 256 * 3], bytes([127, 64, 127]))
+        self.assertEqual(expected[-3:], expected[:3])
+        _, _, up = sweep_data(op, "HalfUp", data, original)
+        self.assertEqual((expected[125 * 3 + 1], up[125 * 3 + 1]), (1, 1))
+        self.assertEqual((expected[126 * 3 + 1], up[126 * 3 + 1]), (0, 1))
+        with self.assertRaisesRegex(ValueError, "pixel 126 channel 1 with x=-1"):
+            i = 126 * 3 + 1
+            check_sweep(info, expected, expected[:i] + b"\1" + expected[i + 1 :])
+        params["src"]["len"] = params["dst"]["len"] = 255 * 3
+        with self.assertRaisesRegex(ValueError, "256 pixels"):
+            sweep_data(op, "HalfUp", data, original)
+        params["alpha"]["start"] += 1
+        with self.assertRaisesRegex(ValueError, "invalid PReLU slopes"):
+            sweep_data(op, "HalfEven", data, original)
+
     def test_rotary_keys_reorder_only_full_groups_and_report_the_original_pair(self):
         # Identity rotation with a one-row remainder in every head.
         tokens = 1025
