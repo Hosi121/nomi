@@ -241,6 +241,11 @@ class Captures(unittest.TestCase):
 
     def test_reject_inconsistent_profiles(self):
         for change in (
+            ("starting model=depth", "starting model=other"),
+            ("starting model=depth", "ready"),
+            ("file=1", "file=1 calls=-1"),
+            ("file=1", "file=1 seeks=-2"),
+            ("read_us=32", "read_us=53"),
             ("parallel_jobs=3", "parallel_jobs=-1"),
             ("cores=2", "cores=1"),
             ("model_read=100", "model_read=101"),
@@ -262,6 +267,24 @@ class Captures(unittest.TestCase):
             s for s in UART.splitlines() if "phase=" not in s and "file=" not in s
         )
         self.assertEqual(bench.measurement(plain, "depth", 2)["elapsed_us"], 1000)
+
+    def test_reject_boot_faults_even_if_the_final_bytes_match(self):
+        cold = "rst:0x1 (POWERON)\n" + UART
+        self.assertEqual(bench.measurement(cold, "depth", 2)["elapsed_us"], 1000)
+        for fault in (
+            "rst:0x3 (SW_RESET)",
+            "E (12) task_wdt: Task watchdog got triggered",
+            "Guru Meditation Error",
+            "Core 0 register dump:",
+        ):
+            log = cold.replace("I (20)", fault + "\nI (20)", 1)
+            with (
+                self.subTest(fault=fault),
+                self.assertRaisesRegex(ValueError, "UART line 3"),
+            ):
+                bench.measurement(log, "depth", 2)
+        with self.assertRaisesRegex(ValueError, "restart"):
+            bench.measurement("rst:0x1\n" + cold, "depth", 2)
 
 
 if __name__ == "__main__":

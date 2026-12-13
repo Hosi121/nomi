@@ -73,6 +73,9 @@ with tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp
             str(args.timeout),
             "--marker",
             "nomi: model output ready",
+            "--fail-on-reset",
+            "--reject-marker",
+            "task_wdt:",
         ]
     )
     try:
@@ -81,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp
 
     finally:
         if monitor.poll() is None:
-            # Let check_qemu reap the separate emulator process group before deleting its card.
+            # Let check_qemu reap the emulator before deleting its card.
             monitor.terminate()
             monitor.wait()
         if (work / "verification.log").exists():

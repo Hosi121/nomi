@@ -47,6 +47,9 @@ def validate_sample(sample):
     traffic = {}
     for f in files:
         require(f, "file read_bytes write_bytes read_us write_us")
+        for key in ("calls", "seeks"):
+            if key in f:
+                require(f, key)
         if f["file"] in traffic:
             raise ValueError("duplicate file counters")
         traffic[f["file"]] = f
@@ -69,17 +72,32 @@ def validate_sample(sample):
             or phase["read_us"] + phase["write_us"] > phase["elapsed_us"]
         ):
             raise ValueError(f"inconsistent counters in phase {name}")
-    if sum(p["elapsed_us"] for p in stages.values()) > total:
+    covered = sum(p["elapsed_us"] for p in stages.values())
+    if covered > total:
         raise ValueError("named phases exceed the inference interval")
-    if sum(f["read_us"] + f["write_us"] for f in files) > total:
+    io = sum(f["read_us"] + f["write_us"] for f in files)
+    if io > total:
         raise ValueError("file callbacks exceed the inference interval")
     for kind in ("read_us", "write_us"):
         if sum(p[kind] for p in stages.values()) > sum(f[kind] for f in files):
             raise ValueError(f"phases exceed total {kind}")
+    covered_io = sum(p["read_us"] + p["write_us"] for p in stages.values())
+    if io - covered_io > total - covered:
+        raise ValueError("unattributed file callbacks exceed time outside named phases")
 
 
 def measurement(log, name, cores):
     lines = re.sub(r"\x1b\[[\d;]*m", "", log).splitlines()
+    booted = False
+    for number, line in enumerate(lines, 1):
+        reset = line.lstrip().startswith("rst:")
+        if "task_wdt:" in line:
+            raise ValueError(f"task watchdog invalidates SD timing at UART line {number}")
+        if (reset and booted) or any(
+            fault in line for fault in ("Guru Meditation", "panic'ed", "abort() was called", "register dump:")
+        ):
+            raise ValueError(f"crash or restart at UART line {number}")
+        booted |= reset or "nomi:" in line
 
     def one(marker):
         hits = [i for i, line in enumerate(lines) if marker in line]
@@ -87,20 +105,26 @@ def measurement(log, name, cores):
             raise ValueError(f"expected a single {marker} record")
         return hits[0]
 
+    start = one("nomi: starting model=")
     result = one("nomi: model=")
     dispatch = one("nomi: cores=")
     counts = counters(lines[result])
     workers = counters(lines[dispatch])
     if (
-        not dispatch < result < one("nomi: model output ready")
+        not start < dispatch < result < one("nomi: model output ready")
+        or not lines[start].rstrip().endswith(f"nomi: starting model={name}")
         or f"nomi: model={name} rc=" not in lines[result]
         or counts.get("rc") != 0
         or workers.get("cores") != cores
-        or sum("nomi: starting model=" in s for s in lines) > 1
     ):
         raise ValueError("incomplete inference or unexpected worker configuration")
     del counts["rc"]
     counts["parallel_jobs"] = workers.get("parallel_jobs")
+    for index, line in enumerate(lines):
+        if "nomi: phase=" in line and not start < index < dispatch:
+            raise ValueError("phase outside the SD profile")
+        if "nomi: file=" in line and not dispatch < index < result:
+            raise ValueError("file counters outside the SD profile")
     profile = [counters(s) for s in lines if "nomi: file=" in s]
     if profile:
         counts["files"] = profile
