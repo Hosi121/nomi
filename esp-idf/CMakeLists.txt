@@ -63,13 +63,21 @@ add_prebuilt_library(nomi_rust "${archive}")
 add_dependencies(nomi_rust nomi_rust_build)
 # Resolve IDF's integer intrinsics with its ilp32f libgcc before scanning the
 # Rust staticlib (which also bundles compiler-builtins archive members).
+set(nomi_abi)
 if(IDF_TARGET STREQUAL "esp32p4")
+    set(nomi_abi -march=rv32imafc -mabi=ilp32f)
     execute_process(
-        COMMAND "${CMAKE_C_COMPILER}" -march=rv32imafc -mabi=ilp32f -print-libgcc-file-name
+        COMMAND "${CMAKE_C_COMPILER}" ${nomi_abi} -print-libgcc-file-name
         OUTPUT_VARIABLE p4_libgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "${p4_libgcc}")
 endif()
-target_link_libraries(${COMPONENT_LIB} INTERFACE nomi_rust)
+# Resolve C/C++ math calls with the same newlib as an IDF-only app.
+# Rust compiler-builtins also exports weak logf, cosf, etc. If its archive
+# is scanned first, merely linking Nomi changes ESP-DL audio features.
+execute_process(
+    COMMAND "${CMAKE_C_COMPILER}" ${nomi_abi} -print-file-name=libm.a
+    OUTPUT_VARIABLE nomi_libm OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+target_link_libraries(${COMPONENT_LIB} INTERFACE "${nomi_libm}" nomi_rust)
 if(pie_src)
     add_library(nomi_pie STATIC "${CMAKE_CURRENT_LIST_DIR}/${pie_src}")
     target_link_libraries(${COMPONENT_LIB} INTERFACE nomi_pie)
