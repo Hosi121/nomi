@@ -1120,6 +1120,23 @@ nomi_rne_begin nomi_depth_rows16
 4:
 nomi_rne_end nomi_depth_rows16
 
+// A group with a zero unsigned maximum cannot affect any of the sums.
+// Move by a whole 16x16 block even when the products are skipped.
+.macro nomi_value_group factors, active
+    beqz \active, .Lempty\@
+    mv a0, a1
+    esp.vld.128.ip q4, a0, 16
+    esp.vld.128.ip q5, a0, 16
+    .irp lane,0,2,4,6,8,10,12
+        esp.vsmulas.s8.qacc.ld.incp q4, a0, q4, \factors, \lane
+        esp.vsmulas.s8.qacc.ld.incp q5, a0, q5, \factors, (\lane+1)
+    .endr
+    esp.vsmulas.s8.qacc q4, \factors, 14
+    esp.vsmulas.s8.qacc q5, \factors, 15
+.Lempty\@:
+    addi a1, a1, 256
+.endm
+
 // 64 signed factors and four 64x16 matrices, one per output vector.
 // Reuse the same registers for query/key dots and the weighted values.
 // a3 skips any remaining rows between complete matrices. Neither load
@@ -1137,6 +1154,14 @@ nomi_attention_project64:
     // The query path starts at zero. The value path loads the running
     // sums. Branch once per projection, outside the four vector groups.
     beqz a4, 2f
+    esp.max.u8.a q0, t4
+    esp.max.u8.a q1, t5
+    esp.max.u8.a q2, t6
+    esp.max.u8.a q3, t3
+    beqz t4, .Lpartial_values
+    beqz t5, .Lpartial_values
+    beqz t6, .Lpartial_values
+    beqz t3, .Lpartial_values
     .option push
     .option norvc
     .irp accumulate,1,0
@@ -1174,6 +1199,23 @@ nomi_attention_project64:
         ret
     .endr
     .option pop
+.Lpartial_values:
+    esp.ld.qacc.l.l.128.ip a2, 16
+    esp.ld.qacc.l.h.128.ip a2, 16
+    esp.ld.qacc.h.l.128.ip a2, 16
+    esp.ld.qacc.h.h.128.ip a2, -48
+    nomi_value_group q0, t4
+    nomi_value_group q1, t5
+    nomi_value_group q2, t6
+    nomi_value_group q3, t3
+    esp.st.qacc.l.l.128.ip a2, 16
+    esp.st.qacc.l.h.128.ip a2, 16
+    esp.st.qacc.h.l.128.ip a2, 16
+    esp.st.qacc.h.h.128.ip a2, 16
+    add a1, a1, a3
+    addi a5, a5, -1
+    bnez a5, .Lpartial_values
+    ret
     .size nomi_attention_project64, .-nomi_attention_project64
 
 // Accumulate a final single key's value across four 16-channel strips.
