@@ -104,7 +104,7 @@ impl Projection16<'_> {
     }
 }
 
-// Gather eight clipped RGB windows once for all output channels. A 3x3
+// Gather clipped RGB windows once for all output channels. A 3x3
 // INT16 filter has 54 live bytes. Its zero tail allows four aligned loads.
 #[inline(never)]
 fn rgb_windows(
@@ -115,7 +115,9 @@ fn rgb_windows(
     mut project: impl FnMut(&[u8], &mut [u8]) -> bool,
 ) -> bool {
     const WIDTH: usize = 64;
-    const BATCH: usize = 8;
+    // The P4 reuses each filter setup for 16 windows (1 KiB of
+    // scratch). Keep the smaller 512-byte tile on the S3.
+    const BATCH: usize = if cfg!(target_arch = "riscv32") { 16 } else { 8 };
     let mut tile = super::Aligned([0u8; WIDTH * BATCH]);
     let i = spec.input();
     let o = spec.output();
@@ -129,11 +131,20 @@ fn rgb_windows(
             let y = pixel / o.width * sy;
             let x = pixel % o.width * sx;
             let start = x.saturating_sub(px);
+            if x >= px && start + 3 <= i.width && y >= py && y - py + 3 <= i.height {
+                // A complete INT16 RGB row always has 18 bytes. The last
+                // ten bytes of the aligned patch stay zero across batches.
+                let pitch = i.width * 6;
+                let src = ((y - py) * i.width + start) * 6;
+                let window = &input[src..][..2 * pitch + 18];
+                patch[..18].copy_from_slice(&window[..18]);
+                patch[18..36].copy_from_slice(&window[pitch..][..18]);
+                patch[36..54].copy_from_slice(&window[2 * pitch..]);
+                continue;
+            }
             let skip = px.saturating_sub(x).min(3);
             let bytes = 6 * (3 - skip).min(i.width.saturating_sub(start));
-            if bytes < 18 || y < py || y - py + 3 > i.height {
-                patch[..54].fill(0);
-            }
+            patch[..54].fill(0);
             if bytes > 0 {
                 for ky in 0..3 {
                     let row = (y + ky).wrapping_sub(py);
