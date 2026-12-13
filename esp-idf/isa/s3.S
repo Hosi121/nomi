@@ -389,11 +389,14 @@ nomi_narrow_i16:
 1:  ee.vst.128.ip \hi, a5, 16
     ret.n
 .endm
-.Lbank_full:
+.macro nomi_gather_bank
     ee.zero.q q7
     ee.vzip.8 q0, q7
     nomi_gather_words q0, q1
     nomi_gather_words q7, q2
+.endm
+.Lbank_full:
+    nomi_gather_bank
     bbsi a7, 1, .Lhigh_pair
     nomi_store_lookup_pair q0, q7
 .Lhigh_pair:
@@ -426,12 +429,33 @@ nomi_narrow_i16:
     .p2align 2
     .global nomi_lut16
     .type nomi_lut16, @function
+.macro nomi_lut_column low, high, selected
+    loopnez a12, 1f
+    ee.vld.128.ip q0, a3, 16
+    nomi_gather_bank
+    ee.vunzip.8 \low, \high
+    ee.vst.128.ip \selected, a5, 16
+1:  retw
+.endm
 nomi_lut16:
     entry sp, 16
     mov a12, a5
     mov a5, a4
     mov a14, a6
     mov a6, a2
+    bgei a14, 4, .Lcompact_bulk
+    // The selected column is common to every sixteen-byte chunk.
+    bbsi a14, 1, .Lupper_columns
+    bbsi a14, 0, .Lcolumn1
+    nomi_lut_column q0, q7, q0
+.Lcolumn1:
+    nomi_lut_column q0, q7, q7
+.Lupper_columns:
+    bbsi a14, 0, .Lcolumn3
+    nomi_lut_column q1, q2, q1
+.Lcolumn3:
+    nomi_lut_column q1, q2, q2
+.Lcompact_bulk:
     nomi_prepare_lut
     loopnez a12, 1f
     ee.vld.128.ip q0, a3, 16
@@ -1183,6 +1207,8 @@ nomi_weight_squares:
     .if !\partial
         l32i a8, a2, 112
         beqz a8, .Lpoint_dense\@
+        l32i a7, a2, 116
+        blti a7, 4, .Lpoint_bank\@
     .endif
 5:  nomi_load_bias
     nomi_strip_first
@@ -1209,6 +1235,29 @@ nomi_weight_squares:
     j 5b
 6:  retw
     .if !\partial
+// The word gather preserves the shift, column, strides and loop count.
+// Keep a0 across the strip, and call the known lookup layout directly.
+.Lpoint_bank\@:
+    mov a10, a6
+    mov a6, a8
+    mov a14, a0
+    l8ui a8, a2, 64
+    l32i a9, a2, 104
+.Lbank_pixel\@:
+    nomi_load_bias
+    mov a4, a15
+    nomi_strip_first
+    nomi_strip_tiles a11
+    add a3, a3, a12
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
+    ee.srcmb.s8.qacc q0, a8, 0
+    call0 .Lbank_full
+    add a5, a5, a9
+    addi a10, a10, -1
+    bnez a10, .Lbank_pixel\@
+    mov a0, a14
+    retw
 // A floor of -128 leaves linear outputs unchanged. Keep the floor,
 // common shift and both strides across the entire strip.
 .Lpoint_dense\@:
