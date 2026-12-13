@@ -185,6 +185,27 @@ python3 "$v" choose "$dir/profile" "$dir/small" --max-arena-bytes 2000000
 python3 "$v" html "$dir/small" --baseline "$dir/profile" --allow-plan-change --output "$dir/small.html"
 ```
 
+### P4 で WAV から埋め込みまでを比べる
+
+上で設定した `b`、`sv`、`wav`、`seconds` を使う。実行するパックはホストでコンパイルするか、同じモデルを `tune` で選んだ `selected/model.q8` を使う。入力をアリーナに置く `full` と `small` に対応する。
+
+```sh
+mkdir -p "$b/pipeline"
+idf.py -C tests/speaker_input -B "$b/pipeline" -D IDF_TARGET=esp32p4 \
+  -D SDKCONFIG="$b/pipeline/sdkconfig" -D NOMI_CATALOG_ESPDL="$espdl" \
+  -D NOMI_SPEAKER_PIPELINE=ON build merge-bin
+pack="$b/speaker-${seconds}s.q8"
+target/release/nomi-host compile-espdl-small p4 "$sv" "$pack"
+python3 tools/prepare_profile_audio.py "$espdl" "$b/pipeline/merged-binary.bin" \
+  "$wav" "$dir/pipeline" --seconds "$seconds" --compare-pack "$pack"
+```
+
+同じファームに二つの経路を入れ、メモリ上の WAV のデコードから 512 B の埋め込みまで連続して測る。ESP-DL は公式の前処理とマルチコア推論を使う。Nomi は ESP-DL のフィルタバンクを 2 個用意し、フレームの処理とメル帯域ごとの平均値の減算を 2 コアで分担する。末尾の全サンプルがゼロ埋めのフレームは 1 回だけ計算する。どちらも起動、モデルの準備、ハッシュ計算、埋め込みの正規化、類似度の計算は含めない。
+
+`audio.json` の `pipeline` に初回を除く 3 回の前処理・推論・合計時間をマイクロ秒単位で記録する。各欄の中央値は独立に求める。初回を含む全埋め込みと、別の検証走行での入力テンソルを照合する。公式 WAV は保存済みの正解も使う。リンク時に Rust の静的ライブラリ内の数学関数が ESP-IDF の関数より先に選ばれると、両経路の特徴量が同じようにずれる場合がある。IDF コンポーネントは C/C++ の数学関数を先に解決する。
+
+アプリからは [nomi_speaker.hpp](../esp-idf/include/nomi_speaker.hpp) の `nomi::SpeakerInput::prepare` に、16 kHz モノラルの PCM16、パックの入力指数、互いに重ならない作業領域と出力を渡す。`CONFIG_NOMI_DUAL_CORE=y` と `REQUIRES esp-idf esp-dl` が必要。`SpeakerInput` は同時に処理する音声ごとに用意する。[計測用の実装](../tests/speaker_input/main/pipeline.cpp) は推論開始まで空いているアリーナの一部を作業領域に使い、同じワーカーで推論する。
+
 ## 単一の演算にすべての入力値を通す
 
 話者照合の分散計算では、最終的な 512 バイトが一致していても、途中の二乗が 1 だけずれることがある。たとえば `8194 × 8194 / 65536` は最後に一度だけ丸めれば 1025 だが、積を先に FP32 にすると 1024 に丸められる。次のコマンドでこの層だけを取り出し、符号付き INT16 の 65,536 値すべてを検査できる。

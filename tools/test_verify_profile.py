@@ -41,7 +41,7 @@ from inference_profile import (
     trace,
     validate,
 )
-from prepare_profile_audio import parse_capture
+from prepare_profile_audio import parse_capture, parse_pipeline
 from profile_pack import convolution_digest, lookup_digest
 from profile_report import export_html, model_summary
 from verify_espdl_catalog import CATALOG
@@ -428,6 +428,37 @@ class ProfileTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 read(bad)
+
+    def test_speaker_pipeline_checks_features_and_every_embedding_before_timing(self):
+        pack, features, embedding = (sha(s) for s in (b"pack", b"input", b"output"))
+
+        def trials(name):
+            return [f"pipeline {name} {i} {10 + i} {20 + 2 * i} {embedding}" for i in range(4)]
+
+        lines = trials("espdl") + [f"pack {pack} 2048", f"features {features}"] + trials("nomi")
+        text = "\n".join(lines + ["worker 3 1024", "I (7) nomi: audio done"])
+        result = parse_pipeline(text, pack, features, embedding)
+        self.assertEqual(result["worker_free_bytes"], 1024)
+        self.assertEqual(result["arena_bytes"], 2048)
+        for name in ("espdl", "nomi"):
+            self.assertEqual([s["total_us"] for s in result[name]], [22, 24, 26])
+            self.assertEqual(result[name][1]["inference_us"], 12)
+        for bad in (
+            text.replace(pack, features),
+            text.replace(features, embedding),
+            text.replace(embedding, features, 1),
+            text.replace(lines[-1], lines[-1].replace(embedding, pack)),
+            text.replace(lines[1], lines[2]),
+            text.replace(lines[3], ""),
+            text.replace("11 22", "11 10"),
+            text.replace("worker 3", "worker 0"),
+            text.replace("worker 3 1024", "worker 3 0"),
+            text + "\ntask_wdt:",
+            text + "\n" + lines[-1],
+            text.replace("audio done", "incomplete"),
+        ):
+            with self.assertRaises(ValueError):
+                parse_pipeline(bad, pack, features, embedding)
 
     def test_speaker_output_pin_matches_the_input_hash_not_the_filename(self):
         row = json.loads((CATALOG.parent / "speaker_profiles.json").read_text())[0]

@@ -6,6 +6,11 @@
 #include "digest.h"
 #include <cstring>
 
+#ifdef NOMI_SPEAKER_PIPELINE
+bool run_pipeline(const esp_partition_t *part, size_t offset, const uint8_t *wav, uint32_t length,
+                  size_t input_bytes, int input_exponent, int output_exponent);
+#endif
+
 // Dump the exact tensor consumed by the ESP-DL example. Neither conversion
 // nor serial transfer belongs to the timed inference in tests/catalog.
 extern "C" void app_main() {
@@ -15,11 +20,17 @@ extern "C" void app_main() {
         uint32_t seconds, wav_bytes, model_bytes;
     } req;
     if (!part || esp_partition_read(part, 0, &req, sizeof(req)) != ESP_OK ||
-        memcmp(req.tag, "WAV1", 4) || (req.seconds != 3 && req.seconds != 6) ||
+        (memcmp(req.tag, "WAV1", 4) && memcmp(req.tag, "WAV2", 4)) || (req.seconds != 3 && req.seconds != 6) ||
         req.wav_bytes < 44 || req.wav_bytes > part->size - sizeof(req)) {
         ESP_LOGE("nomi", "invalid audio request");
         return;
     }
+#ifndef NOMI_SPEAKER_PIPELINE
+    if (req.tag[3] == '2') {
+        ESP_LOGE("nomi", "invalid audio request, build with NOMI_SPEAKER_PIPELINE=ON");
+        return;
+    }
+#endif
     const auto *model = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY,
                                                   req.seconds == 3 ? "sv_model_3s" : "sv_model_6s");
     if (!model || !req.model_bytes || req.model_bytes > model->size) return;
@@ -45,7 +56,6 @@ extern "C" void app_main() {
         hash_bytes(input->data, size, hash);
         printf("prep %u %u %u %s\n", trial, (unsigned)duration, (unsigned)size, hash);
     }
-    esp_partition_munmap(handle);
     const auto *bytes = static_cast<const uint8_t *>(input->data);
     constexpr char hex[] = "0123456789abcdef";
     for (size_t offset = 0; offset < size; offset += 128) {
@@ -62,8 +72,29 @@ extern "C" void app_main() {
     sv.model->run();
     auto *output = sv.model->get_outputs().begin()->second;
     const size_t count = output->get_size() * dl::dtype_sizeof(output->dtype);
-    if (count != 512) return;
+    if (count != 512 || output->dtype != dl::DATA_TYPE_INT8) return;
     hash_bytes(output->data, count, hash);
     printf("embedding %s\n", hash);
+#ifdef NOMI_SPEAKER_PIPELINE
+    if (req.tag[3] == '2') {
+        const auto *wav = static_cast<const uint8_t *>(data);
+        for (unsigned trial = 0; trial < 4; ++trial) {
+            vTaskDelay(1);
+            const int64_t start = esp_timer_get_time();
+            if (!sv.preprocess(wav, req.wav_bytes)) return;
+            const int64_t ready = esp_timer_get_time();
+            sv.model->run(dl::RUNTIME_MODE_MULTI_CORE);
+            const int64_t end = esp_timer_get_time();
+            hash_bytes(output->data, count, hash);
+            printf("pipeline espdl %u %u %u %s\n", trial, (unsigned)(ready - start), (unsigned)(end - start), hash);
+        }
+        const size_t offset = sizeof(req) + ((req.wav_bytes + 15) & ~15u);
+        if (!run_pipeline(part, offset, wav, req.wav_bytes, size, input->exponent, output->exponent)) {
+            ESP_LOGE("nomi", "invalid audio request, pack or execution failed");
+            return;
+        }
+    }
+#endif
+    esp_partition_munmap(handle);
     ESP_LOGI("nomi", "audio done");
 }
