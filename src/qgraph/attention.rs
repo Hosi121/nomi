@@ -79,13 +79,20 @@ fn exponential_indices_include_each_boundary_and_the_cutoff() {
     assert!(precise(&table, f32::NAN).is_nan());
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    Rows,
+    Values,
+    KeysAndValues,
+}
+
 struct ByteScores<'a> {
     table: &'a [f32],
     scores: &'a [u8; 512],
     signed: bool,
     words: Option<[u32; 256]>,
     zero_distance: u32,
-    blocked: bool,
+    layout: Layout,
 }
 
 fn zero_distance(scores: &[u8; 512], shift: u8) -> u32 {
@@ -120,6 +127,32 @@ fn scalar_sum(acc: &mut [i32], factors: &[i8], values: &[i8]) {
     }
 }
 
+fn blocked_dots(backend: &impl BlockKernel, query: &[i8], keys: &[i8], dots: &mut [i32]) {
+    let width = query.len();
+    if dots.len() == 64 && backend.attention_project(query, keys, width * 16, dots, false) {
+        return;
+    }
+    let (groups, tail) = dots.as_chunks_mut::<16>();
+    let (blocks, rows) = keys.split_at(groups.len() * width * 16);
+    for (sums, weights) in groups.iter_mut().zip(blocks.chunks_exact(width * 16)) {
+        sums.fill(0);
+        if !backend.accumulate(sums, query, weights) {
+            for (&q, taps) in query.iter().zip(weights.chunks_exact(16)) {
+                for (sum, &k) in sums.iter_mut().zip(taps) {
+                    *sum += i32::from(k) * i32::from(q);
+                }
+            }
+        }
+    }
+    for (dot, row) in tail.iter_mut().zip(rows.chunks_exact(width)) {
+        *dot = query
+            .iter()
+            .zip(row)
+            .map(|(&q, &k)| i32::from(q) * i32::from(k))
+            .sum();
+    }
+}
+
 fn byte_row(
     query: &[i8],
     keys: &[i8],
@@ -138,7 +171,9 @@ fn byte_row(
     let mut factors = Aligned([0i8; 64]);
     for (tile, k) in keys.chunks(width * 64).enumerate() {
         let dots = &mut dots.0[..k.len() / width];
-        if !backend.attention_dots(query, k, false, dots) {
+        if lookup.layout == Layout::KeysAndValues {
+            blocked_dots(backend, query, k, dots);
+        } else if !backend.attention_dots(query, k, false, dots) {
             for (dot, key) in dots.iter_mut().zip(k.chunks_exact(width)) {
                 *dot = backend
                     .wide_dot(
@@ -192,21 +227,25 @@ fn byte_row(
         // every factor vanished, even for unsigned tables. Keep the peak
         // update above and the floating-point recurrence below unchanged.
         if subtotal != 0 {
-            if lookup.blocked {
+            if lookup.layout != Layout::Rows {
                 // Each strip holds 16 adjacent channels for all keys. This
                 // is precisely the dense 16-output filter layout, including
                 // the short final tile which can use the portable path.
                 let strip = values.len() / width * 16;
                 let offset = tile * 64 * 16;
-                for (sums, group) in acc
-                    .as_chunks_mut::<16>()
-                    .0
-                    .iter_mut()
-                    .zip(values.chunks_exact(strip))
+                if !lookup.signed
+                    || !backend.attention_project(factors, &values[offset..], strip, acc, true)
                 {
-                    let v = &group[offset..][..factors.len() * 16];
-                    if !lookup.signed || !backend.accumulate(sums, factors, v) {
-                        scalar_sum(sums, factors, v);
+                    for (sums, group) in acc
+                        .as_chunks_mut::<16>()
+                        .0
+                        .iter_mut()
+                        .zip(values.chunks_exact(strip))
+                    {
+                        let v = &group[offset..][..factors.len() * 16];
+                        if !lookup.signed || !backend.accumulate(sums, factors, v) {
+                            scalar_sum(sums, factors, v);
+                        }
                     }
                 }
             } else {
@@ -338,7 +377,7 @@ impl Attention {
         arena: &mut [i8],
         backend: &K,
         executor: &impl RowExecutor<K>,
-        blocked: bool,
+        layout: Layout,
     ) -> Result<(), Error> {
         let (sources, out) = separate(arena, self.dst)?;
         let [q, k, v] = self.qkv.map(|s| sources.get(s));
@@ -348,7 +387,7 @@ impl Attention {
         let pitch = product(&[width, if self.wide { 2 } else { 1 }])?;
         let batch = product(&[pitch, heads])?;
         if round != Rounding::HalfEven
-            || (blocked && (self.wide || !width.is_multiple_of(16)))
+            || (layout != Layout::Rows && (self.wide || !width.is_multiple_of(16)))
             || !(1..=64).contains(&width)
             || q.is_empty()
             || !q.len().is_multiple_of(batch)
@@ -393,7 +432,7 @@ impl Attention {
                 signed,
                 words,
                 zero_distance: zero_distance(scores, self.index_shift),
-                blocked,
+                layout,
             })
         };
         // Split only independent queries. The online softmax always visits keys

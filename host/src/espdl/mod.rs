@@ -168,6 +168,7 @@ struct Compiler<'a> {
     table_group: u32,
     attention_exp: Option<Span>,
     blocked_values: HashSet<String>,
+    blocked_keys: HashSet<String>,
     sigmoid_tables: HashMap<i32, Span>,
     rounding: Rounding,
     joined: HashMap<String, Joined>,
@@ -816,7 +817,7 @@ impl Compiler<'_> {
                     && self.g.vals[x].dtype == 3
                     && shape == [1, *tokens, *heads, 64]
                     && p == [elems(d)?, 64, heads * 64, 1]
-                    && self.private_attention_value(y)
+                    && self.private_attention_operand(y, 2)
                 {
                     let dims = [heads * 4, *tokens, 16];
                     self.add_copy(
@@ -1252,6 +1253,7 @@ fn compile_graph(
         table_group: 0,
         attention_exp: None,
         blocked_values: HashSet::new(),
+        blocked_keys: HashSet::new(),
         sigmoid_tables: HashMap::new(),
         rounding,
         joined,

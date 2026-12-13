@@ -182,6 +182,14 @@ unsafe extern "C" {
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_dots_24_s16(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_attention_project64(
+        x: *const i8,
+        weights: *const i8,
+        sums: *mut i32,
+        gap: usize,
+        add: u32,
+    );
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_byte_scores(
         previous: i32,
         dots: *const i32,
@@ -1003,6 +1011,40 @@ impl BlockKernel for Pie {
         // Each row consists of three 64-bit loads or 3/4 full vectors.
         // Even 24 products of 2^30 fit in the signed 40-bit accumulator.
         unsafe { dot(query.as_ptr(), keys.as_ptr(), dots.as_mut_ptr(), dots.len()) };
+        true
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn attention_project(
+        &self,
+        x: &[i8],
+        weights: &[i8],
+        stride: usize,
+        sums: &mut [i32],
+        add: bool,
+    ) -> bool {
+        if x.len() != 64
+            || sums.len() != 64
+            || stride < 1024
+            || weights.len() < 1024
+            || stride > (weights.len() - 1024) / 3
+            || (x.as_ptr() as usize | weights.as_ptr() as usize | sums.as_ptr() as usize | stride)
+                & 15
+                != 0
+        {
+            return false;
+        }
+        // Four aligned 1024-byte groups, four aligned 16-word outputs.
+        // The attention row bound includes all partial sums.
+        unsafe {
+            nomi_attention_project64(
+                x.as_ptr(),
+                weights.as_ptr(),
+                sums.as_mut_ptr(),
+                stride - 1024,
+                u32::from(add),
+            );
+        }
         true
     }
 

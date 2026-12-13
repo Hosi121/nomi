@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use nomi::qgraph::{Op, transformer::TransformerOp};
 
 impl Compiler<'_> {
-    pub(super) fn private_attention_value(&self, value: &str) -> bool {
+    pub(super) fn private_attention_operand(&self, value: &str, input: usize) -> bool {
         if self.g.outputs.iter().any(|o| o == value) {
             return false;
         }
@@ -16,7 +16,10 @@ impl Compiler<'_> {
             return false;
         };
         user.op == "Attention"
-            && matches!(user.ins.as_slice(), [q, k, v] if v == value && q != value && k != value)
+            && user.ins.len() == 3
+            && user.ins[input] == value
+            && user.ins.iter().filter(|&s| s == value).count() == 1
+            && (input != 1 || self.blocked_values.contains(&user.ins[2]))
             && consumers.next().is_none()
     }
 
@@ -99,7 +102,11 @@ impl Compiler<'_> {
             };
             return Ok(Some(if self.blocked_values.contains(&n.ins[2]) {
                 ensure!(!wide && width == 64 && self.shapes[&n.ins[2]] == self.shapes[x]);
-                Op::BlockedAttention(attention)
+                if self.blocked_keys.contains(&n.ins[1]) {
+                    Op::BlockedKeyValueAttention(attention)
+                } else {
+                    Op::BlockedAttention(attention)
+                }
             } else {
                 Op::Attention(attention)
             }));
@@ -128,13 +135,30 @@ impl Compiler<'_> {
                     ensure!(n.int(key)? == 0);
                 }
             }
-            TransformerOp::Rotary {
-                src,
-                dst,
-                cos: a,
-                sin: b,
-                width: self.shapes[x][3].try_into()?,
-                shift: (ey - e - ea).try_into()?,
+            let width = self.shapes[x][3].try_into()?;
+            let shift = (ey - e - ea).try_into()?;
+            if width == 64
+                && a.len as usize == self.shapes[x][2] * 64
+                && self.private_attention_operand(y, 1)
+            {
+                self.blocked_keys.insert(y.clone());
+                TransformerOp::RotaryKeys {
+                    src,
+                    dst,
+                    cos: a,
+                    sin: b,
+                    width,
+                    shift,
+                }
+            } else {
+                TransformerOp::Rotary {
+                    src,
+                    dst,
+                    cos: a,
+                    sin: b,
+                    width,
+                    shift,
+                }
             }
         } else {
             let Some(Attr::Float(epsilon)) = n.attrs.get("epsilon") else {

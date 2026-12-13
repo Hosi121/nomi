@@ -187,6 +187,10 @@ pub enum Op {
     /// INT8 self-attention with V stored as [heads, width / 16, tokens, 16].
     #[cfg(feature = "espdl-transformer")]
     BlockedAttention(attention::Attention),
+    /// As BlockedAttention, with every complete group of 16 keys also
+    /// transposed into a dense filter. Remaining keys stay row-major.
+    #[cfg(feature = "espdl-transformer")]
+    BlockedKeyValueAttention(attention::Attention),
 }
 
 fn product(shape: &[usize]) -> Result<usize, Error> {
@@ -521,6 +525,20 @@ pub trait BlockKernel {
     /// to even. Decline before writing if the tile is unsupported.
     #[cfg(feature = "espdl-transformer")]
     fn attention_dots(&self, _query: &[i8], _keys: &[i8], _wide: bool, _dots: &mut [i32]) -> bool {
+        false
+    }
+    /// Multiply a row by consecutive groups of 16 filters. Each group
+    /// starts at a byte multiple of `stride`. Replace or add to sums,
+    /// or decline without modifying them.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_project(
+        &self,
+        _x: &[i8],
+        _weights: &[i8],
+        _stride: usize,
+        _sums: &mut [i32],
+        _add: bool,
+    ) -> bool {
         false
     }
     /// Return the updated peak and sum of the unsigned byte factors.
@@ -862,12 +880,12 @@ impl Op {
                 | W::Average { dst, .. },
             ) => dst,
             #[cfg(feature = "espdl-transformer")]
-            Attention(op) | BlockedAttention(op) => op.dst,
+            Attention(op) | BlockedAttention(op) | BlockedKeyValueAttention(op) => op.dst,
             #[cfg(feature = "espdl-transformer")]
             Transformer(op) => {
                 use transformer::TransformerOp::*;
                 match op {
-                    LayerNorm { dst, .. } | Rotary { dst, .. } => dst,
+                    LayerNorm { dst, .. } | Rotary { dst, .. } | RotaryKeys { dst, .. } => dst,
                 }
             }
             #[cfg(feature = "espdl-transformer")]
@@ -916,15 +934,13 @@ impl Op {
             #[cfg(feature = "espdl-transformer")]
             Tensor(op) => return op.execute(data, rounding, arena, backend, executor),
             #[cfg(feature = "espdl-transformer")]
-            Attention(op) | BlockedAttention(op) => {
-                return op.execute(
-                    data,
-                    rounding,
-                    arena,
-                    backend,
-                    executor,
-                    matches!(self, BlockedAttention(_)),
-                );
+            Attention(op) | BlockedAttention(op) | BlockedKeyValueAttention(op) => {
+                let layout = match self {
+                    BlockedKeyValueAttention(_) => attention::Layout::KeysAndValues,
+                    BlockedAttention(_) => attention::Layout::Values,
+                    _ => attention::Layout::Rows,
+                };
+                return op.execute(data, rounding, arena, backend, executor, layout);
             }
             #[cfg(feature = "espdl-transformer")]
             Transformer(op) => return op.execute(data, rounding, arena, backend, executor),

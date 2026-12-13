@@ -792,6 +792,51 @@ nomi_key_tile nomi_dots_64, 64, 0
 nomi_key_tile nomi_dots_24, 24, 0
 nomi_key_tile nomi_dots_24_s16, 24, 1
 
+// 64 signed factors and four 64x16 matrices, one per output vector.
+// Reuse the same registers for query/key dots and the weighted values.
+// a3 skips any remaining rows between complete matrices. Neither load
+// stream reads beyond the final tap of the fourth matrix.
+    .section .text.nomi_attention_project64, "ax", @progbits
+    .p2align 2
+    .global nomi_attention_project64
+    .type nomi_attention_project64, @function
+nomi_attention_project64:
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q1, a0, 16
+    esp.vld.128.ip q2, a0, 16
+    esp.vld.128.ip q3, a0, 16
+    li a5, 4
+1:  esp.zero.qacc
+    beqz a4, 2f
+    mv t4, a2
+    esp.ld.qacc.l.l.128.ip t4, 16
+    esp.ld.qacc.l.h.128.ip t4, 16
+    esp.ld.qacc.h.l.128.ip t4, 16
+    esp.ld.qacc.h.h.128.ip t4, 0
+2:  esp.vld.128.ip q4, a1, 16
+    esp.vld.128.ip q5, a1, 16
+    .irp factors,q0,q1,q2,q3
+        .irp lane,0,2,4,6,8,10,12
+            esp.vsmulas.s8.qacc.ld.incp q4, a1, q4, \factors, \lane
+            esp.vsmulas.s8.qacc.ld.incp q5, a1, q5, \factors, (\lane+1)
+        .endr
+        .ifnc \factors,q3
+            esp.vsmulas.s8.qacc.ld.incp q4, a1, q4, \factors, 14
+            esp.vsmulas.s8.qacc.ld.incp q5, a1, q5, \factors, 15
+        .endif
+    .endr
+    esp.vsmulas.s8.qacc q4, q3, 14
+    esp.vsmulas.s8.qacc q5, q3, 15
+    esp.st.qacc.l.l.128.ip a2, 16
+    esp.st.qacc.l.h.128.ip a2, 16
+    esp.st.qacc.h.l.128.ip a2, 16
+    esp.st.qacc.h.h.128.ip a2, 16
+    add a1, a1, a3
+    addi a5, a5, -1
+    bnez a5, 1b
+    ret
+    .size nomi_attention_project64, .-nomi_attention_project64
+
 // A one-channel 2x2 head uses four resident signed-byte weight vectors.
 // Each window has exactly 64 products and one signed 32-bit bias.
 nomi_rne_begin nomi_single_2x2

@@ -1418,6 +1418,62 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn rotated_key_blocks_restart_at_each_head_and_keep_tail_rows() {
+        use crate::qgraph::transformer::TransformerOp;
+        for tokens in [1, 15, 16, 17, 64, 65, 79] {
+            let size = 64 * tokens;
+            let n = 3 * size;
+            let bank = (0..2 * size)
+                .map(|i| (i * 37 + i / 7) as u8)
+                .collect::<Vec<_>>();
+            let src = span(0, n);
+            let dst = span(n, n);
+            let cos = span(0, size);
+            let sin = span(size, size);
+            let rotary = TransformerOp::Rotary {
+                src,
+                dst,
+                cos,
+                sin,
+                width: 64,
+                shift: 14,
+            };
+            let packed = TransformerOp::RotaryKeys {
+                src,
+                dst,
+                cos,
+                sin,
+                width: 64,
+                shift: 14,
+            };
+            let mut actual = (0..2 * n)
+                .map(|i| (i * 31 + i / 9) as i8)
+                .collect::<Vec<_>>();
+            let mut expected = actual.clone();
+            Op::Transformer(rotary)
+                .execute(&bank, Rounding::HalfEven, &mut expected)
+                .unwrap();
+            Op::Transformer(packed)
+                .execute_with(&bank, Rounding::HalfEven, &mut actual, &Portable, &Threads)
+                .unwrap();
+            for h in 0..3 {
+                let base = n + h * size;
+                for row in 0..tokens {
+                    for i in 0..64 {
+                        let offset = if row / 16 < tokens / 16 {
+                            (row / 16 * 64 + i) * 16 + row % 16
+                        } else {
+                            row * 64 + i
+                        };
+                        assert_eq!(actual[base + offset], expected[base + row * 64 + i]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn layer_norm_preserves_signed_extremes_and_constant_rows() {
         use crate::qgraph::transformer::TransformerOp;
         for wide in [false, true] {
@@ -1568,7 +1624,6 @@ mod tests {
         struct Dots(AtomicUsize);
         impl BlockKernel for Dots {
             fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
-                assert!(x.iter().all(|&e| e >= 0));
                 assert_eq!(x.len() * 16, weights.len());
                 if !x.len().is_multiple_of(16) {
                     return false;
@@ -1770,6 +1825,23 @@ mod tests {
             blocked
                 .execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
                 .unwrap();
+            assert_eq!(actual[3 * n..], expected[3 * n..]);
+            for h in 0..3 {
+                let base = n + h * width * tokens;
+                for t in 0..(tokens / 16 * 16) {
+                    for i in 0..width {
+                        actual[base + (t / 16 * width + i) * 16 + t % 16] =
+                            expected[base + t * width + i];
+                    }
+                }
+            }
+            let both = Op::BlockedKeyValueAttention(params);
+            actual[3 * n..].fill(-128);
+            both.execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
+                .unwrap();
+            assert_eq!(actual[3 * n..], expected[3 * n..]);
+            actual[3 * n..].fill(-128);
+            both.execute(bank, Rounding::HalfEven, &mut actual).unwrap();
             assert_eq!(actual[3 * n..], expected[3 * n..]);
         }
     }

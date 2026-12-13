@@ -31,6 +31,16 @@ pub enum TransformerOp {
         width: u32,
         shift: i8,
     },
+    /// One coefficient sequence per head. Write full groups of sixteen
+    /// positions as [width, 16] for the following attention dots.
+    RotaryKeys {
+        src: Span,
+        dst: Span,
+        cos: Span,
+        sin: Span,
+        width: u32,
+        shift: i8,
+    },
 }
 
 fn load(data: &[u8], i: usize) -> i32 {
@@ -151,13 +161,23 @@ impl TransformerOp {
                 sin,
                 width,
                 shift,
+            }
+            | Self::RotaryKeys {
+                src,
+                dst,
+                cos,
+                sin,
+                width,
+                shift,
             } => {
+                let packed = matches!(self, Self::RotaryKeys { .. });
                 let (inputs, out) = separate(arena, dst)?;
                 let x = inputs.get(src)?;
                 let c = cos.read(bank)?;
                 let s = sin.read(bank)?;
                 let width = width as usize;
-                if width == 0
+                if (packed && width != 64)
+                    || width == 0
                     || !width.is_multiple_of(2)
                     || c.is_empty()
                     || !c.len().is_multiple_of(width)
@@ -181,42 +201,63 @@ impl TransformerOp {
                         shifted(i64::from(v), shift, round).clamp(-128, 127) as i8
                     }
                 };
-                executor.run(
-                    backend,
-                    out,
-                    RowWork::new(width, 2),
-                    |kernel, first, band| {
-                        let input = &x[first * width..][..band.len()];
+                let rotate = |kernel: &K, pos: usize, row: &[i8], y: &mut [i8]| {
+                    let base = pos * half;
+                    if round == Rounding::HalfEven
+                        && (1..=31).contains(&shift)
+                        && kernel.rotary_row(
+                            row,
+                            &c[base * 2..][..width],
+                            &s[base * 2..][..width],
+                            y,
+                            shift as u8,
+                        )
+                    {
+                        return;
+                    }
+                    let (lo, hi) = row.split_at(half);
+                    let (left, right) = y.split_at_mut(half);
+                    for j in 0..half {
+                        let (cs, sn) = (load(c, base + j), load(s, base + j));
+                        let (a, b) = (i32::from(lo[j]), i32::from(hi[j]));
+                        left[j] = narrow(a * cs - b * sn);
+                        right[j] = narrow(a * sn + b * cs);
+                    }
+                };
+                let mut work = RowWork::new(width, 2);
+                if packed {
+                    work.rows_per_group = rows;
+                }
+                executor.run(backend, out, work, |kernel, first, band| {
+                    let input = &x[first * width..][..band.len()];
+                    if !packed {
                         for (i, (row, y)) in input
                             .chunks_exact(width)
                             .zip(band.chunks_exact_mut(width))
                             .enumerate()
                         {
-                            let base = (first + i) % rows * half;
-                            if round == Rounding::HalfEven
-                                && (1..=31).contains(&shift)
-                                && kernel.rotary_row(
-                                    row,
-                                    &c[base * 2..][..width],
-                                    &s[base * 2..][..width],
-                                    y,
-                                    shift as u8,
-                                )
-                            {
-                                continue;
-                            }
-                            let (lo, hi) = row.split_at(half);
-                            let (left, right) = y.split_at_mut(half);
-                            for j in 0..half {
-                                let (cs, sn) = (load(c, base + j), load(s, base + j));
-                                let (a, b) = (i32::from(lo[j]), i32::from(hi[j]));
-                                left[j] = narrow(a * cs - b * sn);
-                                right[j] = narrow(a * sn + b * cs);
+                            rotate(kernel, (first + i) % rows, row, y);
+                        }
+                        return Ok(());
+                    }
+                    let mut scratch = super::Aligned([0i8; 64]);
+                    for (h, dest) in band.chunks_exact_mut(c.len()).enumerate() {
+                        let src = &input[h * c.len()..][..c.len()];
+                        let full = rows / 16 * 16;
+                        for (pos, row) in src.chunks_exact(width).enumerate() {
+                            if pos >= full {
+                                rotate(kernel, pos, row, &mut dest[pos * width..][..width]);
+                            } else {
+                                rotate(kernel, pos, row, &mut scratch.0);
+                                let block = &mut dest[(pos / 16) * 1024..][..1024];
+                                for (lanes, &x) in block.chunks_exact_mut(16).zip(&scratch.0) {
+                                    lanes[pos % 16] = x;
+                                }
                             }
                         }
-                        Ok(())
-                    },
-                )?;
+                    }
+                    Ok(())
+                })?;
             }
         }
         Ok(())
