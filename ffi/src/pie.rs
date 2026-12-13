@@ -225,6 +225,12 @@ unsafe extern "C" {
         shift: u32,
         zero_distance: u32,
     ) -> u64;
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn nomi_attention_rescale(acc: *mut i32, bits: u32, blocks: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum_24(acc: *mut i32, factors: *const i8, values: *const i8, tiles: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
@@ -1158,6 +1164,22 @@ impl BlockKernel for Pie {
             )
         };
         Some((result as i32, (result >> 32) as u32))
+    }
+
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn attention_rescale(&self, acc: &mut [i32], scale: f32) -> bool {
+        // A finite multiplier and an i32 cannot produce a NaN. Saturation
+        // of out-of-range results agrees with Rust's float-to-int cast.
+        if acc.is_empty() || !acc.len().is_multiple_of(4) || !scale.is_finite() {
+            return false;
+        }
+        // The kernel reads and overwrites four aligned words per iteration.
+        unsafe { nomi_attention_rescale(acc.as_mut_ptr(), scale.to_bits(), acc.len() / 4) };
+        true
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]

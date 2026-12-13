@@ -176,6 +176,37 @@ nomi_moments nomi_moments_s16, 16
 nomi_norm nomi_norm_s8, lb, sb, 1, 128
 nomi_norm nomi_norm_s16, lh, sh, 2, 32768
 
+// Rescale the existing integer accumulator when a tile raises the peak.
+// a0: aligned sums, a1: finite scale (FP32 bits), a2: four-word blocks.
+    .section .text.nomi_attention_rescale, "ax", @progbits
+    .p2align 2
+    .global nomi_attention_rescale
+    .type nomi_attention_rescale, @function
+nomi_attention_rescale:
+    fmv.w.x ft4, a1
+    .option push
+    .option norvc
+    esp.lp.setup 0, a2, 1f
+    .irp i,0,1,2,3
+        lw t\i, (4*\i)(a0)
+    .endr
+    .irp i,0,1,2,3
+        fcvt.s.w ft\i, t\i, rne
+    .endr
+    .irp i,0,1,2,3
+        fmul.s ft\i, ft\i, ft4, rne
+    .endr
+    .irp i,0,1,2,3
+        fcvt.w.s t\i, ft\i, rtz
+    .endr
+    .irp i,0,1,2,3
+        sw t\i, (4*\i)(a0)
+    .endr
+1:  addi a0, a0, 16
+    .option pop
+    ret
+    .size nomi_attention_rescale, .-nomi_attention_rescale
+
 // a0: running sums, a1: signed coefficients, a2: value matrix, a3: width,
 // a4: number of 16-row tiles. Walk one group of output channels at a time.
     .section .text.nomi_weighted_sum, "ax", @progbits

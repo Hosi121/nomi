@@ -596,6 +596,12 @@ pub trait BlockKernel {
     ) -> Option<(i32, u32)> {
         self.attention_scores(dots, previous, shift, scores, factors)
     }
+    /// Rescale a running signed attention row in FP32 and truncate toward zero.
+    /// Return false without changing the row to use the portable conversion.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_rescale(&self, _acc: &mut [i32], _scale: f32) -> bool {
+        false
+    }
     /// Add a weighted sum of complete row-major value vectors to an attention row.
     #[cfg(feature = "espdl-transformer")]
     fn weighted_sum(&self, _acc: &mut [i32], _factors: &[i8], _values: &[i8]) -> bool {

@@ -225,8 +225,10 @@ fn byte_row(
         if peak != i32::MIN && next > peak {
             let scale = interpolated(lookup.table, (next - peak) as f32 * a.logit_scale);
             sum *= scale;
-            for x in &mut acc[..width] {
-                *x = (*x as f32 * scale) as i32;
+            if !backend.attention_rescale(acc, scale) {
+                for x in acc.iter_mut() {
+                    *x = (*x as f32 * scale) as i32;
+                }
             }
         }
         peak = next;
