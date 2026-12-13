@@ -1152,6 +1152,28 @@ class ProfileTests(unittest.TestCase):
             r["espdl"]["probes"]["1"].pop()
             self.assertEqual(reference_diagnostic(r), "")
 
+    def test_failed_watchdog_logs_identify_adjacent_trials_without_recovering_times(self):
+        warning = "E (42) task_wdt: Task watchdog got triggered\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp)
+            r = paired_fixture()
+            clean = "I (42) nomi: sample cores=1 trial=1 kind=clean"
+            ops = "I (42) nomi: sample cores=2 trial=1 kind=ops"
+            nomi = warning + uart().replace(clean, warning * 2 + clean)
+            espdl = reference_uart().replace(ops, warning + ops)
+            for name, text in (("nomi", nomi), ("espdl", espdl)):
+                (dst / (name + ".log")).write_text(text)
+                r[name]["watchdogs"] = parse_uart(text)["watchdogs"]
+            (dst / "failure.json").write_text(json.dumps({"stage": "timing", "error": "watchdog", "capture": r}))
+            with self.assertRaisesRegex(ValueError, "timing invalid") as failed:
+                load(dst)
+            self.assertIn("nomi.log: 1 outside sample records, 2 before 1c clean", str(failed.exception))
+            self.assertIn("espdl.log: 1 before 2c ops", str(failed.exception))
+            self.assertNotIn("us=", str(failed.exception))
+            (dst / "espdl.log").write_text(reference_uart())
+            with self.assertRaisesRegex(ValueError, "unverified logs"):
+                load(dst)
+
     def test_watchdog_and_reference_failures_never_publish_timings(self):
         for watchdog in (True, False):
             r = fixture()

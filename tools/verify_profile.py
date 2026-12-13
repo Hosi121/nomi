@@ -43,6 +43,7 @@ from inference_profile import (
     summary,
     trace,
     validate,
+    watchdog_diagnostic,
 )
 from int8_inputs import pattern_bytes
 from profile_pack import attention_layout, convolution_digest, lookup_digest
@@ -531,6 +532,8 @@ def capture(args):
                     trace(report, core, args.output / f"diagnostic-{core}c.json", reason)
                 operator_csv(report, args.output / "diagnostic.csv")
             hint = reference_diagnostic(report, args.output / "diagnostic-reference.csv") if stage == "espdl" else ""
+            if stage == "timing":
+                hint = watchdog_diagnostic(args.output, report)
             raise ValueError(f"{reason}{hint} (see {args.output}/failure.json)") from exc
         save_report(report, args.output)
         if getattr(args, "pc_elf", None):

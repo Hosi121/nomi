@@ -11,6 +11,8 @@ from statistics import geometric_mean, median
 from profile_int8 import trace_events
 from verify_arena import verify as verify_arena
 
+WATCHDOG = "task_wdt: Task watchdog got triggered"
+
 
 def require(condition, message):
     if not condition:
@@ -31,7 +33,7 @@ def op_index(report, index):
 
 def parse_uart(log):
     """Accept one complete request. Op records belong to the preceding ops frame."""
-    watchdogs = log.count("task_wdt: Task watchdog got triggered")
+    watchdogs = log.count(WATCHDOG)
     lines = [line.split("nomi: ", 1)[1].strip() for line in log.splitlines() if "nomi: " in line]
     require(len(lines) >= 4 and lines[-1] == "profile done", "missing profile completion marker")
     header = re.fullmatch(
@@ -434,11 +436,43 @@ def check_uart(path, report, filename):
     return logs
 
 
+def watchdog_diagnostic(path, report):
+    """Locate warnings relative to UART records without salvaging any timings."""
+    if not any(report.get(name, {}).get("watchdogs") for name in ("nomi", "espdl")):
+        return ""
+    try:
+        logs = check_uart(path, report, "failure.json")
+    except (OSError, ValueError) as exc:
+        return f"\nCannot locate watchdog warnings in unverified logs: {exc}"
+    notes = []
+    for name, data in logs.items():
+        pending = 0
+        counts = Counter()
+        for line in data.decode(errors="replace").splitlines():
+            pending += line.count(WATCHDOG)
+            if not pending or "nomi: " not in line:
+                continue
+            event = line.split("nomi: ", 1)[1].strip()
+            sample = re.match(r"sample cores=([12]) trial=\d+ kind=(warmup|clean|ops) ", event)
+            # A warning may also occur during startup, probing or UART output.
+            label = f"before {sample[1]}c {sample[2]}" if sample else "outside sample records"
+            counts[label] += pending
+            pending = 0
+        if pending:
+            counts["outside sample records"] += pending
+        if counts:
+            detail = ", ".join(f"{n} {label}" for label, n in counts.items())
+            notes.append(f"{name}.log: {detail}")
+    return "\n" + "\n".join(notes)
+
+
 def load(path):
     path = Path(path)
     if path.is_dir() and not (path / "report.json").exists() and (path / "failure.json").is_file():
         failure = json.loads((path / "failure.json").read_text())
         detail = reference_diagnostic(failure["capture"]) if failure["stage"] == "espdl" else ""
+        if failure["stage"] == "timing":
+            detail = watchdog_diagnostic(path, failure["capture"])
         raise ValueError(f"failed {failure['stage']} capture, timing invalid: {failure['error']}{detail}")
     report = validate(json.loads((path / "report.json" if path.is_dir() else path).read_text()))
     if path.is_dir():
