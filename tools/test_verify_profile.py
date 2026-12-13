@@ -29,11 +29,13 @@ from inference_profile import (
     mac_rate,
     module_rows,
     operator_csv,
+    ordered_boundaries,
     parse_uart,
     priorities,
     profile,
     rank,
     reference_diagnostic,
+    reference_ranges,
     reference_us,
     staged,
     trace,
@@ -359,6 +361,45 @@ class ProfileTests(unittest.TestCase):
             probes[1] = probes[0].copy()
         self.assertTrue(all(row["match"] == "ambiguous" for row in module_rows(validate(r), 2)))
         self.assertEqual(module_rows(fixture(), 2), [])
+
+    def test_ranges_drop_crossing_matches_and_preserve_both_tails(self):
+        def cuts(indices, count):
+            rows = [{"module": j, "type": "Conv", "nomi_op": i} for j, i in enumerate(indices)]
+            return list(ordered_boundaries(rows, count))
+
+        self.assertEqual(cuts([1, 0, 2, None], 4), [(2, 2, "unique"), (3, 3, "output")])
+        self.assertEqual(cuts([0, 2, 1, 3], 4), [(0, 0, "unique"), (3, 3, "unique")])
+        self.assertEqual(cuts([None, None], 3), [(1, 2, "output")])
+        self.assertEqual(cuts([0, 1], 3), [(0, 0, "unique"), (1, 2, "output")])
+        self.assertEqual(cuts([0, 1, None], 2), [(0, 0, "unique"), (2, 1, "output")])
+        self.assertEqual(reference_ranges(fixture(), 2), [])
+
+    def test_ranges_keep_parallel_convolutions_and_activations_together(self):
+        r = paired_fixture()
+        r["op_sha256"][1] = "8" * 64
+        for probes in r["nomi"]["probes"].values():
+            probes[1]["sha256"] = "8" * 64
+        ref = r["espdl"]
+        ref["modules"] = ["Conv", "Conv", "Swish", "Swish"]
+        for probes in ref["probes"].values():
+            probes[:0] = [{"bytes": 4, "sha256": c * 64} for c in ("a", "b")]
+        for s in ref["samples"]:
+            if s["kind"] == "ops":
+                s["ops_us"] = [s["us"] - 50, 30, 8, 7]
+        rows = reference_ranges(validate(r), 2)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["boundary"], "unique")
+        self.assertEqual((row["espdl_first"], row["espdl_last"], row["nomi_first"], row["nomi_last"]), (0, 3, 0, 1))
+        self.assertEqual((row["espdl_us"], row["nomi_us"], row["nomi_minus_espdl_us"]), (135, 135, 0))
+        self.assertEqual(row["espdl_types"], "Conv + Conv + Swish + Swish")
+        # With a single activation after each convolution there are two distinct ranges.
+        ref["modules"] = ["Conv", "Swish", "Conv", "Swish"]
+        for probes in ref["probes"].values():
+            probes[1], probes[2] = probes[2], probes[1]
+        rows = reference_ranges(validate(r), 2)
+        self.assertEqual([a["espdl_us"] for a in rows], [120, 15])
+        self.assertEqual([a["nomi_us"] for a in rows], [120, 15])
 
     def test_reference_series_must_be_complete_and_repeatable(self):
         for alter, error in (

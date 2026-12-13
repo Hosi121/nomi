@@ -798,6 +798,73 @@ def module_csv(report, output):
             writer.writerows(rows)
 
 
+def ordered_boundaries(rows, operators):
+    """Keep unique equal outputs that cross no other unique output in execution order."""
+    # ESP-DL can schedule several convolutions, then their activations.
+    # A cut inside that run assigns both filters to the first fused op
+    # and only the cost of an activation to the second. Keep it together.
+    activations = {"Swish", "Relu", "LeakyRelu", "PRelu", "HardSwish", "Sigmoid", "Clip"}
+    later = operators
+    forward = []
+    for row in reversed(rows):
+        i = row["nomi_op"]
+        if i is not None:
+            forward.append((row["module"], i, i < later))
+            later = min(later, i)
+    earlier = -1
+    last = len(rows) - 1, operators - 1
+    for j, i, before_later in reversed(forward):
+        if i > earlier and before_later:
+            if (j, i) == last:
+                yield j, i, "unique"
+                return
+            if (
+                j < last[0] and i < last[1]
+                and not (rows[j]["type"] in activations and rows[j + 1]["type"] in activations)
+            ):
+                yield j, i, "unique"
+        earlier = max(earlier, i)
+    # Use the verified whole-model output for any remaining work. The
+    # last written tensor need not be the model's only output.
+    yield last[0], last[1], "output"
+
+
+def reference_ranges(report, cores):
+    """Partition instrumented frames at candidate boundaries, without assuming identical graphs."""
+    rows = module_boundaries(report, cores)
+    if not rows:
+        return []
+    nomi_frame = profile(report, cores)
+    ref_frame = profile(report, cores, "espdl")
+    nomi, ref = nomi_frame["ops_us"], ref_frame["ops_us"]
+    ops = report["graph"]["ops"]
+    result = []
+    j0 = i0 = 0
+    for j, i, boundary in ordered_boundaries(rows, len(ops)):
+        left = sum(nomi[i0 : i + 1])
+        right = sum(ref[j0 : j + 1])
+        result.append({
+            "cores": cores, "espdl_first": j0, "espdl_last": j,
+            "espdl_types": " + ".join(r["type"] for r in rows[j0 : j + 1]),
+            "nomi_first": i0, "nomi_last": i,
+            "nomi_types": " + ".join(describe(op)[1] for op in ops[i0 : i + 1]),
+            "boundary": boundary, "bytes": rows[j]["bytes"] if boundary == "unique" else report["output_bytes"],
+            "espdl_trial": ref_frame["trial"], "nomi_trial": nomi_frame["trial"],
+            "espdl_us": right, "nomi_us": left, "nomi_minus_espdl_us": left - right,
+        })
+        j0, i0 = j + 1, i + 1
+    return result
+
+
+def range_csv(report, path):
+    rows = [row for core in report["cores"] for row in reference_ranges(report, core)]
+    require(rows, "range comparison needs --reference-ops")
+    with path.open("x", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def core_timings(report):
     """Corresponding medians within one instrumented run, including dispatch costs."""
     if report["cores"] != [1, 2]:

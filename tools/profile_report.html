@@ -100,7 +100,9 @@ details p { margin-top: 8px }
 #placement .track { width: 95px }
 #reference .line { margin-top: 12px }
 #reference table { color: var(--ink) }
-#reference #refSort { max-width: 100% }
+#reference select { max-width: 100% }
+#refRows td:nth-child(-n+2) { min-width: 16ch; max-width: 36ch; white-space: normal }
+#refRows details { padding: 0 }
 #priorities { border: 1px solid var(--line); border-radius: 8px; background: white; padding: 12px 18px; margin-bottom: 16px }
 #priorities button { background: none; color: var(--accent); border: 0; padding: 0; text-decoration: underline }
 #priorities th:first-child, #priorities td:first-child { text-align: left }
@@ -166,6 +168,11 @@ footer { padding: 16px 0 24px }
         <p id="required"></p>
         <p>同じ入力で出力のバイト数と SHA-256 が一致する箇所を探し、両側で一意のときだけ差を示します。演算の結合・分割によって、同じ出力でも処理範囲が異なる場合があります。</p>
         <div class="line">
+          <label for="refMode">比較単位</label>
+          <select id="refMode">
+            <option value="layers">層ごと</option>
+            <option value="ranges">一致した出力までの区間</option>
+          </select>
           <label for="refSort">表示順</label>
           <select id="refSort">
             <option value="delta">時間差が大きい順</option>
@@ -174,6 +181,7 @@ footer { padding: 16px 0 24px }
             <option value="uncertain">候補が複数・一致なしを先頭に</option>
           </select>
         </div>
+        <p id="rangeNote" hidden>実行順が前後しない一意の一致箇所で区切り、連続する活性化関数はまとめて集計します。最後に残った演算はモデル出力までの区間です。分岐がある場合は前後の処理も確認してください。</p>
         <div class="scroll">
           <table><thead><tr><th>ESP-DL の層</th><th>Nomi の演算</th><th>出力 (B)</th>
             <th>ESP-DL (ms)</th><th>Nomi (ms)</th><th>Nomi − ESP-DL (ms)</th>
@@ -375,19 +383,37 @@ function showPlacement(m) {
     node(bar,"b").style.width = pct+"%";
   }
 }
+function referenceCell(tr, label) {
+  const cell = node(tr,"td");
+  if (label.length <= 80) {
+    cell.textContent = label;
+  } else {
+    const more = node(cell,"details");
+    node(more,"summary",label.slice(0,48)+"…");
+    node(more,"p",label);
+  }
+}
 function showReference() {
   const ref = model.reference;
   $("reference").hidden = !ref;
   $("refRows").replaceChildren();
   if (!ref) return;
-  const rows = ref.rows.slice();
-  const unique = rows.filter(r => r[3] === "unique").length;
-  const missing = rows.filter(r => r[3] === "unmatched").length;
+  const unique = ref.rows.filter(r => r[3] === "unique").length;
+  const missing = ref.rows.filter(r => r[3] === "unmatched").length;
   $("reference").querySelector("summary").textContent =
-    `ESP-DL の層と照合　${rows.length} 層中 ${unique} 層が一意、${rows.length-unique-missing} 層が複数候補、${missing} 層が一致なし`;
+    `ESP-DL の層と照合　${ref.rows.length} 層中 ${unique} 層が一意、${ref.rows.length-unique-missing} 層が複数候補、${missing} 層が一致なし`;
   $("refTrial").textContent = `記録付き実行　Nomi ${model.trial} 回目（${ms(model.profile)} ms）と ESP-DL ${ref.trial} 回目（${ms(ref.us)} ms）。上の通常実行とは別に計測しています。`;
   $("required").hidden = !ref.required.length;
   $("required").textContent = `指定した ${ref.required.length} 組の出力はすべて一致しました。自動で見つけた候補とは分けて検証しています。`;
+  const ranges = $("refMode").value === "ranges";
+  $("rangeNote").hidden = !ranges;
+  $("refSort").querySelector('[value="uncertain"]').disabled = ranges;
+  if (ranges && $("refSort").value === "uncertain") $("refSort").value = "index";
+  const span = (first,last) => first === last ? String(first) : first+"–"+last;
+  const rows = ranges ? ref.ranges.map(r => [
+    span(r.espdl_first,r.espdl_last), r.espdl_types, r.espdl_us, r.boundary, "",
+    span(r.nomi_first,r.nomi_last), r.nomi_types, r.nomi_us, r.nomi_minus_espdl_us, r.bytes
+  ]) : ref.rows.slice();
   const order = $("refSort").value;
   if (order === "uncertain") rows.sort((a,b) => Number(b[8] === null) - Number(a[8] === null));
   if (order === "delta" || order === "cost") {
@@ -397,10 +423,10 @@ function showReference() {
   $("refRows").parentNode.parentNode.scrollTop = 0;
   for (const [i,name,us,status,candidates,index,category,elapsed,delta,size] of rows) {
     const tr = node($("refRows"), "tr");
-    node(tr,"td","#"+i+" "+name);
-    const label = status === "unique" ? "#"+index+" "+category
+    referenceCell(tr,"#"+i+" "+name+(status === "output" ? "（モデル出力まで）" : ""));
+    const label = ranges || status === "unique" ? "#"+index+" "+category
       : status === "ambiguous" ? "候補 #"+candidates.split(" ").join(", #") : "一致なし";
-    node(tr,"td",label);
+    referenceCell(tr,label);
     node(tr,"td",bytes(size));
     node(tr,"td",ms(us));
     node(tr,"td",elapsed === null ? "—" : ms(elapsed));
@@ -501,6 +527,7 @@ $("sort").onchange = showList;
 $("category").onchange = () => { showGroups(); showOps(); };
 $("opSort").onchange = showOps;
 $("refSort").onchange = showReference;
+$("refMode").onchange = showReference;
 $("all").onclick = () => { expanded = !expanded; showGroups(); };
 $("factor").oninput = showEstimate;
 showSet();

@@ -22,6 +22,7 @@ from inference_profile import (
     placement_info,
     priorities,
     profile,
+    reference_ranges,
     reference_us,
     require,
     shape,
@@ -101,6 +102,7 @@ def model_summary(r, core, baseline=None, include_input=False):
             "trial": ref_frame["trial"],
             "us": ref_frame["us"],
             "rows": [[row[k] for k in fields] for row in rows],
+            "ranges": reference_ranges(r, core),
             "required": r.get("required_matches", []),
         }
     return {

@@ -31,6 +31,7 @@ from inference_profile import (
     operator_csv,
     parse_uart,
     placement_info,
+    range_csv,
     rank,
     reference_diagnostic,
     reference_us,
@@ -491,6 +492,8 @@ def save_report(report, output):
         trace(report, core, output / f"trace-{core}c.json")
     operator_csv(report, output / "operators.csv")
     module_csv(report, output / "reference.csv")
+    if "modules" in report.get("espdl", {}):
+        range_csv(report, output / "reference-ranges.csv")
     # Completion is visible only after the entire report has been written.
     pending = output / "report.tmp"
     pending.write_text(json.dumps(report, separators=(",", ":")) + "\n")
@@ -680,6 +683,7 @@ def main():
     )
     show = commands.add_parser("show", help="recheck and display a saved measurement")
     show.add_argument("report", type=Path)
+    show.add_argument("--ranges-csv", type=Path, help="new CSV of ranges between ordered ESP-DL matches")
     for command in (run, show):
         command.add_argument(
             "--require-match",
@@ -836,6 +840,8 @@ def main():
             report = load(args.report)
             if args.require_match:
                 check_matches(report, args.require_match)
+            if args.ranges_csv:
+                range_csv(report, args.ranges_csv)
         else:
             limit = args.max_regression_pct
             require(
