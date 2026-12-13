@@ -709,17 +709,20 @@ nomi_depth3_strip16:
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.
-.macro nomi_strip_tiles count, positive=0
-    .if !\positive
-        beqz \count, .Lstrip_last_tile\@
-    .endif
-    esp.lp.setup 0, \count, 1f
+.macro nomi_tile_advance
     nomi_mac12
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
     esp.vsmulas.s8.qacc.ld.incp q0, a1, q2, q0, 15
     esp.vld.128.ip q2, a2, 16
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 0
 1:  esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
+.endm
+.macro nomi_strip_tiles count, positive=0
+    .if !\positive
+        beqz \count, .Lstrip_last_tile\@
+    .endif
+    esp.lp.setup 0, \count, 1f
+    nomi_tile_advance
 .Lstrip_last_tile\@:
     nomi_mac12
 .endm
@@ -1719,6 +1722,13 @@ nomi_copy_rows:
     ret
     .size nomi_copy_rows, .-nomi_copy_rows
 
+.macro nomi_point_finish
+    esp.vsmulas.s8.qacc q1, q0, 14
+    esp.vsmulas.s8.qacc q2, q0, 15
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    esp.vmax.s8 q0, q0, q4
+.endm
+
 // Keep the tile count, pixel increments, shifts and end cursor across pixels.
 .macro nomi_point_kernel name, partial, halfwords=0
     .section .text.\name, "ax", @progbits
@@ -1828,6 +1838,12 @@ nomi_copy_rows:
     .endr
 .Lpoint_floor\@:
     beqz t2, .Lpoint_single\@
+    bnez t3, .Lpoint_many\@
+    .irp extra,1,3
+        li a5, \extra
+        beq t2, a5, .Lpoint_tiles\@_\extra
+    .endr
+.Lpoint_many\@:
     .option push
     .option norvc
     esp.lp.setup 1, t0, .Lpoint_dense_store\@
@@ -1835,10 +1851,7 @@ nomi_copy_rows:
     mv a2, t6
     nomi_strip_first
     nomi_strip_tiles t2, 1
-    esp.vsmulas.s8.qacc q1, q0, 14
-    esp.vsmulas.s8.qacc q2, q0, 15
-    esp.srcmb.s8.q.qacc q0, q3, 1
-    esp.vmax.s8 q0, q0, q4
+    nomi_point_finish
     add a1, a1, t3
 .Lpoint_dense_store\@:
     esp.vst.128.xp q0, a3, a4
@@ -1852,13 +1865,26 @@ nomi_copy_rows:
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q6, q0, 0
     esp.vsmulas.s8.qacc.ld.incp q2, a2, q7, q0, 1
     nomi_mac12
-    esp.vsmulas.s8.qacc q1, q0, 14
-    esp.vsmulas.s8.qacc q2, q0, 15
-    esp.srcmb.s8.q.qacc q0, q3, 1
-    esp.vmax.s8 q0, q0, q4
+    nomi_point_finish
 .Lpoint16_store\@:
     esp.vst.128.xp q0, a3, a4
     j 6b
+// For 32 or 64 contiguous input channels the loads advance to
+// the next pixel. Unroll the transitions between input tiles.
+    .irp extra,1,3
+.Lpoint_tiles\@_\extra:
+        esp.lp.setup 0, t0, 2f
+        nomi_repeat_bias
+        mv a2, t6
+        nomi_strip_first
+        .rept \extra
+            nomi_tile_advance
+        .endr
+        nomi_mac12
+        nomi_point_finish
+2:      esp.vst.128.xp q0, a3, a4
+        j 6b
+    .endr
     .option pop
     .endif
     .size \name, .-\name

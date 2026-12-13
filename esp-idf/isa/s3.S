@@ -567,16 +567,23 @@ nomi_depth_rows16:
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.
-.macro nomi_strip_tiles count, once=0
-    .if !\once
-        loopnez \count, .Lstrip_last_tile\@
-    .endif
+.macro nomi_tile_advance
     nomi_mac12
     ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
     ee.vsmulas.s8.qacc.ld.incp q0, a3, q2, q0, 15
     ee.vld.128.ip q2, a4, 16
     ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 0
     ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 1
+.endm
+.macro nomi_strip_tiles count, unroll=0
+    .if \unroll
+        .rept \unroll
+            nomi_tile_advance
+        .endr
+    .else
+        loopnez \count, .Lstrip_last_tile\@
+        nomi_tile_advance
+    .endif
 .Lstrip_last_tile\@:
     nomi_mac12
 .endm
@@ -1112,7 +1119,10 @@ nomi_weight_squares:
     ee.zero.q q7
 .Lpoint_floor\@:
     beqz a11, .Lpoint_single\@
-    beqi a11, 1, .Lpoint_double\@
+    bnez a12, .Lpoint_pixel\@
+    .irp extra,1,3
+        beqi a11, \extra, .Lpoint_tiles\@_\extra
+    .endr
 .Lpoint_pixel\@:
     nomi_load_bias
     mov a4, a15
@@ -1135,18 +1145,18 @@ nomi_weight_squares:
     nomi_point_store
 .Lpoint16_done\@:
     retw
-// With exactly two tiles the channel loop runs once. Use the S3's
-// hardware loop for pixels instead.
-.Lpoint_double\@:
-    loopnez a6, .Lpoint32_done\@
-    nomi_load_bias
-    mov a4, a15
-    nomi_strip_first
-    nomi_strip_tiles a11, 1
-    add a3, a3, a12
-    nomi_point_store
-.Lpoint32_done\@:
-    retw
+// Contiguous tiles advance the input to the next pixel. Unroll
+// the channel loop and use the hardware loop for pixels.
+    .irp extra,1,3
+.Lpoint_tiles\@_\extra:
+        loopnez a6, 2f
+        nomi_load_bias
+        mov a4, a15
+        nomi_strip_first
+        nomi_strip_tiles a11, \extra
+        nomi_point_store
+2:      retw
+    .endr
     .endif
     .size \name, .-\name
 .endm
