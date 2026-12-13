@@ -1302,6 +1302,83 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn signed_row_mixing_keeps_single_rounding_and_uses_only_exact_taps() {
+        use crate::qgraph::{
+            BlockKernel,
+            tensor::TensorOp,
+            wide::{Binary, Operand},
+        };
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Mixer(AtomicUsize);
+        impl BlockKernel for Mixer {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn mix_i8(&self, inputs: &[(&[i8], i8)], shift: u8, out: &mut [i8]) -> bool {
+                assert!(matches!(inputs.len(), 1 | 4));
+                assert!(inputs.iter().all(|(x, _)| x.len() == out.len()));
+                self.0.fetch_add(1, Ordering::Relaxed);
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let sum: i32 = inputs
+                        .iter()
+                        .map(|(x, t)| i32::from(x[j]) * i32::from(*t))
+                        .sum();
+                    *dst = Rounding::HalfEven.to_i8(sum as f32 / (1u32 << shift) as f32);
+                }
+                true
+            }
+        }
+        let check = |op: Op, bank: &[u8], bytes, round| {
+            let backend = Mixer(AtomicUsize::new(0));
+            let mut actual: Vec<i8> = (0..bytes).map(|i| (i * 99 + 31) as i8).collect();
+            let mut expected = actual.clone();
+            op.execute(bank, round, &mut expected).unwrap();
+            op.execute_with(bank, round, &mut actual, &backend, &Threads)
+                .unwrap();
+            assert_eq!(actual, expected);
+            backend.0.into_inner()
+        };
+        // All 65,536 signed factor/sample pairs. Odd multipliers permute the bytes.
+        let n = 256 * 256;
+        let bank: Vec<u8> = (0..=255).collect();
+        for scale in [0.5, 1. / 64., 1. / 32768., 0.03] {
+            let op = Op::Tensor(TensorOp::Broadcast {
+                left: span(0, n),
+                right: Operand::Constant(span(0, 256)),
+                dst: span(n, n),
+                shape: [1, 1, 1, 256, 256],
+                lhs: [0, 0, 0, 256, 1],
+                rhs: [0, 0, 0, 1, 0],
+                kind: Binary::Mul,
+                wide: false,
+                scale,
+            });
+            let rows = if scale == 0.03 { 0 } else { 256 };
+            assert_eq!(check(op.clone(), &bank, 2 * n, Rounding::HalfEven), rows);
+            assert_eq!(check(op, &bank, 2 * n, Rounding::HalfUp), 0);
+        }
+        // Include clamped edge pixels, exact quarter steps and fractional
+        // coordinates whose corrected Q14 coefficients cannot be narrowed.
+        for (h, w) in [(8, 12), (4, 6), (2, 3), (7, 11)] {
+            let (src, dst) = (4 * 6 * 17, h * w * 17);
+            let op = Op::Tensor(TensorOp::Bilinear {
+                src: span(0, src),
+                dst: span(src, dst),
+                hwc: [4, 6, 17],
+                output: [h as u32, w as u32],
+            });
+            let calls = check(op, &[], src + dst, Rounding::HalfEven);
+            if h == 7 {
+                assert!((1..h * w).contains(&calls));
+            } else {
+                assert_eq!(calls, h * w);
+            }
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn rotary_preserves_table_phase_and_rounding_across_bands() {
         use crate::qgraph::{transformer::TransformerOp, wide::shifted};
         let (width, rows) = (10, 5);

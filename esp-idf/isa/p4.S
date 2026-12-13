@@ -989,6 +989,33 @@ nomi_rne_begin nomi_mul_i16
 1:  esp.vst.128.ip q2, a2, 16
 nomi_rne_end nomi_mul_i16
 
+// One broadcast factor or four interpolation coefficients in a2.
+// Multiply each lane independently. Only the final sum is rounded.
+.macro nomi_mix_rows name, count
+nomi_rne_begin \name
+    esp.movi.32.q q0, a2, 0
+    .if \count == 4
+        mv a2, a6
+        mv t4, a7
+    .endif
+    esp.lp.setup 0, a1, 1f
+    esp.zero.qacc
+    esp.vld.128.ip q1, a4, 16
+    .if \count == 4
+        esp.vsmulas.s8.qacc.ld.incp q2, a5, q1, q0, 0
+        esp.vsmulas.s8.qacc.ld.incp q3, a2, q2, q0, 1
+        esp.vsmulas.s8.qacc.ld.incp q4, t4, q3, q0, 2
+        esp.vsmulas.s8.qacc q4, q0, 3
+    .else
+        esp.vsmulas.s8.qacc q1, q0, 0
+    .endif
+    esp.srcmb.s8.qacc q1, a3, 1
+1:  esp.vst.128.ip q1, a0, 16
+nomi_rne_end \name
+.endm
+nomi_mix_rows nomi_mix_one, 1
+nomi_mix_rows nomi_mix_four, 4
+
     .section .text.nomi_clip_i16, "ax", @progbits
     .p2align 2
     .global nomi_clip_i16

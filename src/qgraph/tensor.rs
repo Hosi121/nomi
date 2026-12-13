@@ -1,12 +1,12 @@
 //! Portable tensor operations used between quantized transformer blocks.
 use super::{
     BlockKernel, RowExecutor, RowWork, product,
-    wide::{Binary, Operand, round_f32, shifted},
+    wide::{Binary, Operand, product_shift, round_f32},
 };
 use crate::{
     Error,
     graph::{Span, separate},
-    quant::Rounding,
+    quant::{Rounding, requantize},
 };
 use serde::{Deserialize, Serialize};
 
@@ -165,7 +165,7 @@ impl TensorOp {
                     backend,
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(c, 4),
-                    |_, first, band| {
+                    |kernel, first, band| {
                         for (local, pixel) in band.chunks_exact_mut(c).enumerate() {
                             let i = first + local;
 
@@ -187,11 +187,28 @@ impl TensorOp {
                             taps[largest] += 16384 - taps.iter().sum::<i32>();
                             let offsets =
                                 [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1].map(|v| v * c);
+                            // If all corrected Q14 taps are multiples of 256, the
+                            // same interpolation is exact with signed Q6 weights.
+                            if round == Rounding::HalfEven
+                                && taps
+                                    .iter()
+                                    .all(|&t| t & 255 == 0 && i8::try_from(t >> 8).is_ok())
+                            {
+                                let rows = [0, 1, 2, 3].map(|k| {
+                                    (
+                                        bytemuck::cast_slice(&x[offsets[k]..][..c]),
+                                        (taps[k] >> 8) as i8,
+                                    )
+                                });
+                                if kernel.mix_i8(&rows, 6, pixel) {
+                                    continue;
+                                }
+                            }
                             for (j, o) in pixel.iter_mut().enumerate() {
                                 let sum: i32 = (0..4)
                                     .map(|k| i32::from(x[offsets[k] + j] as i8) * taps[k])
                                     .sum();
-                                *o = shifted(i64::from(sum), 14, round).clamp(-128, 127) as i8;
+                                *o = requantize(sum, 14, round);
                             }
                         }
                         Ok(())
@@ -235,11 +252,23 @@ impl TensorOp {
                 // Only decompose the four outer coordinates once per row.
                 // The last stride may be zero (broadcast) on either side.
                 let pitch = dims[4] * bytes;
+                // A signed byte product and a power-of-two scale are exact
+                // in f32. INT16 products can already have lost low bits.
+                let row_shift = if !wide
+                    && matches!(kind, Binary::Mul)
+                    && round == Rounding::HalfEven
+                    && lhs[4] == 1
+                    && rhs[4] == 0
+                {
+                    product_shift(scale)
+                } else {
+                    None
+                };
                 executor.run(
                     backend,
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(pitch, 4),
-                    |_, first, band| {
+                    |kernel, first, band| {
                         let band = bytemuck::cast_slice_mut::<i8, u8>(band);
                         for (local, output) in band.chunks_exact_mut(pitch).enumerate() {
                             let (mut pos, mut ai, mut bi) = (first + local, 0, 0);
@@ -248,6 +277,16 @@ impl TensorOp {
                                 pos /= dims[j];
                                 ai += ix * lhs[j] as usize;
                                 bi += ix * rhs[j] as usize;
+                            }
+                            if let Some(shift) = row_shift {
+                                let row = bytemuck::cast_slice(&a[ai..][..pitch]);
+                                if kernel.mix_i8(
+                                    &[(row, b[bi] as i8)],
+                                    shift,
+                                    bytemuck::cast_slice_mut(output),
+                                ) {
+                                    continue;
+                                }
                             }
                             for (i, o) in output.chunks_exact_mut(bytes).enumerate() {
                                 let l = read(a, ai + i * lhs[4] as usize, wide);

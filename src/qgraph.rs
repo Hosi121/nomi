@@ -489,6 +489,12 @@ pub trait BlockKernel {
     fn clip16(&self, _input: &[u8], _out: &mut [u8], _low: i16, _high: i16) -> bool {
         false
     }
+    /// Sum signed rows times scalar coefficients, then shift once with
+    /// nearest-even rounding and saturate to INT8. Decline before writing.
+    #[cfg(feature = "espdl-transformer")]
+    fn mix_i8(&self, _rows: &[(&[i8], i8)], _shift: u8, _out: &mut [i8]) -> bool {
+        false
+    }
     /// Return the exact sum and sum of squares of a signed INT8 or INT16 row.
     #[cfg(feature = "espdl-transformer")]
     fn row_moments(&self, _row: &[i8], _wide: bool) -> Option<(i32, i64)> {

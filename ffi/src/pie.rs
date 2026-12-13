@@ -81,6 +81,19 @@ unsafe extern "C" {
     #[cfg(target_arch = "riscv32")]
     fn nomi_mul_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize, shift: u32);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_mix_one(out: *mut i8, blocks: usize, taps: u32, shift: u32, x: *const i8);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_mix_four(
+        out: *mut i8,
+        blocks: usize,
+        taps: u32,
+        shift: u32,
+        a: *const i8,
+        b: *const i8,
+        c: *const i8,
+        d: *const i8,
+    );
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_clip_i16(input: *const u8, out: *mut u8, blocks: usize, bounds: *const i16);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_rotary_row(
@@ -872,6 +885,44 @@ impl BlockKernel for Pie {
                 out.len() / 16,
                 limits.0.as_ptr().cast(),
             );
+        }
+        true
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn mix_i8(&self, rows: &[(&[i8], i8)], shift: u8, out: &mut [i8]) -> bool {
+        if out.is_empty()
+            || shift > 31
+            || (out.as_ptr() as usize | out.len()) & 15 != 0
+            || rows
+                .iter()
+                .any(|(x, _)| x.len() != out.len() || x.as_ptr() as usize & 15 != 0)
+        {
+            return false;
+        }
+        let blocks = out.len() / 16;
+        let dst = out.as_mut_ptr();
+        let shift = u32::from(shift);
+        // Every pointer covers the same number of complete aligned vectors.
+        // At most four signed byte products contribute to each i32 lane.
+        unsafe {
+            match *rows {
+                [(x, t)] => nomi_mix_one(dst, blocks, u32::from(t as u8), shift, x.as_ptr()),
+                [(a, t), (b, u), (c, v), (d, w)] => {
+                    let taps = u32::from_le_bytes([t as u8, u as u8, v as u8, w as u8]);
+                    nomi_mix_four(
+                        dst,
+                        blocks,
+                        taps,
+                        shift,
+                        a.as_ptr(),
+                        b.as_ptr(),
+                        c.as_ptr(),
+                        d.as_ptr(),
+                    );
+                }
+                _ => return false,
+            }
         }
         true
     }
