@@ -72,10 +72,35 @@ fn exp_at(table: &[f32], i: usize, distance: f32) -> f32 {
     table[i] * fused(r, p, 1.)
 }
 
-fn tile_weights(weights: &mut [u32], table: &[f32; 2048], peak: f32, mut sum: f32) -> f32 {
+struct WordScores<'a> {
+    table: &'a [f32; 2048],
+    cutoff: usize,
+}
+
+impl<'a> WordScores<'a> {
+    fn new(table: &'a [f32; 2048]) -> Self {
+        // The Horner factor is in [0, 1]. Even for a nonmonotone LUT,
+        // every entry after this point scales to strictly less than one.
+        let cutoff = table
+            .iter()
+            .rposition(|&x| x >= 1. / 536870912.)
+            .map_or(0, |i| i + 1);
+        Self { table, cutoff }
+    }
+}
+
+fn tile_weights(weights: &mut [u32], scores: &WordScores<'_>, peak: f32, mut sum: f32) -> f32 {
     // Keep the floating-point sum in key order, including contributions
     // that truncate to zero for the integer products.
     if peak.is_finite() {
+        // From 2^24 on, the next FP32 value is at least two units away.
+        // A contribution below one can change neither the sum nor the
+        // integer coefficient. Recheck after each peak rescaling.
+        let table = if sum >= 16777216. {
+            &scores.table[..scores.cutoff]
+        } else {
+            &scores.table[..]
+        };
         for weight in weights {
             let distance = peak - f32::from_bits(*weight);
             // A finite peak implies no NaN scores. 64 is an exact scale,
@@ -92,7 +117,7 @@ fn tile_weights(weights: &mut [u32], table: &[f32; 2048], peak: f32, mut sum: f3
     } else {
         // Preserve Rust's NaN-to-zero cast on overflowing logit scales.
         for weight in weights {
-            let e = precise(table, peak - f32::from_bits(*weight)) * 536870912.;
+            let e = precise(scores.table, peak - f32::from_bits(*weight)) * 536870912.;
             sum += e;
             *weight = e as u32;
         }
@@ -127,6 +152,7 @@ fn exponential_indices_include_each_boundary_and_the_cutoff() {
 #[test]
 fn tile_weights_keep_ordered_sums_across_the_exponential_cutoff() {
     let table = core::array::from_fn(|i| libm::expf(-(i as f32) / 64.));
+    let lookup = WordScores::new(&table);
     for i in 0..=2048 {
         let d = i as f32 / 64.;
         let scores = [
@@ -138,20 +164,33 @@ fn tile_weights_keep_ordered_sums_across_the_exponential_cutoff() {
             -0.,
             0.,
         ];
-        let mut row = scores.map(f32::to_bits);
-        let mut expected = 1.25;
-        let reference = scores.map(|x| {
-            let e = precise(&table, -x) * 536870912.;
-            expected += e;
-            e as u32
-        });
-        let actual = tile_weights(&mut row, &table, 0., 1.25);
-        assert_eq!(actual.to_bits(), expected.to_bits());
-        assert_eq!(row, reference);
+        for initial in [1.25, 16777215., 16777216., 536870912.] {
+            let mut row = scores.map(f32::to_bits);
+            let mut expected = initial;
+            let reference = scores.map(|x| {
+                let e = precise(&table, -x) * 536870912.;
+                expected += e;
+                e as u32
+            });
+            let actual = tile_weights(&mut row, &lookup, 0., initial);
+            assert_eq!(actual.to_bits(), expected.to_bits());
+            assert_eq!(row, reference);
+        }
     }
     let mut row = [f32::INFINITY.to_bits(), 0];
-    assert!(tile_weights(&mut row, &table, f32::INFINITY, 0.).is_nan());
+    assert!(tile_weights(&mut row, &lookup, f32::INFINITY, 0.).is_nan());
     assert_eq!(row, [0, 0]);
+    let mut table = [0.; 2048];
+    table[2045] = 1. / 536870912.;
+    table[2047] = (1.0f32 / 536870912.).next_down();
+    let lookup = WordScores::new(&table);
+    assert_eq!(lookup.cutoff, 2046);
+    for initial in [0., 16777215., 16777216., 16777218.] {
+        let mut row = [(-2047.0f32 / 64.).to_bits(), (-2045.0f32 / 64.).to_bits()];
+        let sum = tile_weights(&mut row, &lookup, 0., initial);
+        assert_eq!(row, [0, 1]);
+        assert_eq!(sum, (initial + 1.0f32.next_down()) + 1.);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -460,7 +499,7 @@ fn word_row(
     values: WordValues<'_>,
     out: &mut [i8],
     a: &Attention,
-    table: &[f32; 2048],
+    lookup: &WordScores<'_>,
     backend: &impl BlockKernel,
 ) {
     let width = q.len() / 2;
@@ -504,7 +543,7 @@ fn word_row(
             }
         }
         if peak.is_finite() && next > peak {
-            let scale = precise(table, next - peak);
+            let scale = precise(lookup.table, next - peak);
             sum *= scale;
             for v in &mut acc[..width] {
                 *v *= scale;
@@ -513,7 +552,7 @@ fn word_row(
         peak = next;
         let totals = &mut totals.0[..width];
         let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
-        let sum_scaled = tile_weights(weights, table, peak, sum * 536870912.);
+        let sum_scaled = tile_weights(weights, lookup, peak, sum * 536870912.);
         values.project(tile, weights, totals, backend);
         sum = sum_scaled * (1. / 536870912.);
         for (v, &total) in acc[..width].iter_mut().zip(totals.iter()) {
@@ -577,6 +616,7 @@ impl Attention {
         }
         // Only the lookup table determines whether all factors fit in
         // signed bytes. Validate it once for all queries and all tiles.
+        let words = self.wide.then(|| WordScores::new(table));
         let bytes = if self.wide {
             None
         } else {
@@ -613,13 +653,13 @@ impl Attention {
                     let q = &q[row * pitch..][..pitch];
                     if let Some(lookup) = &bytes {
                         byte_row(q, k, v, o, self, lookup, backend);
-                    } else {
+                    } else if let Some(lookup) = &words {
                         let values = if layout == Layout::Values {
                             WordValues::Blocks(v, tokens * 16)
                         } else {
                             WordValues::Rows(v)
                         };
-                        word_row(q, k, values, o, self, table, backend);
+                        word_row(q, k, values, o, self, lookup, backend);
                     }
                 }
                 Ok(())
