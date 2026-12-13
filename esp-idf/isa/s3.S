@@ -163,6 +163,8 @@ nomi_mac_suffix16:
     ee.ld.qacc_h.h.32.ip a2, -48
 .endm
 
+#include "projection16.inc"
+
 // Each input vector feeds eight filters in parallel. The caller has
 // bounded every partial sum, including the half-up bias, to 40 bits.
 .macro nomi_s16_mac6
@@ -178,21 +180,46 @@ nomi_mac_suffix16:
 nomi_project_s16:
     entry sp, 16
     l32i a6, a2, 80
-    l32i a9, a2, 88
-    l32i a10, a2, 92
     l32i a11, a2, 100
     l32i a12, a2, 104
-    mov a15, a4
+    l32i a14, a2, 116
+    l8ui a8, a2, 64
     ee.zero.q q4
-1:  mov a14, a3
+    l32i a7, a2, 84
+    addi a7, a7, -1
+    l32i a13, a2, 96
+    bnei a13, 1, .Lproject_rows
+    slli a10, a7, 4
+    sub a11, a11, a10
+    addi a11, a11, -16
+    ee.vld.128.ip q5, a4, 16
+    ee.vld.128.ip q6, a4, 16
+    mov a15, a4
+1:  nomi_load_bias
     mov a4, a15
+    nomi_proj16_first ee, a3, a4
+    loopnez a7, 3f
+    nomi_proj16_next ee, a3, a4
+3:  nomi_proj16_last ee, a4
+    ee.srcmb.s16.qacc q0, a8, 0
+    beqz a14, 4f
+    ee.vmax.s16 q0, q0, q4
+4:  ee.vst.128.xp q0, a5, a12
+    add a3, a3, a11
+    addi a6, a6, -1
+    bnez a6, 1b
+    retw
+.Lproject_rows:
+    l32i a9, a2, 88
+    l32i a10, a2, 92
+    mov a15, a4
+1:  mov a4, a15
+    mov a14, a3
     nomi_load_bias
     l32i a13, a2, 96
-3:  l32i a7, a2, 84
-    ee.vld.128.ip q0, a3, 16
+3:  ee.vld.128.ip q0, a3, 16
     ee.vld.128.ip q1, a4, 16
     ee.vld.128.ip q2, a4, 16
-    addi a7, a7, -1
     loopnez a7, 2f
     nomi_s16_mac6
     ee.vsmulas.s16.qacc.ld.incp q1, a4, q1, q0, 6
@@ -205,14 +232,12 @@ nomi_project_s16:
     add a4, a4, a10
     addi a13, a13, -1
     bnez a13, 3b
-    l8ui a8, a2, 64
     ee.srcmb.s16.qacc q0, a8, 0
-    l32i a8, a2, 116
-    beqz a8, 4f
+    l32i a13, a2, 116
+    beqz a13, 4f
     ee.vmax.s16 q0, q0, q4
-4:  ee.vst.128.ip q0, a5, 0
+4:  ee.vst.128.xp q0, a5, a12
     add a3, a14, a11
-    add a5, a5, a12
     addi a6, a6, -1
     bnez a6, 1b
     retw

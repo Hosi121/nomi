@@ -1219,61 +1219,76 @@ nomi_weighted_sum_24:
     ret
     .size nomi_weighted_sum_24, .-nomi_weighted_sum_24
 
-// Some class counts give the output a word pitch. Keep the original
-// aligned loop branch-free and write the other rows as four exact words.
-.macro nomi_store_s16 words
+#include "projection16.inc"
+
+// All pixels in a block use the same shifts and activation. A floor
+// of -32768 leaves the signed linear result unchanged.
+.macro nomi_proj16_params
+    lw t2, 80(a0)
+    lw a4, 84(a0)
+    lw t0, 100(a0)
+    lw a5, 104(a0)
+    addi t4, a0, 64
+    esp.vld.128.ip q3, t4, 0
+    esp.zero.q q4
+    lw t4, 116(a0)
+    bnez t4, .Lproj16_ready\@
+    li t4, 0x80008000
+    .irp lane,0,1,2,3
+        esp.movi.32.q q4, t4, \lane
+    .endr
+.Lproj16_ready\@:
+.endm
+
+// Some class counts give the output a word pitch. Store four exact
+// words there and keep the aligned vector loop branch-free.
+.macro nomi_proj16_store words
+    esp.srcmb.s16.q.qacc q0, q3, 1
+    esp.vmax.s16 q0, q0, q4
+    add a1, a1, t0
     .if \words
         .irp i,0,1,2,3
             esp.movi.32.a q0, t4, \i
             sw t4, (4 * \i)(a3)
         .endr
+4:      add a3, a3, a5
     .else
-        esp.vst.128.ip q0, a3, 0
+4:      esp.vst.128.xp q0, a3, a5
     .endif
 .endm
 
-.macro nomi_packed_s16 name, spatial, words=0
+.macro nomi_packed_s16 name, words
 nomi_rne_begin \name
-    lw t2, 80(a0)
-    lw a4, 84(a0)
-    addi a4, a4, -1
-    lw t0, 100(a0)
-    lw t1, 104(a0)
-    lw a5, 116(a0)
-    .if \spatial
-        lw a6, 88(a0)
-        lw a7, 92(a0)
-    .endif
-    esp.zero.q q4
+    nomi_proj16_params
+    slli t4, a4, 4
+    sub t0, t0, t4
+    esp.vld.128.ip q5, a2, 16
+    esp.vld.128.ip q6, a2, 16
     mv t6, a2
-1:  mv t3, a1
-    mv a2, t6
-    nomi_load_bias
-    .if \spatial
-        lw t4, 96(a0)
-    .endif
+    addi a4, a4, -1
+    beqz a4, 3f
+    .option push
+    .option norvc
+    .irp many,1,0
+        .if !\many
+3:
+        .endif
+        esp.lp.setup 1, t2, 4f
+        nomi_repeat_bias
+        mv a2, t6
+        nomi_proj16_first esp, a1, a2
+        .if \many
+            esp.lp.setup 0, a4, 2f
+            nomi_proj16_next esp, a1, a2
+        .endif
+        nomi_proj16_last esp, a2
+        nomi_proj16_store \words
+        .if \many
+            j 5f
+        .endif
+    .endr
+    .option pop
 5:
-    nomi_s16_prefix
-    // No speculative reads beyond the last input or weight vector.
-    nomi_s16_taps
-    esp.vsmulas.s16.qacc q1, q0, 6
-    esp.vsmulas.s16.qacc q2, q0, 7
-    .if \spatial
-        // Skip clipped taps and move to the next source row. The bias
-        // and the final rounding are applied once for the entire window.
-        addi t4, t4, -1
-        add a1, a1, a6
-        add a2, a2, a7
-        bnez t4, 5b
-    .endif
-    esp.srcmb.s16.q.qacc q0, q3, 1
-    beqz a5, 4f
-    esp.vmax.s16 q0, q0, q4
-4:  nomi_store_s16 \words
-    add a1, t3, t0
-    add a3, a3, t1
-    addi t2, t2, -1
-    bnez t2, 1b
 nomi_rne_end \name
 .endm
 
@@ -1281,16 +1296,15 @@ nomi_rne_end \name
 // coefficients per load. No expanded copy is needed in flash or RAM.
 .macro nomi_packed_s16_w8 name, words
 nomi_rne_begin \name
-    lw t2, 80(a0)
-    lw a4, 84(a0)
-    lw t0, 100(a0)
-    lw t1, 104(a0)
-    lw a5, 116(a0)
-    esp.zero.q q4
+    nomi_proj16_params
+    slli t4, a4, 3
+    sub t0, t0, t4
     mv t6, a2
-1:  mv t3, a1
+    .option push
+    .option norvc
+    esp.lp.setup 1, t2, 4f
     mv a2, t6
-    nomi_load_bias
+    nomi_repeat_bias
     esp.lp.setup 0, a4, 2f
     esp.vld.l.64.ip q0, a1, 8
     esp.vldext.s8.ip q1, q2, a2, 16
@@ -1299,22 +1313,42 @@ nomi_rne_begin \name
     esp.vldext.s8.ip q1, q2, a2, 16
     esp.vsmulas.s16.qacc q1, q0, 2
 2:  esp.vsmulas.s16.qacc q2, q0, 3
-    esp.srcmb.s16.q.qacc q0, q3, 1
-    beqz a5, 3f
-    esp.vmax.s16 q0, q0, q4
-3:  nomi_store_s16 \words
-    add a1, t3, t0
-    add a3, a3, t1
-    addi t2, t2, -1
-    bnez t2, 1b
+    nomi_proj16_store \words
+    .option pop
 nomi_rne_end \name
 .endm
 
 nomi_packed_s16 nomi_project_s16, 0
-nomi_packed_s16 nomi_project_s16_words, 0, 1
+nomi_packed_s16 nomi_project_s16_words, 1
 nomi_packed_s16_w8 nomi_project_s16_w8, 0
 nomi_packed_s16_w8 nomi_project_s16_w8_words, 1
-nomi_packed_s16 nomi_project_rows_s16, 1
+
+// Spatial projections have independent input and weight gaps per row.
+nomi_rne_begin nomi_project_rows_s16
+    nomi_proj16_params
+    addi a4, a4, -1
+    lw a6, 88(a0)
+    lw a7, 92(a0)
+    mv t6, a2
+1:  mv t3, a1
+    mv a2, t6
+    nomi_repeat_bias
+    lw t4, 96(a0)
+5:  nomi_s16_prefix
+    nomi_s16_taps
+    esp.vsmulas.s16.qacc q1, q0, 6
+    esp.vsmulas.s16.qacc q2, q0, 7
+    addi t4, t4, -1
+    add a1, a1, a6
+    add a2, a2, a7
+    bnez t4, 5b
+    esp.srcmb.s16.q.qacc q0, q3, 1
+    esp.vmax.s16 q0, q0, q4
+    esp.vst.128.xp q0, a3, a5
+    add a1, t3, t0
+    addi t2, t2, -1
+    bnez t2, 1b
+nomi_rne_end nomi_project_rows_s16
 
 // Convert signed input directly to a centered nearest-even index.
 // q7 is the center plus one when the table starts in a high halfword.
