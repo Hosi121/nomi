@@ -39,13 +39,44 @@ fn interpolated(table: &[f32], distance: f32) -> f32 {
     fused(table[i + 1] - table[i], pos - i as f32, table[i])
 }
 
+#[inline(always)]
+fn truncate(value: f32) -> u32 {
+    #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+    return nomi_esp_kernels::trunc_unsigned(value);
+    #[cfg(not(all(feature = "esp32p4-fp", target_arch = "riscv32")))]
+    return value as u32;
+}
+
+#[inline(always)]
 fn precise(table: &[f32], distance: f32) -> f32 {
     if distance >= 32. {
         return 0.;
     }
-    let i = (distance * 64.) as usize;
+    // Distances are nonnegative. Multiplication by 64 is exact and
+    // the last finite in-range index is 2047. NaN propagates through d.
+    let i = truncate(distance * 64.) as usize & 2047;
     let d = distance - i as f32 * (1. / 64.);
     table[i] * (1. - d * (1. - d * (0.5 - d * (1. / 6.))))
+}
+
+#[test]
+fn exponential_indices_include_each_boundary_and_the_cutoff() {
+    let table = core::array::from_fn::<_, 2048, _>(|i| (i + 1) as f32 / 2048.);
+    for index in 0..=2048 {
+        let x = index as f32 / 64.;
+        for distance in [x.next_down().max(0.), x, x.next_up()] {
+            let expected = if distance < 32. {
+                let i = (distance * 64.) as usize;
+                let d = distance - i as f32 * (1. / 64.);
+                table[i] * (1. - d * (1. - d * (0.5 - d * (1. / 6.))))
+            } else {
+                0.
+            };
+            assert_eq!(precise(&table, distance).to_bits(), expected.to_bits());
+        }
+    }
+    assert_eq!(precise(&table, f32::INFINITY), 0.);
+    assert!(precise(&table, f32::NAN).is_nan());
 }
 
 struct ByteScores<'a> {
@@ -196,11 +227,18 @@ fn word_row(
         let mut sum_scaled = sum * 536870912.;
         for weight in weights.iter_mut() {
             let score = f32::from_bits(*weight);
-            let e = precise(table, peak - score) * 536870912.;
+            let distance = peak - score;
+            let e = precise(table, distance) * 536870912.;
             sum_scaled += e;
             // Keep the original floating-point sum, including weights that
             // truncate to zero. Only the following integer products commute.
-            *weight = e as u32;
+            // A finite peak implies a finite logit and no NaN scores.
+            // Retain Rust's NaN-to-zero cast on overflowing scales.
+            *weight = if peak.is_finite() {
+                truncate(e)
+            } else {
+                e as u32
+            };
         }
         let full = weights.len() / 8 * 8;
         let done =

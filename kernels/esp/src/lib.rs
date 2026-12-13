@@ -163,6 +163,20 @@ pub fn nearest_i32(value: f32) -> i32 {
     result
 }
 
+/// Truncate toward zero, saturating to the unsigned range. On RV32F
+/// both NaN and positive overflow produce u32::MAX.
+#[cfg(all(feature = "p4", target_arch = "riscv32"))]
+#[inline(always)]
+pub fn trunc_unsigned(value: f32) -> u32 {
+    let result: u32;
+    unsafe {
+        core::arch::asm!("fcvt.wu.s {result}, {value}, rtz",
+            result = lateout(reg) result, value = in(freg) value,
+            options(pure, nomem, nostack));
+    }
+    result
+}
+
 /// Convert a signed accumulator with one final RNE conversion on RV32F.
 /// Select the first multiple of six that makes the value fit i32.
 /// The previous shift would leave at least 32 significant bit positions,
