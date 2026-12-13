@@ -1846,9 +1846,7 @@ impl BlockKernel for Pie {
         let Some(mut segments) = joined_segments(block, out, None) else {
             return false;
         };
-        let Some(mut params) =
-            Projection::new(&block.channels, Some((block.range_cache, block.sources)))
-        else {
+        let Some(mut params) = Projection::joined(block) else {
             return false;
         };
         params.rows = parts as u32;
@@ -1908,8 +1906,7 @@ impl BlockKernel for Pie {
         let sources = block.sources;
         let channels = block.input_channels;
         let high = 1 - low;
-        let Some(mut prefix) = Projection::new(&block.channels, Some((block.range_cache, sources)))
-        else {
+        let Some(mut prefix) = Projection::joined(block) else {
             return false;
         };
         prefix.tiles = segments[low].tiles;
@@ -2463,6 +2460,15 @@ impl Projection {
         #[cfg(target_arch = "xtensa")]
         let bias = s3::projection_bias(block, _measured)?;
         Some(Self::with_bias(block, bias))
+    }
+
+    fn joined(block: &nomi::qgraph::JoinedBlock<'_>) -> Option<Self> {
+        let params = Self::new(&block.channels, Some((block.range_cache, block.sources)));
+        #[cfg(target_arch = "xtensa")]
+        let params = params.or_else(|| {
+            s3::joined_energy_bias(block).map(|bias| Self::with_bias(&block.channels, bias))
+        });
+        params
     }
 
     const RELU: u32 = 4;

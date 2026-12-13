@@ -1,6 +1,8 @@
 use super::{Pie, Projection, nomi_dense16};
 use core::mem::MaybeUninit;
-use nomi::qgraph::{BlockKernel, ChannelBlock, ConvBlock, LaneBounds, RangeCache, rounded_bias};
+use nomi::qgraph::{
+    BlockKernel, ChannelBlock, ConvBlock, JoinedBlock, LaneBounds, RangeCache, rounded_bias,
+};
 use nomi::quant::{Requant, Rounding};
 
 // Each half of QACC is 160 bits. The uninitialized bytes between halves
@@ -22,6 +24,15 @@ impl Packed {
             v |= words[bit / 32 + 1] << (32 - offset);
         }
         ((v << 12) as i32) >> 12
+    }
+
+    // Constant lane indices let the compiler fold the 20-bit offsets.
+    #[inline(always)]
+    fn add_to(&self, sums: &mut [i32; 16]) {
+        macro_rules! add {
+            ($($i:literal),*) => { $(sums[$i] += self.lane($i);)* };
+        }
+        add!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     }
 }
 
@@ -61,10 +72,8 @@ impl WeightSums {
                 nomi_weight_sums(weights[first..].as_ptr(), count, step, raw.as_mut_ptr());
             }
             let [positive, negative] = unsafe { raw.assume_init_ref() };
-            for j in 0..16 {
-                result.positive[j] += positive.lane(j);
-                result.negative[j] += negative.lane(j);
-            }
+            positive.add_to(&mut result.positive);
+            negative.add_to(&mut result.negative);
             first = first.saturating_add(count * step);
         }
         result
@@ -373,11 +382,8 @@ pub(super) fn spatial_parts(block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
                     raw.assume_init_ref()
                 };
                 // Three 20-bit partials and the initial 20-bit bias fit
-                // in i32. Fixed lane numbers avoid variable bit extraction.
-                macro_rules! add {
-                    ($($i:literal),*) => { $(sums[$i] += part.lane($i);)* };
-                }
-                add!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                // in i32.
+                part.add_to(&mut sums);
             }
             for (dst, sum) in cell[..16].iter_mut().zip(sums) {
                 let value = (sum >> shift).clamp(-128, 127) as i8;
@@ -501,21 +507,43 @@ fn energy_bias(block: &ConvBlock<'_>, input: &[i8]) -> Option<[u32; 16]> {
         }
         return Some(packed);
     }
-    let mut sums = [0u32; 16];
+    within_energy_budget(weights, bias, input_sq).then_some(packed)
+}
+
+// The sources have already passed joined_segments. A repeated coarse pixel
+// contributes exactly once to each output. Adding the independent maxima
+// covers every concatenation, even when the maxima occur at different pixels.
+#[inline(never)]
+pub(super) fn joined_energy_bias(block: &JoinedBlock<'_>) -> Option<[u32; 16]> {
+    let (bias, packed) = initial_bias(&block.channels)?;
+    let mut input_sq = 0u32;
+    for (&src, &channels) in block.sources.iter().zip(block.input_channels) {
+        if src.is_empty() {
+            return None;
+        }
+        // All source pixels are complete, aligned groups of 16 channels.
+        let maximum =
+            unsafe { nomi_pixel_energy(src.as_ptr(), src.len() / channels, channels / 16) };
+        input_sq = input_sq.checked_add(maximum)?;
+    }
+    within_energy_budget(block.channels.weights, bias, input_sq).then_some(packed)
+}
+
+fn within_energy_budget(weights: &[i8], bias: [i32; 16], input_sq: u32) -> bool {
+    // scales() bounds taps * 128² by i32::MAX.
+    let mut sums = [0i32; 16];
     for chunk in weights.chunks(31 * 16) {
         let mut raw = MaybeUninit::<Packed>::uninit();
         // The largest partial is 31 * 128^2, within a signed 20-bit lane.
         unsafe { nomi_weight_squares(chunk.as_ptr(), chunk.len() / 16, raw.as_mut_ptr()) };
         let raw = unsafe { raw.assume_init_ref() };
-        for (lane, sum) in sums.iter_mut().enumerate() {
-            *sum += raw.lane(lane) as u32;
-        }
+        raw.add_to(&mut sums);
     }
     for (squared, b) in sums.into_iter().zip(bias) {
         let budget = 524287 - b.unsigned_abs();
-        if u64::from(input_sq) * u64::from(squared) > u64::from(budget) * u64::from(budget) {
-            return None;
+        if u64::from(input_sq) * squared as u64 > u64::from(budget) * u64::from(budget) {
+            return false;
         }
     }
-    Some(packed)
+    true
 }
