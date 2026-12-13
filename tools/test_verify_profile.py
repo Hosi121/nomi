@@ -41,7 +41,7 @@ from inference_profile import (
     trace,
     validate,
 )
-from prepare_profile_audio import parse_capture, parse_pipeline
+from prepare_profile_audio import check_saved, parse_capture, parse_pipeline
 from profile_pack import convolution_digest, lookup_digest
 from profile_report import export_html, model_summary
 from verify_espdl_catalog import CATALOG
@@ -428,6 +428,26 @@ class ProfileTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 read(bad)
+
+    def test_recheck_audio_rejects_changed_data_or_measurements_without_replacing_them(self):
+        info = {"firmware_sha256": sha(b"firmware"), "pipeline": {"worker_jobs": 1, "nomi": [{"total_us": 123}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            record = folder / "audio.json"
+            (folder / "input.i16").write_bytes(b"input")
+            record.write_text(json.dumps(info))
+            check_saved(folder, b"input", info)
+            with self.assertRaisesRegex(ValueError, "input.i16"):
+                check_saved(folder, b"other", info)
+            with self.assertRaisesRegex(ValueError, "audio.json"):
+                check_saved(folder, b"input", {**info, "firmware_sha256": sha(b"other")})
+            for field, value in (("worker_jobs", True), ("nomi", [{"total_us": 122}])):
+                changed = copy.deepcopy(info)
+                changed["pipeline"][field] = value
+                record.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "audio.json"):
+                    check_saved(folder, b"input", info)
+                self.assertEqual(record.read_text(), json.dumps(changed))
 
     def test_speaker_pipeline_checks_features_and_every_embedding_before_timing(self):
         pack, features, embedding = (sha(s) for s in (b"pack", b"input", b"output"))

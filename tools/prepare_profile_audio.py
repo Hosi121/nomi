@@ -81,6 +81,33 @@ def parse_pipeline(text, pack_hash, input_hash, output_hash):
     return result
 
 
+def capture(args, image, model, data, pack, pack_offset, log):
+    args.output.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix="nomi-audio-") as tmp:
+        work = Path(tmp)
+        with (work / "merged-binary.bin").open("wb") as f:
+            f.write(image)
+            f.seek(MODEL + (0 if args.seconds == 3 else 8 * 1024**2))
+            f.write(model)
+            f.seek(PROFILE)
+            f.write(struct.pack("<4sIII", b"WAV2" if pack else b"WAV1", args.seconds, len(data), len(model)))
+            f.write(data)
+            if pack:
+                f.seek(PROFILE + pack_offset)
+                f.write(struct.pack("<I12x", len(pack)))
+                f.write(pack)
+        run_guest(work, log, "p4", args.esp_emu, args.timeout, "nomi: audio done", "nomi: invalid audio request")
+
+
+def check_saved(folder, buf, info):
+    require((folder / "input.i16").read_bytes() == buf, "input.i16 differs from the UART bytes")
+    saved = json.loads((folder / "audio.json").read_text())
+    require(
+        json.dumps(saved, sort_keys=True) == json.dumps(info, sort_keys=True),
+        "audio.json differs from the UART or supplied files",
+    )
+
+
 def prepare(args):
     data = args.wav.read_bytes()
     require(len(data) <= 12 * 1024**2 - 16, "WAV exceeds input partition")
@@ -101,30 +128,18 @@ def prepare(args):
     image = args.image.read_bytes()
     require(0 < len(image) <= MODEL and len(model) <= 8 * 1024**2, "invalid firmware or model size")
     pack = None
+    pack_offset = 16 + (len(data) + 15) // 16 * 16
     if getattr(args, "compare_pack", None):
         pack = args.compare_pack.read_bytes()
-        pack_offset = 16 + (len(data) + 15) // 16 * 16
         require(pack and pack_offset + 16 + len(pack) <= 12 * 1024**2, "invalid pack or WAV and pack too large")
         emulator = shutil.which(args.esp_emu)
         require(emulator, f"cannot find esp-emu: {args.esp_emu}")
         emulator_hash = sha(Path(emulator).read_bytes())
     require(args.timeout > 0, "timeout must be positive")
-    args.output.mkdir(parents=True, exist_ok=False)
+    recheck = getattr(args, "recheck", False)
     log = args.output / "audio.log"
-    with tempfile.TemporaryDirectory(prefix="nomi-audio-") as tmp:
-        work = Path(tmp)
-        with (work / "merged-binary.bin").open("wb") as f:
-            f.write(image)
-            f.seek(MODEL + (0 if seconds == 3 else 8 * 1024**2))
-            f.write(model)
-            f.seek(PROFILE)
-            f.write(struct.pack("<4sIII", b"WAV2" if pack else b"WAV1", seconds, len(data), len(model)))
-            f.write(data)
-            if pack:
-                f.seek(PROFILE + pack_offset)
-                f.write(struct.pack("<I12x", len(pack)))
-                f.write(pack)
-        run_guest(work, log, "p4", args.esp_emu, args.timeout, "nomi: audio done", "nomi: invalid audio request")
+    if not recheck:
+        capture(args, image, model, data, pack, pack_offset, log)
     text = log.read_text(errors="replace")
     buf, output, times = parse_capture(text, seconds, sha(model), sha(data))
     matched = next((p for p in pins if p["wav_sha256"] == sha(data)), None)
@@ -146,13 +161,19 @@ def prepare(args):
     if pack:
         info["pipeline"] = parse_pipeline(text, sha(pack), sha(buf), output)
         info["emulator_sha256"] = emulator_hash
+    elif any(s.startswith(("pipeline ", "pack ", "features ", "worker ")) for s in text.splitlines()):
+        raise ValueError("this audio log needs --compare-pack")
+    dst = args.output / "input.i16"
+    if recheck:
+        check_saved(args.output, buf, info)
+    else:
+        dst.write_bytes(buf)
+        (args.output / "audio.json").write_text(json.dumps(info, indent=2) + "\n")
+    if pack:
         for engine in ("espdl", "nomi"):
             rows = info["pipeline"][engine]
             timings = [median(r[k] for r in rows) / 1000 for k in ("preprocess_us", "inference_us", "total_us")]
             print(f"{engine} 2c | prep {timings[0]:.3f} ms | model {timings[1]:.3f} ms | WAV to embedding {timings[2]:.3f} ms")
-    (args.output / "audio.json").write_text(json.dumps(info, indent=2) + "\n")
-    dst = args.output / "input.i16"
-    dst.write_bytes(buf)
     print(f"{dst} ({len(buf)} B) | ESP-DL preprocessing median {median(times) / 1000:.3f} ms | embedding {output}")
 
 
@@ -161,7 +182,8 @@ def main():
     parser.add_argument("espdl", type=Path, help="pinned ESP-DL checkout")
     parser.add_argument("image", type=Path, help="tests/speaker_input merged-binary.bin")
     parser.add_argument("wav", type=Path, help="mono 16 kHz PCM16 WAV")
-    parser.add_argument("output", type=Path, help="new directory for input.i16, audio.json and raw UART")
+    parser.add_argument("output", type=Path, help="directory for input.i16, audio.json and raw UART")
+    parser.add_argument("--recheck", action="store_true", help="audit a saved run without starting ESP-EMU or writing files")
     parser.add_argument("--seconds", type=int, choices=(3, 6), required=True)
     parser.add_argument(
         "--compare-pack", type=Path, help="also compare a resident .q8 pack with NOMI_SPEAKER_PIPELINE=ON"

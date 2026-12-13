@@ -204,6 +204,8 @@ python3 tools/prepare_profile_audio.py "$espdl" "$b/pipeline/merged-binary.bin" 
 
 `audio.json` の `pipeline` に初回を除く 3 回の前処理・推論・合計時間をマイクロ秒単位で記録する。各欄の中央値は独立に求める。初回を含む全埋め込みと、別の検証走行での入力テンソルを照合する。公式 WAV は保存済みの正解も使う。リンク時に Rust の静的ライブラリ内の数学関数が ESP-IDF の関数より先に選ばれると、両経路の特徴量が同じようにずれる場合がある。IDF コンポーネントは C/C++ の数学関数を先に解決する。
 
+同じ `prepare_profile_audio.py` コマンドに `--recheck` を足すと、再シミュレーションを省いて `audio.log` を読み直せる。`input.i16`、`audio.json`、指定した WAV、モデル、ファームウェアを照合し、結果は上書きしない。通し計測では `--compare-pack` と同じ ESP-EMU 実行ファイルも指定する。
+
 アプリからは [nomi_speaker.hpp](../esp-idf/include/nomi_speaker.hpp) の `nomi::SpeakerInput::prepare` に、16 kHz モノラルの PCM16、パックの入力指数、互いに重ならない作業領域と出力を渡す。`CONFIG_NOMI_DUAL_CORE=y` と `REQUIRES esp-idf esp-dl` が必要。`SpeakerInput` は同時に処理する音声ごとに用意する。[計測用の実装](../tests/speaker_input/main/pipeline.cpp) は推論開始まで空いているアリーナの一部を作業領域に使い、同じワーカーで推論する。
 
 ## 単一の演算にすべての入力値を通す
