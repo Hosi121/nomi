@@ -743,8 +743,13 @@ impl StripSource<'_> {
         } else {
             0..0
         };
-        for local_y in 0..rows {
+        let mut local_y = 0;
+        while local_y < rows {
             let y = self.first_row + local_y;
+            // All full-height windows have the same clipping and extents.
+            // Compute them once, then advance both slice starts per row.
+            let full = vertical.contains(&y);
+            let band = if full { vertical.len() } else { 1 };
             let top = y * sy;
             let ky = py.saturating_sub(top);
             let rows = (i.height + py - top).min(kh) - ky;
@@ -753,13 +758,9 @@ impl StripSource<'_> {
                 let left = x * sx;
                 let kx = px.saturating_sub(left);
                 let columns = (i.width + px - left).min(kw) - kx;
-                let column = columns < kw && vertical.contains(&y);
-                if column && y != vertical.start {
-                    x += 1;
-                    continue;
-                }
+                let column = columns < kw && full;
                 let pixels = if column {
-                    vertical.len()
+                    band
                 } else if (interior_start..interior_end).contains(&x) {
                     interior_end - x
                 } else {
@@ -784,23 +785,30 @@ impl StripSource<'_> {
                     + read_channels;
                 let weight_len = ((rows - 1) * kw + columns) * weight_tap;
                 let out_len = (pixels - 1) * output_stride + written;
-                visit(
-                    ConvStrip {
-                        input: &self.input[input_start..][..input_len],
-                        weights: &self.weights[weight_start..][..weight_len],
-                        pixels,
-                        rows,
-                        columns,
-                        input_channels: i.channels,
-                        input_row_stride: i.width * i.channels,
-                        weight_row_stride: kw * weight_tap,
-                        input_pixel_stride: pixel_stride,
-                        output_pixel_stride: output_stride,
-                    },
-                    &mut output[output_start..][..out_len],
-                );
+                let weights = &self.weights[weight_start..][..weight_len];
+                let strips = if column { 1 } else { band };
+                for dy in 0..strips {
+                    let src = input_start + dy * sy * i.width * i.channels;
+                    let dst = output_start + dy * row_bytes;
+                    visit(
+                        ConvStrip {
+                            input: &self.input[src..][..input_len],
+                            weights,
+                            pixels,
+                            rows,
+                            columns,
+                            input_channels: i.channels,
+                            input_row_stride: i.width * i.channels,
+                            weight_row_stride: kw * weight_tap,
+                            input_pixel_stride: pixel_stride,
+                            output_pixel_stride: output_stride,
+                        },
+                        &mut output[dst..][..out_len],
+                    );
+                }
                 x += if column { 1 } else { pixels };
             }
+            local_y += band;
         }
         true
     }
@@ -941,8 +949,17 @@ mod tests {
         let input = Aligned([0; 11 * 9 * 32]);
         let weights = Aligned([0; 5 * 5 * 32 * 16]);
         for groups in [1, 32] {
-            for (k, stride, pad) in [(3, 1, 1), (3, 2, 1), (3, 3, 0), (5, 2, 3), (5, 1, 2)] {
-                let spec = Conv2d::new(image, 32, [k; 2], [stride; 2], [pad; 2], groups).unwrap();
+            for (kernel, stride, pad) in [
+                ([3; 2], [1; 2], [1; 2]),
+                ([3; 2], [2; 2], [1; 2]),
+                ([3; 2], [3; 2], [0; 2]),
+                ([5; 2], [2; 2], [3; 2]),
+                ([5; 2], [1; 2], [2; 2]),
+                ([1, 5], [1, 2], [0, 2]),
+                ([5, 1], [2, 1], [2, 0]),
+                ([3, 5], [2, 3], [1, 2]),
+            ] {
+                let spec = Conv2d::new(image, 32, kernel, stride, pad, groups).unwrap();
                 let o = spec.output();
                 for (first_row, end) in [
                     (0, 1),
@@ -959,7 +976,7 @@ mod tests {
                         range_cache: &RangeCache::new(),
                         energy_limit: None,
                         channels: ChannelBlock {
-                            weights: &weights.0[..k * k * 32 / groups * 16],
+                            weights: &weights.0[..kernel[0] * kernel[1] * 32 / groups * 16],
                             bias: &[0; 16],
                             shifts: &[0; 16],
                             rounding: Rounding::HalfUp,
@@ -1013,7 +1030,7 @@ mod tests {
                     assert_eq!(batched.len(), (end - first_row) * o.width);
                     assert!(batched.iter().enumerate().all(|(i, p)| p.0 == i * 32 + 16));
                     assert!(calls <= rows);
-                    if pad != 0 && end - first_row == o.height {
+                    if pad[1] != 0 && end - first_row == o.height {
                         assert!(calls < rows);
                     }
                 }
