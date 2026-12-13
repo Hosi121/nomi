@@ -25,7 +25,7 @@ from profile_matrix import (
     run_matrix,
     summarize,
 )
-from run_profile_matrix import run, run_one, workloads
+from run_profile_matrix import attach_full_runs, run, run_one, workloads
 from test_verify_profile import paired_fixture, reference_uart, uart
 from verify_espdl_catalog import CATALOG
 from verify_profile import reuse
@@ -443,6 +443,22 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "pinned input"):
                     reuse(args, root / self.photo, self.model, real_pin=pin)
                 self.assertFalse(args.output.exists())
+
+    def test_attach_full_runs_uses_verified_inputs_and_requires_one_capture_per_case(self):
+        task = Namespace(model=Path(self.model["path"]), cores="both")
+        tasks = [(task, self.model, self.pins[self.model["model_sha256"]])]
+        fixed, *_, photo = self.series
+        attach_full_runs(tasks, reversed(self.series))
+        self.assertEqual(task.reuse_full, [fixed[0], photo[0]])
+        with self.assertRaisesRegex(ValueError, "incomplete full"):
+            attach_full_runs(tasks, self.series[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate full"):
+            attach_full_runs(tasks, self.series + [photo])
+        with patch.dict(photo[1], {"plan": "small"}), self.assertRaisesRegex(ValueError, "expected full"):
+            attach_full_runs(tasks, self.series)
+        task.cores = 2
+        with self.assertRaisesRegex(ValueError, "different --cores"):
+            attach_full_runs(tasks, self.series)
 
     def test_preflight_verifies_the_export_and_tensor_before_timing(self):
         with tempfile.TemporaryDirectory() as tmp:

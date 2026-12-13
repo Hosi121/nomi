@@ -10,6 +10,7 @@ from pathlib import Path
 
 import prepare_profile_audio as audio
 import prepare_profile_photo as photo
+from int8_inputs import pattern_bytes
 from profile_matrix import PATTERNS, captures, collect, real_inputs, summarize
 from profile_tune import tune
 from verify_profile import (
@@ -100,6 +101,40 @@ def workloads(args, models, pins):
     return tasks
 
 
+def attach_full_runs(tasks, reports):
+    """Match fixed and holdout captures by their verified contents, independent of directory names."""
+    by_model = {row["model_sha256"]: (task, pins) for task, row, pins in tasks}
+    found = {}
+    fixed = {}
+    for folder, report in reports:
+        model = report["model_sha256"]
+        if model not in by_model:
+            continue
+        task, pins = by_model[model]
+        digest = report["input_sha256"]
+        if digest not in pins:
+            graph = report["graph"]
+            size = graph["input_bytes"]
+            require(size <= 12 * 1024**2, "input exceeds profile partition")
+            layout = size, graph["input_element_bytes"]
+            if layout not in fixed:
+                fixed[layout] = sha(pattern_bytes("fixed", *layout))
+            if digest != fixed[layout]:
+                continue
+            digest = None
+        modes = [1, 2] if task.cores == "both" else [int(task.cores)]
+        require(report["plan"] == "full", f"expected full plan: {folder}")
+        require(report["cores"] == modes, f"different --cores for full capture: {folder}")
+        require((model, digest) not in found, f"duplicate full capture: {folder}")
+        found[model, digest] = folder
+    for model, (task, pins) in by_model.items():
+        # workloads() constructs the holdout list in this same pin order.
+        # tune() rechecks the pack, host, firmware, input and output before use.
+        keys = [None, *pins]
+        require(all((model, key) in found for key in keys), f"incomplete full captures for {task.model.name}")
+        task.reuse_full = [found[model, key] for key in keys]
+
+
 def run_one(task, row, pin):
     if getattr(task, "tune", False):
         plan, cores = tune(task, pinned_export=row)
@@ -188,6 +223,8 @@ def run(args):
     if getattr(args, "reuse_reference", None):
         require(args.reference_image, "--reuse-reference requires --reference-image")
         require(args.reuse_reference.is_dir(), "--reuse-reference needs a previous matrix directory")
+    if getattr(args, "reuse_full_from", None):
+        require(args.tune, "--reuse-full-from requires --tune")
     models = [
         row
         for row in json.loads(CATALOG.read_text())["models"]
@@ -197,6 +234,8 @@ def run(args):
     pins = real_inputs(CATALOG.parent)
     args.output.mkdir(parents=True, exist_ok=False)
     tasks = workloads(args, models, pins)
+    if getattr(args, "reuse_full_from", None):
+        attach_full_runs(tasks, captures(args.reuse_full_from))
     count = sum(1 + len(task.holdout) for task, _, _ in tasks) if args.tune else len(tasks)
     print(f"{len(models)} models, {count} inputs, chip {args.chip}", flush=True)
     if args.prepare_only:
@@ -225,7 +264,12 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for inputs and reports")
     parser.add_argument("--image", type=Path, help="Nomi catalog merged binary")
     parser.add_argument("--reference-image", type=Path, help="ESP-DL catalog merged binary")
-    parser.add_argument("--reuse-reference", type=Path, help="reuse ESP-DL logs from a matching earlier matrix")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--reuse-reference", type=Path, help="reuse ESP-DL logs from a matching earlier matrix")
+    source.add_argument(
+        "--reuse-full-from", type=Path, nargs="+", metavar="MATRIX",
+        help="for --tune, recheck the full plan's fixed and real captures in earlier matrices with the same --cores",
+    )
     parser.add_argument("--audio-image", type=Path, help="tests/speaker_input merged binary")
     parser.add_argument("--bus", type=Path, help="pinned bus.jpg")
     parser.add_argument("--filter", default="", help="substring in catalog paths")
