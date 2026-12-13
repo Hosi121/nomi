@@ -628,24 +628,40 @@ impl ConvBlock<'_> {
         output: &mut [i8],
         mut visit: impl FnMut(ConvStrip<'_>, &mut [i8], usize),
     ) -> bool {
+        let lanes = self.lanes();
+        self.supports_partial_strips(output)
+            && self.strips(output, lanes, true, |strip, dst| visit(strip, dst, lanes))
+    }
+
+    /// Visit the same 8-byte aligned lanes as `visit_partial_strips`, combining
+    /// runs across rows as in `visit_strip_rows`. Use `lanes()` for the last
+    /// block's live input, weight and output bytes in a depthwise convolution.
+    pub fn visit_partial_strip_rows(
+        &self,
+        output: &mut [i8],
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8], StripRows),
+    ) -> bool {
+        self.supports_partial_strips(output)
+            && self
+                .strip_source()
+                .strips(output, self.lanes(), true, true, visit)
+    }
+
+    fn supports_partial_strips(&self, output: &[i8]) -> bool {
         let i = self.spec.input();
         let oc = self.spec.output().channels;
         let [kh, kw] = self.spec.kernel;
         let [py, px] = self.spec.padding;
         let lanes = self.lanes();
-        if oc % 16 != 8
-            || !i.channels.is_multiple_of(8)
-            || (self.input.as_ptr() as usize | output.as_ptr() as usize) & 7 != 0
-            || !(self.channels.weights.as_ptr() as usize).is_multiple_of(lanes)
-            || i.height < kh
-            || i.width < kw
-            || py >= kh
-            || px >= kw
-            || (!self.is_depthwise() && ([kh, kw] != [1, 1] || self.spec.stride != [1, 1]))
-        {
-            return false;
-        }
-        self.strips(output, lanes, true, |strip, dst| visit(strip, dst, lanes))
+        oc % 16 == 8
+            && i.channels.is_multiple_of(8)
+            && (self.input.as_ptr() as usize | output.as_ptr() as usize) & 7 == 0
+            && (self.channels.weights.as_ptr() as usize).is_multiple_of(lanes)
+            && i.height >= kh
+            && i.width >= kw
+            && py < kh
+            && px < kw
+            && (self.is_depthwise() || ([kh, kw] == [1, 1] && self.spec.stride == [1, 1]))
     }
 
     fn strips(

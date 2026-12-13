@@ -84,57 +84,85 @@ mod tests {
 
     #[test]
     fn narrow_strips_match_portable_including_the_last_eight_channels() {
-        use crate::qgraph::{BlockKernel, ConvBlock};
+        use crate::qgraph::{BlockKernel, ConvBlock, ConvStrip, StripRows};
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         // Consume exactly the slices that the two PIE kernels receive.
-        struct Partial(AtomicUsize);
+        struct Partial(AtomicUsize, bool);
         impl BlockKernel for Partial {
             fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
                 false
             }
             fn convolve_partial(&self, b: &ConvBlock<'_>, out: &mut [i8]) -> bool {
-                b.visit_partial_strips(out, |s, dest, lanes| {
-                    assert_eq!(dest.len(), (s.pixels - 1) * s.output_pixel_stride + lanes);
+                let visit = |s: ConvStrip<'_>, dest: &mut [i8], grid: StripRows| {
+                    let lanes = b.lanes();
+                    let row_len = (s.pixels - 1) * s.output_pixel_stride + lanes;
+                    assert_eq!(dest.len(), row_len + (grid.count - 1) * grid.output_stride);
+                    if grid.count > 1 {
+                        assert_eq!([s.columns, s.rows], [3, 3]);
+                    }
                     assert_eq!(s.input.as_ptr() as usize % 8, 0);
                     assert_eq!(dest.as_ptr() as usize % 8, 0);
                     assert_eq!(s.weights.as_ptr() as usize % lanes, 0);
                     if lanes == 8 {
-                        self.0.fetch_add(s.pixels, Ordering::Relaxed);
+                        self.0.fetch_add(s.pixels * grid.count, Ordering::Relaxed);
                     }
-                    for (p, pixel) in dest.chunks_mut(s.output_pixel_stride).enumerate() {
-                        for (lane, value) in pixel[..lanes].iter_mut().enumerate() {
-                            let mut sum = b.channels.bias[lane];
-                            for y in 0..s.rows {
-                                let start = p * s.input_pixel_stride + y * s.input_row_stride;
-                                let taps = if b.is_depthwise() {
-                                    s.columns
-                                } else {
-                                    s.input_channels
-                                };
-                                for t in 0..taps {
-                                    let x = if b.is_depthwise() {
-                                        t * s.input_channels + lane
+                    for row in 0..grid.count {
+                        let input = &s.input[row * grid.input_stride..];
+                        let dest = &mut dest[row * grid.output_stride..][..row_len];
+                        for (p, pixel) in dest.chunks_mut(s.output_pixel_stride).enumerate() {
+                            for (lane, value) in pixel[..lanes].iter_mut().enumerate() {
+                                let mut sum = b.channels.bias[lane];
+                                for y in 0..s.rows {
+                                    let start = p * s.input_pixel_stride + y * s.input_row_stride;
+                                    let taps = if b.is_depthwise() {
+                                        s.columns
                                     } else {
-                                        t
+                                        s.input_channels
                                     };
-                                    let w = y * s.weight_row_stride + t * lanes + lane;
-                                    sum += i32::from(s.input[start + x]) * i32::from(s.weights[w]);
+                                    for t in 0..taps {
+                                        let x = if b.is_depthwise() {
+                                            t * s.input_channels + lane
+                                        } else {
+                                            t
+                                        };
+                                        let w = y * s.weight_row_stride + t * lanes + lane;
+                                        sum +=
+                                            i32::from(input[start + x]) * i32::from(s.weights[w]);
+                                    }
                                 }
+                                *value = crate::quant::requantize(
+                                    sum,
+                                    b.channels.shifts[lane],
+                                    b.channels.rounding,
+                                );
                             }
-                            *value = crate::quant::requantize(
-                                sum,
-                                b.channels.shifts[lane],
-                                b.channels.rounding,
-                            );
                         }
                     }
-                })
+                };
+                if self.1 {
+                    b.visit_partial_strip_rows(out, visit)
+                } else {
+                    b.visit_partial_strips(out, |s, dest, lanes| {
+                        assert_eq!(lanes, b.lanes());
+                        visit(
+                            s,
+                            dest,
+                            StripRows {
+                                count: 1,
+                                input_stride: 0,
+                                output_stride: 0,
+                            },
+                        );
+                    })
+                }
             }
         }
         for (ic, oc, k, stride, pad, active) in [
             (8, 8, 3, 1, 1, true),
             (24, 24, 3, 2, 0, true),
+            (24, 24, 3, 1, 1, true),
+            (24, 24, 3, 2, 2, true),
             (40, 40, 3, 2, 1, true),
             (24, 24, 1, 1, 0, true),
             (16, 24, 1, 1, 0, true),
@@ -174,14 +202,17 @@ mod tests {
             }
             let mut expected = actual.to_vec();
             op.execute(data, Rounding::HalfEven, &mut expected).unwrap();
-            let backend = Partial(AtomicUsize::new(0));
-            op.execute_with(data, Rounding::HalfEven, actual, &backend, &Threads)
-                .unwrap();
-            assert_eq!(
-                backend.0.load(Ordering::Relaxed),
-                if active { pixels } else { 0 }
-            );
-            assert_eq!(actual, expected);
+            for combined in [false, true] {
+                actual[n..n + count].fill(-77);
+                let backend = Partial(AtomicUsize::new(0), combined);
+                op.execute_with(data, Rounding::HalfEven, actual, &backend, &Threads)
+                    .unwrap();
+                assert_eq!(
+                    backend.0.load(Ordering::Relaxed),
+                    if active { pixels } else { 0 }
+                );
+                assert_eq!(actual, expected);
+            }
         }
     }
     fn span(start: usize, len: usize) -> Span {

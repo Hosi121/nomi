@@ -1,3 +1,74 @@
+// With an odd number of 8-channel groups, input and output
+// addresses stay 8-byte aligned. Weights retain their natural alignment.
+.macro nomi_depth3_weights isa, w, partial
+    .irp q,q4,q5,q6,q7
+        .if \partial == 8
+            \isa\().vld.l.64.ip \q, \w, 8
+        .else
+            \isa\().vld.128.ip \q, \w, 16
+        .endif
+    .endr
+.endm
+
+.macro nomi_depth3_input isa, partial, x, step
+    .if \partial == 8
+        \isa\().vld.l.64.xp q0, \x, \step
+    .else
+        \isa\().vld.l.64.ip q0, \x, 8
+        \isa\().vld.h.64.xp q0, \x, \step
+    .endif
+.endm
+
+// Load a visible activation and accumulate it while advancing
+// the weight stream by one tap (or rewinding by four taps).
+.macro nomi_depth3_pair isa, partial, row, stride, w, delta=1
+    nomi_depth3_input \isa, \partial, \row, \stride
+    .if \partial == 8
+        \isa\().vmulas.s8.qacc q0, q2
+        \isa\().vld.l.64.ip q2, \w, (8 * \delta)
+    .else
+        \isa\().vmulas.s8.qacc.ld.ip q2, \w, (16 * \delta), q0, q2
+    .endif
+.endm
+
+// The first four weights stay in q4..q7. Rewind the cursor after
+// fetching weight nine, without touching the next channel block.
+.macro nomi_depth3_partial isa, partial, row0, row1, row2, channels, w, step
+    nomi_depth3_input \isa, \partial, \row0, \channels
+    \isa\().vmulas.s8.qacc q0, q4
+    nomi_depth3_input \isa, \partial, \row0, \channels
+    \isa\().vmulas.s8.qacc q0, q5
+    nomi_depth3_input \isa, \partial, \row0, \step
+    \isa\().vmulas.s8.qacc q0, q6
+    nomi_depth3_input \isa, \partial, \row1, \channels
+    \isa\().vmulas.s8.qacc q0, q7
+    .if \partial == 8
+        \isa\().vld.l.64.ip q2, \w, 8
+    .else
+        \isa\().vld.128.ip q2, \w, 16
+    .endif
+    nomi_depth3_pair \isa, \partial, \row1, \channels, \w
+    nomi_depth3_pair \isa, \partial, \row1, \step, \w
+    nomi_depth3_pair \isa, \partial, \row2, \channels, \w
+    nomi_depth3_pair \isa, \partial, \row2, \channels, \w, -4
+    nomi_depth3_input \isa, \partial, \row2, \step
+    \isa\().vmulas.s8.qacc q0, q2
+.endm
+
+// The P4 pixel loop ends on the last store, including for split pairs.
+.macro nomi_depth3_store isa, partial, out, stride
+    .if \partial == 16
+        \isa\().vst.l.64.ip q0, \out, 8
+    .endif
+1:  .if \partial == 8
+        \isa\().vst.l.64.xp q0, \out, \stride
+    .elseif \partial == 16
+        \isa\().vst.h.64.xp q0, \out, \stride
+    .else
+        \isa\().vst.128.xp q0, \out, \stride
+    .endif
+.endm
+
 // q4..q7 hold the first four depthwise weights throughout the strip.
 // Each final pixel load steps directly to the next window. The ninth
 // weight load resets the cursor to the fifth weight for the next pixel.

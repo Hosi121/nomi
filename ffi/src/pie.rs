@@ -148,6 +148,22 @@ unsafe extern "C" {
         pixels: usize,
         row_steps: *const usize,
     );
+    fn nomi_depth3_partial16(
+        param: &Projection,
+        x: *const i8,
+        w: *const i8,
+        out: *mut i8,
+        pixels: usize,
+        row_steps: *const usize,
+    );
+    fn nomi_depth3_partial8(
+        param: &Projection,
+        x: *const i8,
+        w: *const i8,
+        out: *mut i8,
+        pixels: usize,
+        row_steps: *const usize,
+    );
     fn nomi_depth_s16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_rows16(
         param: &Projection,
@@ -1523,24 +1539,7 @@ impl BlockKernel for Pie {
                 // Each clipped edge is one horizontal or vertical run.
                 unsafe {
                     if strip.rows == 3 && strip.columns == 3 {
-                        // Each inner loop already advances both cursors by
-                        // a row of pixels. Pass the residual byte steps in
-                        // the target's native address arithmetic.
-                        let steps = [
-                            grid.count,
-                            grid.input_stride
-                                .wrapping_sub(strip.pixels.wrapping_mul(strip.input_pixel_stride)),
-                            grid.output_stride
-                                .wrapping_sub(strip.pixels.wrapping_mul(strip.output_pixel_stride)),
-                        ];
-                        nomi_depth3_strip16(
-                            &params,
-                            strip.input.as_ptr(),
-                            strip.weights.as_ptr(),
-                            dest.as_mut_ptr(),
-                            strip.pixels,
-                            steps.as_ptr(),
-                        );
+                        params.depth3(&strip, dest, grid, None);
                     } else {
                         debug_assert_eq!(grid.count, 1);
                         params.depth_strip(&strip, dest);
@@ -1589,29 +1588,38 @@ impl BlockKernel for Pie {
         let Some(mut params) = projection else {
             return false;
         };
+        if block.is_depthwise() && block.filter_geometry()[..2] == [3, 3] {
+            let lanes = block.lanes();
+            return block.visit_partial_strip_rows(out, |strip, dest, grid| {
+                // Only complete windows have 9 contiguous weight vectors.
+                // The last block reads and writes exactly 8 bytes per pixel.
+                unsafe {
+                    if strip.rows == 3 && strip.columns == 3 {
+                        params.input_row_stride = strip.input_row_stride as u32;
+                        params.channels = strip.input_channels as u32;
+                        params.input_step = strip.input_pixel_stride as u32;
+                        params.output_gap = (strip.output_pixel_stride - lanes) as u32;
+                        params.depth3(&strip, dest, grid, Some(lanes));
+                    } else {
+                        debug_assert_eq!(grid.count, 1);
+                        params.partial_depth(&strip, dest, lanes);
+                    }
+                }
+            });
+        }
         block.visit_partial_strips(out, |strip, dest, lanes| {
+            if block.is_depthwise() {
+                // The strip slices contain each visible tap and all live lanes.
+                unsafe { params.partial_depth(&strip, dest, lanes) };
+                return;
+            }
             params.output_gap = (strip.output_pixel_stride - lanes) as u32;
             params.output_end = dest.as_ptr_range().end;
-            let kernel = if block.is_depthwise() {
-                params.rows = strip.rows as u32;
-                params.tiles = strip.columns as u32;
-                params.input_row_stride = strip.input_row_stride as u32;
-                params.weight_row_stride = strip.weight_row_stride as u32;
-                params.input_step = strip.input_pixel_stride as u32;
-                // The 64-bit loads already advanced past the live lanes.
-                params.channels = (strip.input_channels - lanes) as u32;
-                if lanes == 8 {
-                    nomi_depth_strip8
-                } else {
-                    nomi_depth_strip16_unaligned
-                }
+            params.channels = strip.input_channels as u32;
+            let kernel = if lanes == 8 {
+                nomi_point8in_partial8
             } else {
-                params.channels = strip.input_channels as u32;
-                if lanes == 8 {
-                    nomi_point8in_partial8
-                } else {
-                    nomi_point8in_partial16
-                }
+                nomi_point8in_partial16
             };
             // Each input and output is 8-byte aligned. The final block
             // reads eight weights per tap and writes only eight activations.
@@ -2239,6 +2247,74 @@ impl Projection {
         self.input_step = strip.input_pixel_stride as u32;
         self.output_gap = (strip.output_pixel_stride - 16) as u32;
         self.output_end = dest.as_ptr_range().end;
+    }
+
+    // Complete 3x3 windows with linear or ReLU activation. A partial
+    // block guarantees 8-byte alignment and exactly 8 or 16 live lanes.
+    #[inline(always)]
+    unsafe fn depth3(
+        &self,
+        strip: &nomi::qgraph::ConvStrip<'_>,
+        dest: &mut [i8],
+        grid: nomi::qgraph::StripRows,
+        partial: Option<usize>,
+    ) {
+        let kernel = match partial {
+            Some(8) => nomi_depth3_partial8,
+            Some(_) => nomi_depth3_partial16,
+            None => nomi_depth3_strip16,
+        };
+        // Subtract the cursor advances of the inner pixel loop from
+        // each row step in the target's native address arithmetic.
+        let steps = [
+            grid.count,
+            grid.input_stride
+                .wrapping_sub(strip.pixels.wrapping_mul(strip.input_pixel_stride)),
+            grid.output_stride
+                .wrapping_sub(strip.pixels.wrapping_mul(strip.output_pixel_stride)),
+        ];
+        unsafe {
+            kernel(
+                self,
+                strip.input.as_ptr(),
+                strip.weights.as_ptr(),
+                dest.as_mut_ptr(),
+                strip.pixels,
+                steps.as_ptr(),
+            );
+        }
+    }
+
+    // Single 8-byte aligned strip with the specified number of live lanes.
+    #[inline(always)]
+    unsafe fn partial_depth(
+        &mut self,
+        strip: &nomi::qgraph::ConvStrip<'_>,
+        dest: &mut [i8],
+        lanes: usize,
+    ) {
+        self.rows = strip.rows as u32;
+        self.tiles = strip.columns as u32;
+        self.input_row_stride = strip.input_row_stride as u32;
+        self.weight_row_stride = strip.weight_row_stride as u32;
+        self.input_step = strip.input_pixel_stride as u32;
+        self.output_gap = (strip.output_pixel_stride - lanes) as u32;
+        self.output_end = dest.as_ptr_range().end;
+        // The 64-bit loads already advanced past the live lanes.
+        self.channels = (strip.input_channels - lanes) as u32;
+        let kernel = if lanes == 8 {
+            nomi_depth_strip8
+        } else {
+            nomi_depth_strip16_unaligned
+        };
+        unsafe {
+            kernel(
+                self,
+                strip.input.as_ptr(),
+                strip.weights.as_ptr(),
+                dest.as_mut_ptr(),
+            )
+        };
     }
 
     // The caller provides a checked, aligned 16-channel depthwise strip.

@@ -477,16 +477,14 @@ nomi_project nomi_depth_strip8, 1, 1, 8
 
 #include "depth3.inc"
 
-    .section .text.nomi_depth3_strip16, "ax", @progbits
+.macro nomi_depth3_kernel name, partial
+    .section .text.\name, "ax", @progbits
     .p2align 2
-    .global nomi_depth3_strip16
-    .type nomi_depth3_strip16, @function
-nomi_depth3_strip16:
+    .global \name
+    .type \name, @function
+\name:
     entry sp, 16
-    ee.vld.128.ip q4, a4, 16
-    ee.vld.128.ip q5, a4, 16
-    ee.vld.128.ip q6, a4, 16
-    ee.vld.128.ip q7, a4, 16
+    nomi_depth3_weights ee, a4, \partial
     mov a15, a6
     l32i a12, a2, 96
     l32i a11, a2, 88
@@ -495,7 +493,16 @@ nomi_depth3_strip16:
     sub a14, a14, a12
     l8ui a6, a2, 64
     l32i a13, a2, 104
-    addi a13, a13, 16
+    .if \partial == 16
+        // The low half loads already advanced the input by 8 bytes.
+        addi a14, a14, -8
+        addi a12, a12, -8
+    .endif
+    .if \partial
+        addi a13, a13, 8
+    .else
+        addi a13, a13, 16
+    .endif
     ee.zero.q q3
     l32i a8, a2, 116
     bnez a8, 1f
@@ -507,10 +514,14 @@ nomi_depth3_strip16:
     l32i a11, a7, 0
 3:  loopnez a15, 2f
     nomi_load_bias
-    nomi_depth3_taps ee, a3, a9, a10, a12, a4, a14
+    .if \partial
+        nomi_depth3_partial ee, \partial, a3, a9, a10, a12, a4, a14
+    .else
+        nomi_depth3_taps ee, a3, a9, a10, a12, a4, a14
+    .endif
     ee.srcmb.s8.qacc q0, a6, 0
     ee.vmax.s8 q0, q0, q3
-    ee.vst.128.xp q0, a5, a13
+    nomi_depth3_store ee, \partial, a5, a13
 2:  addi a11, a11, -1
     beqz a11, 4f
     l32i a8, a7, 4
@@ -521,7 +532,11 @@ nomi_depth3_strip16:
     add a5, a5, a8
     j 3b
 4:  retw
-    .size nomi_depth3_strip16, .-nomi_depth3_strip16
+    .size \name, .-\name
+.endm
+nomi_depth3_kernel nomi_depth3_strip16, 0
+nomi_depth3_kernel nomi_depth3_partial16, 16
+nomi_depth3_kernel nomi_depth3_partial8, 8
 
 // Unroll two to seven visible columns. Keep the depthwise row loop
 // in hardware and reuse the shift and activation floor across pixels.

@@ -648,15 +648,13 @@ nomi_project nomi_depth_strip8, 1, 1, 8
 
 #include "depth3.inc"
 
-    .section .text.nomi_depth3_strip16, "ax", @progbits
+.macro nomi_depth3_kernel name, partial
+    .section .text.\name, "ax", @progbits
     .p2align 2
-    .global nomi_depth3_strip16
-    .type nomi_depth3_strip16, @function
-nomi_depth3_strip16:
-    esp.vld.128.ip q4, a2, 16
-    esp.vld.128.ip q5, a2, 16
-    esp.vld.128.ip q6, a2, 16
-    esp.vld.128.ip q7, a2, 16
+    .global \name
+    .type \name, @function
+\name:
+    nomi_depth3_weights esp, a2, \partial
     mv t0, a4
     lw a6, 0(a5)
     lw a7, 4(a5)
@@ -675,7 +673,16 @@ nomi_depth3_strip16:
     sub t3, t3, t4
     sub t3, t3, t4
     lw t6, 104(a0)
-    addi t6, t6, 16
+    .if \partial == 16
+        // The low half loads already advanced the input by 8 bytes.
+        addi t3, t3, -8
+        addi t4, t4, -8
+    .endif
+    .if \partial
+        addi t6, t6, 8
+    .else
+        addi t6, t6, 16
+    .endif
     lw t2, 116(a0)
     beqz t2, 2f
     .option push
@@ -687,13 +694,17 @@ nomi_depth3_strip16:
         esp.lp.setup 1, a6, 4f
         esp.lp.setup 0, t0, 1f
         nomi_repeat_bias
-        nomi_depth3_taps esp, a1, a4, a5, t4, a2, t3
+        .if \partial
+            nomi_depth3_partial esp, \partial, a1, a4, a5, t4, a2, t3
+        .else
+            nomi_depth3_taps esp, a1, a4, a5, t4, a2, t3
+        .endif
         esp.srcmb.s8.q.qacc q0, q3, 1
         .if \relu
             esp.zero.q q1
             esp.vmax.s8 q0, q0, q1
         .endif
-1:      esp.vst.128.xp q0, a3, t6
+        nomi_depth3_store esp, \partial, a3, t6
         add a1, a1, a7
         add a4, a4, a7
         add a5, a5, a7
@@ -705,7 +716,11 @@ nomi_depth3_strip16:
     .option pop
 3:  esp.movx.w.cfg t5
     ret
-    .size nomi_depth3_strip16, .-nomi_depth3_strip16
+    .size \name, .-\name
+.endm
+nomi_depth3_kernel nomi_depth3_strip16, 0
+nomi_depth3_kernel nomi_depth3_partial16, 16
+nomi_depth3_kernel nomi_depth3_partial8, 8
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.
