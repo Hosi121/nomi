@@ -38,6 +38,25 @@ fn s3_layout(io: &impl ModelIo) -> bool {
         || (!cfg!(target_arch = "riscv32") && io.external_ram_bytes() < 16 << 20)
 }
 
+fn weight_tile(limit: usize, out: usize, group: usize) -> usize {
+    // Keep the last partial group at the end of the layer. Splitting it
+    // across reads would send those rows to the scalar path on every tile.
+    if limit >= group && limit < out {
+        limit / group * group
+    } else {
+        limit
+    }
+}
+
+#[test]
+fn weight_tiles_fit_the_read_buffer() {
+    assert_eq!(weight_tile(16_384 / EMBED, 1536, 8), 40);
+    assert_eq!(weight_tile(16_384 / 1536, EMBED, 8), 8);
+    assert_eq!(weight_tile(10, EMBED, 1), 10);
+    assert_eq!(weight_tile(6, EMBED, 8), 6);
+    assert_eq!(weight_tile(10, 10, 8), 10);
+}
+
 fn gelu(io: &impl ModelIo, data: &mut [f32]) {
     // Each erff costs several arithmetic operations. Split the flat
     // activation buffer once, including when the MLP runs on a token tile.
@@ -138,10 +157,22 @@ impl<I: ModelIo> Model<'_, I> {
         let mut y = Map::new(out, target.height, target.width)?;
         let bias = if bias { self.vector(out)? } else { zeros(out)? };
         let row = x.image.channels * k * k;
-        // Keep only complete output channels, reading at most ~64 KiB per tile.
-        let count = (16 * 1024 / row).max(1).min(out);
-        let mut weights = zeros(count * row)?;
         let plane = target.height * target.width;
+        // Keep complete output channels in ~64 KiB. Each P4 projection
+        // worker consumes four rows, so give both a full group when possible.
+        let limit = (16 * 1024 / row).clamp(1, out);
+        let rows = conv::pointwise_row_group(row, plane);
+        let count = if k == 1 && rows > 1 {
+            let workers = self
+                .io
+                .planes()
+                .parallelism(limit, x.data.len())
+                .clamp(1, 2);
+            weight_tile(limit, out, rows * workers)
+        } else {
+            limit
+        };
+        let mut weights = zeros(count * row)?;
         for first in (0..out).step_by(count) {
             let end = (first + count).min(out);
             let w = &mut weights[..(end - first) * row];
