@@ -259,6 +259,95 @@ impl Cases {
         }
     }
 
+    fn depthwise(&mut self, even: bool) {
+        // The same 3x3 weights are clipped on up to four sides. Cover one
+        // window, short vertical runs, uneven core splits and many blocks.
+        for (h, w, c, sy, sx, py, px) in [
+            (3usize, 3usize, 16usize, 1, 1, 0, 0),
+            (3, 3, 32, 1, 1, 1, 1),
+            (5, 3, 48, 2, 1, 1, 0),
+            (4, 9, 64, 1, 2, 0, 1),
+            (7, 7, 240, 1, 1, 1, 1),
+            (14, 14, 128, 2, 2, 1, 1),
+            (13, 15, 80, 2, 2, 1, 1),
+            (9, 10, 32, 1, 1, 0, 0),
+            (6, 17, 48, 1, 1, 1, 0),
+            (3, 10, 32, 3, 4, 1, 1),
+            (7, 7, 40, 1, 1, 1, 1),
+            (5, 7, 32, 1, 1, 2, 2),
+            (2, 2, 32, 1, 1, 1, 1),
+        ] {
+            let oh = (h + 2 * py - 3) / sy + 1;
+            let ow = (w + 2 * px - 3) / sx + 1;
+            let weights = self.constant(
+                &(0..c * 9)
+                    .map(|i| ((i * 13 + i / 7) % 37) as u8)
+                    .map(|v| v.wrapping_sub(18))
+                    .collect::<Vec<_>>(),
+            );
+            let bias = self.constant(
+                &(0..c as i32)
+                    .flat_map(|i| (101 - 3 * i).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let shifts = self.constant(
+                &(0..c)
+                    .map(|i| 6 + (if even { i } else { i / 16 } % 4) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            let src = self.region(h * w * c, 0);
+            for lut in [None, Some(Lookup::RELU)] {
+                let dst = self.region(oh * ow * c, 0);
+                self.push(Op::Conv {
+                    src,
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    hwc: [h as u32, w as u32, c as u32],
+                    kernel: [3; 2],
+                    stride: [sy as u32, sx as u32],
+                    pad: [py as u32, px as u32],
+                    groups: c as u32,
+                    lut,
+                });
+            }
+        }
+        // Make just the last block ineligible. Earlier blocks must still
+        // match the generic path when a whole-layer kernel declines the job.
+        for case in 0..6 {
+            let src = self.region(7 * 7 * 64, usize::from(case == 0));
+            let dst = self.region(7 * 7 * 64, usize::from(case == 1));
+            let weights = self.constant(&[128; 9 * 64]);
+            let mut words = [0i32; 64];
+            if case == 2 {
+                words[63] = 524287;
+            }
+            let bias = self.constant(bytemuck::cast_slice(&words));
+            let mut exponents = [8u8; 64];
+            exponents[63] = match case {
+                3 => 255, // -1, a left shift
+                4 => 31,
+                _ => 8,
+            };
+            let shifts = self.constant(&exponents);
+            let lut = (case == 5).then(|| self.constant(&(0..=255).rev().collect::<Vec<_>>()));
+            self.push(Op::Conv {
+                src,
+                dst,
+                weights,
+                bias,
+                shifts,
+                hwc: [7, 7, 64],
+                kernel: [3; 2],
+                stride: [1; 2],
+                pad: [1; 2],
+                groups: 64,
+                lut,
+            });
+        }
+    }
+
     fn projections(&mut self) {
         // Half and full vectors, overlapping windows, word-pitched outputs,
         // and single-position layers that split by channel instead of pixel.
@@ -392,6 +481,7 @@ fn cases(even: bool) -> Cases {
     cases.softmax();
     cases.joined();
     cases.windows(even);
+    cases.depthwise(even);
     cases.projections();
     if even {
         cases.byte_attention();
