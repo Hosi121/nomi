@@ -212,6 +212,65 @@ class Captures(unittest.TestCase):
         self.assertEqual((median, n), (21.5, 4))
         self.assertIn(chosen["elapsed_us"], (3, 40))
 
+    def test_offline_report_keeps_raw_and_json_sources_distinct(self):
+        before = self.run_bench()
+        previous = self.root / "previous.json"
+        html = self.root / "timing.html"
+        for s in before["samples"]:
+            s["stages"]["</script><script>bad"] = s["stages"].pop("attention")
+        previous.write_text(json.dumps(before))
+        cmd = [
+            "profile_sd.py",
+            self.capture,
+            "--baseline",
+            previous,
+            "--cores",
+            "2",
+            "--html",
+            html,
+        ]
+        with (
+            patch.object(sys, "argv", list(map(str, cmd))),
+            redirect_stdout(io.StringIO()),
+        ):
+            profile.main()
+        text = html.read_text()
+        self.assertNotIn("</script><script>bad", text)
+        self.assertNotIn("{{DATA}}", text)
+        self.assertNotIn("nomi: starting model", text)
+        data = json.loads(
+            text.split('type="application/json">')[1].split("</script>")[0]
+        )
+        self.assertTrue(data["current"]["checked"])
+        self.assertFalse(data["baseline"]["checked"])
+        self.assertEqual(data["current"]["files"], before["sha256"])
+        self.assertEqual(len(data["profiles"]), 1)
+        p = data["profiles"][0]
+        self.assertEqual(p["cores"], 2)
+        self.assertEqual(p["current"]["median_us"], 1000)
+        self.assertEqual(len(p["current"]["boots"]), 2)
+        self.assertEqual(len(p["current"]["files"]), 3)
+        rows = {r["phase"]: r for r in p["phases"]}
+        self.assertEqual(rows["attention"]["outside_us"], 570)
+        self.assertEqual(rows["feed_forward"]["delta_file_us"], 0)
+        self.assertIsNone(rows["</script><script>bad"]["wall_us"])
+        self.assertIsNone(rows["attention"]["delta_wall_us"])
+        with self.assertRaises(FileExistsError):
+            profile.export_html(html, before, None, [1, 2], False, False)
+
+    def test_html_uses_the_same_representative_and_all_boot_peaks(self):
+        report = self.run_bench()
+        samples = [s for s in report["samples"] if s["cores"] == 1]
+        samples[0]["elapsed_us"] = 1600
+        samples[1]["peak_rust_heap"] = 71
+        data = profile.overview(report, 1)
+        self.assertEqual(data["median_us"], 1300)
+        self.assertEqual(data["round"], profile.representative(report, 1)[0]["round"])
+        self.assertEqual([b["peak_rust_heap"] for b in data["boots"]], [32, 71])
+        for sample in samples:
+            del sample["files"], sample["stages"]
+        self.assertEqual(profile.overview(report, 1)["files"], [])
+
     def test_peak_limit_includes_the_slowest_boot(self):
         report = self.run_bench()
         report["samples"][-1]["peak_rust_heap"] = 42

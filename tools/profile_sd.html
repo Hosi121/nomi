@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Nomi SD 推論プロファイル</title>
+<style>
+:root {
+  --ink: #0f172a; --muted: #475569; --line: #e2e8f0; --pale: #f8fafc;
+  --accent: #0f766e; --io: #c26718; --tint: #f0fdfa;
+  color: var(--ink); background: var(--pale);
+  font: 14px/1.6 system-ui, "Noto Sans CJK JP", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, h3, p, dl, dd { margin: 0 }
+h1, h2, h3 { text-wrap: balance; overflow-wrap: anywhere }
+p { text-wrap: pretty }
+header, section, details { background: white }
+header { border-bottom: 1px solid var(--line) }
+main, header>div { width: min(100% - 48px, 1200px); margin: auto }
+header>div, .line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px }
+header>div { padding: 16px 0 }
+h1 { font-size: 18px; display: flex; gap: 12px; align-items: center }
+h1 b { font-size: 24px; color: var(--accent) }
+h2 { font-size: 22px }
+h3 { font-size: 16px }
+button, input, select { color: inherit; font: inherit; min-width: 0; accent-color: var(--accent) }
+button, select, summary, input[type=range] { cursor: pointer }
+button, select { background: white; border: 1px solid #94a3b8; border-radius: 6px; padding: 6px 10px; max-width: 100% }
+:focus-visible { outline: 3px solid #0369a1; outline-offset: 2px }
+button:hover, button[aria-pressed=true] { color: var(--accent); background: var(--tint); border-color: var(--accent) }
+button[aria-pressed=true] { font-weight: 700 }
+.end { margin-left: auto }
+article { padding: 18px 0 16px }
+section, details { border: 1px solid var(--line); border-radius: 10px; margin: 16px 0; padding: 16px 20px; min-width: 0 }
+details { padding: 0 }
+details>div { padding: 0 20px 16px }
+summary { padding: 14px 20px; font-weight: bold }
+.muted, dt, .note { font-size: 13px; color: var(--muted) }
+.note { margin-top: 10px }
+dl { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 14px 24px; margin-top: 15px }
+dd { font-size: clamp(18px, 2.1vw, 25px); font-weight: 650; overflow-wrap: anywhere }
+#notice:not(:empty) { color: #92400e; padding-top: 8px }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(270px, 30%); gap: 16px; align-items: start }
+.workspace>section { margin-top: 0; margin-bottom: 0 }
+#chart { margin: 12px 0 0; display: grid; gap: 6px }
+#chart button {
+  display: grid; grid-template-columns: minmax(108px, 26%) minmax(24px, 1fr) 90px 62px;
+  align-items: center; gap: 10px; text-align: right; border-color: transparent;
+}
+#chart button:hover, #chart button[aria-pressed=true] { border-color: var(--accent) }
+#chart button span:first-child { text-align: left; overflow-wrap: anywhere }
+.bar { height: 14px; display: flex; background: #e2e8f0; border-radius: 3px; overflow: hidden }
+.bar i, .key { background: var(--accent) }
+.bar .io, .key.io { background: var(--io) }
+.key { display: inline-block; width: 12px; height: 12px; margin-right: 6px; border-radius: 2px }
+#partTitle { font-size: 19px; margin: 5px 0 }
+#estimate { font-size: 22px; color: var(--accent); font-weight: 650; margin-top: 8px }
+#gain, #detail, #change { overflow-wrap: anywhere }
+#effect { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px }
+#factor { width: 100%; margin: 8px 0 }
+#factorLabel { gap: 6px }
+#domain { width: 100%; margin: 10px 0 }
+.scroll { overflow-x: auto; margin: 10px 0 0; padding: 2px }
+table { border-collapse: collapse; white-space: nowrap; width: 100% }
+th, td { border-bottom: 1px solid var(--line); text-align: right; padding: 7px 12px }
+thead { color: var(--muted); font-size: 13px; background: var(--pale) }
+th:first-child, td:first-child { text-align: left; padding-left: 8px }
+tr.active { background: var(--tint) }
+.plus { color: #9f3412; font-weight: 600 }
+.minus { color: var(--accent) }
+code { overflow-wrap: anywhere }
+#ids { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; font-size: 13px }
+#ids div { min-width: 0 }
+#ids p { margin-top: 8px }
+footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
+@media (max-width: 920px) {
+  .workspace { grid-template-columns: minmax(0, 1fr) }
+  dl { grid-template-columns: 1fr 1fr }
+}
+@media (max-width: 620px) {
+  main, header>div { width: calc(100% - 24px) }
+  section, summary, details>div { padding: 12px }
+  .end { margin-left: 0 }
+  #ids { grid-template-columns: minmax(0,1fr) }
+  #chart button { grid-template-columns: minmax(0,1fr) auto auto; gap: 4px 8px; padding: 6px }
+  #chart button .bar { grid-row: 2; grid-column: 1/-1; height: 9px }
+  dl { gap: 12px }
+}
+</style>
+<header><div>
+  <h1><b>Nomi</b>SD 推論プロファイル</h1>
+  <span class="muted">ESP-EMU のゲスト時間</span>
+  <div id="cores" class="line end" role="group" aria-label="使用コア数"></div>
+</div></header>
+<main>
+<article>
+  <div class="line"><h2 id="title"></h2><span id="source" class="muted"></span></div>
+  <p id="notice"></p>
+  <dl>
+    <div><dt>処理時間の中央値</dt><dd id="median"></dd><p id="medianNote" class="muted"></p></div>
+    <div><dt id="deltaLabel">変更前との時間差</dt><dd id="delta"></dd><p id="deltaNote" class="muted"></p></div>
+    <div><dt>ファイル I/O の割合</dt><dd id="io"></dd><p id="ioNote" class="muted"></p></div>
+    <div><dt>Rust ヒープの最大値</dt><dd id="heap"></dd><p id="heapNote" class="muted"></p></div>
+  </dl>
+</article>
+<section id="setup" hidden>工程の時間を記録するには、ファームウェアを <code>NOMI_MODEL_IO_PROFILE=ON</code> でビルドして再計測してください。</section>
+<div class="workspace" id="breakdown">
+  <section>
+    <div class="line"><h3>工程別の所要時間</h3>
+      <span class="muted"><i class="key"></i>I/O 以外</span><span class="muted"><i class="key io"></i>ファイル I/O</span>
+      <label class="end">並び順 <select id="sort">
+        <option value="outside_us">I/O 以外が長い順</option><option value="file_us">I/O が長い順</option>
+        <option value="wall_us">所要時間順</option><option value="delta_wall_us">時間の増加順</option>
+      </select></label>
+    </div>
+    <div id="chart" role="group" aria-label="試算する工程を選択"></div>
+    <p class="note" id="coverage"></p>
+  </section>
+  <section>
+    <h3>高速化した場合の試算</h3>
+    <h3 id="partTitle"></h3>
+    <p id="detail"></p>
+    <p class="muted" id="change"></p>
+    <div id="effect">
+      <label>対象範囲<select id="domain"><option value="outside_us">この工程の I/O 以外</option>
+        <option value="file_us">この工程の I/O</option><option value="wall_us">この工程の全体</option>
+        <option value="all">全工程のファイル I/O</option></select></label>
+      <label for="factor" class="line" id="factorLabel">想定する倍率 <output id="rate" for="factor"></output></label>
+      <input type="range" min="1" max="10" step="0.25" value="2" id="factor">
+      <div aria-live="polite"><p id="estimate"></p><p id="gain"></p></div>
+      <p class="note">代表回で対象範囲だけが速くなり、ほかの時間は変わらないと仮定します。</p>
+    </div>
+  </section>
+</div>
+<section id="phaseTable">
+  <h3>工程の内訳 <span class="muted">単位は ms</span></h3>
+  <div id="phases" class="scroll" tabindex="0" role="region" aria-label="工程別の実測値"></div>
+  <p id="rounds" class="note"></p>
+  <p class="note">I/O 以外には計算、データの並べ替え、同期の待ち時間が含まれます。差は変更後から変更前を引いた値です。</p>
+</section>
+<details id="filesSection"><summary>ファイル別の読み書き</summary>
+  <div><div id="files" class="scroll" tabindex="0" role="region" aria-label="ファイル別の入出力"></div></div>
+</details>
+<details><summary>起動ごとの記録</summary>
+  <div><div id="boots" class="scroll" tabindex="0" role="region" aria-label="起動ごとの実測値"></div></div>
+</details>
+<details><summary>照合に使ったファイルと SHA-256</summary><div id="ids"></div></details>
+<footer>各コア数で、中央値に最も近い起動を代表回に選びます。ファイルの読み書きは工程の所要時間に含まれます。実機での所要時間や消費電力は未測定です。</footer>
+</main>
+<script id="captures" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("captures").textContent);
+const byId = id => document.getElementById(id);
+const show = (id, value) => { byId(id).textContent = value };
+const missing = "—";
+const format = (n, d = 0) => n == null ? missing : n.toLocaleString("ja-JP", {minimumFractionDigits: d, maximumFractionDigits: d});
+const digits = (n, d, unit) => n == null ? missing : format(n, d) + unit;
+const ms = us => us == null ? missing : format(us / 1000, 3);
+const time = us => Math.abs(us) >= 1e6 ? digits(us / 1e6, 3, " 秒") : ms(us) + " ms";
+const signed = (us, digitsFn = ms) => us == null ? missing : (us > 0 ? "+" : "") + digitsFn(us);
+const direction = x => x > 0 ? "plus" : x < 0 ? "minus" : "";
+const sum = (rows, fn) => rows.reduce((acc, row) => acc + fn(row), 0);
+const representative = record => record.boots.find(row => row.round === record.round);
+const ioTime = record => record.files.length ? sum(record.files, f => f.read_us + f.write_us) : null;
+const checked = id => id.checked ? "UART と出力を再照合" : "集計 JSON を検査";
+function make(tag, value, style) {
+  const e = document.createElement(tag);
+  if (value != null) e.textContent = value;
+  if (style) e.className = style;
+  return e;
+}
+function table(id, columns, rows) {
+  const el = make("table");
+  const top = el.createTHead().insertRow();
+  for (const label of columns) {
+    const head = make("th", label);
+    head.scope = "col";
+    top.append(head);
+  }
+  const body = el.createTBody();
+  for (const {values, active} of rows) {
+    const row = body.insertRow();
+    if (active) row.className = "active";
+    values.forEach((value, index) => {
+      const cell = make(index ? "td" : "th", value);
+      if (!index) cell.scope = "row";
+      if (columns[index].startsWith("差")) cell.className = direction(parseFloat(value.replaceAll(",", "")));
+      row.append(cell);
+    });
+  }
+  byId(id).replaceChildren(el);
+}
+let selected, profile;
+function estimate() {
+  if (!selected) return;
+  const factor = Number(byId("factor").value);
+  const domain = byId("domain").value;
+  const all = domain === "all";
+  const part = all ? ioTime(profile.current) : selected[domain];
+  const total = representative(profile.current).elapsed_us;
+  const saved = part * (1 - 1 / factor);
+  const next = total - saved;
+  show("rate", format(factor, 2) + " 倍");
+  show("estimate", time(next));
+  show("partTitle", all ? "全工程の I/O" : selected.phase);
+  show("detail", all ? "代表回で " + time(part) :
+    "I/O 以外 " + time(selected.outside_us) + "、I/O " + time(selected.file_us));
+  const diff = all && profile.baseline?.files.length ? part - ioTime(profile.baseline) : null;
+  show("change", all ? (diff == null ? "" : "I/O の差 " + signed(diff, time)) :
+    !profile.baseline ? "" : selected.baseline_wall_us == null ? "変更前の記録にはない工程です。" :
+    "工程全体の差 " + signed(selected.delta_wall_us, time) + "（うち I/O " + signed(selected.delta_file_us, time) + "）");
+  show("gain", time(saved) + " 短縮、全体で " + format(total / next, 3) + " 倍");
+}
+function selectPhase(row, button) {
+  selected = row;
+  for (const node of byId("chart").children) node.setAttribute("aria-pressed", String(node === button));
+  estimate();
+}
+function chart(reset) {
+  const key = byId("sort").value;
+  const rows = profile.phases.slice().sort((a, b) => (b[key] ?? -Infinity) - (a[key] ?? -Infinity));
+  const current = rows.filter(r => r.wall_us != null);
+  const total = representative(profile.current).elapsed_us;
+  const longest = Math.max(1, ...current.map(row => row.wall_us));
+  byId("chart").replaceChildren();
+  byId("breakdown").hidden = !current.length;
+  byId("setup").hidden = !!current.length;
+  byId("phaseTable").hidden = !rows.length;
+  if (reset) selected = undefined;
+  let first;
+  for (const row of current) {
+    const button = make("button");
+    const bar = make("span", null, "bar");
+    bar.setAttribute("aria-hidden", "true");
+    for (const field of ["outside_us", "file_us"]) {
+      const part = make("i", null, field === "file_us" ? "io" : "");
+      part.style.width = row[field] / longest * 100 + "%";
+      bar.append(part);
+    }
+    button.append(make("span", row.phase), bar, make("span", time(row.wall_us)),
+      make("span", format(100 * row.wall_us / total, 1) + "%"));
+    button.addEventListener("click", () => {
+      if (byId("domain").value === "all") byId("domain").value = "outside_us";
+      selectPhase(row, button);
+    });
+    if (!first || row === selected) first = {row, button};
+    byId("chart").append(button);
+  }
+  if (first) selectPhase(first.row, first.button);
+  const uncovered = total - sum(current, row => row.wall_us);
+  show("coverage", "棒の長さは最も長い工程を基準に表示。割合は代表回全体に対する比率です。工程外の時間は " + time(uncovered) + "。");
+  const headers = ["工程", "回数", "所要時間", "I/O", "I/O 以外"];
+  if (profile.baseline) headers.push("変更前", "差・全体", "差・I/O", "差・I/O 以外");
+  table("phases", headers, rows.map(row => {
+    const values = [row.phase, format(row.visits), ms(row.wall_us), ms(row.file_us), ms(row.outside_us)];
+    if (profile.baseline) values.push(ms(row.baseline_wall_us), signed(row.delta_wall_us),
+      signed(row.delta_file_us), signed(row.delta_outside_us));
+    return {values};
+  }));
+}
+function counters() {
+  const files = [], boots = [];
+  for (const [title, record] of [["今回", profile.current], ["変更前", profile.baseline]]) {
+    if (!record) continue;
+    for (const f of record.files) {
+      const name = ({0:"model.bin", 1:"input.bin", 2:"output.bin", 8:"cache.bin"})[f.file] ?? "作業用 " + f.file;
+      files.push({values: [title, name, format(f.read_bytes), format(f.write_bytes), ms(f.read_us), ms(f.write_us),
+        format(f.calls), format(f.seeks)]});
+    }
+    for (const r of record.boots) {
+      const active = r.round === record.round;
+      boots.push({values: [title, r.round + (active ? "（代表）" : ""), ms(r.elapsed_us), format(r.peak_rust_heap),
+        format(r.model_read), format(r.parallel_jobs)], active});
+    }
+  }
+  table("files", ["計測", "ファイル", "読込 B", "書込 B", "読込 ms", "書込 ms", "呼び出し", "シーク"], files);
+  byId("filesSection").hidden = !files.length;
+  table("boots", ["計測", "起動番号", "所要時間 ms", "Rust ヒープ B", "モデル読込 B", "並列ジョブ"], boots);
+}
+function display(p) {
+  profile = p;
+  const before = p.baseline;
+  const now = p.current;
+  const sample = representative(now);
+  for (const button of byId("cores").children) {
+    button.setAttribute("aria-pressed", String(button.value === String(p.cores)));
+  }
+  show("median", time(now.median_us));
+  show("medianNote", now.boots.length + " 回の起動から集計");
+  if (before) {
+    const diff = now.median_us - before.median_us;
+    show("delta", signed(diff, time));
+    byId("delta").className = direction(diff);
+    show("deltaNote", "変更前 " + time(before.median_us) + "、" + format(before.median_us / now.median_us, 3) + " 倍");
+  } else {
+    show("deltaLabel", "モデルの読み込み量");
+    show("delta", digits(sample.model_read / 1048576, 2, " MiB"));
+    show("deltaNote", "代表回の合計");
+  }
+  const io = ioTime(now);
+  show("io", io === null ? missing : digits(100 * io / sample.elapsed_us, 2, "%"));
+  show("ioNote", io === null ? "記録なし" : "代表回で " + time(io));
+  show("heap", digits(Math.max(...now.boots.map(r => r.peak_rust_heap)) / 1048576, 2, " MiB"));
+  show("heapNote", "全起動を対象に集計");
+  show("rounds", "今回の代表回は " + now.round + " 回目、" + time(sample.elapsed_us) + "。" +
+    (before ? "変更前は " + before.round + " 回目、" + time(representative(before).elapsed_us) + "。" : ""));
+  byId("sort").lastElementChild.disabled = !before;
+  byId("domain").lastElementChild.disabled = io === null;
+  if (io === null && byId("domain").value === "all") byId("domain").value = "outside_us";
+  chart(true);
+  counters();
+}
+for (const [title, info] of [["今回", data.current], ["変更前", data.baseline]]) {
+  if (!info) continue;
+  const block = make("div");
+  block.append(make("h3", title), make("p", checked(info)));
+  const fields = {"ファームウェア": info.firmware, "ESP-EMU": info.emulator, "sdkconfig": info.sdkconfig, ...info.files};
+  for (const [key, value] of Object.entries(fields)) {
+    block.append(make("p", key, "muted"), make("code", value || "記録なし"));
+  }
+  byId("ids").append(block);
+}
+byId("sort").addEventListener("change", () => chart(false));
+byId("factor").addEventListener("input", estimate);
+byId("domain").addEventListener("change", estimate);
+for (const p of data.profiles) {
+  const button = make("button", p.cores + " コア");
+  button.value = p.cores;
+  button.addEventListener("click", () => display(p));
+  byId("cores").append(button);
+}
+show("title", data.model + " · " + data.chip);
+show("source", !data.baseline ? checked(data.current) : data.current.checked === data.baseline.checked
+  ? "変更前後の" + checked(data.current)
+  : "今回の" + checked(data.current) + " ／ 変更前の" + checked(data.baseline));
+const warnings = [];
+if (data.baseline && data.current.files["model.bin"] !== data.baseline.files["model.bin"]) {
+  warnings.push("変更前とモデルファイルが異なります。");
+}
+if (!data.current.emulator || !data.current.sdkconfig) warnings.push("エミュレータまたは SDK 設定の記録がありません。");
+show("notice", warnings.join(" "));
+display(data.profiles[data.profiles.length - 1]);
+</script>
+</html>

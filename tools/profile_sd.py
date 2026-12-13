@@ -136,6 +136,60 @@ def phase_rows(sample, other):
         yield row
 
 
+def overview(report, cores):
+    """Keep the median, a complete representative boot and the observed range distinct."""
+    sample, middle, _ = representative(report, cores)
+    runs = [s for s in report["samples"] if s["cores"] == cores]
+    fields = ("round", "elapsed_us", "peak_rust_heap", "parallel_jobs", "model_read")
+    return {
+        "median_us": middle,
+        "round": sample["round"],
+        "files": sample.get("files", []),
+        "boots": [{k: r[k] for k in fields} for r in runs],
+    }
+
+
+def export_html(path, report, baseline, modes, raw, raw_baseline):
+    def identity(source, checked):
+        return {
+            "checked": checked,
+            "firmware": source.get("firmware_sha256"),
+            "emulator": source.get("emulator_sha256"),
+            "sdkconfig": source.get("sdkconfig_sha256"),
+            "files": {
+                name: source["sha256"][name]
+                for name in ("model.bin", "input.bin", "output.bin", "cache.bin")
+                if name in source["sha256"]
+            },
+        }
+
+    data = {
+        "model": report["model"],
+        "chip": report["chip"],
+        "current": identity(report, raw),
+        "baseline": identity(baseline, raw_baseline) if baseline else None,
+        "profiles": [],
+    }
+    for cores in modes:
+        sample = representative(report, cores)[0]
+        other = representative(baseline, cores)[0] if baseline else None
+        phases = list(phase_rows(sample, other))
+        for row in phases:
+            row["visits"] = sample.get("stages", {}).get(row["phase"], {}).get("visits")
+        data["profiles"].append(
+            {
+                "cores": cores,
+                "current": overview(report, cores),
+                "baseline": overview(baseline, cores) if baseline else None,
+                "phases": phases,
+            }
+        )
+    text = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(template.replace("{{DATA}}", text.replace("<", "\\u003c")))
+
+
 def display(report, cores, baseline):
     sample, median, count = representative(report, cores)
     total = sample["elapsed_us"]
@@ -206,6 +260,11 @@ def main():
     parser.add_argument("--baseline", type=Path, help="compare matching requests")
     parser.add_argument("--cores", type=int, choices=(1, 2))
     parser.add_argument(
+        "--html",
+        type=Path,
+        help="export an offline interactive phase and file I/O report",
+    )
+    parser.add_argument(
         "--csv", type=Path, help="export phase times and differences in microseconds"
     )
     parser.add_argument(
@@ -245,7 +304,8 @@ def main():
                 raise ValueError("core sets differ, choose a shared --cores value")
         rows = []
         failures = []
-        for mode in [args.cores] if args.cores else sorted(modes):
+        selected = [args.cores] if args.cores else sorted(modes)
+        for mode in selected:
             phases, change = display(report, mode, baseline)
             rows.extend(phases)
             peak = max(
@@ -267,6 +327,15 @@ def main():
                 writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
                 writer.writeheader()
                 writer.writerows(rows)
+        if args.html:
+            export_html(
+                args.html,
+                report,
+                baseline,
+                selected,
+                args.report.is_dir(),
+                bool(args.baseline and args.baseline.is_dir()),
+            )
         if failures:
             raise ValueError(", ".join(failures))
     except (KeyError, OSError, ValueError, TypeError) as exc:
