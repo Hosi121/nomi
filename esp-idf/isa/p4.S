@@ -1599,6 +1599,8 @@ nomi_rgb_strip nomi_rgb_strip16, 16
 nomi_rgb_strip nomi_rgb_strip8, 8
 nomi_rgb_strip nomi_rgb_strip16_split, 2
 
+#include "odd_row.inc"
+
 // Read each complete window directly, even when consecutive pixels
 // have a different alignment. Rows have 16*k + {1,3,5,9} signed inputs.
 // No padding between rows in the filter. Only the last block is padded.
@@ -1616,44 +1618,8 @@ nomi_rne_begin nomi_unaligned_strip
     mv a2, t6
     mv a4, t2
 2:  mv a5, a4
-    esp.vld.128.ip q1, a2, 16
-    esp.vld.128.ip q2, a2, 16
-    esp.lp.setup 0, a6, 3f
-    esp.ld.128.usar.ip q4, a5, 16
-    esp.ld.128.usar.ip q5, a5, 0
-    esp.src.q q0, q4, q5
-    nomi_mac14
-    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
-3:  esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 15
-    esp.ld.128.usar.ip q4, a5, 16
-    esp.ld.128.usar.ip q5, a5, 0
-    esp.src.q q0, q4, q5
-    li t4, 1
-    bne t1, t4, 4f
-    esp.vsmulas.s8.qacc q1, q0, 0
-    addi a2, a2, -16
-    j 6f
-4:  esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 0
-    li t4, 3
-    bne t1, t4, 5f
-    esp.vsmulas.s8.qacc q2, q0, 1
-    esp.vsmulas.s8.qacc q1, q0, 2
-    j 6f
-5:  esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
-    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 2
-    li t4, 9
-    beq t1, t4, .Ltail9
-    esp.vsmulas.s8.qacc q2, q0, 3
-    esp.vsmulas.s8.qacc q1, q0, 4
-    j 6f
-.Ltail9:
-    .irp lane,3,5
-        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, \lane
-        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, (\lane+1)
-    .endr
-    esp.vsmulas.s8.qacc q2, q0, 7
-    esp.vsmulas.s8.qacc q1, q0, 8
-6:  add a4, a4, a7
+    nomi_odd_row esp, a5, a2, a6, t1, t4
+    add a4, a4, a7
     addi t0, t0, -1
     bnez t0, 2b
     esp.srcmb.s8.q.qacc q0, q3, 1

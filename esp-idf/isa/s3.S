@@ -1030,6 +1030,96 @@ nomi_rgb_strip16:
 2:  retw
     .size nomi_rgb_strip16, .-nomi_rgb_strip16
 
+#include "odd_row.inc"
+
+// Interior 1x1 and 3x3 windows with an odd input or output pitch.
+// A direct load is allowed only if both aligned vectors lie in the input.
+    .section .text.nomi_unaligned_strip, "ax", @progbits
+    .p2align 2
+    .global nomi_unaligned_strip
+    .type nomi_unaligned_strip, @function
+nomi_unaligned_strip:
+    entry sp, 16
+    l32i a14, a3, 0
+    l32i a5, a3, 12
+    l32i a10, a3, 28
+    srli a11, a10, 4
+    extui a10, a10, 0, 4
+    mov a15, a4
+.Lodd_pixel:
+    nomi_load_bias
+    mov a4, a15
+    mov a12, a14
+    l32i a9, a3, 24
+    l32i a8, a3, 4
+.Lodd_row:
+    mov a13, a12
+    nomi_odd_row ee, a13, a4, a11, a10, a6
+    add a12, a12, a8
+    addi a9, a9, -1
+    bnez a9, .Lodd_row
+    l8ui a8, a2, 64
+    ee.srcmb.s8.qacc q0, a8, 0
+    l32i a6, a2, 112
+    beqz a6, .Lodd_linear
+    l32i a7, a2, 116
+    nomi_gather_bank
+    bbsi a7, 1, .Lodd_high
+    ee.vunzip.8 q0, q7
+    bbci a7, 0, .Lodd_store
+    ee.orq q0, q7, q7
+    j .Lodd_store
+.Lodd_high:
+    ee.vunzip.8 q1, q2
+    bbsi a7, 0, .Lodd_three
+    ee.orq q0, q1, q1
+    j .Lodd_store
+.Lodd_three:
+    ee.orq q0, q2, q2
+    j .Lodd_store
+.Lodd_linear:
+    nomi_linear_activation
+.Lodd_store:
+    l32i a6, a3, 32
+    beqi a6, 16, .Lodd_full
+    // Partial blocks own only the last one or three channels.
+    ee.movi.32.a q0, a7, 0
+    s8i a7, a5, 0
+    beqi a6, 1, .Lodd_partial
+    extui a8, a7, 8, 8
+    s8i a8, a5, 1
+    extui a8, a7, 16, 8
+    s8i a8, a5, 2
+.Lodd_partial:
+    add a5, a5, a6
+    j .Lodd_next
+.Lodd_full:
+    extui a6, a5, 0, 4
+    bnez a6, .Lodd_bytes
+    ee.vst.128.ip q0, a5, 16
+    j .Lodd_next
+.Lodd_bytes:
+    .irp lane,0,1,2,3
+        ee.movi.32.a q0, a7, \lane
+        s8i a7, a5, (4*\lane)
+        .irp i,1,2,3
+            extui a8, a7, (8*\i), 8
+            s8i a8, a5, (4*\lane+\i)
+        .endr
+    .endr
+    addi a5, a5, 16
+.Lodd_next:
+    l32i a8, a3, 16
+    beq a5, a8, .Lodd_exit
+    l32i a8, a3, 8
+    l32i a7, a3, 20
+    add a14, a14, a8
+    add a5, a5, a7
+    j .Lodd_pixel
+.Lodd_exit:
+    retw
+    .size nomi_unaligned_strip, .-nomi_unaligned_strip
+
 // Direct 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
 .macro nomi_small_strip name, ic, oc
     .section .text.\name, "ax", @progbits
