@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use nomi::{
     graph::Span,
-    qgraph::{Lookup, MAGIC, Op, wide::WideOp},
+    qgraph::{Lookup, MAGIC, Op, attention::Attention, wide::WideOp},
 };
 use std::{env, fs, path::PathBuf};
 
@@ -319,6 +319,42 @@ impl Cases {
         }
     }
 
+    fn byte_attention(&mut self) {
+        let exp = (0..2048)
+            .map(|i| (-(i as f32) / 64.).exp())
+            .collect::<Vec<_>>();
+        let exp_table = self.constant(bytemuck::cast_slice(&exp));
+        let scores = core::array::from_fn::<_, 512, _>(|i| 127usize.saturating_sub(i) as u8);
+        let score_table = self.constant(&scores);
+        // Every nonempty subset of the four 16-key groups. With unit
+        // queries, low keys are beyond the last nonzero table entry.
+        let masks = (1..16).map(|mask| (64, 0, mask));
+        let tails = [(16, 0), (32, 4), (48, 7), (65, 9), (97, 12), (129, 21)];
+        for (tokens, index_shift, mask) in masks.chain(tails.map(|(n, s)| (n, s, 0))) {
+            let qkv = core::array::from_fn(|_| self.region(tokens * 64, 0));
+            let dst = self.region(tokens * 64, 0);
+            if mask != 0 {
+                self.data(qkv[0]).fill(1);
+                for (i, group) in self.data(qkv[1]).chunks_exact_mut(16 * 64).enumerate() {
+                    group.fill(if mask & (1 << i) == 0 { 128 } else { 1 });
+                }
+            }
+            self.push(Op::BlockedKeyValueAttention(Attention {
+                qkv,
+                dst,
+                heads: 1,
+                width: 64,
+                wide: false,
+                exp_table,
+                score_table,
+                index_shift,
+                logit_scale: 1. / 4096.,
+                value_scale: 1. / 64.,
+                output_scale: 128.,
+            }));
+        }
+    }
+
     fn pack(&self, even: bool) -> Vec<u8> {
         let size = self.arena.len();
         let mut out = MAGIC.to_vec();
@@ -352,6 +388,9 @@ fn cases(even: bool) -> Cases {
     cases.joined();
     cases.windows(even);
     cases.projections();
+    if even {
+        cases.byte_attention();
+    }
     cases
 }
 
