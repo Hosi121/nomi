@@ -8,8 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-// These three operations are fused in the reference as well. This is
-// independent of the optional pointwise contraction policy.
+// Match the P4 attention kernel independently of pointwise contraction.
 #[cfg(not(all(feature = "esp32p4-fp", target_arch = "riscv32")))]
 use libm::fmaf as fused;
 #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
@@ -56,7 +55,11 @@ fn precise(table: &[f32], distance: f32) -> f32 {
     // the last finite in-range index is 2047. NaN propagates through d.
     let i = truncate(distance * 64.) as usize & 2047;
     let d = distance - i as f32 * (1. / 64.);
-    table[i] * (1. - d * (1. - d * (0.5 - d * (1. / 6.))))
+    // The P4 softmax evaluates all three Horner steps with one rounding
+    // each. One ulp here can move the output across a half-even tie.
+    let p = fused(-d, 1. / 6., 0.5);
+    let p = fused(-d, p, 1.);
+    table[i] * fused(-d, p, 1.)
 }
 
 #[test]
@@ -68,7 +71,8 @@ fn exponential_indices_include_each_boundary_and_the_cutoff() {
             let expected = if distance < 32. {
                 let i = (distance * 64.) as usize;
                 let d = distance - i as f32 * (1. / 64.);
-                table[i] * (1. - d * (1. - d * (0.5 - d * (1. / 6.))))
+                let p = libm::fmaf(-d, 1. / 6., 0.5);
+                table[i] * libm::fmaf(-d, libm::fmaf(-d, p, 1.), 1.)
             } else {
                 0.
             };
@@ -77,6 +81,9 @@ fn exponential_indices_include_each_boundary_and_the_cutoff() {
     }
     assert_eq!(precise(&table, f32::INFINITY), 0.);
     assert!(precise(&table, f32::NAN).is_nan());
+    // Separate FP32 multiply and subtract give 0x3f7fe6b4 here.
+    let x = f32::from_bits(0x39ca6600);
+    assert_eq!(precise(&[1.], x).to_bits(), 0x3f7fe6b5);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
