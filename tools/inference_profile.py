@@ -337,6 +337,8 @@ def validate(report):
             and report["checks"] == ["host", "host prefix"],
             "invalid isolated operator report",
         )
+        if "attention" in scope:
+            attention_identity(report)
     require(
         report["plan"] in ("full", "small", "stream")
         and meta["streams_input"] is (report["plan"] == "stream" and not isolated),
@@ -421,9 +423,25 @@ def load(path):
     return report
 
 
+def attention_identity(report):
+    name, _, attrs = describe(report["graph"]["ops"][0])
+    evidence = report["isolated"]["attention"]
+    require(
+        name in ATTENTION and isinstance(evidence, dict) and evidence.get("layout") == name
+        and all(digest(evidence.get(k)) for k in ("input_sha256", "rows_sha256", "bank_sha256"))
+        and evidence["input_sha256"] == report["input_sha256"]
+        and (name != "Attention" or evidence["rows_sha256"] == report["input_sha256"])
+        and "conv_sha256" not in report["isolated"],
+        "invalid isolated attention layout evidence",
+    )
+    return "Attention", attrs, evidence["rows_sha256"], evidence["bank_sha256"]
+
+
 def isolated_operation(report):
-    """Normalize storage-only differences for a single replayed convolution."""
+    """Normalize verified storage-only differences for a replayed operator."""
     op, _, attrs = describe(report["graph"]["ops"][0])
+    if "attention" in report["isolated"]:
+        return attention_identity(report)
     if "conv_sha256" in report["isolated"]:
         parameters = report["isolated"]["conv_sha256"]
         require(
@@ -474,17 +492,21 @@ def isolated_operation(report):
 def comparable(base, candidate, allow_plan_change=False):
     """Refuse to attribute a change in workload or measurement protocol to a kernel."""
     left, right = (r.get("isolated", {}) for r in (base, candidate))
-    if base["pack_sha256"] == candidate["pack_sha256"]:
+    same = base["pack_sha256"] == candidate["pack_sha256"]
+    restored = False
+    if same:
         # Older captures of the exact same binary predate the optional
         # parameter digest. Never ignore conflicting digests.
         if "conv_sha256" in left and "conv_sha256" in right:
             require(left["conv_sha256"] == right["conv_sha256"], "conflicting convolution digests")
-        left, right = ({k: v for k, v in scope.items() if k != "conv_sha256"} for scope in (left, right))
-    if left != right or (
-        "isolated" in base and base["pack_sha256"] != candidate["pack_sha256"]
-    ):
-        # Repacking a filter changes the parent pack. The model, original
-        # input, operator, entire pre-op arena and output must still match.
+        if "attention" in left and "attention" in right:
+            require(left["attention"] == right["attention"], "conflicting attention snapshots")
+        left, right = (
+            {k: v for k, v in scope.items() if k not in ("conv_sha256", "attention")} for scope in (left, right)
+        )
+    if left != right or ("isolated" in base and not same):
+        # Repacking changes the parent pack. The model, original input,
+        # operator, entire pre-op arena and output must still match.
         require(
             allow_plan_change
             and "isolated" in base
@@ -493,13 +515,19 @@ def comparable(base, candidate, allow_plan_change=False):
             and isolated_operation(base) == isolated_operation(candidate),
             "incomparable operator scope",
         )
+        # Equality above checked both restored arenas, the parameter banks
+        # and all attributes. Only a change of layout may alter the raw bytes.
+        restored = (
+            "attention" in left and "attention" in right
+            and left["attention"]["layout"] != right["attention"]["layout"]
+        )
+    require(restored or base["input_sha256"] == candidate["input_sha256"], "incomparable input_sha256")
     for key in (
         "format",
         "chip",
         "cores",
         "rounds",
         "model_sha256",
-        "input_sha256",
         "output_sha256",
         "output_bytes",
         "emulator_sha256",
@@ -508,7 +536,6 @@ def comparable(base, candidate, allow_plan_change=False):
     require(base["nomi"]["target"] == candidate["nomi"]["target"], "incomparable IDF, clock or device")
     for key in ("rounding", "input_bytes", "input_element_bytes", "outputs"):
         require(base["graph"][key] == candidate["graph"][key], f"incomparable graph {key}")
-    same = base["pack_sha256"] == candidate["pack_sha256"]
     require(not same or base["graph"] == candidate["graph"], "conflicting metadata for the same pack")
     if same and "op_sha256" in base and "op_sha256" in candidate:
         require(base["op_sha256"] == candidate["op_sha256"], "host operator hashes differ for the same pack")
@@ -1107,6 +1134,9 @@ def compare(base, candidate, top, allow_plan_change=False, max_regression=None, 
     include_input = not same and "isolated" not in base
     if include_input:
         print("different packs: only whole-model and category totals are comparable")
+    elif not same and "attention" in base["isolated"]:
+        old, new = (r["isolated"]["attention"]["layout"] for r in (base, candidate))
+        print(f"{old} -> {new} | identical arena in token order and parameter bank (restore time excluded)")
     elif not same:
         print("repacked operator, identical arena snapshot (restore time excluded)")
     if 2 in base["cores"]:

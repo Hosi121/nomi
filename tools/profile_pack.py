@@ -4,7 +4,7 @@ import hashlib
 import math
 import struct
 
-from inference_profile import describe, integer, require
+from inference_profile import ATTENTION, describe, integer, require
 
 
 def operator_bank(pack):
@@ -14,6 +14,49 @@ def operator_bank(pack):
     offset = (52 + ops_size + 15) & ~15
     require(outputs == 1 and offset + bank_size == len(pack), "invalid parameter bank")
     return memoryview(pack)[offset:]
+
+
+def attention_layout(op, pack, arena):
+    """Restore private K/V permutations, retaining every other byte of the snapshot."""
+    name, _, attrs = describe(op)
+    if name not in ATTENTION:
+        return None
+    heads, width, wide = (attrs[k] for k in ("heads", "width", "wide"))
+    require(integer(heads, 1) and integer(width, 1) and width <= 64 and type(wide) is bool, "invalid head")
+    pitch = width * (2 if wide else 1)
+    spans = attrs["qkv"]
+    length = attrs["dst"]["len"]
+    require(
+        len(spans) == 3 and integer(length, 1) and length % (heads * pitch) == 0
+        and all(integer(s["start"]) and s["len"] == length and s["start"] + length <= len(arena) for s in spans),
+        "invalid attention spans",
+    )
+    tokens = length // (heads * pitch)
+    q, k, v = (s["start"] for s in spans)
+    raw = memoryview(arena)
+    rows = arena
+    if name != "Attention":
+        require(pitch % 16 == 0 and min(abs(v - q), abs(v - k)) >= length, "invalid private V layout")
+        rows = bytearray(arena)
+        # Each head stores a stream per 16-byte value vector.
+        for base in range(v, v + length, pitch * tokens):
+            for channel in range(pitch):
+                src = base + (channel // 16) * tokens * 16 + channel % 16
+                rows[base + channel : base + tokens * pitch : pitch] = raw[src : src + tokens * 16 : 16]
+    if name == "BlockedKeyValueAttention":
+        require(not wide and abs(k - q) >= length, "invalid private K layout")
+        # The last incomplete group stays in token order, separately for each head.
+        for base in range(k, k + length, pitch * tokens):
+            for start in range(base, base + (tokens // 16) * 16 * pitch, 16 * pitch):
+                for lane in range(16):
+                    dst = start + lane * pitch
+                    rows[dst : dst + pitch] = raw[start + lane : start + 16 * pitch : 16]
+    return {
+        "layout": name,
+        "input_sha256": hashlib.sha256(raw).hexdigest(),
+        "rows_sha256": hashlib.sha256(rows).hexdigest(),
+        "bank_sha256": hashlib.sha256(operator_bank(pack)).hexdigest(),
+    }
 
 
 def convolution_digest(op, pack, rounding=None):

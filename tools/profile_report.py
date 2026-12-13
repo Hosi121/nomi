@@ -54,6 +54,8 @@ def model_summary(r, core, baseline=None, include_input=False):
             "changes": group_deltas(baseline, r, core)[:5],
             "firmware": baseline["nomi"]["firmware_sha256"],
         }
+        if original is None and "attention" in r.get("isolated", {}):
+            comparison["attention_layouts"] = [m["isolated"]["attention"]["layout"] for m in (baseline, r)]
     ops = []
     for i, (record, times) in enumerate(zip(r["graph"]["ops"], operator_samples(r, core), strict=True)):
         op, category, attrs = describe(record)
@@ -110,6 +112,7 @@ def model_summary(r, core, baseline=None, include_input=False):
         "input": r["input"],
         "checks": r["checks"],
         "isolated": r.get("isolated", {}).get("index"),
+        "attention": r.get("isolated", {}).get("attention"),
         "checked": "op_sha256" in r,
         "clean": median(clean),
         "low": min(clean),

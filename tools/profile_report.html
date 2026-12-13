@@ -356,6 +356,10 @@ function showModel(m, button) {
     "MAC / 周期は全使用コア合計です。畳み込みは有効な積和数、Attention はゼロの省略前の行列積 2 回分を、記録時間とゲスト周波数の積で割ります。",
   ]) node($("proof"), "p", note);
   if (m.comparison) node($("proof"), "p", "変更前のファーム SHA-256　" + m.comparison.firmware);
+  if (m.attention) {
+    node($("proof"), "p", "トークン順に戻したアリーナ全体の SHA-256　" + m.attention.rows_sha256);
+    node($("proof"), "p", "パラメータ領域全体の SHA-256　" + m.attention.bank_sha256);
+  }
   if (m.ref_firmware) node($("proof"), "p", "ESP-DL ファーム SHA-256　" + m.ref_firmware);
   if (m.contract && /ltdetr/i.test(m.name)) node($("proof"), "p", "ESP-DL 専用演算の設定　-ffp-contract=off");
   $("category").replaceChildren(new Option("すべての演算", ""));
@@ -449,7 +453,11 @@ function showComparison(m) {
   const sizes = [["アリーナ",c.arena,m.arena], ["パック",c.pack,m.pack]];
   if (c.stack !== null) sizes.push(["ワーカーの空きスタック",c.stack,m.stack]);
   $("memory").textContent = sizes.map(([k,a,b]) => k+" "+bytes(a)+" → "+bytes(b)+" B").join("　");
-  $("basis").textContent = "比較元　" + current().baseline + "　" + (c.same ? "同じパックの演算ごとに増減を表示します。" : "パックが異なるため、演算番号の対応付けを省きました。配置が異なる畳み込みや Attention は種類ごとに合算しています。")
+  const detail = c.attention_layouts
+    ? c.attention_layouts.join(" → ") + "　トークン順に戻したアリーナ全体とパラメータ領域が一致しました。復元時間は含みません。"
+    : c.same ? "同じパックの演算ごとに増減を表示します。"
+    : "パックが異なるため、演算番号の対応付けを省きました。配置が異なる畳み込みや Attention は種類ごとに合算しています。";
+  $("basis").textContent = "比較元　" + current().baseline + "　" + detail
     + " 記録付き実行で増減の大きかった種類を示します。";
   $("delta").replaceChildren();
   for (const [name,n] of c.changes) {
