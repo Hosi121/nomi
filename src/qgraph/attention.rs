@@ -54,12 +54,45 @@ fn precise(table: &[f32], distance: f32) -> f32 {
     // Distances are nonnegative. Multiplication by 64 is exact and
     // the last finite in-range index is 2047. NaN propagates through d.
     let i = truncate(distance * 64.) as usize & 2047;
+    exp_at(table, i, distance)
+}
+
+#[inline(always)]
+fn exp_at(table: &[f32], i: usize, distance: f32) -> f32 {
     let d = distance - i as f32 * (1. / 64.);
     // The P4 softmax evaluates all three Horner steps with one rounding
     // each. One ulp here can move the output across a half-even tie.
     let p = fused(-d, 1. / 6., 0.5);
     let p = fused(-d, p, 1.);
     table[i] * fused(-d, p, 1.)
+}
+
+fn tile_weights(weights: &mut [u32], table: &[f32; 2048], peak: f32, mut sum: f32) -> f32 {
+    // Keep the floating-point sum in key order, including contributions
+    // that truncate to zero for the integer products.
+    if peak.is_finite() {
+        for weight in weights {
+            let distance = peak - f32::from_bits(*weight);
+            // A finite peak implies no NaN scores. 64 is an exact scale,
+            // so the index check also covers the cutoff at distance 32.
+            let i = truncate(distance * 64.) as usize;
+            if i >= table.len() {
+                *weight = 0;
+                continue;
+            }
+            let e = exp_at(table, i, distance) * 536870912.;
+            sum += e;
+            *weight = truncate(e);
+        }
+    } else {
+        // Preserve Rust's NaN-to-zero cast on overflowing logit scales.
+        for weight in weights {
+            let e = precise(table, peak - f32::from_bits(*weight)) * 536870912.;
+            sum += e;
+            *weight = e as u32;
+        }
+    }
+    sum
 }
 
 #[test]
@@ -84,6 +117,36 @@ fn exponential_indices_include_each_boundary_and_the_cutoff() {
     // Separate FP32 multiply and subtract give 0x3f7fe6b4 here.
     let x = f32::from_bits(0x39ca6600);
     assert_eq!(precise(&[1.], x).to_bits(), 0x3f7fe6b5);
+}
+
+#[test]
+fn tile_weights_keep_ordered_sums_across_the_exponential_cutoff() {
+    let table = core::array::from_fn(|i| libm::expf(-(i as f32) / 64.));
+    for i in 0..=2048 {
+        let d = i as f32 / 64.;
+        let scores = [
+            -d.next_down().max(0.),
+            -d,
+            -d.next_up(),
+            f32::NEG_INFINITY,
+            -31.5,
+            -0.,
+            0.,
+        ];
+        let mut row = scores.map(f32::to_bits);
+        let mut expected = 1.25;
+        let reference = scores.map(|x| {
+            let e = precise(&table, -x) * 536870912.;
+            expected += e;
+            e as u32
+        });
+        let actual = tile_weights(&mut row, &table, 0., 1.25);
+        assert_eq!(actual.to_bits(), expected.to_bits());
+        assert_eq!(row, reference);
+    }
+    let mut row = [f32::INFINITY.to_bits(), 0];
+    assert!(tile_weights(&mut row, &table, f32::INFINITY, 0.).is_nan());
+    assert_eq!(row, [0, 0]);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -335,7 +398,7 @@ fn word_row(
     values: &[i8],
     out: &mut [i8],
     a: &Attention,
-    table: &[f32],
+    table: &[f32; 2048],
     backend: &impl BlockKernel,
 ) {
     let width = q.len() / 2;
@@ -384,22 +447,7 @@ fn word_row(
         peak = next;
         let totals = &mut totals.0[..width];
         let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
-        let mut sum_scaled = sum * 536870912.;
-        for weight in weights.iter_mut() {
-            let score = f32::from_bits(*weight);
-            let distance = peak - score;
-            let e = precise(table, distance) * 536870912.;
-            sum_scaled += e;
-            // Keep the original floating-point sum, including weights that
-            // truncate to zero. Only the following integer products commute.
-            // A finite peak implies a finite logit and no NaN scores.
-            // Retain Rust's NaN-to-zero cast on overflowing scales.
-            *weight = if peak.is_finite() {
-                truncate(e)
-            } else {
-                e as u32
-            };
-        }
+        let sum_scaled = tile_weights(weights, table, peak, sum * 536870912.);
         let full = weights.len() / 8 * 8;
         let done =
             if full > 0 && backend.weighted_sum16(totals, &weights[..full], &v[..full * q.len()]) {
@@ -469,10 +517,12 @@ impl Attention {
         if tokens > i32::MAX as usize / (127 * 128) {
             return Err(Error::InvalidShape);
         }
-        let table: &[f32] = bytemuck::try_cast_slice(self.exp_table.read(bank)?)
-            .map_err(|_| Error::InvalidModel)?;
+        let table: &[f32; 2048] = bytemuck::try_cast_slice(self.exp_table.read(bank)?)
+            .map_err(|_| Error::InvalidModel)?
+            .try_into()
+            .map_err(|_| Error::Length)?;
         let scores = self.score_table.read(bank)?;
-        if table.len() != 2048 || (self.wide && table.iter().any(|&e| !(0.0..=1.0).contains(&e))) {
+        if self.wide && table.iter().any(|&e| !(0.0..=1.0).contains(&e)) {
             return Err(Error::Length);
         }
         // Only the lookup table determines whether all factors fit in
