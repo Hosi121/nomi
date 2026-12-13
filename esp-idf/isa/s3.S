@@ -154,12 +154,13 @@ nomi_mac_suffix16:
     retw
     .size nomi_mac_suffix16, .-nomi_mac_suffix16
 
+// Restore the parameter pointer on the last load. This keeps all four
+// aligned loads in a single sequence without copying the pointer per pixel.
 .macro nomi_load_bias
-    mov a8, a2
-    ee.ld.qacc_l.l.128.ip a8, 16
-    ee.ld.qacc_l.h.32.ip a8, 16
-    ee.ld.qacc_h.l.128.ip a8, 16
-    ee.ld.qacc_h.h.32.ip a8, 0
+    ee.ld.qacc_l.l.128.ip a2, 16
+    ee.ld.qacc_l.h.32.ip a2, 16
+    ee.ld.qacc_h.l.128.ip a2, 16
+    ee.ld.qacc_h.h.32.ip a2, -48
 .endm
 
 // Each input vector feeds eight filters in parallel. The caller has
