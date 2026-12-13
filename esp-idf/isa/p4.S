@@ -313,6 +313,14 @@ nomi_lut16:
     ret
     .size nomi_lut16, .-nomi_lut16
 
+// Restore the cursor when the same bias is used for every output pixel.
+.macro nomi_repeat_bias
+    esp.ld.qacc.l.l.128.ip a0, 16
+    esp.ld.qacc.l.h.128.ip a0, 16
+    esp.ld.qacc.h.l.128.ip a0, 16
+    esp.ld.qacc.h.h.128.ip a0, -48
+.endm
+
 .macro nomi_load_bias
     mv t4, a0
     esp.ld.qacc.l.l.128.ip t4, 16
@@ -486,8 +494,10 @@ nomi_depth3_strip16:
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.
-.macro nomi_strip_tiles count
-    beqz \count, .Lstrip_last_tile\@
+.macro nomi_strip_tiles count, positive=0
+    .if !\positive
+        beqz \count, .Lstrip_last_tile\@
+    .endif
     esp.lp.setup 0, \count, 1f
     nomi_mac12
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
@@ -1349,10 +1359,9 @@ nomi_copy_rows:
     addi t2, t2, -1
     mv t6, a2
     .if !\partial && !\halfwords
-        bnez t2, 5f
-        lw t4, 116(a0)
-        li a5, 4
-        beq t4, a5, .Lpoint16_relu\@
+        // Only a general activation table needs a per-pixel lookup.
+        lw t4, 112(a0)
+        beqz t4, .Lpoint_dense\@
     .endif
 5:  mv t4, a0
     esp.ld.qacc.l.l.128.ip t4, 16
@@ -1397,18 +1406,39 @@ nomi_copy_rows:
 6:  esp.movx.w.cfg t5
     ret
     .if !\partial && !\halfwords
-// With one input vector the hardware loop can advance complete pixels.
-.Lpoint16_relu\@:
-    addi a5, t3, 16
-    mv t2, a4
+// The outer loop walks pixels. The inner loop walks all but the
+// last channel tile. A floor of -128 makes vmax an identity.
+.Lpoint_dense\@:
+    mv t0, a4
     addi a4, a7, 16
+    lw t4, 116(a0)
     esp.zero.q q4
-    esp.lp.setup 0, t2, .Lpoint16_store\@
-    mv t4, a0
-    esp.ld.qacc.l.l.128.ip t4, 16
-    esp.ld.qacc.l.h.128.ip t4, 16
-    esp.ld.qacc.h.l.128.ip t4, 16
-    esp.ld.qacc.h.h.128.ip t4, 0
+    bnez t4, .Lpoint_floor\@
+    li t4, 0x80808080
+    .irp lane,0,1,2,3
+        esp.movi.32.q q4, t4, \lane
+    .endr
+.Lpoint_floor\@:
+    beqz t2, .Lpoint_single\@
+    .option push
+    .option norvc
+    esp.lp.setup 1, t0, .Lpoint_dense_store\@
+    nomi_repeat_bias
+    mv a2, t6
+    nomi_strip_first
+    nomi_strip_tiles t2, 1
+    esp.vsmulas.s8.qacc q1, q0, 14
+    esp.vsmulas.s8.qacc q2, q0, 15
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    esp.vmax.s8 q0, q0, q4
+    add a1, a1, t3
+.Lpoint_dense_store\@:
+    esp.vst.128.xp q0, a3, a4
+    j 6b
+.Lpoint_single\@:
+    addi a5, t3, 16
+    esp.lp.setup 0, t0, .Lpoint16_store\@
+    nomi_repeat_bias
     mv a2, t6
     esp.vld.128.xp q0, a1, a5
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q6, q0, 0
@@ -1421,6 +1451,7 @@ nomi_copy_rows:
 .Lpoint16_store\@:
     esp.vst.128.xp q0, a3, a4
     j 6b
+    .option pop
     .endif
     .size \name, .-\name
 .endm
