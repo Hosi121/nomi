@@ -225,6 +225,12 @@ nomi_weighted_sum_s16:
     esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
     nomi_mac12
 .endm
+.macro nomi_next_tile input
+    nomi_mac14
+    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+    esp.vsmulas.s8.qacc.ld.incp q0, \input, q2, q0, 15
+1:  esp.vld.128.ip q2, a2, 16
+.endm
 .macro nomi_dense_row count, input=a1
     esp.vld.128.ip q0, \input, 16
     esp.vld.128.ip q1, a2, 16
@@ -232,10 +238,7 @@ nomi_weighted_sum_s16:
     addi \count, \count, -1
     beqz \count, 2f
     esp.lp.setup 0, \count, 1f
-    nomi_mac14
-    esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
-    esp.vsmulas.s8.qacc.ld.incp q0, \input, q2, q0, 15
-1:  esp.vld.128.ip q2, a2, 16
+    nomi_next_tile \input
 2:  nomi_mac14
     esp.vsmulas.s8.qacc q1, q0, 14
     esp.vsmulas.s8.qacc q2, q0, 15
@@ -620,70 +623,84 @@ nomi_prefix16:
     .p2align 2
     .global nomi_join16
     .type nomi_join16, @function
+.macro nomi_run_segment input, extra
+    beqz \extra, 2f
+    esp.lp.setup 0, \extra, 1f
+    nomi_next_tile \input
+2:
+.endm
 nomi_join16:
-    mv t3, a1
+    // The descriptor always contains four initialized entries. Null cursors
+    // mark unused segments. Only the active entries have at least one tile.
+    addi sp, sp, -16
+    sw s0, 0(sp)
+    sw s1, 4(sp)
+    sw s2, 8(sp)
+    sw s3, 12(sp)
+    mv t1, a1
     mv t6, a2
     esp.movx.r.cfg t5
     andi t4, t5, -241
     ori t4, t4, 96
     esp.movx.w.cfg t4
-    lw t4, 84(a0)
-    bnez t4, .Ljoin_three
-5:  nomi_load_bias
-    mv t0, t3
-    mv a2, t6
-    lw a4, 80(a0)
-3:  lw a1, 0(t0)
-    lw a5, 4(t0)
-    nomi_dense_row a5
-    sw a1, 0(t0)
-    addi t0, t0, 8
-    addi a4, a4, -1
-    bnez a4, 3b
-    esp.srcmb.s8.q.qacc q0, q3, 1
-    nomi_fused_lut
-    esp.vst.128.ip q0, a3, 16
-    lw t4, 108(a0)
-    beq a3, t4, 6f
-    lw t4, 104(a0)
-    add a3, a3, t4
-    j 5b
-6:  esp.movx.w.cfg t5
-    ret
-.Ljoin_three:
-    lw a6, 8(t3)
-    lw a7, 16(t3)
-    lw a1, 0(t3)
+    lw a1, 0(t1)
+    lw t3, 8(t1)
+    lw a6, 16(t1)
+    lw a7, 24(t1)
+    lw t2, 4(t1)
+    lw s0, 12(t1)
+    lw s1, 20(t1)
+    lw s2, 28(t1)
+    addi t2, t2, -1
+    addi s0, s0, -1
+    addi s1, s1, -1
+    addi s2, s2, -1
+    lw s3, 108(a0)
+    addi t4, a0, 64
+    esp.vld.128.ip q3, t4, 0
 .Ljoin_pixel:
-    nomi_load_bias
+    nomi_repeat_bias
     mv a2, t6
     esp.vld.128.ip q0, a1, 16
     esp.vld.128.ip q1, a2, 16
     esp.vld.128.ip q2, a2, 16
-    .irp next,a6,a7
-        nomi_mac14
-        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
-        mv a5, \next
-        esp.vsmulas.s8.qacc.ld.incp q0, a5, q2, q0, 15
-        mv \next, a5
-        esp.vld.128.ip q2, a2, 16
-    .endr
+    // Keep the weights streaming across segment boundaries. The last
+    // tap of each segment fetches the first vector of the next one.
+    nomi_run_segment a1, t2
+    nomi_next_tile t3
+    nomi_run_segment t3, s0
+    beqz a6, .Ljoin_finish
+    mv a5, a6
+    nomi_next_tile a5
+    nomi_run_segment a5, s1
+    mv a6, a5
+    beqz a7, .Ljoin_finish
+    mv a5, a7
+    nomi_next_tile a5
+    nomi_run_segment a5, s2
+    mv a7, a5
+.Ljoin_finish:
     nomi_mac14
     esp.vsmulas.s8.qacc q1, q0, 14
     esp.vsmulas.s8.qacc q2, q0, 15
     esp.srcmb.s8.q.qacc q0, q3, 1
     nomi_fused_lut
     esp.vst.128.ip q0, a3, 16
-    lw t4, 108(a0)
-    beq a3, t4, .Ljoin_end
+    beq a3, s3, .Ljoin_end
     lw t4, 104(a0)
     add a3, a3, t4
     j .Ljoin_pixel
 .Ljoin_end:
-    sw a1, 0(t3)
-    sw a6, 8(t3)
-    sw a7, 16(t3)
+    sw a1, 0(t1)
+    sw t3, 8(t1)
+    sw a6, 16(t1)
+    sw a7, 24(t1)
     esp.movx.w.cfg t5
+    lw s0, 0(sp)
+    lw s1, 4(sp)
+    lw s2, 8(sp)
+    lw s3, 12(sp)
+    addi sp, sp, 16
     ret
     .size nomi_join16, .-nomi_join16
 

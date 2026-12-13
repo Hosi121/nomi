@@ -101,16 +101,19 @@ nomi_dot_s16:
     ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 1
     nomi_mac12
 .endm
+.macro nomi_next_tile input
+    nomi_mac14
+    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
+    ee.vsmulas.s8.qacc.ld.incp q0, \input, q2, q0, 15
+    ee.vld.128.ip q2, a4, 16
+.endm
 .macro nomi_dense_row count, input=a3
     ee.vld.128.ip q0, \input, 16
     ee.vld.128.ip q1, a4, 16
     ee.vld.128.ip q2, a4, 16
     addi \count, \count, -1
     loopnez \count, 2f
-    nomi_mac14
-    ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
-    ee.vsmulas.s8.qacc.ld.incp q0, \input, q2, q0, 15
-1:  ee.vld.128.ip q2, a4, 16
+    nomi_next_tile \input
 2:  nomi_mac14
     ee.vsmulas.s8.qacc q1, q0, 14
     ee.vsmulas.s8.qacc q2, q0, 15
@@ -601,48 +604,43 @@ nomi_prefix16:
     .p2align 2
     .global nomi_join16
     .type nomi_join16, @function
+.macro nomi_run_segment input, offset
+    l32i a7, a9, \offset
+    addi a7, a7, -1
+    loopnez a7, 2f
+    nomi_next_tile \input
+2:
+.endm
 nomi_join16:
     entry sp, 32
     nomi_prepare_lut
-    mov a14, a3
     mov a15, a4
-    l32i a8, a2, 84
-    bnez a8, .Ljoin_three
-5:  nomi_load_bias
-    mov a9, a14
-    mov a4, a15
-    l32i a6, a2, 80
-3:  l32i a3, a9, 0
-    l32i a7, a9, 4
-    nomi_dense_row a7
-    s32i a3, a9, 0
-    addi a9, a9, 8
-    addi a6, a6, -1
-    bnez a6, 3b
-    nomi_finish
-    l32i a8, a2, 108
-    beq a5, a8, 6f
-    l32i a8, a2, 104
-    add a5, a5, a8
-    j 5b
-6:  retw
-.Ljoin_three:
+    // The descriptor holds four initialized entries, with null cursors
+    // for unused inputs. All four cursors survive the activation lookup.
     s32i a3, sp, 0
     l32i a12, a3, 8
     l32i a14, a3, 16
+    l32i a11, a3, 24
     l32i a3, a3, 0
+    l32i a8, a2, 84
+    bnez a8, .Ljoin_three
 .Ljoin_pixel:
     nomi_load_bias
     mov a4, a15
+    l32i a9, sp, 0
     ee.vld.128.ip q0, a3, 16
     ee.vld.128.ip q1, a4, 16
     ee.vld.128.ip q2, a4, 16
-    .irp next,a12,a14
-        nomi_mac14
-        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
-        ee.vsmulas.s8.qacc.ld.incp q0, \next, q2, q0, 15
-        ee.vld.128.ip q2, a4, 16
-    .endr
+    nomi_run_segment a3, 4
+    nomi_next_tile a12
+    nomi_run_segment a12, 12
+    beqz a14, .Ljoin_finish
+    nomi_next_tile a14
+    nomi_run_segment a14, 20
+    beqz a11, .Ljoin_finish
+    nomi_next_tile a11
+    nomi_run_segment a11, 28
+.Ljoin_finish:
     nomi_mac14
     ee.vsmulas.s8.qacc q1, q0, 14
     ee.vsmulas.s8.qacc q2, q0, 15
@@ -652,11 +650,31 @@ nomi_join16:
     l32i a8, a2, 104
     add a5, a5, a8
     j .Ljoin_pixel
+// Three one-tile inputs are frequent in high-resolution feature maps.
+// Avoid the three zero-trip hardware loops on this path.
+.Ljoin_three:
+    nomi_load_bias
+    mov a4, a15
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a4, 16
+    ee.vld.128.ip q2, a4, 16
+    nomi_next_tile a12
+    nomi_next_tile a14
+    nomi_mac14
+    ee.vsmulas.s8.qacc q1, q0, 14
+    ee.vsmulas.s8.qacc q2, q0, 15
+    nomi_finish
+    l32i a8, a2, 108
+    beq a5, a8, .Ljoin_end
+    l32i a8, a2, 104
+    add a5, a5, a8
+    j .Ljoin_three
 .Ljoin_end:
     l32i a8, sp, 0
     s32i a3, a8, 0
     s32i a12, a8, 8
     s32i a14, a8, 16
+    s32i a11, a8, 24
     retw
     .size nomi_join16, .-nomi_join16
 
