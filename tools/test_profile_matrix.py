@@ -19,15 +19,30 @@ from profile_matrix import (
     collect,
     compare_matrices,
     pattern_hashes,
+    real_inputs,
     run_matrix,
     summarize,
 )
 from run_profile_matrix import run_one, workloads
 from test_verify_profile import paired_fixture, reference_uart, uart
+from verify_espdl_catalog import CATALOG
 from verify_profile import reuse
 
 
 class MatrixTests(unittest.TestCase):
+    def test_every_catalog_export_has_the_expected_real_inputs(self):
+        models = json.loads(CATALOG.read_text())["models"]
+        pins = real_inputs(CATALOG.parent)
+        self.assertEqual(set(pins), {m["model_sha256"] for m in models})
+        for model in models:
+            name = Path(model["path"]).stem
+            real = pins[model["model_sha256"]]
+            expected = {"audio_a.wav", "audio_b.wav", "audio_c.wav"} if name.startswith("sv_tdnn_") else {"photo"}
+            self.assertCountEqual([label for label, _ in real.values()], expected, name)
+            for digest, (_, output) in real.items():
+                self.assertRegex(digest, "^[0-9a-f]{64}$")
+                self.assertRegex(output, "^[0-9a-f]{64}$")
+
     def setUp(self):
         self.model = {
             "path": "models/test/models/s3/model.espdl",
