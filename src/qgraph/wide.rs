@@ -363,6 +363,16 @@ fn check_bias_bound(biases: &[u8], taps: usize, magnitude: i64) -> Result<(), Er
         .ok()
         .and_then(|n| n.checked_mul(magnitude))
         .ok_or(Error::SizeOverflow)?;
+    // Equal top bits imply a signed 63-bit bias. Every prefix can then
+    // add or subtract up to 2^62 without leaving the signed 64-bit range.
+    // Inspect just the last byte of each little-endian coefficient first.
+    if radius <= 1 << 62
+        && biases
+            .chunks_exact(8)
+            .all(|b| (-64..64).contains(&(b[7] as i8)))
+    {
+        return Ok(());
+    }
     for raw in biases.chunks_exact(8) {
         let bias = i64::from_le_bytes(raw.try_into().unwrap());
         if bias.checked_sub(radius).is_none() || bias.checked_add(radius).is_none() {
@@ -1200,6 +1210,30 @@ impl WideOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_projection_bias_extremes_and_unaligned_tables() {
+        for radius in [0, 1 << 22, 80 << 30, 1 << 62, (1 << 62) + 1, i64::MAX] {
+            let mut table = [0u8; 65];
+            for top in 0..=255u8 {
+                for low in [0, (1i64 << 56) - 1] {
+                    let value = (i64::from(top) << 56) | low;
+                    let valid =
+                        value.checked_sub(radius).is_some() && value.checked_add(radius).is_some();
+                    for offset in [0, 1] {
+                        let data = &mut table[offset..][..64];
+                        data.fill(0);
+                        data[56..].copy_from_slice(&value.to_le_bytes());
+                        assert_eq!(check_bias_bound(data, 1, radius).is_ok(), valid);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            check_bias_bound(&[0; 8], 2, 1 << 62),
+            Err(Error::SizeOverflow)
+        );
+    }
 
     #[test]
     fn projection_mass_limits_include_rounding_and_the_last_lane() {

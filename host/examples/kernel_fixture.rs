@@ -285,8 +285,13 @@ impl Cases {
                     let len = c * width * oc * if weight8 { 1 } else { 2 };
                     let bytes = (0..len).map(|i| (i * 61 + i / 7) as u8).collect::<Vec<_>>();
                     let filter = self.constant(&bytes);
-                    let biases = (0..oc).flat_map(|i| ((i as i64 - 5) * 257).to_le_bytes());
-                    let bias = self.constant(&biases.collect::<Vec<_>>());
+                    // A model may place the INT64 biases at any byte offset.
+                    // Keep the filter aligned to exercise the PIE backend.
+                    let pad = usize::from(skew != 0);
+                    let mut bytes = vec![0; pad];
+                    bytes.extend((0..oc).flat_map(|i| ((i as i64 - 5) * 257).to_le_bytes()));
+                    let slot = self.constant(&bytes);
+                    let bias = span(slot.start as usize + pad, oc * 8);
                     let scales = [0, 1, 8, 13, 16, 20, 29, 31].into_iter().cycle().take(oc);
                     let shifts = self.constant(&scales.collect::<Vec<_>>());
                     let hwc = [1, w as u32, c as u32];
