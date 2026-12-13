@@ -83,6 +83,77 @@ mod tests {
     }
 
     #[test]
+    fn packed_matrix_projects_each_worker_band_and_can_decline_an_individual_panel() {
+        use crate::{
+            qgraph::{Aligned, BlockKernel, ConvBlock},
+            quant::Requant,
+        };
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Panels(AtomicUsize);
+        impl BlockKernel for Panels {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn convolve(&self, block: &ConvBlock<'_>, out: &mut [i8]) -> bool {
+                assert_eq!(block.filter_geometry(), [1, 1, 32]);
+                assert_eq!(block.input.len(), out.len());
+                assert_eq!(block.channels.bias, &[0; 16]);
+                assert!(block.energy_limit.is_none() && block.channels.lut.is_none());
+                if block.base == 16 {
+                    return false;
+                }
+                let scale =
+                    Requant::new(block.channels.shifts[0], block.channels.rounding).unwrap();
+                block.visit_batched_strips(out, |s, dst| {
+                    self.0.fetch_add(s.pixels, Ordering::Relaxed);
+                    for (i, row) in dst.chunks_mut(s.output_pixel_stride).enumerate() {
+                        let start = i * s.input_pixel_stride;
+                        let x = &s.input[start..start + 32];
+                        for (lane, value) in row[..16].iter_mut().enumerate() {
+                            let sum = x
+                                .iter()
+                                .zip(s.weights.chunks_exact(16))
+                                .map(|(&x, w)| i32::from(x) * i32::from(w[lane]))
+                                .sum();
+                            *value = scale.apply(sum);
+                        }
+                    }
+                })
+            }
+        }
+        // Two different batches, each split into two and three rows.
+        let op = Op::MatMul {
+            left: Span { start: 0, len: 320 },
+            right: Span {
+                start: 320,
+                len: 2048,
+            },
+            dst: Span {
+                start: 2368,
+                len: 320,
+            },
+            m: 5,
+            k: 32,
+            n: 32,
+            shift: 9,
+            packed: true,
+        };
+        for round in [Rounding::HalfEven, Rounding::HalfUp] {
+            let mut actual = Aligned(core::array::from_fn::<i8, 2704, _>(|i| {
+                (((i * 73) ^ (i >> 6)) % 111) as i8 - 55
+            }));
+            let mut expected = actual;
+            op.execute(&[], round, &mut expected.0).unwrap();
+            let backend = Panels(AtomicUsize::new(0));
+            op.execute_with(&[], round, &mut actual.0, &backend, &Threads)
+                .unwrap();
+            assert_eq!(backend.0.load(Ordering::Relaxed), 10);
+            assert_eq!(actual.0, expected.0);
+        }
+    }
+
+    #[test]
     fn narrow_strips_match_portable_including_the_last_eight_channels() {
         use crate::qgraph::{BlockKernel, ConvBlock, ConvStrip, StripRows};
         use core::sync::atomic::{AtomicUsize, Ordering};

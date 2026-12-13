@@ -1947,12 +1947,54 @@ impl Op {
                         let a = &a[first * k..][..o.len() / n * k];
                         if packed {
                             let scales = OutputScales::uniform(shift, rounding);
+                            // Each packed panel is already a tap-major 1x1 filter.
+                            // Treat this worker's rows as one strip. Range checks
+                            // belong to this band, including on the second core.
+                            let strip =
+                                if !o.is_empty() && k >= 16 && (b.as_ptr() as usize & 15) == 0 {
+                                    Some(Conv2d::new(
+                                        Image {
+                                            height: 1,
+                                            width: o.len() / n,
+                                            channels: k,
+                                        },
+                                        n,
+                                        [1, 1],
+                                        [1, 1],
+                                        [0, 0],
+                                        1,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                            let range_cache = RangeCache::new();
+                            let energy_cache = core::cell::OnceCell::new();
                             for base in (0..aligned).step_by(16) {
                                 let filter = &b[base * k..][..k * 16];
+                                if let Some(spec) = strip {
+                                    let block = ConvBlock {
+                                        spec,
+                                        first_row: 0,
+                                        base,
+                                        input: a,
+                                        range_cache: &range_cache,
+                                        energy_cache: &energy_cache,
+                                        energy_limit: None,
+                                        channels: ChannelBlock {
+                                            weights: filter,
+                                            bias: &[0; 16],
+                                            shifts: &scales.shifts.0,
+                                            rounding,
+                                            lut: None,
+                                        },
+                                    };
+                                    if backend.convolve(&block, o) {
+                                        continue;
+                                    }
+                                }
                                 let limit = backend.tile_limit(filter);
                                 for (input, row) in a.chunks_exact(k).zip(o.chunks_exact_mut(n)) {
                                     let mut sums = Aligned([0; 16]);
-                                    // Packed panels are tap-major, exactly like 1x1 filters.
                                     // A partial final group has only its actual weight rows.
                                     let bulk = k / 16 * 16;
                                     if input.as_ptr() as usize & 15 == 0 {
