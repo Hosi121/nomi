@@ -1162,11 +1162,17 @@ def compare(base, candidate, top, allow_plan_change=False, max_regression=None, 
     require(not failures, ", ".join(failures))
 
 
-def plan_times(reports, max_arena, min_stack, core):
+def plan_times(reports, max_arena, min_stack, core, max_pack=None):
     choices = []
     first = reports[0]
     require("isolated" not in first, "choose requires complete model reports")
     require(len({r["plan"] for r in reports}) == len(reports), "duplicate plan for the same input")
+    if core is not None:
+        # A [1, 2] run and a [2] run share a measurement only for 2 cores.
+        # Project validated reports, keeping all other comparison guards.
+        require(all(core in r["cores"] for r in reports), f"missing {core}c measurement")
+        reports = [{**r, "cores": [core]} for r in reports]
+        first = reports[0]
     for report in reports:
         comparable(first, report, allow_plan_change=True)
         require(
@@ -1175,12 +1181,13 @@ def plan_times(reports, max_arena, min_stack, core):
             "select plans from the same firmware and host",
         )
         arena = report["graph"]["arena_bytes"]
+        packed = report["graph"]["file_bytes"]
         for cores in report["cores"]:
-            if core is not None and core != cores:
-                continue
             why = ""
             if max_arena is not None and arena > max_arena:
                 why = "arena over budget"
+            elif max_pack is not None and packed > max_pack:
+                why = "pack over budget"
             elif cores == 2 and min_stack is not None and stack_free(report) < min_stack:
                 why = "worker stack below minimum"
             choices.append((staged(report, cores), arena, cores, report["plan"], why))
@@ -1188,21 +1195,34 @@ def plan_times(reports, max_arena, min_stack, core):
     return sorted(choices)
 
 
-def choose(reports, max_arena, min_stack, holdout=(), max_regret=None, core=None):
+def choose(reports, max_arena, min_stack, holdout=(), max_regret=None, core=None, *, max_pack=None, publish=None):
     """Select once, then compare against the fastest feasible plan on each unseen input."""
     require(max_regret is None or holdout, "--max-regret-pct requires --holdout")
-    choices = plan_times(reports, max_arena, min_stack, core)
+    choices = plan_times(reports, max_arena, min_stack, core, max_pack)
     first = reports[0]
+    training = {r["plan"]: r for r in reports}
     best = None
-    print(f"{first['model']} {first['chip']} | median incl. input | activation arena")
+    candidates, scores = [], []
+    print(f"{first['model']} {first['chip']} | median incl. input | activation arena | pack")
     for elapsed, arena, cores, plan, why in choices:
+        report = training[plan]
+        packed = report["graph"]["file_bytes"]
+        candidates.append({
+            "plan": plan,
+            "cores": cores,
+            "median_including_input_us": elapsed,
+            "arena_bytes": arena,
+            "pack_bytes": packed,
+            "pack_sha256": report["pack_sha256"],
+            "worker_free_bytes": stack_free(report) if cores == 2 else None,
+            "rejected": why or None,
+        })
         if not why and best is None:
             best = (plan, cores)
             why = "fastest measured within budget"
-        print(f"   {plan:6} {cores}c {elapsed / 1000:9.3f} ms {arena:10,} B  {why}".rstrip())
+        print(f"   {plan:6} {cores}c {elapsed / 1000:9.3f} ms {arena:10,} B {packed:10,} B  {why}".rstrip())
     require(best, "no measured configuration fits the budget")
     if holdout:
-        training = {r["plan"]: r for r in reports}
         groups = defaultdict(list)
         for r in holdout:
             require(r["input_sha256"] != first["input_sha256"], "holdout repeats the selection input")
@@ -1213,19 +1233,42 @@ def choose(reports, max_arena, min_stack, holdout=(), max_regret=None, core=None
         regrets = []
         for key, runs in groups.items():
             require({r["plan"] for r in runs} == training.keys(), f"{key[:8]}: incomplete holdout plan set")
-            times = plan_times(runs, max_arena, min_stack, core)
+            times = plan_times(runs, max_arena, min_stack, core, max_pack)
             eligible = {(p, c): t for t, _, c, p, why in times if not why}
             require(best in eligible, f"{key[:8]}: selected plan exceeds budget on held-out input")
             fastest = min(eligible, key=eligible.get)
             measured, optimum = eligible[best], eligible[fastest]
             regret = 100 * (measured - optimum) / optimum
             regrets.append(regret)
+            scores.append({
+                "input": runs[0]["input"],
+                "input_sha256": key,
+                "output_sha256": runs[0]["output_sha256"],
+                "selected_us": measured,
+                "best_plan": fastest[0],
+                "best_cores": fastest[1],
+                "best_us": optimum,
+                "regret_pct": regret,
+            })
             print(
                 f"   {runs[0]['input']}@{key[:8]}  {measured / 1000:.3f} ms | "
                 f"best {fastest[0]} {fastest[1]}c {optimum / 1000:.3f} ms | +{regret:.3f}%"
             )
         print(f"{len(groups)} held-out inputs | worst regret {max(regrets):.3f}%")
         require(max_regret is None or max(regrets) <= max_regret, f"held-out regret above {max_regret}%")
+    if publish is not None:
+        publish(training[best[0]], {
+            "cores": best[1],
+            "limits": {
+                "max_arena_bytes": max_arena,
+                "max_pack_bytes": max_pack,
+                "min_worker_stack_bytes": min_stack,
+                "cores": core,
+                "max_regret_pct": max_regret,
+            },
+            "candidates": candidates,
+            "holdouts": scores,
+        })
     return best
 
 

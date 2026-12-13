@@ -11,7 +11,7 @@ from argparse import Namespace
 from contextlib import redirect_stdout
 from importlib.util import find_spec
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from inference_profile import (
     check_matches,
@@ -49,6 +49,8 @@ from verify_profile import (
     CHECKPOINT,
     capture,
     catalog_rows,
+    check_budget,
+    export_selection,
     interrupted_pair,
     pattern_bytes,
     reuse,
@@ -685,6 +687,78 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(choose([a, b], 400, 1025), ("stream", 1))
             with self.assertRaisesRegex(ValueError, "no measured"):
                 choose([a, b], 399, None)
+            b["graph"]["file_bytes"] = 81
+            self.assertEqual(choose([a, b], None, None, max_pack=80), ("full", 2))
+            with self.assertRaisesRegex(ValueError, "no measured"):
+                choose([a, b], None, None, max_pack=79)
+            args = Namespace(max_arena_bytes=None, max_pack_bytes=80, min_worker_stack_bytes=None)
+            check_budget(args, a)
+            with self.assertRaisesRegex(ValueError, "pack exceeds"):
+                check_budget(args, b)
+
+    def test_export_rebuilds_the_winner_and_rejects_drift_before_publication(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            args = Namespace(export=root / "chosen", host=root / "host", model=root / "source.espdl")
+            args.host.write_bytes(b"host")
+            args.model.write_bytes(b"model")
+            r = fixture()
+            packed = b"x" * 80
+            r.update(pack_sha256=sha(packed), host_sha256=sha(b"host"), model_sha256=sha(b"model"))
+            r["nomi"]["model_sha256"] = r["pack_sha256"]
+            r["placement"] = {
+                "unit": "i8", "capacity": 512, "peak_live": 16,
+                "bindings": [{
+                    "name": "x", "owner": 0, "first": 0, "last": 1, "start": 0, "length": 4,
+                    "offset": 0, "reserved": 16,
+                }],
+            }
+            validate(r)
+            altered = {}
+
+            def execute(host, command, *rest):
+                self.assertEqual(host, args.host)
+                if command == "inspect":
+                    return json.dumps({**r["graph"], **altered.get("graph", {})})
+                self.assertEqual((command, *rest[:2]), ("compile-espdl", "s3", args.model))
+                rest[2].write_bytes(altered.get("pack", packed))
+                rest[4].write_text(json.dumps(altered.get("arena", r["placement"])))
+                if "host" in altered:
+                    args.host.write_bytes(altered["host"])
+
+            def publish(report, decision):
+                export_selection(args, report, decision)
+
+            with patch("verify_profile.execute", execute):
+                for changes, error in [
+                    ({"pack": b"y" * 80}, "rebuilt pack"),
+                    ({"pack": b"truncated"}, "pack size"),
+                    ({"graph": {"rounding": "HalfEven"}}, "rebuilt graph"),
+                    ({"arena": {**r["placement"], "bindings": [{**r["placement"]["bindings"][0], "name": "y"}]}},
+                     "rebuilt placement"),
+                    ({"host": b"changed"}, "host differs"),
+                ]:
+                    altered = changes
+                    with self.assertRaisesRegex(ValueError, error):
+                        choose([r], None, None, publish=publish)
+                    self.assertFalse(args.export.exists())
+                args.host.write_bytes(b"host")
+                args.model.write_bytes(b"wrong model")
+                with self.assertRaisesRegex(ValueError, "model differs"):
+                    choose([r], None, None, publish=publish)
+                args.model.write_bytes(b"model")
+                altered = {}
+                choose([r], 512, 1024, max_pack=80, publish=publish)
+                decision = json.loads((args.export / "selection.json").read_text())
+                self.assertEqual(decision["format"], "nomi-selection-v1")
+                self.assertEqual((decision["plan"], decision["cores"]), ("full", 2))
+                self.assertEqual(decision["limits"]["max_pack_bytes"], 80)
+                self.assertEqual(decision["candidates"][0]["worker_free_bytes"], 1024)
+                self.assertEqual(decision["firmware_sha256"], r["nomi"]["firmware_sha256"])
+                self.assertEqual((args.export / "model.q8").read_bytes(), packed)
+                self.assertEqual(json.loads((args.export / "arena.json").read_text()), r["placement"])
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    choose([r], None, None, publish=publish)
 
     def test_held_out_selection_is_frozen_and_compared_under_the_same_budget(self):
         def candidate(plan, digest, total):
@@ -704,8 +778,14 @@ class ProfileTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(choose(train, None, 512, test, 5), ("small", 2))
             self.assertIn("worst regret 5.000%", output.getvalue())
+            publish = Mock()
             with self.assertRaisesRegex(ValueError, "regret above"):
-                choose(train, None, 512, test, 4.99)
+                choose(train, None, 512, test, 4.99, publish=publish)
+            publish.assert_not_called()
+            choose(train, None, 512, test, 5, publish=publish)
+            selected, record = publish.call_args.args
+            self.assertIs(selected, train[1])
+            self.assertEqual(record["holdouts"][0]["regret_pct"], 5)
             self.assertEqual(choose(train, 400, 512, test, 0), ("small", 2))
             with self.assertRaisesRegex(ValueError, "incomplete holdout"):
                 choose(train, None, None, test[:1])
@@ -721,6 +801,10 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomparable cores"):
                 choose(train, None, None, test)
             self.assertEqual(choose(train, None, None, test, 5, core=2), ("small", 2))
+            mixed = [candidate("full", "8", 104), test[0]]
+            self.assertEqual(choose(mixed, None, None, core=2), ("full", 2))
+            with self.assertRaisesRegex(ValueError, "missing 1c"):
+                choose(mixed, None, None, core=1)
             test[0]["nomi"]["firmware_sha256"] = "4" * 64
             with self.assertRaisesRegex(ValueError, "firmware"):
                 choose(train, None, None, test, core=2)
@@ -921,7 +1005,7 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dst = Path(tmp)
             args = Namespace(
-                output=dst, upstream=dst, plan="full", max_arena_bytes=None, min_worker_stack_bytes=None
+                output=dst, upstream=dst, plan="full", max_arena_bytes=None, max_pack_bytes=None, min_worker_stack_bytes=None
             )
             path = "test/s3/model.espdl"
             entry = {"path": path, "native": True, "host_plans": ["full"], "model_sha256": "0" * 64}

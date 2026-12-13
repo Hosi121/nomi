@@ -13,6 +13,7 @@ import sys
 import tempfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
 from statistics import geometric_mean, median
 
@@ -128,18 +129,61 @@ def host_probes(command, ops):
     return hashes
 
 
-def prepare(args, work):
-    host_digest = sha(args.host.read_bytes())
-    source_digest = sha(args.model.read_bytes())
-    pack, src, dst = (work / f for f in ("model.q8", "input.bin", "output.bin"))
-    command = "compile-espdl" if args.plan == "full" else f"compile-espdl-{args.plan}"
+def compile_pack(host, model, chip, plan, work):
+    command = "compile-espdl" if plan == "full" else f"compile-espdl-{plan}"
+    pack = work / "model.q8"
     layout = work / "arena.json"
-    execute(args.host, command, args.chip, args.model, pack, "--arena-report", layout)
-    meta = json.loads(execute(args.host, "inspect", pack, "--json"))
+    execute(host, command, chip, model, pack, "--arena-report", layout)
+    meta = json.loads(execute(host, "inspect", pack, "--json"))
     require(meta["format"] == "nomi-quant-v1", "unsupported host inspection format")
+    require(meta["file_bytes"] == pack.stat().st_size, "pack size differs from inspection")
     placement = json.loads(layout.read_text())
     placement_info(placement, meta)
     require(0 < len(meta["ops"]) <= 65535, "unsupported operator count")
+    return pack, meta, placement
+
+
+def export_selection(args, report, decision):
+    """Rebuild the exact measured pack. Publish only after every check has passed."""
+    out = args.export
+    require(not out.exists() and not out.is_symlink(), f"export path already exists: {out}")
+
+    def check_sources():
+        require(sha(args.host.read_bytes()) == report["host_sha256"], "host differs from selected profile")
+        require(sha(args.model.read_bytes()) == report["model_sha256"], "model differs from selected profile")
+
+    check_sources()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
+        work = Path(temp) / "selected"
+        work.mkdir()
+        pack, meta, placement = compile_pack(args.host, args.model, report["chip"], report["plan"], work)
+        check_sources()
+        require(sha(pack.read_bytes()) == report["pack_sha256"], "rebuilt pack differs from selected profile")
+        require(meta == report["graph"], "rebuilt graph differs from selected profile")
+        if "placement" in report:
+            require(placement == report["placement"], "rebuilt placement differs from selected profile")
+        manifest = {
+            "format": "nomi-selection-v1",
+            "target": report["nomi"]["target"],
+            "firmware_sha256": report["nomi"]["firmware_sha256"],
+            **{k: report[k] for k in (
+                "chip", "model", "model_sha256", "plan", "pack_sha256", "host_sha256", "emulator",
+                "emulator_sha256", "rounds", "input", "input_sha256", "output_sha256", "checks",
+            )},
+            **decision,
+        }
+        (work / "selection.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        require(not out.exists() and not out.is_symlink(), f"export path already exists: {out}")
+        work.rename(out)
+    print(f"exported {report['plan']} {decision['cores']}c to {out} | SHA-256 {report['pack_sha256']}")
+
+
+def prepare(args, work):
+    host_digest = sha(args.host.read_bytes())
+    source_digest = sha(args.model.read_bytes())
+    pack, meta, placement = compile_pack(args.host, args.model, args.chip, args.plan, work)
+    src, dst = work / "input.bin", work / "output.bin"
     values = (
         args.input.read_bytes()
         if args.input
@@ -506,6 +550,8 @@ def save_report(report, output):
 def check_budget(args, report):
     if args.max_arena_bytes is not None:
         require(report["graph"]["arena_bytes"] <= args.max_arena_bytes, f"arena exceeds {args.max_arena_bytes} B")
+    if args.max_pack_bytes is not None:
+        require(report["graph"]["file_bytes"] <= args.max_pack_bytes, f"pack exceeds {args.max_pack_bytes} B")
     if args.min_worker_stack_bytes is not None and 2 in report["cores"]:
         require(
             stack_free(report) >= args.min_worker_stack_bytes,
@@ -700,6 +746,9 @@ def main():
     diff.add_argument("candidate", type=Path)
     pick = commands.add_parser("choose", help="choose the fastest measured plan and core count within budget")
     pick.add_argument("reports", nargs="+", type=Path, help="comparable reports from the same firmware and host")
+    pick.add_argument("--export", type=Path, help="new directory for the verified pack, placement and selection")
+    pick.add_argument("--model", type=Path, help="original .espdl source for --export")
+    pick.add_argument("--host", type=Path, help="matching nomi-host for --export (default target/release/nomi-host)")
     pick.add_argument(
         "--cores", type=int, choices=(1, 2), help="restrict all candidates and holdouts to this core count"
     )
@@ -769,6 +818,7 @@ def main():
     priority.add_argument("--cores", type=int, choices=(1, 2), default=2)
     for command in (run, batch, show, diff, pick):
         command.add_argument("--max-arena-bytes", type=int, help="fail above this Nomi activation arena budget")
+        command.add_argument("--max-pack-bytes", type=int, help="maximum bytes in the compiled Nomi pack")
         command.add_argument(
             "--min-worker-stack-bytes", type=int, help="require this much unused stack in dual-core mode"
         )
@@ -802,9 +852,12 @@ def main():
 
             locate(args.control, args.capture, args.csv)
             return
-        for budget in (args.max_arena_bytes, args.min_worker_stack_bytes):
+        for budget in (args.max_arena_bytes, args.max_pack_bytes, args.min_worker_stack_bytes):
             require(budget is None or budget >= 0, "memory limits must be nonnegative")
         if args.command == "choose":
+            require(bool(args.export) == bool(args.model), "provide --model and --export together")
+            require(not args.host or args.export, "--host requires --export")
+            args.host = args.host or ROOT / "target/release/nomi-host"
             limit = args.max_regret_pct
             require(
                 limit is None or (math.isfinite(limit) and limit >= 0),
@@ -817,6 +870,8 @@ def main():
                 [load(path) for path in (args.holdout or [])],
                 limit,
                 args.cores,
+                max_pack=args.max_pack_bytes,
+                publish=partial(export_selection, args) if args.export else None,
             )
             return
         if args.command in ("run", "catalog"):

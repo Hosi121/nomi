@@ -233,7 +233,7 @@ INT8 の `Conv` と `AlignedConv` の間で単体比較をする場合は、グ�
 
 たとえば P4 の INT16 RGB 畳み込みでは、3×3×3 の入力窓にゼロを5個足し、8出力ずつまとめて計算する。単体比較では `Wide.PackedConv3x3` のフィルターが1出力あたり64バイトで、その直後にバイアスとシフトが順に並ぶことを検査する。この配置だけを元の54バイトのフィルターに換算する。フィルター先頭位置や入出力の位置が違う場合は比較を止める。有効な積和数には埋めたゼロを含めない。
 
-## 作業領域の上限から候補を選ぶ
+## メモリの上限から構成を選び、計測したパックを書き出す
 
 ```sh
 cat_model="$espdl/models/cat_detect/models/$chip/espdet_pico_224_224_cat.espdl"
@@ -255,10 +255,24 @@ for plan in full small stream; do
     --input "$b/cat-photo.i8" --reference-image "$ref" --check-ops
 done
 python3 "$v" choose "$b"/cat-{full,small,stream} --max-arena-bytes 310000 \
-  --min-worker-stack-bytes 512 --holdout "$b"/test-{full,small,stream} --max-regret-pct 5
+  --max-pack-bytes 1048576 --min-worker-stack-bytes 512 \
+  --holdout "$b"/test-{full,small,stream} --max-regret-pct 5 \
+  --model "$cat_model" --export "$b/selected"
 ```
 
 複数の採点用入力も渡せる。入力の SHA-256 ごとに、選択側と同じプランをすべて 1 件ずつ用意する。入力の使い回し、比較対象の欠落、パックやファームの違いを検出する。`choose --cores 2` と指定すると、両側で 2 コアの設定だけを選択・採点の対象にする。
+
+`--max-pack-bytes` は変換済みの `model.q8` 単体のバイト数を制限する。この例では 1 MiB とした。ファームウェアや他のデータが使う Flash は別に確保する。`run`、`catalog`、`show`、`compare` でも同じ上限を検査できる。
+
+`--export` には未作成のディレクトリを指定する。採点に合格したら、計測時の `nomi-host` と元の `.espdl` の SHA-256 を照合して再変換する。ホストの場所が異なる場合は `--host` で指定できる。パックの全バイトの SHA-256、グラフ、配置表を確認できた場合だけ、次の 3 ファイルをまとめて出力する。
+
+| ファイル | 使い方 |
+| --- | --- |
+| `model.q8` | 選んだプランで変換したモデルを推論に渡す。 |
+| `arena.json` | 必要な作業領域と各テンソルの寿命を調べる。 |
+| `selection.json` | `cores` で実行側のコア数を設定する。`candidates` で各候補の時間と除外理由、`holdouts` で別入力での最速候補との差を確認する。 |
+
+コア数はパックには記録されない。入力転送込みの時間は、各回の転送時間と推論時間を足してから中央値を取る。候補を比較するときには、採取したチップ、クロック、ファームウェア、入力、出力を揃える。
 
 コンパイラの配置表も [verify_arena.py](../tools/verify_arena.py) で直接検査できる。ピーク時に生きている領域を大きい順に表示し、予約範囲の重なり、ビュー、寿命、領域再利用を検査する。Quint の導入は不要。
 
