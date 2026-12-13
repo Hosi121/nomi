@@ -1499,11 +1499,11 @@ impl BlockKernel for Pie {
                         [3, 3, 16] => nomi_16in_strip8,
                         #[cfg(target_arch = "riscv32")]
                         [kh, kw, ic]
-                            if matches!(lanes, 1 | 16)
+                            if matches!(lanes, 1 | 3 | 16)
                                 && kw * ic >= 16
-                                && matches!((kw * ic) % 16, 1 | 3 | 5) =>
+                                && matches!((kw * ic) % 16, 1 | 3 | 5 | 9) =>
                         {
-                            // A row ends with 1, 3 or 5 taps. The one-tap
+                            // A row ends with 1, 3, 5 or 9 taps. The one-tap
                             // case preloads one padded vector after the row.
                             let width = kw * ic;
                             if width % 16 == 1 && kh * width * 16 == weights.len() {

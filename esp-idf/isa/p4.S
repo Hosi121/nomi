@@ -1182,7 +1182,7 @@ nomi_rgb_strip nomi_rgb_strip8, 8
 nomi_rgb_strip nomi_rgb_strip16_split, 2
 
 // Read each complete window directly, even when consecutive pixels
-// have a different alignment. Rows have 16*k + {1,3,5} signed inputs.
+// have a different alignment. Rows have 16*k + {1,3,5,9} signed inputs.
 // No padding between rows in the filter. Only the last block is padded.
 nomi_rne_begin nomi_unaligned_strip
     lw t2, 0(a1)
@@ -1223,19 +1223,36 @@ nomi_rne_begin nomi_unaligned_strip
     j 6f
 5:  esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 1
     esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 2
+    li t4, 9
+    beq t1, t4, .Ltail9
     esp.vsmulas.s8.qacc q2, q0, 3
     esp.vsmulas.s8.qacc q1, q0, 4
+    j 6f
+.Ltail9:
+    .irp lane,3,5
+        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, \lane
+        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, (\lane+1)
+    .endr
+    esp.vsmulas.s8.qacc q2, q0, 7
+    esp.vsmulas.s8.qacc q1, q0, 8
 6:  add a4, a4, a7
     addi t0, t0, -1
     bnez t0, 2b
     esp.srcmb.s8.q.qacc q0, q3, 1
     nomi_fused_lut
     lw t4, 32(a1)
-    li a5, 1
-    bne t4, a5, 7f
-    esp.movi.16.a q0, t4, 0
-    sb t4, 0(a3)
-    addi a3, a3, 1
+    li a5, 16
+    beq t4, a5, 7f
+    // A final partial block can own one or three bytes of an odd pitch.
+    esp.movi.32.a q0, a5, 0
+    sb a5, 0(a3)
+    add a3, a3, t4
+    addi t4, t4, -1
+    beqz t4, 9f
+    srli a5, a5, 8
+    sb a5, -2(a3)
+    srli a5, a5, 8
+    sb a5, -1(a3)
     j 9f
 7:  andi t4, a3, 15
     bnez t4, 8f

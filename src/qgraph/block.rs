@@ -288,7 +288,9 @@ impl GatheredBlock<'_> {
         }
         let taps = kh * kw * i.channels;
         let odd = matches!((kh, kw, i.channels), (7, 7, 3))
-            || (matches!([kh, kw], [1, 1] | [3, 3]) && i.channels > 16 && i.channels % 16 == 1);
+            || (matches!([kh, kw], [1, 1] | [3, 3])
+                && i.channels > 16
+                && matches!(i.channels % 16, 1 | 3));
         let fast_rows = i.width >= kw
             && i.height >= kh
             && (odd || matches!((kh, kw, i.channels), (3, 3, 3 | 8 | 16 | 24)));
@@ -316,7 +318,7 @@ impl GatheredBlock<'_> {
                     };
                     let lanes = end - first;
                     let direct_output = if odd {
-                        matches!(lanes, 1 | 16)
+                        matches!(lanes, 1 | 3 | 16)
                     } else {
                         let rgb = i.channels == 3
                             && o.channels.is_multiple_of(8)
@@ -1078,8 +1080,11 @@ mod tests {
         }));
         for (k, ic, oc, first) in [
             (1, 17, 32, 16),
+            (1, 51, 51, 48),
             (1, 65, 192, 176),
             (3, 33, 33, 16),
+            (3, 51, 51, 0),
+            (3, 51, 51, 48),
             (3, 65, 65, 0),
             (3, 65, 65, 64),
             (7, 3, 16, 0),
