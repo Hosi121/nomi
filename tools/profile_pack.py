@@ -16,8 +16,8 @@ def operator_bank(pack):
     return memoryview(pack)[offset:]
 
 
-def convolution_digest(op, pack):
-    """Hash the actual INT8 filter, bias and shifts, independent of padding and bank offsets."""
+def convolution_digest(op, pack, rounding=None):
+    """Hash INT8 filters, bias records and shifts, independent of padding and bank offsets."""
     name, _, attrs = describe(op)
     if name not in ("Conv", "AlignedConv") or attrs["groups"] != 1 or attrs["lut"] is not None:
         return None
@@ -50,6 +50,17 @@ def convolution_digest(op, pack):
                 result.update(block[start : start + lanes])
                 require(not any(block[start + lanes : start + stride]), "nonzero channel padding")
         require(not any(block[taps * stride :]), "nonzero tap padding")
-    result.update(read("bias", channels * 4))
+    bias_bytes = channels * 4
+    if attrs["bias"]["len"] != bias_bytes:
+        # S3 can append one energy limit word to each 16-channel bias
+        # block. Include the limit in the digest since it selects the
+        # accumulator path. Other layouts still require plain i32 bias.
+        require(
+            rounding == "HalfUp" and not padded and channels % 16 == 0
+            and attrs["kernel"] in ([1, 1], [3, 3]),
+            "invalid bias span",
+        )
+        bias_bytes += channels // 16 * 4
+    result.update(read("bias", bias_bytes))
     result.update(read("shifts", channels))
     return result.hexdigest()

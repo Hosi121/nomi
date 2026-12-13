@@ -227,6 +227,31 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "parameter bank"):
             convolution_digest(op, pack[:-1])
 
+    def test_isolated_s3_convolution_hashes_complete_bias_records(self):
+        for kernel in ([1, 1], [3, 3]):
+            size = kernel[0] * kernel[1] * 16 * 32
+            bank = bytes(size) + bytes(range(136)) + bytes(32)
+            pack = struct.pack("<8s16xIII", b"NOMIQ801", 1, 4, len(bank)).ljust(64, b"\0") + bank
+            attrs = {
+                "hwc": [6, 6, 16], "kernel": kernel, "groups": 1, "lut": None,
+                "weights": {"start": 0, "len": size},
+                "bias": {"start": size, "len": 136},
+                "shifts": {"start": size + 136, "len": 32},
+            }
+            op = {"Conv": attrs}
+            key = convolution_digest(op, pack, "HalfUp")
+            # Includes the first limit word, the next bias and the final limit word.
+            for offset in [64, 68, 135]:
+                changed = bytearray(pack)
+                changed[64 + size + offset] ^= 1
+                self.assertNotEqual(key, convolution_digest(op, changed, "HalfUp"))
+            with self.assertRaisesRegex(ValueError, "bias span"):
+                convolution_digest(op, pack, "HalfEven")
+            with self.assertRaisesRegex(ValueError, "bias span"):
+                convolution_digest({"AlignedConv": attrs}, pack, "HalfUp")
+            with patch.dict(attrs["bias"], len=132), self.assertRaisesRegex(ValueError, "bias span"):
+                convolution_digest(op, pack, "HalfUp")
+
     def test_measured_arena_must_fit_the_compiler_report(self):
         r = fixture()
         r["placement"] = {

@@ -199,7 +199,7 @@ def prepare(args, work):
     }
     if isolated:
         require(output == (single / "output.bin").read_bytes(), "host replay differs from original operator")
-        if parameters := convolution_digest(original, packed):
+        if parameters := convolution_digest(original, packed, meta["rounding"]):
             isolated["conv_sha256"] = parameters
         report["isolated"] = isolated
     else:
