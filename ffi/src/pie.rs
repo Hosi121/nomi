@@ -287,6 +287,8 @@ fn weighted_sums16(
     values: &[i8],
     block_bytes: Option<usize>,
 ) -> bool {
+    use core::mem::MaybeUninit;
+
     #[repr(align(16))]
     struct Buffer<T>(T);
     if !(8..=64).contains(&factors.len())
@@ -320,38 +322,46 @@ fn weighted_sums16(
     // For a negative low halfword, add one to the upper halfword:
     // w = low + high * 65536. For w < 2^30 the adjusted high fits i16.
     // Even 64 products of magnitude 2^30 fit in each sum.
-    let mut low = Buffer([0i16; 64]);
-    let mut high = Buffer([0i16; 64]);
+    let mut low = Buffer(MaybeUninit::<[i16; 64]>::uninit());
+    let mut high = Buffer(MaybeUninit::<[i16; 64]>::uninit());
     // Split eight rows at a time, padding a final group of four inside
     // the scratch buffers only. Reject out-of-range coefficients before
-    // touching totals.
+    // touching totals. This initializes every 16-byte vector the two
+    // projections will read. Unused vectors are never exposed as i16.
     let used = unsafe {
         nomi_split_weights(
             factors.as_ptr(),
-            low.0.as_mut_ptr(),
-            high.0.as_mut_ptr(),
+            low.0.as_mut_ptr().cast(),
+            high.0.as_mut_ptr().cast(),
             factors.len(),
         )
     };
     if used >= 1 << 30 {
         return false;
     }
-    let mut upper = Buffer([0i64; 8]);
+    let mut upper = Buffer(MaybeUninit::<[i64; 8]>::uninit());
     for (i, group) in totals.chunks_exact_mut(8).enumerate() {
         let x = values[i * step..].as_ptr();
         // The final vector ends inside the final full row. Both calls
         // write exactly eight lanes to aligned, disjoint buffers.
-        unsafe {
-            nomi_weighted_sum_s16(group.as_mut_ptr(), low.0.as_ptr(), x, pitch, factors.len());
+        let high_lanes = unsafe {
             nomi_weighted_sum_s16(
-                upper.0.as_mut_ptr(),
-                high.0.as_ptr(),
+                group.as_mut_ptr(),
+                low.0.as_ptr().cast(),
                 x,
                 pitch,
                 factors.len(),
             );
-        }
-        for (v, &u) in group.iter_mut().zip(&upper.0) {
+            nomi_weighted_sum_s16(
+                upper.0.as_mut_ptr().cast(),
+                high.0.as_ptr().cast(),
+                x,
+                pitch,
+                factors.len(),
+            );
+            upper.0.assume_init_ref()
+        };
+        for (v, &u) in group.iter_mut().zip(high_lanes) {
             *v += u << 16;
         }
     }
