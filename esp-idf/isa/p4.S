@@ -1191,45 +1191,74 @@ nomi_rne_begin nomi_shift_i16
 nomi_rne_end nomi_shift_i16
 
 // Keep positive PReLU lanes separate while QACC rounds the scaled product.
-    .section .text.nomi_scale_i8, "ax", @progbits
-    .p2align 2
-    .global nomi_scale_i8
-    .type nomi_scale_i8, @function
-nomi_scale_i8:
-    esp.movx.r.cfg t5
-    andi t4, t5, -241
-    ori t4, t4, 96
-    esp.movx.w.cfg t4
-    addi a4, a0, 64
-    esp.vld.128.ip q5, a4, 0
-    lw a5, 84(a0)
-    lw a6, 88(a0)
-    esp.zero.q q2
-    esp.zero.q q4
-1:  lw a7, 80(a0)
+// Specialize Mul and the first three PReLU scales. Larger shifts
+// use a counted loop for the saturating doublings.
+.macro nomi_scale_rows doubles
+.Lscale_row\@:
     mv t4, a2
-2:  esp.zero.qacc
+    .if \doubles > 2
+        mv t0, a7
+    .else
+        esp.lp.setup 0, a7, .Lscale_store\@
+    .endif
+.Lscale_block\@:
+    esp.zero.qacc
     esp.vld.128.ip q0, a1, 16
     esp.vld.128.ip q1, t4, 16
-    bltz a6, 4f
-    esp.vmax.s8 q2, q0, q4
-    esp.vmin.s8 q0, q0, q4
-    beqz a6, 4f
-    mv a4, a6
-3:  esp.vadd.s8 q2, q2, q2
-    addi a4, a4, -1
-    bnez a4, 3b
-4:  esp.vmulas.s8.qacc q0, q1
+    .if \doubles >= 0
+        esp.vmax.s8 q2, q0, q4
+        esp.vmin.s8 q0, q0, q4
+        .if \doubles > 2
+            mv a4, a6
+1:          esp.vadd.s8 q2, q2, q2
+            addi a4, a4, -1
+            bnez a4, 1b
+        .else
+            .rept \doubles
+                esp.vadd.s8 q2, q2, q2
+            .endr
+        .endif
+    .endif
+    esp.vmulas.s8.qacc q0, q1
     esp.srcmb.s8.q.qacc q3, q5, 1
-    esp.vadd.s8 q3, q3, q2
+    .if \doubles >= 0
+        esp.vadd.s8 q3, q3, q2
+    .endif
+.Lscale_store\@:
     esp.vst.128.ip q3, a3, 16
-    addi a7, a7, -1
-    bnez a7, 2b
+    .if \doubles > 2
+        addi t0, t0, -1
+        bnez t0, .Lscale_block\@
+    .endif
     addi a5, a5, -1
-    bnez a5, 1b
-    esp.movx.w.cfg t5
-    ret
-    .size nomi_scale_i8, .-nomi_scale_i8
+    bnez a5, .Lscale_row\@
+    j .Lscale_end
+.endm
+
+nomi_rne_begin nomi_scale_i8
+    addi a4, a0, 64
+    esp.vld.128.ip q5, a4, 0
+    lw a7, 80(a0)
+    lw a5, 84(a0)
+    lw a6, 88(a0)
+    esp.zero.q q4
+    bltz a6, .Lscale_mul
+    beqz a6, .Lscale_identity
+    addi a4, a6, -1
+    beqz a4, .Lscale_double
+    addi a4, a6, -2
+    beqz a4, .Lscale_four
+    nomi_scale_rows 3
+.Lscale_four:
+    nomi_scale_rows 2
+.Lscale_mul:
+    nomi_scale_rows -1
+.Lscale_identity:
+    nomi_scale_rows 0
+.Lscale_double:
+    nomi_scale_rows 1
+.Lscale_end:
+nomi_rne_end nomi_scale_i8
 
 #include "rgb_rows.inc"
 

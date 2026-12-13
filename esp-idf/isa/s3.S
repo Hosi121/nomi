@@ -698,6 +698,48 @@ nomi_binary nomi_max_i8, ee.vmax.s8
 
 // Apply a channel multiplier to every pixel. PReLU scales only the negative
 // part and shifts the nonnegative part with saturating doublings.
+// Reserve the hardware loop for channels when the shift is 0, 1 or 2.
+.macro nomi_scale_rows doubles
+.Lscale_row\@:
+    mov a13, a4
+    .if \doubles > 2
+        mov a6, a12
+    .else
+        loop a12, .Lscale_next\@
+    .endif
+.Lscale_block\@:
+    nomi_load_bias
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a13, 16
+    .if \doubles >= 0
+        ee.vmax.s8 q2, q0, q4
+        ee.vmin.s8 q0, q0, q4
+        .if \doubles > 2
+            loop a11, 1f
+            ee.vadds.s8 q2, q2, q2
+1:
+        .else
+            .rept \doubles
+                ee.vadds.s8 q2, q2, q2
+            .endr
+        .endif
+    .endif
+    ee.vmulas.s8.qacc q0, q1
+    ee.srcmb.s8.qacc q3, a9, 0
+    .if \doubles >= 0
+        ee.vadds.s8 q3, q3, q2
+    .endif
+    ee.vst.128.ip q3, a5, 16
+.Lscale_next\@:
+    .if \doubles > 2
+        addi a6, a6, -1
+        bnez a6, .Lscale_block\@
+    .endif
+    addi a10, a10, -1
+    bnez a10, .Lscale_row\@
+    retw
+.endm
+
     .section .text.nomi_scale_i8, "ax", @progbits
     .p2align 2
     .global nomi_scale_i8
@@ -705,29 +747,23 @@ nomi_binary nomi_max_i8, ee.vmax.s8
 nomi_scale_i8:
     entry sp, 16
     l8ui a9, a2, 64
+    l32i a12, a2, 80
     l32i a10, a2, 84
     l32i a11, a2, 88
-    ee.zero.q q2
     ee.zero.q q4
-1:  l32i a12, a2, 80
-    mov a13, a4
-2:  nomi_load_bias
-    ee.vld.128.ip q0, a3, 16
-    ee.vld.128.ip q1, a13, 16
-    bltz a11, 4f
-    ee.vmax.s8 q2, q0, q4
-    ee.vmin.s8 q0, q0, q4
-    loopnez a11, 4f
-    ee.vadds.s8 q2, q2, q2
-4:  ee.vmulas.s8.qacc q0, q1
-    ee.srcmb.s8.qacc q3, a9, 0
-    ee.vadds.s8 q3, q3, q2
-    ee.vst.128.ip q3, a5, 16
-    addi a12, a12, -1
-    bnez a12, 2b
-    addi a10, a10, -1
-    bnez a10, 1b
-    retw
+    bltz a11, .Lscale_mul
+    beqz a11, .Lscale_identity
+    beqi a11, 1, .Lscale_double
+    beqi a11, 2, .Lscale_four
+    nomi_scale_rows 3
+.Lscale_four:
+    nomi_scale_rows 2
+.Lscale_mul:
+    nomi_scale_rows -1
+.Lscale_identity:
+    nomi_scale_rows 0
+.Lscale_double:
+    nomi_scale_rows 1
     .size nomi_scale_i8, .-nomi_scale_i8
 
     .section .text.nomi_range_i8, "ax", @progbits
