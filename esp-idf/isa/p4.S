@@ -277,6 +277,8 @@ nomi_weighted_sum:
     .global nomi_split_weights
     .type nomi_split_weights, @function
 nomi_split_weights:
+    andi t3, a3, 4
+    srli a3, a3, 3
     esp.zero.q q2
     esp.zero.q q4
     esp.lp.setup 0, a3, 1f
@@ -289,7 +291,16 @@ nomi_split_weights:
     esp.vsub.s16 q1, q1, q3
     esp.vst.128.ip q0, a1, 16
 1:  esp.vst.128.ip q1, a2, 16
-    esp.movi.32.a q4, a0, 0
+    beqz t3, 2f
+    esp.vld.128.ip q0, a0, 0
+    esp.zero.q q1
+    esp.orq q4, q4, q0
+    esp.vunzip.16 q0, q1
+    esp.vcmp.lt.s16 q3, q0, q2
+    esp.vsub.s16 q1, q1, q3
+    esp.vst.128.ip q0, a1, 0
+    esp.vst.128.ip q1, a2, 0
+2:  esp.movi.32.a q4, a0, 0
     .irp i,1,2,3
         esp.movi.32.a q4, a1, \i
         or a0, a0, a1
@@ -297,13 +308,15 @@ nomi_split_weights:
     ret
     .size nomi_split_weights, .-nomi_split_weights
 
-// Eight INT16 value channels across a multiple of eight key rows. One
+// Eight INT16 value channels across a multiple of four key rows. One
 // signed 64-bit accumulator per channel, no scaling or saturation.
     .section .text.nomi_weighted_sum_s16, "ax", @progbits
     .p2align 2
     .global nomi_weighted_sum_s16
     .type nomi_weighted_sum_s16, @function
 nomi_weighted_sum_s16:
+    andi t3, a4, 4
+    srli a4, a4, 3
     esp.zero.qacc
     esp.lp.setup 0, a4, 1f
     esp.vld.128.ip q0, a1, 16
@@ -313,7 +326,13 @@ nomi_weighted_sum_s16:
     .endr
     esp.vld.128.xp q1, a2, a3
 1:  esp.vsmulas.s16.qacc q1, q0, 7
-    esp.st.qacc.l.l.128.ip a0, 16
+    beqz t3, 2f
+    esp.vld.128.ip q0, a1, 0
+    .irp lane,0,1,2,3
+        esp.vld.128.xp q1, a2, a3
+        esp.vsmulas.s16.qacc q1, q0, \lane
+    .endr
+2:  esp.st.qacc.l.l.128.ip a0, 16
     esp.st.qacc.l.h.128.ip a0, 16
     esp.st.qacc.h.l.128.ip a0, 16
     esp.st.qacc.h.h.128.ip a0, 0

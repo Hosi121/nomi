@@ -452,7 +452,9 @@ fn word_row(
         let totals = &mut totals.0[..width];
         let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
         let sum_scaled = tile_weights(weights, table, peak, sum * 536870912.);
-        let full = weights.len() / 8 * 8;
+        // A 128-bit load holds four coefficients, including the last
+        // four rows of a 300-token decoder's 44-row tile.
+        let full = weights.len() / 4 * 4;
         let done =
             if full > 0 && backend.weighted_sum16(totals, &weights[..full], &v[..full * q.len()]) {
                 full

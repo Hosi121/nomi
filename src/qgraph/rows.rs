@@ -1686,7 +1686,11 @@ mod tests {
     fn attention_splits_inside_a_head_and_preserves_the_last_key_tile() {
         use crate::qgraph::{BlockKernel, attention::Attention};
         use core::sync::atomic::{AtomicUsize, Ordering};
-        struct Dots(AtomicUsize);
+        #[derive(Default)]
+        struct Dots {
+            score_tiles: AtomicUsize,
+            wide_rows: AtomicUsize,
+        }
         impl BlockKernel for Dots {
             fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
                 assert_eq!(x.len() * 16, weights.len());
@@ -1751,7 +1755,7 @@ mod tests {
                 if dots.len() != 64 {
                     return None;
                 }
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.score_tiles.fetch_add(1, Ordering::Relaxed);
                 let next = dots.iter().copied().fold(previous, i32::max);
                 let mut sum = 0;
                 for (&dot, out) in dots.iter().zip(factors) {
@@ -1775,7 +1779,8 @@ mod tests {
                 true
             }
             fn weighted_sum16(&self, acc: &mut [i64], f: &[u32], values: &[i8]) -> bool {
-                assert!(f.len().is_multiple_of(8));
+                assert!(f.len().is_multiple_of(4));
+                self.wide_rows.fetch_add(f.len(), Ordering::Relaxed);
                 assert_eq!(values.len(), 2 * acc.len() * f.len());
                 assert_eq!(acc.as_ptr() as usize % 16, 0);
                 assert_eq!(f.as_ptr() as usize % 16, 0);
@@ -1820,7 +1825,7 @@ mod tests {
             let tokens = if blank_tile {
                 129
             } else if wide && width == 24 {
-                137
+                141
             } else {
                 65
             };
@@ -1852,7 +1857,7 @@ mod tests {
             }
             let mut expected = actual.clone();
             op.execute(bank, Rounding::HalfEven, &mut expected).unwrap();
-            let dots = Dots(AtomicUsize::new(0));
+            let dots = Dots::default();
             op.execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
                 .unwrap();
             assert_eq!(actual, expected);
@@ -1864,7 +1869,14 @@ mod tests {
             } else {
                 0
             };
-            assert_eq!(dots.0.load(Ordering::Relaxed), tiles);
+            assert_eq!(dots.score_tiles.load(Ordering::Relaxed), tiles);
+            if wide {
+                // The 141-key case sends 64 + 64 + 12 rows per query.
+                assert_eq!(
+                    dots.wide_rows.load(Ordering::Relaxed),
+                    3 * tokens * (tokens / 4 * 4)
+                );
+            }
             let Op::Attention(params) = op else {
                 unreachable!()
             };
