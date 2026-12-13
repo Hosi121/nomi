@@ -813,18 +813,19 @@ impl Compiler<'_> {
                 // Split the value channels into vectors during the existing
                 // transpose. Only the consuming attention may observe this
                 // private layout, including through aliases and graph outputs.
-                if let [1, heads, tokens, 64] = d.as_slice()
-                    && self.g.vals[x].dtype == 3
-                    && shape == [1, *tokens, *heads, 64]
-                    && p == [elems(d)?, 64, heads * 64, 1]
+                if let &[1, heads, tokens, width] = d.as_slice()
+                    && matches!((self.g.vals[x].dtype, width), (3, 64) | (5, 24))
+                    && shape == [1, tokens, heads, width]
+                    && p == [elems(d)?, width, heads * width, 1]
                     && self.private_attention_operand(y, 2)
                 {
-                    let dims = [heads * 4, *tokens, 16];
+                    let lanes = if self.g.vals[x].dtype == 5 { 8 } else { 16 };
+                    let dims = [heads * (width / lanes), tokens, lanes];
                     self.add_copy(
                         &mut ops,
                         (x, y),
                         &dims,
-                        &[16, heads * 64, 1],
+                        &[lanes, heads * width, 1],
                         &strides(&dims)?,
                         (0, 0),
                     )?;
@@ -1379,8 +1380,9 @@ mod tests {
     #[test]
     fn transpose_can_pack_only_private_attention_values() {
         use reader::{Attr, Value};
-        let run = |exposed: bool| {
-            let quant = || ("quant_type".into(), Attr::Text("S8".into()));
+        let run = |exposed: bool, dtype, width| {
+            let ty = if dtype == 5 { "S16" } else { "S8" };
+            let quant = || ("quant_type".into(), Attr::Text(ty.into()));
             let transpose = |y: &str| Node {
                 name: y.into(),
                 op: "Transpose".into(),
@@ -1410,14 +1412,14 @@ mod tests {
                 vals: ["x", "q", "v", "out"]
                     .map(|name| {
                         let dims = if name == "x" {
-                            vec![1, 65, 3, 64]
+                            vec![1, 65, 3, width]
                         } else {
-                            vec![1, 3, 65, 64]
+                            vec![1, 3, 65, width]
                         };
                         (
                             name.to_owned(),
                             Value {
-                                dtype: 3,
+                                dtype,
                                 exp: -6,
                                 dims,
                             },
@@ -1441,7 +1443,9 @@ mod tests {
             let (out, _) = model.output(0).unwrap();
             arena[out.start as usize..][..out.len as usize].to_vec()
         };
-        assert_eq!(run(true), run(false));
+        for (dtype, width) in [(3, 64), (5, 24)] {
+            assert_eq!(run(true, dtype, width), run(false, dtype, width));
+        }
     }
 
     #[test]

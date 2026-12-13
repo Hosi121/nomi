@@ -101,8 +101,9 @@ impl Compiler<'_> {
                 output_scale: 2f32.powi(-self.exp(y)?),
             };
             return Ok(Some(if self.blocked_values.contains(&n.ins[2]) {
-                ensure!(!wide && width == 64 && self.shapes[&n.ins[2]] == self.shapes[x]);
+                ensure!(self.shapes[&n.ins[2]] == self.shapes[x]);
                 if self.blocked_keys.contains(&n.ins[1]) {
+                    ensure!(!wide);
                     Op::BlockedKeyValueAttention(attention)
                 } else {
                     Op::BlockedAttention(attention)

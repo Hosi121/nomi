@@ -196,7 +196,8 @@ pub enum Op {
     Tensor(tensor::TensorOp),
     #[cfg(feature = "espdl-transformer")]
     Detector(detector::DetectorOp),
-    /// INT8 self-attention with V stored as [heads, width / 16, tokens, 16].
+    /// Self-attention with V stored as [heads, width / lanes, tokens, lanes].
+    /// A vector holds 16 INT8 or 8 INT16 channels.
     #[cfg(feature = "espdl-transformer")]
     BlockedAttention(attention::Attention),
     /// As BlockedAttention, with every complete group of 16 keys also
@@ -618,6 +619,18 @@ pub trait BlockKernel {
     /// nonnegative coefficients. Decline before writing any subtotal.
     #[cfg(feature = "espdl-transformer")]
     fn weighted_sum16(&self, _totals: &mut [i64], _factors: &[u32], _values: &[i8]) -> bool {
+        false
+    }
+    /// As weighted_sum16, with eight consecutive channels per vector and
+    /// the next group of eight channels a full head's token count away.
+    #[cfg(feature = "espdl-transformer")]
+    fn weighted_blocks16(
+        &self,
+        _totals: &mut [i64],
+        _factors: &[u32],
+        _values: &[i8],
+        _block_bytes: usize,
+    ) -> bool {
         false
     }
     /// Signed elementwise multiplication with repeating channel factors.

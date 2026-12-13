@@ -308,6 +308,30 @@ nomi_split_weights:
     ret
     .size nomi_split_weights, .-nomi_split_weights
 
+// One input vector updates eight output filters. Alternate the two
+// weight registers so a MAC also fetches the next row of coefficients.
+.macro nomi_s16_taps
+    .irp lane,0,2,4
+        esp.vsmulas.s16.qacc.ld.incp q1, a2, q1, q0, \lane
+        esp.vsmulas.s16.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
+    .endr
+.endm
+
+// Enter the final vector with two rows in q1 and q2. Never prefetch
+// past the last complete group or the four live rows of a half group.
+.macro nomi_s16_prefix
+    esp.vld.128.ip q0, a1, 16
+    esp.vld.128.ip q1, a2, 16
+    esp.vld.128.ip q2, a2, 16
+    beqz a4, .Ls16_last\@
+    esp.lp.setup 0, a4, 2f
+    nomi_s16_taps
+    esp.vsmulas.s16.qacc.ld.incp q1, a2, q1, q0, 6
+    esp.vsmulas.s16.qacc.ld.incp q0, a1, q2, q0, 7
+2:  esp.vld.128.ip q2, a2, 16
+.Ls16_last\@:
+.endm
+
 // Eight INT16 value channels across a multiple of four key rows. One
 // signed 64-bit accumulator per channel, no scaling or saturation.
     .section .text.nomi_weighted_sum_s16, "ax", @progbits
@@ -316,8 +340,10 @@ nomi_split_weights:
     .type nomi_weighted_sum_s16, @function
 nomi_weighted_sum_s16:
     andi t3, a4, 4
-    srli a4, a4, 3
     esp.zero.qacc
+    li t4, 16
+    beq a3, t4, .Lvalues_contiguous
+    srli a4, a4, 3
     esp.lp.setup 0, a4, 1f
     esp.vld.128.ip q0, a1, 16
     .irp lane,0,1,2,3,4,5,6
@@ -326,17 +352,34 @@ nomi_weighted_sum_s16:
     .endr
     esp.vld.128.xp q1, a2, a3
 1:  esp.vsmulas.s16.qacc q1, q0, 7
-    beqz t3, 2f
+    beqz t3, .Lvalues_store
     esp.vld.128.ip q0, a1, 0
     .irp lane,0,1,2,3
         esp.vld.128.xp q1, a2, a3
         esp.vsmulas.s16.qacc q1, q0, \lane
     .endr
-2:  esp.st.qacc.l.l.128.ip a0, 16
+.Lvalues_store:
+    esp.st.qacc.l.l.128.ip a0, 16
     esp.st.qacc.l.h.128.ip a0, 16
     esp.st.qacc.h.l.128.ip a0, 16
     esp.st.qacc.h.h.128.ip a0, 0
     ret
+// Consecutive 16-byte rows can feed the next load through the MAC.
+.Lvalues_contiguous:
+    addi a4, a4, -1
+    srli a4, a4, 3
+    nomi_s16_prefix
+    bnez t3, .Lvalues_four
+    nomi_s16_taps
+    esp.vsmulas.s16.qacc q1, q0, 6
+    esp.vsmulas.s16.qacc q2, q0, 7
+    j .Lvalues_store
+.Lvalues_four:
+    esp.vsmulas.s16.qacc.ld.incp q1, a2, q1, q0, 0
+    esp.vsmulas.s16.qacc.ld.incp q2, a2, q2, q0, 1
+    esp.vsmulas.s16.qacc q1, q0, 2
+    esp.vsmulas.s16.qacc q2, q0, 3
+    j .Lvalues_store
     .size nomi_weighted_sum_s16, .-nomi_weighted_sum_s16
 
     .section .text.nomi_mac16, "ax", @progbits
@@ -1092,15 +1135,6 @@ nomi_weighted_sum_24:
     ret
     .size nomi_weighted_sum_24, .-nomi_weighted_sum_24
 
-// One input vector updates eight output filters. Alternate the two
-// weight registers so a MAC also fetches the next row of coefficients.
-.macro nomi_s16_taps
-    .irp lane,0,2,4
-        esp.vsmulas.s16.qacc.ld.incp q1, a2, q1, q0, \lane
-        esp.vsmulas.s16.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
-    .endr
-.endm
-
 // Some class counts give the output a word pitch. Keep the original
 // aligned loop branch-free and write the other rows as four exact words.
 .macro nomi_store_s16 words
@@ -1135,17 +1169,9 @@ nomi_rne_begin \name
         lw t4, 96(a0)
     .endif
 5:
-    esp.vld.128.ip q0, a1, 16
-    esp.vld.128.ip q1, a2, 16
-    esp.vld.128.ip q2, a2, 16
-    beqz a4, 3f
-    esp.lp.setup 0, a4, 2f
-    nomi_s16_taps
-    esp.vsmulas.s16.qacc.ld.incp q1, a2, q1, q0, 6
-    esp.vsmulas.s16.qacc.ld.incp q0, a1, q2, q0, 7
-2:  esp.vld.128.ip q2, a2, 16
+    nomi_s16_prefix
     // No speculative reads beyond the last input or weight vector.
-3:  nomi_s16_taps
+    nomi_s16_taps
     esp.vsmulas.s16.qacc q1, q0, 6
     esp.vsmulas.s16.qacc q2, q0, 7
     .if \spatial

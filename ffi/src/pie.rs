@@ -279,6 +279,85 @@ fn native_lookup(table: Lookup<'_>) -> Option<(*const u8, u32)> {
     }
 }
 
+#[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+#[inline(never)]
+fn weighted_sums16(
+    totals: &mut [i64],
+    factors: &[u32],
+    values: &[i8],
+    block_bytes: Option<usize>,
+) -> bool {
+    #[repr(align(16))]
+    struct Buffer<T>(T);
+    if !(8..=64).contains(&factors.len())
+        || !factors.len().is_multiple_of(4)
+        || !(8..=64).contains(&totals.len())
+        || !totals.len().is_multiple_of(8)
+        || (totals.as_ptr() as usize | values.as_ptr() as usize | factors.as_ptr() as usize) & 15
+            != 0
+    {
+        return false;
+    }
+    let (pitch, step) = if let Some(step) = block_bytes {
+        // Only the suffix of the final block must be present. Check the
+        // extent with division before using the caller-supplied stride.
+        let needed = factors.len() * 16;
+        if step < needed
+            || !step.is_multiple_of(16)
+            || values.len() < needed
+            || (values.len() - needed) / step < totals.len() / 8 - 1
+        {
+            return false;
+        }
+        (16, step)
+    } else {
+        let pitch = totals.len() * 2;
+        if pitch * factors.len() != values.len() {
+            return false;
+        }
+        (pitch, 16)
+    };
+    // For a negative low halfword, add one to the upper halfword:
+    // w = low + high * 65536. For w < 2^30 the adjusted high fits i16.
+    // Even 64 products of magnitude 2^30 fit in each sum.
+    let mut low = Buffer([0i16; 64]);
+    let mut high = Buffer([0i16; 64]);
+    // Split eight rows at a time, padding a final group of four inside
+    // the scratch buffers only. Reject out-of-range coefficients before
+    // touching totals.
+    let used = unsafe {
+        nomi_split_weights(
+            factors.as_ptr(),
+            low.0.as_mut_ptr(),
+            high.0.as_mut_ptr(),
+            factors.len(),
+        )
+    };
+    if used >= 1 << 30 {
+        return false;
+    }
+    let mut upper = Buffer([0i64; 8]);
+    for (i, group) in totals.chunks_exact_mut(8).enumerate() {
+        let x = values[i * step..].as_ptr();
+        // The final vector ends inside the final full row. Both calls
+        // write exactly eight lanes to aligned, disjoint buffers.
+        unsafe {
+            nomi_weighted_sum_s16(group.as_mut_ptr(), low.0.as_ptr(), x, pitch, factors.len());
+            nomi_weighted_sum_s16(
+                upper.0.as_mut_ptr(),
+                high.0.as_ptr(),
+                x,
+                pitch,
+                factors.len(),
+            );
+        }
+        for (v, &u) in group.iter_mut().zip(&upper.0) {
+            *v += u << 16;
+        }
+    }
+    true
+}
+
 impl BlockKernel for Pie {
     fn lookup(&self, table: Lookup<'_>, x: &[i8], out: &mut [i8]) -> bool {
         let Some((bank, column)) = native_lookup(table) else {
@@ -1270,61 +1349,19 @@ impl BlockKernel for Pie {
     }
 
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
-    #[inline(never)]
     fn weighted_sum16(&self, totals: &mut [i64], factors: &[u32], values: &[i8]) -> bool {
-        #[repr(align(16))]
-        struct Buffer<T>(T);
-        if !(8..=64).contains(&factors.len())
-            || !factors.len().is_multiple_of(4)
-            || !(8..=64).contains(&totals.len())
-            || !totals.len().is_multiple_of(8)
-            || totals.len() * 2 * factors.len() != values.len()
-            || (totals.as_ptr() as usize | values.as_ptr() as usize | factors.as_ptr() as usize)
-                & 15
-                != 0
-        {
-            return false;
-        }
-        // For a negative low halfword, add one to the upper halfword:
-        // w = low + high * 65536. For w < 2^30 the adjusted high fits i16.
-        // Even 64 products of magnitude 2^30 fit in each sum.
-        let mut low = Buffer([0i16; 64]);
-        let mut high = Buffer([0i16; 64]);
-        // Split eight rows at a time, padding a final group of four inside
-        // the scratch buffers only. Reject out-of-range coefficients before
-        // touching totals.
-        let used = unsafe {
-            nomi_split_weights(
-                factors.as_ptr(),
-                low.0.as_mut_ptr(),
-                high.0.as_mut_ptr(),
-                factors.len(),
-            )
-        };
-        if used >= 1 << 30 {
-            return false;
-        }
-        let pitch = totals.len() * 2;
-        let mut upper = Buffer([0i64; 8]);
-        for (i, group) in totals.chunks_exact_mut(8).enumerate() {
-            let x = values[i * 16..].as_ptr();
-            // The final vector ends inside the final full row. Both calls
-            // write exactly eight lanes to aligned, disjoint buffers.
-            unsafe {
-                nomi_weighted_sum_s16(group.as_mut_ptr(), low.0.as_ptr(), x, pitch, factors.len());
-                nomi_weighted_sum_s16(
-                    upper.0.as_mut_ptr(),
-                    high.0.as_ptr(),
-                    x,
-                    pitch,
-                    factors.len(),
-                );
-            }
-            for (v, &u) in group.iter_mut().zip(&upper.0) {
-                *v += u << 16;
-            }
-        }
-        true
+        weighted_sums16(totals, factors, values, None)
+    }
+
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn weighted_blocks16(
+        &self,
+        totals: &mut [i64],
+        factors: &[u32],
+        values: &[i8],
+        block_bytes: usize,
+    ) -> bool {
+        weighted_sums16(totals, factors, values, Some(block_bytes))
     }
 
     #[inline(never)]

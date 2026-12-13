@@ -392,10 +392,67 @@ fn weighted_values_round_signed_words_before_combining() {
     assert_eq!(weighted_value(-total).to_bits(), 0xcfa00000);
 }
 
+// A private transpose can already group the eight value channels used
+// by one INT16 vector. Exposed tensors retain their original row order.
+enum WordValues<'a> {
+    Rows(&'a [i8]),
+    Blocks(&'a [i8], usize),
+}
+
+impl WordValues<'_> {
+    fn project(
+        &self,
+        tile: usize,
+        weights: &[u32],
+        totals: &mut [i64],
+        backend: &impl BlockKernel,
+    ) {
+        // One 128-bit load holds four coefficients, including the last
+        // four rows of a 300-token decoder's 44-row tile.
+        let full = weights.len() / 4 * 4;
+        let (v, stride, lanes, done) = match *self {
+            Self::Rows(data) => {
+                let pitch = totals.len() * 2;
+                let v = &data[tile * 64 * pitch..][..weights.len() * pitch];
+                let ok = full > 0
+                    && backend.weighted_sum16(totals, &weights[..full], &v[..full * pitch]);
+                (v, v.len(), totals.len(), ok)
+            }
+            Self::Blocks(data, stride) => {
+                let v = &data[tile * 64 * 16..];
+                let ok = full > 0 && backend.weighted_blocks16(totals, &weights[..full], v, stride);
+                (v, stride, 8, ok)
+            }
+        };
+        let start = if done {
+            full
+        } else {
+            totals.fill(0);
+            0
+        };
+        if start == weights.len() {
+            return;
+        }
+        let pitch = 2 * lanes;
+        for (group, block) in totals.chunks_exact_mut(lanes).zip(v.chunks(stride)) {
+            for (&weight, row) in weights[start..]
+                .iter()
+                .zip(block[start * pitch..].chunks_exact(pitch))
+            {
+                if weight != 0 {
+                    for (t, x) in group.iter_mut().zip(row.chunks_exact(2)) {
+                        *t += i64::from(weight) * i64::from(half(x));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn word_row(
     q: &[i8],
     keys: &[i8],
-    values: &[i8],
+    values: WordValues<'_>,
     out: &mut [i8],
     a: &Attention,
     table: &[f32; 2048],
@@ -410,7 +467,7 @@ fn word_row(
     let mut totals = Aligned([0i64; 64]);
     let mut peak = f32::NEG_INFINITY;
     let mut sum = 0.;
-    for (k, v) in keys.chunks(q.len() * 64).zip(values.chunks(q.len() * 64)) {
+    for (tile, k) in keys.chunks(q.len() * 64).enumerate() {
         let mut next = peak;
         // Reuse a single tile for dots, floating scores and integer
         // weights. The rounded dot fits in i32 since width <= unit and
@@ -452,26 +509,7 @@ fn word_row(
         let totals = &mut totals.0[..width];
         let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
         let sum_scaled = tile_weights(weights, table, peak, sum * 536870912.);
-        // A 128-bit load holds four coefficients, including the last
-        // four rows of a 300-token decoder's 44-row tile.
-        let full = weights.len() / 4 * 4;
-        let done =
-            if full > 0 && backend.weighted_sum16(totals, &weights[..full], &v[..full * q.len()]) {
-                full
-            } else {
-                totals.fill(0);
-                0
-            };
-        for (&weight, row) in weights[done..]
-            .iter()
-            .zip(v[done * q.len()..].chunks_exact(q.len()))
-        {
-            if weight != 0 {
-                for (t, x) in totals.iter_mut().zip(row.chunks_exact(2)) {
-                    *t += i64::from(weight) * i64::from(half(x));
-                }
-            }
-        }
+        values.project(tile, weights, totals, backend);
         sum = sum_scaled * (1. / 536870912.);
         for (v, &total) in acc[..width].iter_mut().zip(totals.iter()) {
             let total = weighted_value(total);
@@ -504,7 +542,8 @@ impl Attention {
         let pitch = product(&[width, if self.wide { 2 } else { 1 }])?;
         let batch = product(&[pitch, heads])?;
         if round != Rounding::HalfEven
-            || (layout != Layout::Rows && (self.wide || !width.is_multiple_of(16)))
+            || (layout != Layout::Rows && !pitch.is_multiple_of(16))
+            || (self.wide && layout == Layout::KeysAndValues)
             || !(1..=64).contains(&width)
             || q.is_empty()
             || !q.len().is_multiple_of(batch)
@@ -570,7 +609,12 @@ impl Attention {
                     if let Some(lookup) = &bytes {
                         byte_row(q, k, v, o, self, lookup, backend);
                     } else {
-                        word_row(q, k, v, o, self, table, backend);
+                        let values = if layout == Layout::Values {
+                            WordValues::Blocks(v, tokens * 16)
+                        } else {
+                            WordValues::Rows(v)
+                        };
+                        word_row(q, k, values, o, self, table, backend);
                     }
                 }
                 Ok(())

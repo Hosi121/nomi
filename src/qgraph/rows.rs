@@ -1798,6 +1798,20 @@ mod tests {
                 }
                 true
             }
+            fn weighted_blocks16(
+                &self,
+                acc: &mut [i64],
+                f: &[u32],
+                values: &[i8],
+                block_bytes: usize,
+            ) -> bool {
+                assert!(block_bytes >= f.len() * 16);
+                for (i, channels) in acc.chunks_exact_mut(8).enumerate() {
+                    let rows = &values[i * block_bytes..][..f.len() * 16];
+                    assert!(self.weighted_sum16(channels, f, rows));
+                }
+                true
+            }
         }
         let mut params = vec![0f32; 2048 + 128];
         for (i, x) in params[..2048].iter_mut().enumerate() {
@@ -1812,6 +1826,7 @@ mod tests {
             (false, 32, 126),
             (true, 24, 127),
             (true, 16, 127),
+            (true, 12, 127),
         ] {
             for (i, x) in bank[8192..].iter_mut().enumerate() {
                 *x = peak.saturating_sub((i / 2) as u8);
@@ -1881,7 +1896,8 @@ mod tests {
                 unreachable!()
             };
             let blocked = Op::BlockedAttention(params);
-            if wide || width % 16 != 0 {
+            let pitch = width * (1 + usize::from(wide));
+            if !pitch.is_multiple_of(16) {
                 assert!(
                     blocked
                         .execute(bank, Rounding::HalfEven, &mut actual)
@@ -1890,19 +1906,39 @@ mod tests {
                 continue;
             }
             for h in 0..3 {
-                let base = 2 * n + h * width * tokens;
+                let base = 2 * n + h * pitch * tokens;
                 for t in 0..tokens {
-                    for i in 0..width {
+                    for i in 0..pitch {
                         actual[base + (i / 16 * tokens + t) * 16 + i % 16] =
-                            expected[base + t * width + i];
+                            expected[base + t * pitch + i];
                     }
                 }
             }
             actual[3 * n..].fill(-128);
+            if wide {
+                blocked
+                    .execute(bank, Rounding::HalfEven, &mut actual)
+                    .unwrap();
+                assert_eq!(actual[3 * n..], expected[3 * n..]);
+                actual[3 * n..].fill(-128);
+                dots.wide_rows.store(0, Ordering::Relaxed);
+            }
             blocked
                 .execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
                 .unwrap();
             assert_eq!(actual[3 * n..], expected[3 * n..]);
+            if wide {
+                assert_eq!(
+                    dots.wide_rows.load(Ordering::Relaxed),
+                    3 * tokens * (tokens / 4 * 4) * (width / 8)
+                );
+                assert!(
+                    Op::BlockedKeyValueAttention(params)
+                        .execute(bank, Rounding::HalfEven, &mut actual)
+                        .is_err()
+                );
+                continue;
+            }
             for h in 0..3 {
                 let base = n + h * width * tokens;
                 for t in 0..(tokens / 16 * 16) {
