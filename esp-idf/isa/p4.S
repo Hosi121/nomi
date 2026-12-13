@@ -2077,14 +2077,16 @@ nomi_point8in nomi_point8in_partial8, 8
     .type nomi_byte_scores, @function
 nomi_byte_scores:
     mv t3, a1
-    esp.vld.128.ip q0, t3, 0
-    esp.lp.setup 0, a4, 1f
-    .rept 3
-        esp.vld.128.ip q1, t3, 16
-        esp.vmax.s32 q0, q0, q1
-    .endr
+    // The minimum tile holds four vectors. Reduce two at a time while
+    // loading the next pair, then consume the final vector without a load.
+    slli t4, a4, 1
+    addi t4, t4, -1
+    esp.vld.128.ip q0, t3, 16
     esp.vld.128.ip q1, t3, 16
-1:  esp.vmax.s32 q0, q0, q1
+    esp.lp.setup 0, t4, 1f
+    esp.vmax.s32.ld.incp q2, t3, q0, q0, q1
+1:  esp.vmax.s32.ld.incp q1, t3, q0, q0, q2
+    esp.vmax.s32 q0, q0, q1
     esp.max.s32.a q0, t3
     blt a0, t3, 2f
     sub t4, a0, t3
@@ -2106,9 +2108,13 @@ nomi_byte_scores:
     li t6, 0
     esp.zero.xacc
     esp.lp.setup 0, a4, 3f
+    esp.vld.128.ip q7, a1, 16
     .irp group,q0,q1,q2,q3
-        esp.vld.128.ip q4, a1, 16
-        esp.vsub.s32 q4, q5, q4
+        .ifnc \group,q3
+            esp.vsub.s32.ld.incp q7, a1, q4, q5, q7
+        .else
+            esp.vsub.s32 q4, q5, q7
+        .endif
         esp.vsr.s32 q4, q4
         esp.vsat.s32 q4, q4, t6, t4
         .irp lane,0,1,2,3
