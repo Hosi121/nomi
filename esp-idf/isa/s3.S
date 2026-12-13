@@ -316,7 +316,8 @@ nomi_narrow_i16:
 .endm
 
 // q0 holds the sixteen rounded outputs; a6 is the table, a5 the destination.
-// Lookup preserves q4/q5 (cached weights) and a11 (strip geometry).
+// a7 selects a word column (0..3) or the legacy compact table (5).
+// Preserve q3..q6 (cached weights) and a11 (strip geometry).
 // The last vector store of the linear case can be omitted on this path.
 .macro nomi_lookup
     // call0 needs the return register in the current window. a13 is free
@@ -348,6 +349,7 @@ nomi_narrow_i16:
         s8i a7, a5, 4*\lane+3
 .endm
 .Lnomi_lookup_bytes:
+    blti a7, 4, .Lbank_full
     ee.xorq q0, q0, q7
     nomi_lookup_word 2
     nomi_lookup_word 3
@@ -359,11 +361,66 @@ nomi_narrow_i16:
 
 
 .Lnomi_lookup_half:
+    blti a7, 4, .Lbank_half
     ee.xorq q0, q0, q7
     nomi_lookup_word 0
     nomi_lookup_word 1
     addi a5, a5, 8
     ret.n
+
+// Each unsigned byte indexes a four-byte entry in one shared
+// word bank. Read high offsets first, then overwrite low offsets in
+// descending order so the gather never consumes a previously loaded word.
+.macro nomi_gather_words indices, upper
+    .irp lane,0,1,2,3
+        ee.ldxq.32 \upper, \indices, a6, \lane, (\lane+4)
+    .endr
+    .irp lane,3,2,1,0
+        ee.ldxq.32 \indices, \indices, a6, \lane, \lane
+    .endr
+    ee.vunzip.16 \indices, \upper
+.endm
+
+.macro nomi_store_lookup_pair lo, hi
+    ee.vunzip.8 \lo, \hi
+    bbsi a7, 0, 1f
+    ee.vst.128.ip \lo, a5, 16
+    ret.n
+1:  ee.vst.128.ip \hi, a5, 16
+    ret.n
+.endm
+.Lbank_full:
+    ee.zero.q q7
+    ee.vzip.8 q0, q7
+    nomi_gather_words q0, q1
+    nomi_gather_words q7, q2
+    bbsi a7, 1, .Lhigh_pair
+    nomi_store_lookup_pair q0, q7
+.Lhigh_pair:
+    nomi_store_lookup_pair q1, q2
+
+// The 8-lane projection writes two words. Unzip the one group of
+// eight records again to get columns 0/2 in q0 and 1/3 in q1.
+.macro nomi_store_lookup_words reg, lane
+    ee.movi.32.a \reg, a8, \lane
+    ee.movi.32.a \reg, a9, (\lane+1)
+    s32i a8, a5, 0
+    s32i a9, a5, 4
+    addi a5, a5, 8
+    ret.n
+.endm
+.Lbank_half:
+    ee.zero.q q7
+    ee.vzip.8 q0, q7
+    nomi_gather_words q0, q1
+    ee.vunzip.8 q0, q1
+    bbsi a7, 1, 2f
+    bbsi a7, 0, 1f
+    nomi_store_lookup_words q0, 0
+1:  nomi_store_lookup_words q1, 0
+2:  bbsi a7, 0, 3f
+    nomi_store_lookup_words q0, 2
+3:  nomi_store_lookup_words q1, 2
 
     .section .text.nomi_lut16, "ax", @progbits
     .p2align 2
@@ -373,10 +430,12 @@ nomi_lut16:
     entry sp, 16
     mov a12, a5
     mov a5, a4
+    mov a14, a6
     mov a6, a2
     nomi_prepare_lut
     loopnez a12, 1f
     ee.vld.128.ip q0, a3, 16
+    mov a7, a14
     nomi_lookup
 1:  retw
     .size nomi_lut16, .-nomi_lut16
@@ -395,6 +454,7 @@ nomi_lut16:
     ee.srcmb.s8.qacc q0, a8, 0
     l32i a6, a2, 112
     beqz a6, .Llinear\@
+    l32i a7, a2, 116
     nomi_lookup
     j .Lfinished\@
 .Llinear\@:
@@ -992,6 +1052,7 @@ nomi_rgb_strip16:
         ee.srcmb.s8.qacc q0, a8, 0
         l32i a6, a2, 112
         beqz a6, .Lhalflinear\@
+        l32i a7, a2, 116
         mov a13, a0
         call0 .Lnomi_lookup_half
         mov a0, a13

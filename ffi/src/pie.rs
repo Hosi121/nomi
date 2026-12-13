@@ -287,20 +287,17 @@ unsafe extern "C" {
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
 }
 
-// P4 indexes aligned words. S3 indexes compact byte tables after flipping
-// the vector sign bits in one instruction.
+// Both chips can gather unsigned indices from aligned four-column
+// banks. Legacy S3 packs use signed-order byte tables (column tag 5).
 fn native_lookup(table: Lookup<'_>) -> Option<(*const u8, u32)> {
-    #[cfg(target_arch = "riscv32")]
-    {
-        table
-            .word_bank()
-            .filter(|(bank, _)| bank.as_ptr() as usize & 15 == 0)
-            .map(|(bank, column)| (bank.as_ptr(), u32::from(column)))
-    }
     #[cfg(target_arch = "xtensa")]
-    {
-        table.compact().map(|bytes| (bytes.as_ptr(), 0))
+    if let Some(bytes) = table.compact() {
+        return Some((bytes.as_ptr(), 5));
     }
+    table
+        .word_bank()
+        .filter(|(bank, _)| bank.as_ptr() as usize & 15 == 0)
+        .map(|(bank, column)| (bank.as_ptr(), u32::from(column)))
 }
 
 #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
@@ -2398,7 +2395,7 @@ impl Projection {
     }
 
     fn activation(lut: Option<Lookup<'_>>) -> (*const u8, u32) {
-        // Columns 0..3 select a byte in a P4 table. A null pointer with
+        // Columns 0..3 select a byte in a word bank. A null pointer with
         // column 4 requests signed vector max with zero on either ISA.
         if lut.is_some_and(Lookup::is_relu) {
             (core::ptr::null(), Self::RELU)

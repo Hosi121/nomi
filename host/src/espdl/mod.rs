@@ -201,9 +201,9 @@ impl Compiler<'_> {
         if let Some(&span) = self.tables.get(table) {
             return Ok(span);
         }
-        let span = if self.rounding == Rounding::HalfEven {
-            // P4 gathers one aligned word by unsigned byte index. Four unique
-            // tables share a word bank; only the final bank may have empty columns.
+        let span = {
+            // Both chips gather aligned words by unsigned byte index. Four
+            // distinct tables share a bank. Only the last bank may have gaps.
             let column = self.tables.len() % 4;
             if column == 0 {
                 self.table_group = self.store(&[0; 1024], 16)?.start;
@@ -216,8 +216,6 @@ impl Compiler<'_> {
                 start: start.try_into()?,
                 len: 1021,
             }
-        } else {
-            self.store(bytes, 1)?
         };
         self.tables.insert(*table, span);
         Ok(span)
