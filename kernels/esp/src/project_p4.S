@@ -79,9 +79,9 @@ nomi_fp32_project4x6:
     addi sp, sp, -48
     saved fsw
     mv t6, a6
-    andi a7, a3, 3
-    addi a3, a3, 3
-    srli a3, a3, 2
+    andi a7, a3, 15
+    addi a3, a3, 15
+    srli a3, a3, 4
 1:
     planes flw
     mv t0, a1
@@ -93,31 +93,29 @@ nomi_fp32_project4x6:
     // Start the first (possibly short) group at the matching reduction.
     // Weight pointers name the end of that group; input planes are always
     // consumed from the beginning. Full groups then reuse the same body.
-    beqz a7, .Lfour
+    beqz a7, .Lfull
     slli a6, a7, 2
     add t1, t1, a6
     add t2, t2, a6
     add t3, t3, a6
     add t4, t4, a6
-    li a6, 1
-    beq a7, a6, .Lone
-    li a6, 2
-    beq a7, a6, .Ltwo
-    j .Lthree
-.Lfour:
-    addi t1, t1, 16
-    addi t2, t2, 16
-    addi t3, t3, 16
-    addi t4, t4, 16
-    reduce -16
-.Lthree:
-    reduce -12
-.Ltwo:
-    reduce -8
-.Lone:
-    reduce -4
+    .irp count,1,2,3,4,5,6,7,8,9,10,11,12,13,14
+        li a6, \count
+        beq a7, a6, .Ltail\count
+    .endr
+    j .Ltail15
+.Lfull:
+    addi t1, t1, 64
+    addi t2, t2, 64
+    addi t3, t3, 64
+    addi t4, t4, 64
+    reduce -64
+    .irp count,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1
+.Ltail\count:
+        reduce (-4*\count)
+    .endr
     addi t5, t5, -1
-    bnez t5, .Lfour
+    bnez t5, .Lfull
     planes fsw
     addi a0, a0, 24
     addi a1, a1, 24
