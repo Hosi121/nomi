@@ -117,6 +117,27 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(record["holdouts"][0]["full_arena_bytes"], 512)
         self.assertGreater(record["holdouts"][0]["full_us"], record["holdouts"][0]["selected_us"])
 
+    def test_only_the_reference_plan_rechecks_saved_espdl_logs(self):
+        saved = self.args.output.parent / "saved"
+        saved.mkdir()
+        self.args.reuse_reference = saved
+        paths = []
+
+        def record(run, report):
+            paths.append(run.reuse_reference)
+            if run.reuse_reference:
+                report["reused_reference"] = {"report_sha256": sha(run.reuse_reference.name.encode())}
+
+        self.alter = record
+        self.run_selection()
+        self.assertEqual(paths, [saved / "full/fixed", saved / "full/holdout-1", None, None])
+        sources = self.exported[0][2]["reused_references"]
+        self.assertEqual(sources[sha(b"real")]["report_sha256"], sha(b"holdout-1"))
+        self.assertEqual(sources[sha(self.fixed)]["report_sha256"], sha(b"fixed"))
+        self.args.reference_image = None
+        with self.assertRaisesRegex(ValueError, "--reference-image"):
+            self.run_selection()
+
     def test_recheck_tune_reuses_only_completed_cases_and_resumes_one_pair(self):
         root = self.args.model.parent
         previous = root / "earlier"

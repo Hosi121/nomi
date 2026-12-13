@@ -122,6 +122,7 @@ def model_summary(r, core, baseline=None, include_input=False):
         "espdl": reference_us(r, core) if "espdl" in r else None,
         "reference": reference,
         "ref_firmware": r.get("espdl", {}).get("firmware_sha256"),
+        "reused_reference": r.get("reused_reference"),
         "arena": r["graph"]["arena_bytes"],
         "memory": memory,
         "pack": r["graph"]["file_bytes"],

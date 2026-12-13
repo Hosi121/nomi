@@ -83,6 +83,8 @@ def workloads(args, models, pins):
             task.model = model
             task.holdout = [src for _, src, _ in cases if src is not None]
             task.output = args.output / f"{args.chip}-{path.stem}"
+            if getattr(args, "reuse_reference", None):
+                task.reuse_reference = args.reuse_reference / task.output.name
             if task.reuse_from:
                 previous = task.reuse_from / task.output.name
                 task.reuse_from = previous if previous.exists() else None
@@ -92,6 +94,8 @@ def workloads(args, models, pins):
             task = argparse.Namespace(**vars(args))
             task.model, task.input, task.pattern = model, src, name
             task.output = args.output / f"{path.stem}-{Path(name).stem}"
+            if getattr(args, "reuse_reference", None):
+                task.reuse_reference = args.reuse_reference / task.output.name
             tasks.append((task, row, pin))
     return tasks
 
@@ -109,6 +113,8 @@ def run_one(task, row, pin):
     require(report["model_sha256"] == row["model_sha256"], "catalog export changed during run")
     if pin:
         require((report["input_sha256"], report["output_sha256"]) == pin, "pinned input or output changed")
+    if "reused_reference" in report:
+        return "resumed, reused ESP-DL UART" if task.resume_from else "measured, reused ESP-DL UART"
     return "resumed" if task.resume_from else "measured"
 
 
@@ -179,6 +185,9 @@ def run(args):
             require(binary.is_file(), f"missing binary: {binary}")
     if args.reuse_from:
         require(args.reuse_from.is_dir(), "expected a previous matrix directory")
+    if getattr(args, "reuse_reference", None):
+        require(args.reference_image, "--reuse-reference requires --reference-image")
+        require(args.reuse_reference.is_dir(), "--reuse-reference needs a previous matrix directory")
     models = [
         row
         for row in json.loads(CATALOG.read_text())["models"]
@@ -216,6 +225,7 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for inputs and reports")
     parser.add_argument("--image", type=Path, help="Nomi catalog merged binary")
     parser.add_argument("--reference-image", type=Path, help="ESP-DL catalog merged binary")
+    parser.add_argument("--reuse-reference", type=Path, help="reuse ESP-DL logs from a matching earlier matrix")
     parser.add_argument("--audio-image", type=Path, help="tests/speaker_input merged binary")
     parser.add_argument("--bus", type=Path, help="pinned bus.jpg")
     parser.add_argument("--filter", default="", help="substring in catalog paths")

@@ -1,6 +1,7 @@
 """Check and summarize ESP-EMU inference profiles. All durations are guest microseconds."""
 
 import csv
+import hashlib
 import json
 import re
 from collections import Counter, defaultdict
@@ -396,6 +397,16 @@ def validate(report):
     )
     check_engine(report, "nomi")
     require(report["nomi"].get("watchdogs", 0) == 0, "nomi watchdog interrupted the profile")
+    if "reused_reference" in report:
+        source = report["reused_reference"]
+        require(
+            isinstance(source, dict)
+            and digest(source.get("report_sha256"))
+            and digest(source.get("uart_sha256"))
+            and "espdl" in report
+            and source.get("firmware_sha256") == report["espdl"]["firmware_sha256"],
+            "invalid ESP-DL reference provenance",
+        )
     if "espdl" in report:
         check_engine(report, "espdl")
         require(report["espdl"].get("watchdogs", 0) == 0, "espdl watchdog interrupted the profile")
@@ -405,12 +416,22 @@ def validate(report):
 
 
 def check_uart(path, report, filename):
+    """Return the exact bytes checked against the report for any subsequent replay."""
+    logs = {}
     for name in ("nomi", "espdl"):
         if name in report:
-            logged = parse_uart((path / f"{name}.log").read_text(errors="replace"))
+            raw = (path / f"{name}.log").read_bytes()
+            if name == "espdl" and "reused_reference" in report:
+                require(
+                    hashlib.sha256(raw).hexdigest() == report["reused_reference"]["uart_sha256"],
+                    "reused ESP-DL UART digest differs",
+                )
+            logged = parse_uart(raw.decode(errors="replace"))
             recorded = {k: v for k, v in report[name].items() if k != "firmware_sha256"}
             recorded.setdefault("watchdogs", 0)
             require(recorded == logged, f"{name} UART and {filename} disagree")
+            logs[name] = raw
+    return logs
 
 
 def load(path):
@@ -1059,6 +1080,8 @@ def summary(report, top):
         f"{report['chip']} rev{target['revision']} {target['cpu_mhz']} MHz"
     )
     print(f"Nomi firmware SHA-256 {report['nomi']['firmware_sha256'][:12]} | pack {report['pack_sha256'][:12]}")
+    if source := report.get("reused_reference"):
+        print(f"Reused verified ESP-DL UART from report SHA-256 {source['report_sha256']}")
     if "isolated" in report:
         print(
             f"isolated operator #{op_index(report, 0)} including dispatch | input staging restores the entire arena"

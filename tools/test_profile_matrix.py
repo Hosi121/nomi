@@ -455,14 +455,18 @@ class MatrixTests(unittest.TestCase):
             digest = sha256(model.read_bytes()).hexdigest()
             self.model.update(native=True, host_plans=["full"], model_sha256=digest)
             args = Namespace(upstream=root, plan="full", output=root / "matrix", reuse_from=None)
+            args.reuse_reference = root / "references"
             pins = {digest: {sha256(tensor.read_bytes()).hexdigest(): ("photo", "c" * 64)}}
             with patch("run_profile_matrix.image_input", return_value=tensor):
                 tasks = workloads(args, [self.model], pins)
                 self.assertEqual(len({t.output for t, _, _ in tasks}), 5)
+                for task, _, _ in tasks:
+                    self.assertEqual(task.reuse_reference, args.reuse_reference / task.output.name)
                 tuning = Namespace(**(vars(args) | {"tune": True, "chip": "s3", "output": root / "tune"}))
                 tuning.reuse_from = root / "previous"
                 (tuning.reuse_from / "s3-model").mkdir(parents=True)
                 (task, export, held_out), = workloads(tuning, [self.model], pins)
+                self.assertEqual(task.reuse_reference, args.reuse_reference / "s3-model")
                 self.assertEqual(task.holdout, [tensor])
                 self.assertEqual(task.output, tuning.output / "s3-model")
                 self.assertEqual(task.reuse_from, tuning.reuse_from / "s3-model")

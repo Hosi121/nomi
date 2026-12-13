@@ -556,6 +556,76 @@ class ProfileTests(unittest.TestCase):
                     run_engine(args, root, r, "espdl", source, b"data", image)
                 self.assertEqual(run.call_count, 2)
 
+    def test_recheck_reference_replays_only_nomi_and_preserves_the_checked_uart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack, model, image, ref = [root / name for name in ("pack", "model", "image", "ref")]
+            for path in (pack, model, image, ref):
+                path.write_bytes(path.name.encode())
+            source = root / "source"
+            source.mkdir()
+            old = paired_fixture()
+            old["model_sha256"] = sha(model.read_bytes())
+            old["espdl"]["model_sha256"] = old["model_sha256"]
+            old["espdl"]["firmware_sha256"] = sha(ref.read_bytes())
+            original = json.dumps(old).encode()
+            reference = reference_uart().replace("e" * 64, old["model_sha256"]).encode()
+            (source / "report.json").write_bytes(original)
+            (source / "nomi.log").write_text(uart())
+            (source / "espdl.log").write_bytes(reference)
+            args = Namespace(
+                output=root / "new", chip="s3", image=image, reference_image=ref, model=model,
+                esp_emu="esp-emu", timeout=30, reference_ops=True, check_ops=True, reuse_reference=source,
+            )
+            host = fixture()
+            del host["nomi"]
+            host.update(model_sha256=old["model_sha256"], pack_sha256=sha(pack.read_bytes()), host_sha256="5" * 64)
+
+            def simulate(_, log, *rest):
+                self.assertEqual(log.name, "nomi.log")
+                log.write_text(uart().replace("a" * 64, host["pack_sha256"]))
+
+            with (
+                patch("verify_profile.prepare", side_effect=lambda *_: (copy.deepcopy(host), pack, b"data")),
+                patch("verify_profile.run_guest", side_effect=simulate) as guest,
+            ):
+                for key, value in (
+                    ("chip", "p4"), ("cores", [1]), ("rounds", 4), ("emulator_sha256", "3" * 64),
+                    ("input_sha256", "0" * 64), ("output_sha256", "0" * 64), ("model_sha256", "0" * 64),
+                ):
+                    with self.subTest(key=key), patch.dict(host, {key: value}), self.assertRaisesRegex(ValueError, key):
+                        capture(args)
+                with patch.dict(host["graph"], {"ops": []}), self.assertRaisesRegex(ValueError, "operator count"):
+                    capture(args)
+                with patch.object(args, "reference_ops", False), self.assertRaisesRegex(ValueError, "module"):
+                    capture(args)
+                ref.write_bytes(b"new firmware")
+                with self.assertRaisesRegex(ValueError, "ESP-DL firmware"):
+                    capture(args)
+                ref.write_bytes(b"ref")
+                (source / "espdl.log").write_bytes(reference.replace(b"stack=0", b"stack=1"))
+                with self.assertRaisesRegex(ValueError, "UART"):
+                    capture(args)
+                (source / "espdl.log").write_bytes(reference)
+                (source / "failure.json").write_text("{}")
+                with self.assertRaisesRegex(ValueError, "successful capture"):
+                    capture(args)
+                (source / "failure.json").unlink()
+                guest.assert_not_called()
+                self.assertFalse(args.output.exists())
+                capture(args)
+                guest.assert_called_once()
+            r = load(args.output)
+            self.assertEqual(r["nomi"]["firmware_sha256"], sha(image.read_bytes()))
+            self.assertEqual(r["espdl"], old["espdl"])
+            self.assertEqual(r["reused_reference"], {
+                "report_sha256": sha(original), "uart_sha256": sha(reference), "firmware_sha256": sha(b"ref"),
+            })
+            self.assertEqual(model_summary(r, 2)["reused_reference"], r["reused_reference"])
+            (args.output / "espdl.log").write_bytes(reference + b"\n")
+            with self.assertRaisesRegex(ValueError, "UART digest"):
+                load(args.output)
+
     def test_interrupted_pair_rechecks_host_and_uart_and_runs_only_the_reference(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

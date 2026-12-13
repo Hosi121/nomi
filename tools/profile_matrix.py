@@ -136,6 +136,7 @@ def measure(model, series, core):
                 "nomi_min_us": min(clean),
                 "nomi_max_us": max(clean),
                 "espdl_us": ref,
+                "espdl_source": "saved UART" if "reused_reference" in r else "measured",
                 "speedup": ref / elapsed,
                 "nomi_staged_us": nomi_total,
                 "espdl_staged_us": ref_total,
@@ -435,6 +436,9 @@ def summarize(rows, top):
     print(
         f"{first['chip']} {first['cores']}c {first['plan']} | {len(rows)} verified inputs | n={first['rounds']} clean"
     )
+    saved = sum(row.get("espdl_source") == "saved UART" for row in rows)
+    if saved:
+        print(f"  Reused verified ESP-DL UART for {saved}/{len(rows)} inputs")
     print(
         f"  Real inputs  {wins}/{len(scores)} model wins | ESP-DL/Nomi {speedup:.4f}x | incl. input {geometric_mean(staged_scores.values()):.4f}x"
     )

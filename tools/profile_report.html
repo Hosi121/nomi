@@ -267,6 +267,8 @@ function showSet() {
     node($("totals"), "b", `検証通過 ${d.inputs} 入力`);
     $("inputNote").textContent = `実入力 ${d.real} 件と合成入力 ${d.inputs-d.real} 件。モデル一覧と集計は実入力のみ。複数の音声はモデルごとに幾何平均を取ります。　`;
     const runs = d.models.flatMap(m => m.inputs);
+    const saved = runs.filter(r => r.reused_reference).length;
+    if (saved) $("inputNote").textContent += `ESP-DL の保存済みログを ${saved} 件再検証。　`;
     const slowest = runs.reduce((a,b) => a.espdl/a.clean <= b.espdl/b.clean ? a : b);
     const changed = d.baseline && runs.reduce((a,b) => a.comparison.percent >= b.comparison.percent ? a : b);
     const worse = changed && changed.comparison.percent > 0;
@@ -389,6 +391,7 @@ function showRun(m) {
   $("title").textContent = m.name + (m.isolated === null ? "" : "　単体 #" + m.isolated);
   const agreement = m.checked ? `全 ${m.ops.length} 演算の出力がホストと一致` : "最終出力がホストと一致";
   $("scope").textContent = `${m.input}　 ${agreement}` + (m.espdl ? "　 最終出力が ESP-DL と一致" : "");
+  if (m.reused_reference) $("scope").textContent += "　 ESP-DL は保存済みの計測を再検証";
   if (current().plan === "stream" && m.espdl) $("scope").textContent += "　 両方とも入力準備を含む時間で比較";
   $("metrics").replaceChildren();
   for (const [name,value] of [["Nomi",ms(m.clean)+" ms"], ["ESP-DL",m.espdl ? ms(m.espdl)+" ms" : "未計測"],
@@ -425,6 +428,10 @@ function showRun(m) {
     node($("proof"), "p", "パラメータ領域全体の SHA-256　" + m.attention.bank_sha256);
   }
   if (m.ref_firmware) node($("proof"), "p", "ESP-DL ファーム SHA-256　" + m.ref_firmware);
+  if (m.reused_reference) {
+    node($("proof"), "p", "参照元の計測レポート SHA-256　" + m.reused_reference.report_sha256);
+    node($("proof"), "p", "再検証した ESP-DL UART ログ SHA-256　" + m.reused_reference.uart_sha256);
+  }
   if (m.contract && /ltdetr/i.test(m.name)) node($("proof"), "p", "ESP-DL 専用演算の設定　-ffp-contract=off");
   $("category").replaceChildren(new Option("すべての演算", ""));
   for (const [name] of m.groups) $("category").add(new Option(name,name));

@@ -60,6 +60,9 @@ def tune(args, *, pinned_export=None):
     )
     if args.reuse_from:
         require(args.reuse_from.is_dir(), "--reuse-from needs a previous tune directory")
+    if getattr(args, "reuse_reference", None):
+        require(args.reference_image, "--reuse-reference requires --reference-image")
+        require(args.reuse_reference.is_dir(), "--reuse-reference needs a previous tune directory")
     source, host = sha(args.model.read_bytes()), sha(args.host.read_bytes())
     firmware = sha(args.image.read_bytes())
     reference = sha(args.reference_image.read_bytes()) if args.reference_image else None
@@ -97,6 +100,8 @@ def tune(args, *, pinned_export=None):
             run.plan, run.input, run.pattern = plan, path, "fixed"
             run.output = args.output / plan / (f"holdout-{n}" if n else "fixed")
             run.reference_image = args.reference_image if index == 0 else None
+            if getattr(args, "reuse_reference", None):
+                run.reuse_reference = args.reuse_reference / plan / run.output.name if index == 0 else None
             print(f"{plan} {run.output.name} {key[:12]}", flush=True)
             previous = None
             if args.reuse_from:
@@ -113,6 +118,8 @@ def tune(args, *, pinned_export=None):
             else:
                 run.resume_from = interrupted_pair(previous)
                 report = capture(run)
+                if "reused_reference" in report:
+                    print("   reused verified ESP-DL UART", flush=True)
             require(
                 report["model_sha256"] == source and report["host_sha256"] == host, "model or host changed"
             )
@@ -132,6 +139,12 @@ def tune(args, *, pinned_export=None):
         if args.reference_image:
             decision["reference_plan"] = train[0]["plan"]
             decision["reference_firmware_sha256"] = reference
+            reused = {
+                r["input_sha256"]: r["reused_reference"]
+                for r in train + test if "reused_reference" in r
+            }
+            if reused:
+                decision["reused_references"] = reused
         export_selection(params, report, decision)
 
     return choose(

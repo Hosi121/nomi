@@ -20,6 +20,7 @@ from statistics import geometric_mean, median
 from inference_profile import (
     check_engine,
     check_matches,
+    check_uart,
     choose,
     compare,
     compare_catalog,
@@ -311,7 +312,38 @@ def checkpoint(args, report, firmware_sha, log):
     }
 
 
-def run_engine(args, work, report, name, source, values, image):
+def prior_reference(args, report):
+    """Reuse only the independent ESP-DL run while testing a new Nomi build."""
+    source = getattr(args, "reuse_reference", None)
+    if source is None:
+        return None
+    require(args.reference_image, "--reuse-reference requires --reference-image")
+    require(source.is_dir() and not (source / "failure.json").exists(), f"need a successful capture: {source}")
+    original = (source / "report.json").read_bytes()
+    old = validate(json.loads(original))
+    require("espdl" in old, "source capture has no ESP-DL measurement")
+    uart = check_uart(source, old, "report.json")["espdl"]
+    # The request header also carries the Nomi operator count. The actual
+    # pack, host and Nomi firmware can change without changing this request.
+    for key in (
+        "format", "chip", "model_sha256", "input_sha256", "output_sha256", "output_bytes",
+        "cores", "rounds", "emulator_sha256",
+    ):
+        require(report[key] == old[key], f"ESP-DL reference differs in {key}")
+    for key in ("input_bytes", "input_element_bytes", "outputs", "rounding"):
+        require(report["graph"][key] == old["graph"][key], f"ESP-DL reference differs in {key}")
+    require(len(report["graph"]["ops"]) == len(old["graph"]["ops"]), "different request operator count")
+    ref = old["espdl"]
+    require(("modules" in ref) == getattr(args, "reference_ops", False), "different ESP-DL module request")
+    require(ref["firmware_sha256"] == sha(firmware_snapshot(args.reference_image)), "different ESP-DL firmware")
+    return uart, {
+        "report_sha256": sha(original),
+        "uart_sha256": sha(uart),
+        "firmware_sha256": ref["firmware_sha256"],
+    }
+
+
+def run_engine(args, work, report, name, source, values, image, *, saved=None):
     data = source.read_bytes()
     require(
         sha(data) == report["pack_sha256" if name == "nomi" else "model_sha256"],
@@ -330,28 +362,14 @@ def run_engine(args, work, report, name, source, values, image):
         require(sha(snapshot) == stamp["reference_sha256"], "ESP-DL firmware changed during paired capture")
     require(len(prefix) + len(data) <= PROFILE - MODEL, "model exceeds 16 MiB partition")
     require(REQUEST.size + len(values) <= 12 * 1024**2, "input exceeds profile partition")
-    firmware = work / "merged-binary.bin"
-    with firmware.open("wb") as f:
-        f.write(snapshot)
-        f.seek(MODEL)
-        f.write(prefix)
-        f.write(data)
-        f.seek(PROFILE)
-        f.write(
-            REQUEST.pack(
-                b"NPR2",
-                len(data),
-                len(values),
-                len(report["graph"]["ops"]),
-                report["rounds"],
-                sum(report["cores"]),
-                int(args.check_ops if name == "nomi" else getattr(args, "reference_ops", False)),
-            )
-        )
-        f.write(values)
     log = args.output / (name + ".log")
     previous = getattr(args, "resume_from", None) if name == "nomi" else None
-    if previous:
+    if saved is not None:
+        raw, record = saved
+        require(name == "espdl" and sha(snapshot) == record["firmware_sha256"], "ESP-DL firmware changed")
+        log.write_bytes(raw)
+        report["reused_reference"] = record
+    elif previous:
         require(args.reference_image and interrupted_pair(previous), "need an interrupted paired capture")
         raw = (previous / "nomi.log").read_bytes()
         recorded = json.loads((previous / CHECKPOINT).read_text())
@@ -361,6 +379,25 @@ def run_engine(args, work, report, name, source, values, image):
         )
         log.write_bytes(raw)
     else:
+        firmware = work / "merged-binary.bin"
+        with firmware.open("wb") as f:
+            f.write(snapshot)
+            f.seek(MODEL)
+            f.write(prefix)
+            f.write(data)
+            f.seek(PROFILE)
+            f.write(
+                REQUEST.pack(
+                    b"NPR2",
+                    len(data),
+                    len(values),
+                    len(report["graph"]["ops"]),
+                    report["rounds"],
+                    sum(report["cores"]),
+                    int(args.check_ops if name == "nomi" else getattr(args, "reference_ops", False)),
+                )
+            )
+            f.write(values)
         run_guest(work, log, args.chip, args.esp_emu, args.timeout, "nomi: profile done", "nomi: catalog bytes=")
     report[name] = parse_uart(log.read_text(errors="replace"))
     report[name]["firmware_sha256"] = sha(snapshot)
@@ -463,6 +500,7 @@ def capture(args):
     with tempfile.TemporaryDirectory(prefix="nomi-profile-") as tmp:
         work = Path(tmp)
         report, pack, values = prepare(args, work)
+        saved = prior_reference(args, report)
         args.output.mkdir(parents=True, exist_ok=True)
         require(not any(args.output.iterdir()), f"choose an empty output directory: {args.output}")
         stage = "nomi"
@@ -470,7 +508,7 @@ def capture(args):
             run_engine(args, work, report, "nomi", pack, values, args.image)
             if args.reference_image:
                 stage = "espdl"
-                run_engine(args, work, report, "espdl", args.model, values, args.reference_image)
+                run_engine(args, work, report, "espdl", args.model, values, args.reference_image, saved=saved)
                 report["checks"].append("ESP-DL flash")
                 if getattr(args, "resume_from", None):
                     report["resumed_nomi"] = True
@@ -592,6 +630,8 @@ def catalog_rows(args, row):
         require(sha(model.read_bytes()) == row["model_sha256"], "source differs from the pinned catalog")
         task = argparse.Namespace(**vars(args))
         task.model, task.output = model, args.output / model.stem
+        if getattr(args, "reuse_reference", None):
+            task.reuse_reference = args.reuse_reference / model.stem
         previous = args.reuse_from / model.stem if args.reuse_from else None
         if previous and (previous / "report.json").is_file():
             report = reuse(task, previous, row)
@@ -599,7 +639,11 @@ def catalog_rows(args, row):
         else:
             task.resume_from = interrupted_pair(previous)
             report = capture(task)
-            base["reused"] = "nomi" if task.resume_from else "no"
+            engines = [
+                name for name, reused in (("nomi", task.resume_from), ("espdl", report.get("reused_reference")))
+                if reused
+            ]
+            base["reused"] = "+".join(engines) or "no"
         check_budget(args, report)
         results = []
         for core in report["cores"]:
@@ -738,6 +782,10 @@ def main():
         command.add_argument("--host", type=Path, default=ROOT / "target/release/nomi-host")
         if command == sweep:
             continue
+        command.add_argument(
+            "--reuse-reference", type=Path,
+            help="recheck ESP-DL UART from a previous run, catalog or tune directory while measuring Nomi",
+        )
         if command == tune:
             command.add_argument("--reference-image", type=Path, help="verify ESP-DL once per input")
             command.add_argument("--rounds", type=int, default=3, help="clean and instrumented rounds per mode, 1..100")
@@ -862,6 +910,9 @@ def main():
         command.add_argument("--top", type=int, default=5)
     args = parser.parse_args()
     try:
+        if getattr(args, "reuse_reference", None):
+            require(args.reference_image, "--reuse-reference requires --reference-image")
+            require(args.reuse_reference.is_dir(), "--reuse-reference needs a previous capture or run directory")
         if hasattr(args, "top"):
             require(args.top >= 0, "--top must be nonnegative")
         if args.command == "sweep":

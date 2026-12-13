@@ -68,6 +68,20 @@ python3 "$v" run "$chip" "$pack" "$nomi" "$b/pack-op0" --packed --op 0 --check-o
 
 実際のパックに合わせて `--plan small` または `--plan stream` を指定する。チップの丸め方式とストリーム入力の有無を実行前に確認する。常駐入力の `full` と `small` の区別は利用者が指定する。ホストとゲストには同じパックを渡す。元の ESP-DL モデルとの比較には `.espdl` と `--reference-image` を使う。配置表は変換時にのみ生成されるため、パックを直接検証した記録には含まれない。
 
+### Nomi の変更を繰り返し試す
+
+既定では毎回両方のファームを実行する。ESP-DL のファームと入力を固定したまま Nomi を改良する間は、前回の ESP-DL の計測だけを再利用できる。上の例のあとで Nomi とホストを再ビルドし、次のように実行する。
+
+```sh
+python3 "$v" run "$chip" "$model" "$nomi" "$b/candidate" \
+  --reference-image "$ref" --check-ops --reuse-reference "$b/before"
+python3 "$v" compare "$b/before" "$b/candidate"
+```
+
+前回の `report.json` と両方の UART ログを照合し、モデル、入出力、チップ、ESP-EMU、ESP-DL ファーム、コア、反復数、演算数、モジュール計測の指定が同じ場合に限って使う。照合に失敗したら実行を止める。条件を変えるときは `--reuse-reference` を外して両方を計測する。Nomi とホストの出力は今回も検証する。
+
+新しい計測先には ESP-DL のログのコピーと、元のレポート、ログ、ファームの SHA-256 が残る。`show` と HTML にも再利用の有無を表示する。`catalog`、`tune`、`run_profile_matrix.py` では前回の同じコマンドの出力ディレクトリを指定する。`--reuse-from` も指定したときは、検証済みで条件の合う完了分を丸ごと引き継ぎ、未完了分に `--reuse-reference` を使う。
+
 ### ESP のカーネルを単独で検査する
 
 [検査用グラフ](../host/examples/kernel_fixture.rs) は ESP-DL のモデルを用意せずに実行できる。両チップで 366 演算を検査する。行列積の端数と積和の上限、行の先頭が揃わない畳み込み、Softmax の丸め、複数入力の連結、画像端で切れる窓、INT16 入力と INT8 または INT16 の重みを使う畳み込みを含む。P4 では Attention の係数がゼロになる位置と最後のタイルの長さを変えた 21 演算を加え、合計 387 演算になる。各出力の前後にガード領域を設け、入力やガード領域を含む作業領域全体を最終出力として照合する。
