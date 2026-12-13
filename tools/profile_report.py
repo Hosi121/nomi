@@ -11,6 +11,7 @@ from inference_profile import (
     core_timings,
     describe,
     durations,
+    group_deltas,
     groups,
     load,
     mac_rate,
@@ -38,11 +39,6 @@ def model_summary(r, core, baseline=None, include_input=False):
     original = None
     if baseline is not None:
         before, after, change = comparison_times(baseline, r, core, include_input)
-        old_groups, new_groups = groups(baseline, core), groups(r, core)
-        changes = [
-            (name, new_groups.get(name, 0) - old_groups.get(name, 0))
-            for name in sorted(old_groups.keys() | new_groups.keys())
-        ]
         if baseline["pack_sha256"] == r["pack_sha256"]:
             original = profile(baseline, core)["ops_us"]
         comparison = {
@@ -54,7 +50,7 @@ def model_summary(r, core, baseline=None, include_input=False):
             "pack": baseline["graph"]["file_bytes"],
             "stack": stack_free(baseline) if core == 2 else None,
             "same": original is not None,
-            "changes": sorted(changes, key=lambda v: -abs(v[1]))[:5],
+            "changes": group_deltas(baseline, r, core)[:5],
             "firmware": baseline["nomi"]["firmware_sha256"],
         }
     ops = []

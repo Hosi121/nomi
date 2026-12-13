@@ -23,8 +23,10 @@ from inference_profile import (
     convolution_macs,
     describe,
     durations,
+    group_deltas,
     groups,
     load,
+    mac_rate,
     module_rows,
     operator_csv,
     parse_uart,
@@ -144,6 +146,33 @@ def paired_fixture():
 
 
 class ProfileTests(unittest.TestCase):
+    def test_layout_changes_do_not_count_as_removed_computation(self):
+        a = fixture()
+        b = copy.deepcopy(a)
+        b["pack_sha256"] = "8" * 64
+        attrs = {"wide": False, "width": 64, "heads": 3, "dst": {"start": 0, "len": 3 * 64 * 65}}
+        a["graph"]["ops"][0] = {"Attention": attrs}
+        b["graph"]["ops"][0] = {"BlockedKeyValueAttention": attrs}
+        a["graph"]["ops"][1] = {"Transformer": {"Rotary": {}}}
+        b["graph"]["ops"][1] = {"Transformer": {"RotaryKeys": {}}}
+        self.assertEqual(dict(group_deltas(a, b, 2)), {"Attention INT8": 0, "Transformer.Rotary": 0})
+        self.assertIn("BlockedKeyValueAttention INT8", groups(b, 2))
+        # A zero tile has the same logical workload even if the backend skips it.
+        for op in ("Attention", "BlockedAttention", "BlockedKeyValueAttention"):
+            macs, rate = mac_rate(a, op, attrs, 15)
+            self.assertEqual(macs, 2 * 3 * 65 * 65 * 64)
+            self.assertEqual(rate, macs / (15 * a["nomi"]["target"]["cpu_mhz"]))
+        b["graph"]["ops"][0] = {"Attention": {**attrs, "wide": True}}
+        deltas = dict(group_deltas(a, b, 2))
+        self.assertEqual((deltas["Attention INT8"], deltas["Attention INT16"]), (-120, 120))
+        with self.assertRaisesRegex(ValueError, "partial attention"):
+            mac_rate(a, "Attention", {**attrs, "dst": {"len": 65}}, 1)
+        a["graph"]["ops"][0] = {"Conv": {"kernel": [1, 1]}}
+        b["graph"]["ops"][0] = {"AlignedConv": {"kernel": [1, 1]}}
+        a["graph"]["ops"][1] = {"Wide": {"Conv": {"kernel": [1, 1], "weight8": True}}}
+        b["graph"]["ops"][1] = {"Wide": {"PackedConvW8": {"kernel": [1, 1]}}}
+        self.assertEqual(dict(group_deltas(a, b, 2)), {"Conv 1x1": 0, "Wide.Conv W8A16 1x1": 0})
+
     def test_isolated_conv_padding_requires_identical_live_constants(self):
         def make(padded):
             # Two complete taps of 16+4 filters. Offset both biases and

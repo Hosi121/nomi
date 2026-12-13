@@ -345,7 +345,7 @@ function showModel(m, button) {
     "照合先　" + m.checks.join(" / "), "パック　" + bytes(m.pack) + " B",
     "モデル SHA-256　" + m.model_sha, "パック SHA-256　" + m.pack_sha,
     "ファーム SHA-256　" + m.firmware, "元の入力 SHA-256　" + m.source, "出力 SHA-256　" + m.output,
-    "MAC / 周期は全使用コアを合わせた有効な畳み込みの積和回数を、記録時間とゲスト周波数の積で割った推定値です。",
+    "MAC / 周期は全使用コア合計です。畳み込みは有効な積和数、Attention はゼロの省略前の行列積 2 回分を、記録時間とゲスト周波数の積で割ります。",
   ]) node($("proof"), "p", note);
   if (m.comparison) node($("proof"), "p", "変更前のファーム SHA-256　" + m.comparison.firmware);
   if (m.ref_firmware) node($("proof"), "p", "ESP-DL ファーム SHA-256　" + m.ref_firmware);
@@ -423,7 +423,7 @@ function showComparison(m) {
   const sizes = [["アリーナ",c.arena,m.arena], ["パック",c.pack,m.pack]];
   if (c.stack !== null) sizes.push(["ワーカーの空きスタック",c.stack,m.stack]);
   $("memory").textContent = sizes.map(([k,a,b]) => k+" "+bytes(a)+" → "+bytes(b)+" B").join("　");
-  $("basis").textContent = "比較元　" + current().baseline + "　" + (c.same ? "同じパックの演算ごとに増減を表示します。" : "パックが異なるため、演算番号の対応付けを省きました。")
+  $("basis").textContent = "比較元　" + current().baseline + "　" + (c.same ? "同じパックの演算ごとに増減を表示します。" : "パックが異なるため、演算番号の対応付けを省きました。配置が異なる畳み込みや Attention は種類ごとに合算しています。")
     + " 記録付き実行で増減の大きかった種類を示します。";
   $("delta").replaceChildren();
   for (const [name,n] of c.changes) {

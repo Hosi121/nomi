@@ -515,6 +515,9 @@ def comparable(base, candidate, allow_plan_change=False):
     return same
 
 
+ATTENTION = {"Attention", "BlockedAttention", "BlockedKeyValueAttention"}
+
+
 def describe(record):
     """Return the opcode, a timing bucket, and the full decoded attributes."""
     require(isinstance(record, dict) and len(record) == 1, "invalid operation")
@@ -527,6 +530,8 @@ def describe(record):
     if op == "Wide.PackedConv3x3":
         attrs = {**attrs, "kernel": [3, 3], "stride": [attrs["stride"]] * 2, "pad": [1, 1], "groups": 1}
     category = op
+    if op in ATTENTION:
+        category += " INT16" if attrs["wide"] else " INT8"
     if "kernel" in attrs:
         kh, kw = attrs["kernel"]
         category += f" {kh}x{kw}"
@@ -574,8 +579,24 @@ def convolution_macs(op, attrs):
     )
 
 
+def attention_geometry(attrs):
+    heads, width = attrs["heads"], attrs["width"]
+    require(integer(heads, 1) and integer(width, 1) and type(attrs["wide"]) is bool, "invalid attention geometry")
+    size = attrs["dst"]["len"]
+    require(integer(size, 1), "invalid attention output length")
+    tokens, rem = divmod(size, heads * width * (2 if attrs["wide"] else 1))
+    require(not rem, "partial attention row")
+    return heads, tokens, width
+
+
 def mac_rate(report, op, attrs, us):
-    macs = convolution_macs(op, attrs)
+    if op in ATTENTION:
+        # The model requests two complete products QK^T and softmax(QK^T)V.
+        # Skipped zero tiles reduce work but do not change the logical count.
+        heads, tokens, width = attention_geometry(attrs)
+        macs = 2 * heads * tokens**2 * width
+    else:
+        macs = convolution_macs(op, attrs)
     if not us or macs is None:
         return macs, None
     return macs, macs / (us * report["nomi"]["target"]["cpu_mhz"])
@@ -590,8 +611,7 @@ def shape(attrs):
             value += " s" + "x".join(map(str, attrs["stride"]))
         return value
     if "heads" in attrs and "width" in attrs and "wide" in attrs:
-        heads, width = attrs["heads"], attrs["width"]
-        tokens = attrs["dst"]["len"] // (heads * width * (2 if attrs["wide"] else 1))
+        heads, tokens, width = attention_geometry(attrs)
         return f"{heads} heads x {tokens} tokens x {width} INT{16 if attrs['wide'] else 8}"
     if "channels" in attrs and "spatial" in attrs:
         return "x".join(map(str, attrs["spatial"])) + " c" + "+".join(str(c) for c in attrs["channels"] if c)
@@ -645,11 +665,31 @@ def trace(report, cores, output, diagnostic=None):
     output.write_text(json.dumps({"traceEvents": events}, separators=(",", ":")) + "\n")
 
 
-def groups(report, cores):
+def groups(report, cores, *, merge_layouts=False):
     result = defaultdict(int)
     for op, t in zip(report["graph"]["ops"], profile(report, cores)["ops_us"]):
-        result[describe(op)[1]] += t
+        name, category, attrs = describe(op)
+        if merge_layouts:
+            if name in ATTENTION:
+                category = "Attention" + category[len(name):]
+            elif name == "Transformer.RotaryKeys":
+                category = "Transformer.Rotary"
+            elif name == "AlignedConv":
+                category = "Conv" + category[len(name):]
+            elif name in ("Wide.Conv", "Wide.PackedConv", "Wide.PackedConvW8", "Wide.PackedConv3x3"):
+                operands = "W8" if name == "Wide.PackedConvW8" or attrs.get("weight8") else "W16"
+                operands += "A8" if attrs.get("activation8") else "A16"
+                category = f"Wide.Conv {operands}" + category[len(name):]
+        result[category] += t
     return result
+
+
+def group_deltas(base, candidate, cores):
+    """Separate plan layout changes from changes in time spent on the same math."""
+    merge = base["pack_sha256"] != candidate["pack_sha256"]
+    old, new = (groups(r, cores, merge_layouts=merge) for r in (base, candidate))
+    changes = [(key, new.get(key, 0) - old.get(key, 0)) for key in sorted(old.keys() | new.keys())]
+    return sorted(changes, key=lambda pair: -abs(pair[1]))
 
 
 def operator_samples(report, cores):
@@ -786,6 +826,7 @@ def operator_csv(report, output):
                 "macs_per_guest_cycle",
                 "one_core_over_two_cores",
                 "two_minus_one_core_us",
+                "mac_basis",
             ]
         )
         for cores in report["cores"]:
@@ -813,6 +854,7 @@ def operator_csv(report, output):
                         round(rate, 6) if rate is not None else None,
                         round(one / two, 6) if two else None,
                         two - one if paired else None,
+                        "dense_attention" if op in ATTENTION else "valid_convolution" if macs is not None else "",
                     ]
                 )
 
@@ -941,6 +983,8 @@ def summary(report, top):
             op, category, attrs = describe(meta["ops"][i])
             _, rate = mac_rate(report, op, attrs, us)
             suffix = f" | {rate:.2f} MAC/guest cycle" if rate is not None else ""
+            if suffix and op in ATTENTION:
+                suffix += " (dense equivalent)"
             print(
                 f"   {us / 1000:8.3f} ms {100 * us / total:5.1f}%  #{op_index(report, i)} {category} {shape(attrs)}{suffix}"
             )
@@ -998,9 +1042,7 @@ def compare(base, candidate, top, allow_plan_change=False, max_regression=None, 
         print(f"{cores}c {boundary} {a / 1000:.3f} -> {b / 1000:.3f} ms ({change:+.2f}%, {a / b:.3f}x)")
         if max_regression is not None and change > max_regression:
             failures.append(f"{cores}c regression {change:.3f}% exceeds {max_regression:g}%")
-        old, new = (groups(r, cores) for r in (base, candidate))
-        deltas = [(new.get(k, 0) - old.get(k, 0), k) for k in sorted(old.keys() | new.keys())]
-        for delta, key in sorted(deltas, key=lambda pair: -abs(pair[0]))[:top]:
+        for key, delta in group_deltas(base, candidate, cores)[:top]:
             print(f"   {delta / 1000:+8.3f} ms  {key} (instrumented)")
         if same:
             left, right = (profile(r, cores)["ops_us"] for r in (base, candidate))
