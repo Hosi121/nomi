@@ -70,7 +70,7 @@ python3 "$v" run "$chip" "$pack" "$nomi" "$b/pack-op0" --packed --op 0 --check-o
 
 ### ESP のカーネルを単独で検査する
 
-[検査用グラフ](../host/examples/kernel_fixture.rs) は ESP-DL のモデルを用意せずに実行できる。行列積の端数と積和の上限、行の先頭が揃わない畳み込み、Softmax の丸め、複数入力の連結、画像端で切れる窓を合わせて 312 演算。各出力の前後にガード領域を設け、入力やガード領域を含む作業領域全体を最終出力として照合する。
+[検査用グラフ](../host/examples/kernel_fixture.rs) は ESP-DL のモデルを用意せずに実行できる。行列積の端数と積和の上限、行の先頭が揃わない畳み込み、Softmax の丸め、複数入力の連結、画像端で切れる窓、INT16 入力と INT8 または INT16 の重みを使う畳み込みを合わせて 366 演算。各出力の前後にガード領域を設け、入力やガード領域を含む作業領域全体を最終出力として照合する。
 
 ```sh
 cargo run --locked -p nomi-host --example kernel_fixture -- "$chip" "$b/cases"

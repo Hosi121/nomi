@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use nomi::{
     graph::Span,
-    qgraph::{Lookup, MAGIC, Op},
+    qgraph::{Lookup, MAGIC, Op, wide::WideOp},
 };
 use std::{env, fs, path::PathBuf};
 
@@ -259,6 +259,66 @@ impl Cases {
         }
     }
 
+    fn projections(&mut self) {
+        // Half and full vectors, overlapping windows, word-pitched outputs,
+        // and single-position layers that split by channel instead of pixel.
+        for (pixels, c, width, oc) in [
+            (9, 4, 1, 8),
+            (8, 8, 1, 10),
+            (7, 12, 2, 16),
+            (2, 16, 1, 8),
+            (7, 24, 1, 18),
+            (5, 32, 3, 16),
+            (1, 192, 1, 16),
+            (11, 192, 1, 12),
+            (13, 384, 1, 8),
+            (3, 512, 1, 16),
+        ] {
+            for weight8 in [true, false] {
+                if !weight8 && c % 8 != 0 {
+                    continue;
+                }
+                for (skew, relu) in [(0, false), (0, true), (8, false)] {
+                    let w = pixels + width - 1;
+                    let src = self.region(2 * w * c, skew);
+                    let dst = self.region(2 * pixels * oc, 0);
+                    let len = c * width * oc * if weight8 { 1 } else { 2 };
+                    let bytes = (0..len).map(|i| (i * 61 + i / 7) as u8).collect::<Vec<_>>();
+                    let filter = self.constant(&bytes);
+                    let biases = (0..oc).flat_map(|i| ((i as i64 - 5) * 257).to_le_bytes());
+                    let bias = self.constant(&biases.collect::<Vec<_>>());
+                    let scales = [0, 1, 8, 13, 16, 20, 29, 31].into_iter().cycle().take(oc);
+                    let shifts = self.constant(&scales.collect::<Vec<_>>());
+                    let hwc = [1, w as u32, c as u32];
+                    let kernel = [1, width as u32];
+                    self.push(Op::Wide(if weight8 {
+                        WideOp::PackedConvW8 {
+                            src,
+                            dst,
+                            filter,
+                            bias,
+                            shifts,
+                            hwc,
+                            kernel,
+                            relu,
+                        }
+                    } else {
+                        WideOp::PackedConv {
+                            src,
+                            dst,
+                            filter,
+                            bias,
+                            shifts,
+                            hwc,
+                            kernel,
+                            relu,
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
     fn pack(&self, even: bool) -> Vec<u8> {
         let size = self.arena.len();
         let mut out = MAGIC.to_vec();
@@ -291,6 +351,7 @@ fn cases(even: bool) -> Cases {
     cases.softmax();
     cases.joined();
     cases.windows(even);
+    cases.projections();
     cases
 }
 
