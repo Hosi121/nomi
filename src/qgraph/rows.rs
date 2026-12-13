@@ -1633,6 +1633,7 @@ mod tests {
             }
             fn weighted_sum(&self, acc: &mut [i32], f: &[i8], values: &[i8]) -> bool {
                 assert!(f.iter().all(|e| *e >= 0));
+                assert!(f.iter().any(|e| *e != 0));
                 if f.len() != 64 {
                     return false;
                 }
@@ -1669,6 +1670,7 @@ mod tests {
         for (wide, width, peak) in [
             (false, 64, 127u8),
             (false, 24, 127),
+            (false, 16, 127),
             (false, 32, 255),
             (false, 32, 126),
             (true, 24, 127),
@@ -1682,7 +1684,14 @@ mod tests {
                 bank[8192 + 400] = 1;
             }
             // Exercise two complete tiles and both vector and scalar tails.
-            let tokens = if wide && width == 24 { 137 } else { 65 };
+            let blank_tile = !wide && width == 16;
+            let tokens = if blank_tile {
+                129
+            } else if wide && width == 24 {
+                137
+            } else {
+                65
+            };
             let n = tokens * 3 * width * (1 + usize::from(wide));
             let op = Op::Attention(Attention {
                 qkv: [span(0, n), span(n, n), span(2 * n, n)],
@@ -1692,19 +1701,37 @@ mod tests {
                 wide,
                 exp_table: span(0, 8192),
                 score_table: span(8192, 512),
-                index_shift: 10,
+                index_shift: if blank_tile { 0 } else { 10 },
                 logit_scale: if wide { 1e-9 } else { 1e-5 },
                 value_scale: 0.25,
                 output_scale: 2.,
             });
             let mut actual: Vec<i8> = (0..n * 4).map(|i| (i * 13 + i / 17) as i8).collect();
+            if blank_tile {
+                // Give the middle tile a much lower score than the running
+                // peak. Its values must not affect the final partial tile.
+                actual[..2 * n].fill(1);
+                actual[2 * n..3 * n].fill(6);
+                for head in 0..3 {
+                    let start = (head * tokens + 64) * width;
+                    actual[n + start..][..64 * width].fill(-128);
+                    actual[2 * n + start..][..64 * width].fill(127);
+                }
+            }
             let mut expected = actual.clone();
             op.execute(bank, Rounding::HalfEven, &mut expected).unwrap();
             let dots = Dots(AtomicUsize::new(0));
             op.execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
                 .unwrap();
             assert_eq!(actual, expected);
-            let tiles = if !wide && peak == 127 { tokens * 3 } else { 0 };
+            if blank_tile {
+                assert!(actual[3 * n..].iter().all(|&x| x == 3));
+            }
+            let tiles = if !wide && peak == 127 {
+                tokens * 3 * (tokens / 64)
+            } else {
+                0
+            };
             assert_eq!(dots.0.load(Ordering::Relaxed), tiles);
         }
     }

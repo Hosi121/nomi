@@ -114,8 +114,14 @@ fn byte_row(
             }
         }
         peak = next;
-        if !lookup.signed || !backend.weighted_sum(acc, factors, v) {
+        // The subtotal uses unsigned magnitudes. A zero subtotal proves
+        // every factor vanished, even for unsigned tables. Keep the peak
+        // update above and the floating-point recurrence below unchanged.
+        if subtotal != 0 && (!lookup.signed || !backend.weighted_sum(acc, factors, v)) {
             for (&e, value) in factors.iter().zip(v.chunks_exact(width)) {
+                if e == 0 {
+                    continue;
+                }
                 for (t, &x) in acc.iter_mut().zip(value) {
                     *t += i32::from(e as u8) * i32::from(x);
                 }
