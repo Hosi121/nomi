@@ -1512,64 +1512,7 @@ impl BlockKernel for Pie {
             }
             return done;
         }
-        let half_vector = block.filter_geometry()[2] % 16 == 8;
-        #[cfg(target_arch = "xtensa")]
-        let projection = s3::convolution_bias(block, out.len(), half_vector)
-            .map(|bias| Projection::with_bias(&block.channels, bias));
-        #[cfg(target_arch = "riscv32")]
-        let projection = Projection::new(&block.channels, None);
-        let Some(mut params) = projection else {
-            #[cfg(target_arch = "xtensa")]
-            return s3::spatial_parts(block, out) || s3::pointwise_pixels(block, out);
-            #[cfg(target_arch = "riscv32")]
-            return false;
-        };
-        let depthwise = block.is_depthwise();
-        let direct3 = depthwise
-            && block.filter_geometry()[..2] == [3, 3]
-            && params.lookup.is_null()
-            && (block.channels.lut.is_none() || !params.needs_software_lut());
-        if direct3 {
-            return block.visit_strip_rows(out, |strip, dest, grid| {
-                params.set_strip(&strip, dest, true);
-                // Only complete 3x3 windows can repeat across rows.
-                // Each clipped edge is one horizontal or vertical run.
-                unsafe {
-                    if strip.rows == 3 && strip.columns == 3 {
-                        params.depth3(&strip, dest, grid, None);
-                    } else {
-                        debug_assert_eq!(grid.count, 1);
-                        params.depth_strip(&strip, dest);
-                    }
-                }
-            });
-        }
-        block.visit_batched_strips(out, |strip, dest| {
-            params.set_strip(&strip, dest, depthwise);
-            // The strip ends exactly after the last sixteen output lanes.
-            // Each step starts at the same clipped filter geometry.
-            unsafe {
-                if depthwise {
-                    params.depth_strip(&strip, dest);
-                } else if half_vector {
-                    nomi_point8in_strip16(
-                        &params,
-                        strip.input.as_ptr(),
-                        strip.weights.as_ptr(),
-                        dest.as_mut_ptr(),
-                    );
-                } else {
-                    params.dense_strip(&strip, dest);
-                }
-            }
-            if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
-                for cell in dest.chunks_mut(strip.output_pixel_stride) {
-                    for v in &mut cell[..16] {
-                        *v = table.apply(*v);
-                    }
-                }
-            }
-        })
+        aligned_projection(block, out)
     }
 
     #[inline(never)]
@@ -2043,6 +1986,70 @@ impl BlockKernel for Pie {
         }
         true
     }
+}
+
+// Direct strips and gathered patches need independent scratch. Keep
+// the strip parameters off the S3 worker stack while gathering.
+#[cfg_attr(target_arch = "xtensa", inline(never))]
+fn aligned_projection(block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
+    let half_vector = block.filter_geometry()[2] % 16 == 8;
+    #[cfg(target_arch = "xtensa")]
+    let projection = s3::convolution_bias(block, out.len(), half_vector)
+        .map(|bias| Projection::with_bias(&block.channels, bias));
+    #[cfg(target_arch = "riscv32")]
+    let projection = Projection::new(&block.channels, None);
+    let Some(mut params) = projection else {
+        #[cfg(target_arch = "xtensa")]
+        return s3::spatial_parts(block, out) || s3::pointwise_pixels(block, out);
+        #[cfg(target_arch = "riscv32")]
+        return false;
+    };
+    let depthwise = block.is_depthwise();
+    let direct3 = depthwise
+        && block.filter_geometry()[..2] == [3, 3]
+        && params.lookup.is_null()
+        && (block.channels.lut.is_none() || !params.needs_software_lut());
+    if direct3 {
+        return block.visit_strip_rows(out, |strip, dest, grid| {
+            params.set_strip(&strip, dest, true);
+            // Only complete 3x3 windows can repeat across rows.
+            // Each clipped edge is one horizontal or vertical run.
+            unsafe {
+                if strip.rows == 3 && strip.columns == 3 {
+                    params.depth3(&strip, dest, grid, None);
+                } else {
+                    debug_assert_eq!(grid.count, 1);
+                    params.depth_strip(&strip, dest);
+                }
+            }
+        });
+    }
+    block.visit_batched_strips(out, |strip, dest| {
+        params.set_strip(&strip, dest, depthwise);
+        // The strip ends exactly after the last sixteen output lanes.
+        // Each step starts at the same clipped filter geometry.
+        unsafe {
+            if depthwise {
+                params.depth_strip(&strip, dest);
+            } else if half_vector {
+                nomi_point8in_strip16(
+                    &params,
+                    strip.input.as_ptr(),
+                    strip.weights.as_ptr(),
+                    dest.as_mut_ptr(),
+                );
+            } else {
+                params.dense_strip(&strip, dest);
+            }
+        }
+        if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
+            for cell in dest.chunks_mut(strip.output_pixel_stride) {
+                for v in &mut cell[..16] {
+                    *v = table.apply(*v);
+                }
+            }
+        }
+    })
 }
 
 // Small dense filters with an unaligned pixel pitch cannot use direct strips.
