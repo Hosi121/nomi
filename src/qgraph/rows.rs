@@ -1579,6 +1579,71 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn deformable_sampling_zero_pads_each_neighbor_before_weighting() {
+        use crate::qgraph::detector::DetectorOp;
+        // Two full blocks and a two-channel tail. A coordinate of 0 or 8 lands
+        // half a pixel outside the first level. Later levels are nonzero.
+        let mut data = vec![];
+        for pixel in [-80i8, 40, 120, -40, 100, 100] {
+            for i in -1..8 {
+                data.extend([(pixel + i) as u8, (-pixel - i) as u8]);
+            }
+        }
+        let locations = data.len();
+        // (x, y, interpolated value at offset 0, fraction inside the image)
+        let cases = [
+            (4i16, 4i16, 10f32, 1.),
+            (0, 4, 10., 0.5),
+            (4, 0, -10., 0.5),
+            (8, 4, 0., 0.5),
+            (4, 8, 20., 0.5),
+            (0, 0, -20., 0.25),
+            (8, 8, -10., 0.25),
+            (-2, 4, 0., 0.),
+            (10, 4, 0., 0.),
+            (3, 5, 47.5, 1.),
+        ];
+        let mut expected = vec![];
+        for (x, y, base, coverage) in cases {
+            data.extend(x.to_le_bytes());
+            data.extend(y.to_le_bytes());
+            for i in -1..8 {
+                let value = (base + i as f32 * coverage).round_ties_even() as i16;
+                expected.extend(value.to_le_bytes());
+                expected.extend((-value).to_le_bytes());
+            }
+        }
+        let probs = data.len();
+        for _ in cases {
+            data.extend(1f32.to_le_bytes());
+        }
+        let n = data.len();
+        let size = expected.len();
+        data.resize(n + size, 0);
+        Op::Detector(DetectorOp::Deformable {
+            values: span(0, locations),
+            locations: span(locations, probs - locations),
+            probs: span(probs, n - probs),
+            dst: span(n, size),
+            levels: [[2, 2], [1, 1], [1, 1]],
+            points: [1, 0, 0],
+            heads: 1,
+            width: 18,
+            scales: [1., 0.125, 1.],
+        })
+        .execute_with(
+            &[],
+            Rounding::HalfEven,
+            bytemuck::cast_slice_mut(&mut data),
+            &Portable,
+            &Threads,
+        )
+        .unwrap();
+        assert_eq!(&data[n..], expected);
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn gated_norm_resets_scratch_and_keeps_the_absolute_input_row() {
         use crate::qgraph::detector::DetectorOp;
         // Two gains and two offsets, followed by a constant half gate.

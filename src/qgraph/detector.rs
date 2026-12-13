@@ -379,34 +379,47 @@ impl DetectorOp {
                                     {
                                         continue;
                                     }
-                                    let (ix, iy) = (libm::floorf(x) as i32, libm::floorf(y) as i32);
+                                    // The only negative cell still in the footprint is -1.
+                                    let cell = |v: f32| if v < 0. { -1 } else { v as i32 };
+                                    let (ix, iy) = (cell(x), cell(y));
                                     let (lx, rx) = (ix as f32 + 1. - x, x - ix as f32);
                                     let (ty, by) = (iy as f32 + 1. - y, y - iy as f32);
-                                    let taps = [
+                                    // Validate the neighbors once for the whole head. A missing
+                                    // neighbor contributes zero, even at the edge of a level.
+                                    let [(tl, a0), (bl, a1), (tr, a2), (br, a3)] = [
                                         (ix, iy, lx * ty),
                                         (ix, iy + 1, lx * by),
                                         (ix + 1, iy, rx * ty),
                                         (ix + 1, iy + 1, rx * by),
                                     ]
                                     .map(|(x, y, weight)| {
-                                        let idx = if (x as usize) < w && (y as usize) < h {
-                                            Some(
-                                                (base + y as usize * w + x as usize) * channels
-                                                    + head * width,
-                                            )
+                                        if (x as usize) < w && (y as usize) < h {
+                                            let i = (base + y as usize * w + x as usize) * channels
+                                                + head * width;
+                                            (&v[i..][..width], weight * scales[0])
                                         } else {
-                                            None
-                                        };
-                                        (idx, weight * scales[0])
-                                    });
-                                    for (c, sum) in acc[..width].iter_mut().enumerate() {
-                                        let mut value = 0.;
-                                        for (idx, weight) in taps {
-                                            if let Some(idx) = idx {
-                                                value += f32::from(v[idx + c] as i8) * weight;
-                                            }
+                                            (&[0; 64][..width], 0.)
                                         }
-                                        *sum += a * value;
+                                    });
+                                    // Use the same tap order for all independent channels.
+                                    let mix = |p: u8, q: u8, r: u8, s: u8| {
+                                        let mut value = f32::from(p as i8) * a0;
+                                        value += f32::from(q as i8) * a1;
+                                        value += f32::from(r as i8) * a2;
+                                        value += f32::from(s as i8) * a3;
+                                        a * value
+                                    };
+                                    let (blocks, tail) = acc[..width].as_chunks_mut::<8>();
+                                    for (i, sums) in blocks.iter_mut().enumerate() {
+                                        let [p, q, r, s] =
+                                            [tl, bl, tr, br].map(|v| &v[i * 8..][..8]);
+                                        for j in 0..8 {
+                                            sums[j] += mix(p[j], q[j], r[j], s[j]);
+                                        }
+                                    }
+                                    for (j, sum) in tail.iter_mut().enumerate() {
+                                        let c = blocks.len() * 8 + j;
+                                        *sum += mix(tl[c], bl[c], tr[c], br[c]);
                                     }
                                 }
                                 base += w * h;
