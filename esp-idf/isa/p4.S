@@ -454,40 +454,41 @@ nomi_depth3_strip16:
     esp.vld.128.ip q5, a2, 16
     esp.vld.128.ip q6, a2, 16
     esp.vld.128.ip q7, a2, 16
-    mv t6, a2
-    lw a7, 96(a0)
+    mv t0, a4
     lw t2, 88(a0)
-    lw t3, 100(a0)
-    sub t3, t3, a7
-    sub t3, t3, a7
+    add a4, a1, t2
+    add a5, a4, t2
     addi t4, a0, 64
     esp.vld.128.ip q3, t4, 0
     esp.movx.r.cfg t5
     andi t4, t5, -241
     ori t4, t4, 96
     esp.movx.w.cfg t4
-    lw a7, 116(a0)
-    lw a6, 108(a0)
-    lw t1, 104(a0)
-1:  mv t4, a0
-    esp.ld.qacc.l.l.128.ip t4, 16
-    esp.ld.qacc.l.h.128.ip t4, 16
-    esp.ld.qacc.h.l.128.ip t4, 16
-    esp.ld.qacc.h.h.128.ip t4, 0
-    add a4, a1, t2
-    add a5, a4, t2
-    mv a2, t6
     lw t4, 96(a0)
-    nomi_depth3_taps esp, a1, a4, a5, t4, a2
-    esp.srcmb.s8.q.qacc q0, q3, 1
+    lw t3, 100(a0)
+    sub t3, t3, t4
+    sub t3, t3, t4
+    lw t6, 104(a0)
+    addi t6, t6, 16
+    lw a7, 116(a0)
     beqz a7, 2f
-    esp.zero.q q1
-    esp.vmax.s8 q0, q0, q1
-2:  esp.vst.128.ip q0, a3, 16
-    beq a3, a6, 3f
-    add a3, a3, t1
-    add a1, a1, t3
-    j 1b
+    .irp relu,1,0
+        .if !\relu
+2:
+        .endif
+        esp.lp.setup 0, t0, 1f
+        nomi_repeat_bias
+        nomi_depth3_taps esp, a1, a4, a5, t4, a2, t3
+        esp.srcmb.s8.q.qacc q0, q3, 1
+        .if \relu
+            esp.zero.q q1
+            esp.vmax.s8 q0, q0, q1
+        .endif
+1:      esp.vst.128.xp q0, a3, t6
+        .if \relu
+            j 3f
+        .endif
+    .endr
 3:  esp.movx.w.cfg t5
     ret
     .size nomi_depth3_strip16, .-nomi_depth3_strip16

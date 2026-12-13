@@ -140,7 +140,13 @@ unsafe extern "C" {
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_single_2x2(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
-    fn nomi_depth3_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    fn nomi_depth3_strip16(
+        param: &Projection,
+        x: *const i8,
+        w: *const i8,
+        out: *mut i8,
+        pixels: usize,
+    );
     fn nomi_depth_s16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_depth_strip16_unaligned(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
@@ -1258,21 +1264,26 @@ impl BlockKernel for Pie {
             // Each step starts at the same clipped filter geometry.
             unsafe {
                 if depthwise {
-                    let kernel = if strip.rows == 3
+                    if strip.rows == 3
                         && strip.columns == 3
                         && strip.weight_row_stride == 48
                         && params.lookup.is_null()
                     {
-                        nomi_depth3_strip16
+                        nomi_depth3_strip16(
+                            &params,
+                            strip.input.as_ptr(),
+                            strip.weights.as_ptr(),
+                            dest.as_mut_ptr(),
+                            strip.pixels,
+                        );
                     } else {
-                        nomi_depth_strip16
-                    };
-                    kernel(
-                        &params,
-                        strip.input.as_ptr(),
-                        strip.weights.as_ptr(),
-                        dest.as_mut_ptr(),
-                    );
+                        nomi_depth_strip16(
+                            &params,
+                            strip.input.as_ptr(),
+                            strip.weights.as_ptr(),
+                            dest.as_mut_ptr(),
+                        );
+                    }
                 } else if half_vector {
                     nomi_point8in_strip16(
                         &params,
