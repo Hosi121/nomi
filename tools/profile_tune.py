@@ -1,0 +1,116 @@
+"""Measure each distinct pack once per input, then export one fixed choice."""
+
+import json
+import tempfile
+from argparse import Namespace
+from pathlib import Path
+
+from inference_profile import choose, require
+from int8_inputs import pattern_bytes
+from profile_matrix import real_inputs
+from verify_profile import CATALOG, capture, compile_pack, export_selection, reuse, sha
+
+
+def plans_for(args, model):
+    supported = model["host_plans"] if model else ["full", "small"]
+    plans = args.plans or supported
+    require(plans and len(set(plans)) == len(plans), "expected distinct plans")
+    require(not model or set(plans) <= set(supported), "unsupported plan for this catalog model")
+    require(
+        not args.reuse_full or (model and "full" in plans), "--reuse-full needs a pinned model and full plan"
+    )
+    # Prefer the existing full run if another plan emits exactly the same file.
+    return sorted(plans, key=lambda p: p != "full")
+
+
+def compile_candidates(args, plans):
+    """Compare the whole compiled pack, including the graph and all parameter bytes."""
+    candidates, aliases = {}, {}
+    with tempfile.TemporaryDirectory(prefix="nomi-candidates-") as tmp:
+        for plan in plans:
+            work = Path(tmp) / plan
+            work.mkdir()
+            pack, meta, _ = compile_pack(args.host, args.model, args.chip, plan, work)
+            digest = sha(pack.read_bytes())
+            if digest in candidates:
+                other, graph = candidates[digest]
+                require(graph == meta, "inconsistent graph for equivalent plans")
+                aliases[plan] = other
+                print(f"same pack: {plan} = {other}", flush=True)
+            else:
+                candidates[digest] = (plan, meta)
+    return candidates, aliases
+
+
+def tune(args):
+    """Selection always uses fixed. Optional holdouts can reject, never replace, the winner."""
+    require(not args.output.exists() or not any(args.output.iterdir()), "choose an empty output directory")
+    require(args.holdout or args.max_regret_pct is None, "--max-regret-pct requires --holdout")
+    require(
+        not args.reuse_full or len(args.reuse_full) == len(args.holdout) + 1,
+        "--reuse-full needs the fixed run followed by one run per holdout",
+    )
+    source, host = sha(args.model.read_bytes()), sha(args.host.read_bytes())
+    firmware = sha(args.image.read_bytes())
+    reference = sha(args.reference_image.read_bytes()) if args.reference_image else None
+    rows = json.loads(CATALOG.read_text())["models"]
+    model = next((r for r in rows if r["model_sha256"] == source), None)
+    require(
+        not model or Path(model["path"]).parent.name == args.chip, "catalog model belongs to another chip"
+    )
+    candidates, aliases = compile_candidates(args, plans_for(args, model))
+    first = next(iter(candidates.values()))[1]
+    size = first["input_bytes"]
+    fixed = sha(pattern_bytes("fixed", size, first["input_element_bytes"]))
+    inputs = [(None, fixed)]
+    pins = real_inputs(CATALOG.parent).get(source, {}) if args.reuse_full else {}
+    for path in args.holdout:
+        require(path.stat().st_size == size, f"expected {size} input bytes: {path}")
+        digest = sha(path.read_bytes())
+        require(digest not in {key for _, key in inputs}, f"repeated selection or holdout input: {path}")
+        require(not args.reuse_full or digest in pins, f"cannot reuse an unpinned holdout: {path}")
+        inputs.append((path, digest))
+
+    # Replay the reference only once per input. choose() checks the exact same
+    # inputs and outputs for the remaining plans before allowing publication.
+    train, test = [], []
+    for index, (pack, (plan, graph)) in enumerate(candidates.items()):
+        for n, (path, key) in enumerate(inputs):
+            run = Namespace(**vars(args))
+            run.plan, run.input = plan, path
+            run.output = args.output / plan / (f"holdout-{n}" if n else "fixed")
+            run.reference_image = args.reference_image if index == 0 else None
+            print(f"{plan} {run.output.name} {key[:12]}", flush=True)
+            if args.reuse_full and plan == "full":
+                run.output.parent.mkdir(parents=True, exist_ok=True)
+                pin = (key, pins[key][1]) if n else None
+                report = reuse(run, args.reuse_full[n], model, real_pin=pin)
+            else:
+                report = capture(run)
+            require(
+                report["model_sha256"] == source and report["host_sha256"] == host, "model or host changed"
+            )
+            require(report["nomi"]["firmware_sha256"] == firmware, "Nomi firmware changed during tuning")
+            if run.reference_image:
+                require(report["espdl"]["firmware_sha256"] == reference, "reference changed during tuning")
+            require(report["input_sha256"] == key, "input changed during tuning")
+            require(report["pack_sha256"] == pack and report["graph"] == graph, "pack changed during tuning")
+            (test if n else train).append(report)
+
+    def publish(report, decision):
+        params = Namespace(export=args.output / "selected", host=args.host, model=args.model)
+        decision["equivalent_plans"] = aliases
+        if args.reference_image:
+            decision["reference_plan"] = train[0]["plan"]
+            decision["reference_firmware_sha256"] = reference
+        export_selection(params, report, decision)
+
+    return choose(
+        train,
+        args.max_arena_bytes,
+        args.min_worker_stack_bytes,
+        test,
+        args.max_regret_pct,
+        max_pack=args.max_pack_bytes,
+        publish=publish,
+    )

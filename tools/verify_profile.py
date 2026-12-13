@@ -692,7 +692,13 @@ def main():
     batch.add_argument("--jobs", type=int, default=1, help="parallel simulators (default 1)")
     batch.add_argument("--filter", default="", help="substring in catalog paths")
     batch.set_defaults(input=None, expected=None, pattern="fixed", op=None)
-    for command in (run, batch, sweep):
+    tune = commands.add_parser("tune", help="measure distinct plans on fixed input, validate and export the winner")
+    tune.set_defaults(pattern="fixed", expected=None, op=None, check_ops=True, reference_ops=False)
+    tune.add_argument("--plans", nargs="+", choices=("full", "small", "stream"), help="default: catalog plans or full small")
+    tune.add_argument("--holdout", nargs="+", default=[], type=Path, help="other raw tensors to test the fixed choice")
+    tune.add_argument("--reuse-full", nargs="+", type=Path, help="verified full runs for fixed then each pinned holdout")
+    tune.add_argument("--max-regret-pct", type=float, help="maximum delay vs. the fastest eligible plan on each holdout")
+    for command in (run, batch, sweep, tune):
         command.add_argument("chip", choices=["s3", "p4"])
         if command == batch:
             command.add_argument("upstream", type=Path, help="pinned ESP-DL checkout")
@@ -700,12 +706,17 @@ def main():
             command.add_argument("model", type=Path, help="single-input .espdl model")
         command.add_argument("image", type=Path, help="tests/catalog Nomi merged-binary.bin")
         command.add_argument("output", type=Path, help="new or empty report directory")
-        command.add_argument("--plan", choices=["full", "small", "stream"], default="full")
+        if command != tune:
+            command.add_argument("--plan", choices=["full", "small", "stream"], default="full")
         command.add_argument("--cores", choices=["1", "2", "both"], default="both")
         command.add_argument("--esp-emu", default="esp-emu")
         command.add_argument("--timeout", type=int, default=1800, help="wall seconds per firmware")
         command.add_argument("--host", type=Path, default=ROOT / "target/release/nomi-host")
         if command == sweep:
+            continue
+        if command == tune:
+            command.add_argument("--reference-image", type=Path, help="verify ESP-DL once per input")
+            command.add_argument("--rounds", type=int, default=3, help="clean and instrumented rounds per mode, 1..100")
             continue
         command.add_argument("--reference-image", type=Path, help="also verify and time an ESP-DL catalog image")
         command.add_argument(
@@ -816,7 +827,7 @@ def main():
     priority = commands.add_parser("rank", help="rank operator costs across a verified fixed-input catalog")
     priority.add_argument("catalog", type=Path)
     priority.add_argument("--cores", type=int, choices=(1, 2), default=2)
-    for command in (run, batch, show, diff, pick):
+    for command in (run, batch, show, diff, pick, tune):
         command.add_argument("--max-arena-bytes", type=int, help="fail above this Nomi activation arena budget")
         command.add_argument("--max-pack-bytes", type=int, help="maximum bytes in the compiled Nomi pack")
         command.add_argument(
@@ -854,15 +865,22 @@ def main():
             return
         for budget in (args.max_arena_bytes, args.max_pack_bytes, args.min_worker_stack_bytes):
             require(budget is None or budget >= 0, "memory limits must be nonnegative")
-        if args.command == "choose":
-            require(bool(args.export) == bool(args.model), "provide --model and --export together")
-            require(not args.host or args.export, "--host requires --export")
-            args.host = args.host or ROOT / "target/release/nomi-host"
+        if args.command in ("choose", "tune"):
             limit = args.max_regret_pct
             require(
                 limit is None or (math.isfinite(limit) and limit >= 0),
                 "--max-regret-pct must be finite and nonnegative",
             )
+        if args.command == "tune":
+            from profile_tune import tune as measure_plans
+
+            require(1 <= args.rounds <= 100 and args.timeout > 0, "expected 1..100 rounds and positive timeout")
+            measure_plans(args)
+            return
+        if args.command == "choose":
+            require(bool(args.export) == bool(args.model), "provide --model and --export together")
+            require(not args.host or args.export, "--host requires --export")
+            args.host = args.host or ROOT / "target/release/nomi-host"
             choose(
                 [load(path) for path in args.reports],
                 args.max_arena_bytes,

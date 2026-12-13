@@ -235,6 +235,29 @@ INT8 の `Conv` と `AlignedConv` の間で単体比較をする場合は、グ�
 
 ## メモリの上限から構成を選び、計測したパックを書き出す
 
+### これから計測する場合
+
+`tune` は候補を変換し、同じパックになった候補をまとめてから、各候補の出力と全演算を照合する。固定入力で最速の構成を選び、別の入力でその選択を評価する。次は作業領域 310,000 バイト、パック 1 MiB、2 コア時のワーカーの空きスタック 512 バイトを条件にした例。
+
+```sh
+cat_model="$espdl/models/cat_detect/models/$chip/espdet_pico_224_224_cat.espdl"
+python3 tools/prepare_profile_photo.py "$cat_model" "$espdl/examples/cat_detect/main/cat.jpg" "$b/tune-cat.i8"
+python3 "$v" tune "$chip" "$cat_model" "$nomi" "$b/tuned-cat" \
+  --reference-image "$ref" --cores both --rounds 3 \
+  --max-arena-bytes 310000 --max-pack-bytes 1048576 --min-worker-stack-bytes 512 \
+  --holdout "$b/tune-cat.i8" --max-regret-pct 5
+```
+
+成功すると `$b/tuned-cat/selected/` にパック、配置表、選択理由が揃う。各候補の計測記録は `$b/tuned-cat/<プラン>/fixed/` と `holdout-1/` などに残り、`show` や `compare` で確認できる。予算に収まる候補がない場合や、写真での遅れが 5% を超える場合はパックを書き出さない。
+
+- カタログ掲載モデルでは登録された全プランを使う。その他のモデルでは `full` と `small` を試す。`--plans` で候補を指定できる。同じバイト列になったプランは `selection.json` の `equivalent_plans` に記録する。
+- `--reference-image` を付けると入力ごとに先頭の候補で ESP-DL を実行し、残りの候補にも同じ入出力の SHA-256 を要求する。参照実行のあるプランを `reference_plan` に記録する。
+- `--holdout` には量子化済みの入力ファイルを複数渡せる。カタログの固定入力と登録済みの写真・音声で `full` を計測済みなら、`--reuse-full` に固定入力、続いて採点用入力と同じ順で記録ディレクトリを渡す。元のログ、ビルド、計測条件、入出力を再検査する。
+
+### すでに候補ごとの計測記録がある場合
+
+`choose` は既存の記録を読み取る。次の手順では先に各候補の記録を個別に作成する。
+
 ```sh
 cat_model="$espdl/models/cat_detect/models/$chip/espdet_pico_224_224_cat.espdl"
 for plan in full small stream; do
