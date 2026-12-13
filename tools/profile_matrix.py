@@ -278,6 +278,58 @@ def show_estimates(estimates, top):
         )
 
 
+def matrix_dataset(rows, candidate, baseline, estimates):
+    """Group inputs for navigation. Only real inputs contribute to the model list and score."""
+    from profile_report import model_summary
+
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["model_sha256"]].append(row)
+    models = []
+    for series in grouped.values():
+        real = [r for r in series if r["real"]]
+        name = Path(real[0]["model"]).stem
+        inputs = []
+        synthetic = {r["input"]: r for r in series if not r["real"]}
+        for row in real + [synthetic[k] for k in PATTERNS]:
+            key = row["model_sha256"], row["input_sha256"]
+            report = candidate[key][1]
+            old = baseline[key][1] if baseline else None
+            entry = model_summary(report, row["cores"], old, row.get("comparison") == "incl. input")
+            entry.update(
+                name=name, input=row["input"], real=row["real"], delta=row["delta_vs_fixed_us"],
+                moved=row["moved_op"], moved_category=row["moved_category"],
+                moved_delta=row["moved_delta_us"], overlap=row["moved_ranges_overlap"],
+            )
+            inputs.append(entry)
+        models.append({
+            "name": name,
+            "inputs": inputs,
+            "clean": geometric_mean(r["nomi_us"] for r in real),
+            "espdl": geometric_mean(r["espdl_us"] for r in real),
+            "comparison": {
+                "percent": 100 * (1 / geometric_mean(r["baseline_speedup"] for r in real) - 1)
+            } if baseline else None,
+        })
+    first = rows[0]
+    report = candidate[first["model_sha256"], first["input_sha256"]][1]
+    real = [r for r in rows if r["real"]]
+    scores = ratios(real, "speedup")
+    return {
+        "name": "入力別の比較",
+        "chip": first["chip"], "core": first["cores"], "plan": first["plan"], "rounds": first["rounds"],
+        "target": report["nomi"]["target"], "emu": report["emulator"],
+        "models": models, "excluded": [], "inputs": len(rows), "real": len(real),
+        "priorities": [
+            [r["mean_share_pct"], r["category"], r["affected_models"], r["example_share_pct"] / 100,
+             Path(r["example_model"]).stem, r["example_op"], r["example_input"]]
+            for r in sorted(estimates, key=lambda e: (-e["mean_share_pct"], e["category"]))
+        ],
+        "wins": sum(x > 1 for x in scores.values()), "pairs": len(scores),
+        "ratio": geometric_mean(scores.values()), "baseline": bool(baseline),
+    }
+
+
 def audit(models, pins, sources, core):
     """Index only after checking coverage and duplicates on each side separately."""
     selected = {m["model_sha256"] for m in models}
@@ -412,9 +464,11 @@ def run_matrix(args):
         require(math.isfinite(factor) and factor > 1, "--estimate-op-speedup must be finite and greater than 1")
     if args.estimates_csv:
         require(factor is not None, "--estimates-csv requires --estimate-op-speedup")
-        require(not args.csv or args.csv.resolve() != args.estimates_csv.resolve(), "choose distinct CSV paths")
-        if args.estimates_csv.exists():
-            raise FileExistsError(args.estimates_csv)
+    paths = [path.resolve() for path in (args.csv, args.estimates_csv, args.html) if path]
+    require(len(paths) == len(set(paths)), "choose distinct output paths")
+    for path in paths:
+        if path.exists():
+            raise FileExistsError(path)
     limit = args.max_regression_pct
     require(
         args.baseline or not (limit is not None or args.allow_plan_change or args.require_new_firmware),
@@ -432,13 +486,20 @@ def run_matrix(args):
     ]
     pins = real_inputs(CATALOG.parent)
     rows, candidate = audit(models, pins, args.sources, args.cores)
+    baseline = None
     if args.baseline:
         _, baseline = audit(models, pins, args.baseline, args.cores)
         compare_matrices(rows, baseline, candidate, args.allow_plan_change, args.require_new_firmware)
     subsets = {chip: [r for r in rows if r["chip"] == chip] for chip in sorted({r["chip"] for r in rows})}
     estimates = {}
-    if factor is not None:
-        estimates = {chip: estimate_categories(subset, candidate, factor) for chip, subset in subsets.items()}
+    if factor is not None or args.html:
+        estimates = {chip: estimate_categories(subset, candidate, factor or 2) for chip, subset in subsets.items()}
+    if args.html:
+        from profile_report import write_html
+
+        write_html([
+            matrix_dataset(subset, candidate, baseline, estimates[chip]) for chip, subset in subsets.items()
+        ], args.html)
     for path, data in ((args.csv, rows), (args.estimates_csv, [r for group in estimates.values() for r in group])):
         if path:
             with path.open("x", newline="") as f:
@@ -448,7 +509,7 @@ def run_matrix(args):
     failed = []
     for chip, subset in subsets.items():
         wins, speedup = summarize(subset, args.top)
-        if estimates:
+        if factor is not None:
             show_estimates(estimates[chip], args.top)
         if args.baseline:
             summarize_changes(subset, args.top)

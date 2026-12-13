@@ -56,6 +56,14 @@ aside>div:first-child { padding: 16px; border-bottom: 1px solid var(--line) }
 #models i { font-style: normal; font-weight: 600; color: var(--accent) }
 article>section { padding: 20px 24px; border-bottom: 1px solid var(--line) }
 #scope { margin-top: 4px; color: var(--accent) }
+#inputNote { margin: 0 0 12px }
+#cases { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0 8px }
+#cases button { flex: 1 0 100px; border: 1px solid var(--line); border-radius: 6px; padding: 6px; background: white }
+#cases button:hover { background: var(--pale) }
+#cases button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: var(--tint) }
+#cases span { display: block; font-size: 13px }
+#variation button, #inputNote button { background: none; color: var(--accent); border: 0; padding: 0; text-decoration: underline; overflow-wrap: anywhere }
+#ops tr:focus { background: var(--tint) }
 #metrics { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 20px 0 12px }
 #metrics dd { font-size: 20px; font-weight: 650 }
 #metrics>div:first-child dd { color: var(--accent) }
@@ -129,6 +137,7 @@ footer { padding: 16px 0 24px }
 </div></header>
 <main>
   <div id="overview" class="line"><span id="target" class="note"></span><div id="totals" class="line"></div></div>
+  <p id="inputNote" class="note" hidden></p>
   <details id="issues" hidden><summary></summary><div></div></details>
   <details id="priorities">
     <summary>モデル全体で効果の大きい改善候補を見る</summary>
@@ -154,6 +163,8 @@ footer { padding: 16px 0 24px }
     <article>
       <section aria-live="polite">
         <h2 id="title"></h2><p id="scope" class="note"></p>
+        <div id="cases" role="group" aria-label="入力別の推論時間" hidden></div>
+        <p id="variation" class="note" hidden></p>
         <dl id="metrics"></dl><p id="range" class="note"></p>
         <details id="difference" hidden>
           <summary></summary>
@@ -244,13 +255,28 @@ const node = (parent, tag, text) => {
   return el;
 };
 const current = () => data[$("sets").selectedIndex];
+let selected;
 let model;
 let expanded;
 function showSet() {
   const d = current(), t = d.target;
   $("target").textContent = `ESP-EMU ${d.emu}　 ESP32-${d.chip.toUpperCase()}　 ${t.cpu_mhz} MHz　 ${t.psram_bytes/1048576} MiB　 ${d.core} コア　 ${d.plan}　 各 ${d.rounds} 回`;
   $("totals").replaceChildren();
-  node($("totals"), "b", `検証通過 ${d.models.length} / ${d.models.length+d.excluded.length}`);
+  $("inputNote").hidden = !d.inputs;
+  if (d.inputs) {
+    node($("totals"), "b", `検証通過 ${d.inputs} 入力`);
+    $("inputNote").textContent = `実入力 ${d.real} 件と合成入力 ${d.inputs-d.real} 件。モデル一覧と集計は実入力のみ。複数の音声はモデルごとに幾何平均を取ります。　`;
+    const runs = d.models.flatMap(m => m.inputs);
+    const slowest = runs.reduce((a,b) => a.espdl/a.clean <= b.espdl/b.clean ? a : b);
+    const changed = d.baseline && runs.reduce((a,b) => a.comparison.percent >= b.comparison.percent ? a : b);
+    const worse = changed && changed.comparison.percent > 0;
+    const run = worse ? changed : slowest;
+    const detail = worse ? `変更前からの最大増加 +${run.comparison.percent.toFixed(2)}%` : "最低速度比 " + speed(run);
+    const link = node($("inputNote"),"button",`全入力中の${detail}　${run.name} / ${run.input}`);
+    link.onclick = () => selectCase(run.name, run.input);
+  } else {
+    node($("totals"), "b", `検証通過 ${d.models.length} / ${d.models.length+d.excluded.length}`);
+  }
   if (d.pairs > 0) {
     node($("totals"), "b", `ESP-DL より高速 ${d.wins} / ${d.pairs}`);
     node($("totals"), "b", "速度比の幾何平均 " + d.ratio.toFixed(3) + "×");
@@ -271,25 +297,26 @@ function showSet() {
   $("priorities").hidden = d.models.length < 2;
   document.querySelector(".workspace").classList.toggle("single", d.models.length === 1);
   $("priorityRows").replaceChildren();
-  for (const [percent,category,count,share,name,index] of d.priorities) {
+  for (const [percent,category,count,share,name,index,input] of d.priorities) {
     const tr = node($("priorityRows"),"tr");
     for (const v of [category, count, percent.toFixed(1)+"%", (percent/2).toFixed(1)+"%"]) node(tr,"td",v);
     const example = node(node(tr,"td"),"button",name+"　#"+index+"　"+(100*share).toFixed(1)+"%");
     example.onclick = () => {
-      $("search").value = name;
-      $("priorities").open = false;
-      showList();
-      const b = Array.from($("models").children).find(el => el.firstChild.textContent === name);
-      b.click();
-      $("category").value = category;
-      showGroups();
-      showOps();
-      $("category").focus();
+      selectCase(name, input);
+      focusOp(category, index);
     };
   }
   $("search").value = "";
-  model = null;
+  selected = null;
   showList();
+}
+function selectCase(name, input) {
+  $("search").value = name;
+  $("priorities").open = false;
+  showList();
+  const b = Array.from($("models").children).find(el => el.firstChild.textContent === name);
+  showModel(current().models.find(m => m.name === name), b, input);
+  if (input) $("cases").querySelector("[aria-pressed=true]").focus();
 }
 function showList() {
   const query = $("search").value.toLowerCase();
@@ -313,15 +340,52 @@ function showList() {
     }
     const slower = m.espdl && m.espdl < m.clean;
     node(line, "i", (slower ? "ESP-DL が高速　" : "") + speed(m)).dataset.slower = !!slower;
-    button.setAttribute("aria-current", m === model);
+    button.setAttribute("aria-current", m === selected);
     button.onclick = () => showModel(m, button);
   }
-  if (rows.length && !rows.includes(model)) showModel(rows[0], $("models").firstChild);
+  if (rows.length && !rows.includes(selected)) showModel(rows[0], $("models").firstChild);
 }
-function showModel(m, button) {
+function focusOp(category, index) {
+  $("category").value = category;
+  showGroups();
+  showOps();
+  const row = Array.from($("ops").rows).find(el => el.dataset.index === String(index));
+  if (row) {
+    row.tabIndex = -1;
+    row.focus({preventScroll:true});
+    row.scrollIntoView({block:"center"});
+  }
+}
+function showModel(entry, button, input) {
+  selected = entry;
+  for (const b of $("models").children) b.setAttribute("aria-current", b === button);
+  $("cases").replaceChildren();
+  $("cases").hidden = $("variation").hidden = !entry.inputs;
+  if (!entry.inputs) return showRun(entry);
+  const labels = {photo:"写真", fixed:"固定", random:"乱数", edges:"両極値", zeros:"ゼロ"};
+  for (const run of entry.inputs) {
+    const b = node($("cases"), "button");
+    node(b,"b",labels[run.input] || run.input);
+    node(b,"span",ms(run.clean)+" ms");
+    b.onclick = () => showRun(run);
+  }
+  showRun(entry.inputs.find(r => r.input === input) || entry.inputs[0]);
+}
+function showRun(m) {
   model = m;
   expanded = false;
-  for (const b of $("models").children) b.setAttribute("aria-current", b === button);
+  if (selected.inputs) {
+    Array.from($("cases").children).forEach((b,i) => b.setAttribute("aria-pressed",selected.inputs[i] === m));
+    $("variation").textContent = m.input === "fixed"
+      ? "固定入力を基準に、ほかの入力で変化した演算を調べられます。"
+      : `固定入力との推論時間差　${signed(m.delta,ms)} ms`;
+    if (m.moved !== "") {
+      const link = node($("variation"),"button",`中央値の差が最大の演算 #${m.moved}　${signed(m.moved_delta,ms)} ms`);
+      link.onclick = () => focusOp(m.moved_category, m.moved);
+      link.before("　");
+      if (m.overlap) link.after("（計測範囲に重なりあり）");
+    }
+  }
   $("title").textContent = m.name + (m.isolated === null ? "" : "　単体 #" + m.isolated);
   const agreement = m.checked ? `全 ${m.ops.length} 演算の出力がホストと一致` : "最終出力がホストと一致";
   $("scope").textContent = `${m.input}　 ${agreement}` + (m.espdl ? "　 最終出力が ESP-DL と一致" : "");
@@ -513,6 +577,7 @@ function showOps() {
   $("ops").parentNode.parentNode.scrollTop = 0;
   for (const [i,name,shape,us,lo,hi,rate,offset,size,paired,delta] of ops) {
     const tr = node($("ops"),"tr");
+    tr.dataset.index = i;
     node(node(tr,"td"),"code",name === "ReadInput" ? "#"+i : "--op "+i);
     const td = node(tr,"td",name);
     node(td,"small",shape);

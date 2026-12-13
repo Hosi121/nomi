@@ -19,6 +19,7 @@ from profile_matrix import (
     collect,
     compare_matrices,
     estimate_categories,
+    matrix_dataset,
     pattern_hashes,
     real_inputs,
     run_matrix,
@@ -202,6 +203,33 @@ class MatrixTests(unittest.TestCase):
         self.assertAlmostEqual(conv["measured_speedup"], 0.9**0.5)
         self.assertAlmostEqual(conv["estimated_speedup"], (0.9 * 140 / 80) ** 0.5)
 
+    def test_html_groups_real_inputs_and_links_to_the_matching_case(self):
+        # The log's free-form model label must not replace the pinned name.
+        for index, (path, report) in enumerate(self.series[:2]):
+            report = deepcopy(report)
+            digest = "89"[index] * 64
+            report["input_sha256"] = report["nomi"]["input_sha256"] = report["espdl"]["input_sha256"] = digest
+            self.pins["e" * 64][digest] = (f"clip-{index}", "c" * 64)
+            for frame in report["nomi"]["samples"]:
+                if frame["cores"] == 2:
+                    if frame["kind"] == "clean":
+                        frame["us"] *= 2 ** (index + 1)
+                    if frame["kind"] == "ops":
+                        frame["ops_us"][0] += index * 10
+            self.series.append((Path(digest), report))
+        rows = self.measure()
+        inputs = {(r["model_sha256"], r["input_sha256"]): (p, r) for p, r in self.series}
+        data = matrix_dataset(rows, inputs, None, estimate_categories(rows, inputs, 2))
+        self.assertEqual((data["pairs"], data["inputs"], data["real"]), (1, 7, 3))
+        self.assertAlmostEqual(data["ratio"], 0.5)
+        model, = data["models"]
+        self.assertEqual(model["name"], "model")
+        self.assertAlmostEqual(model["clean"], 240)
+        self.assertEqual([s["input"] for s in model["inputs"][:3]], ["clip-0", "clip-1", "photo"])
+        self.assertEqual(data["priorities"][0][-3:], ["model", 0, "clip-1"])
+        self.assertEqual(model["inputs"][1]["moved"], 0)
+        self.assertEqual(model["inputs"][1]["moved_delta"], 10)
+
     def options(self, root):
         return Namespace(
             sources=[root],
@@ -212,6 +240,7 @@ class MatrixTests(unittest.TestCase):
             min_speedup=0,
             min_win_rate=0,
             csv=root / "matrix.csv",
+            html=None,
             baseline=None,
             require_new_firmware=False,
             allow_plan_change=False,
@@ -296,9 +325,11 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "require --baseline"):
                     run_matrix(args)
                 args.baseline = [old]
+                args.html = root / "matrix.html"
                 with self.assertRaisesRegex(ValueError, "nomi UART"):
                     run_matrix(args)
                 self.assertFalse(args.csv.exists())
+                self.assertFalse(args.html.exists())
                 log = directory / "nomi.log"
                 lines = log.read_text()
                 for t in (120, 121, 115):
@@ -310,6 +341,14 @@ class MatrixTests(unittest.TestCase):
                 rows = list(csv.DictReader(args.csv.read_text().splitlines()))
                 fixed = next(r for r in rows if r["input"] == "fixed")
                 self.assertEqual((fixed["comparison"], fixed["change_us"]), ("clean", "12"))
+                data, = json.loads(
+                    args.html.read_text().split('id="captures" type="application/json">', 1)[1].split("</script>", 1)[0]
+                )
+                self.assertEqual(data["inputs"], 5)
+                model, = data["models"]
+                self.assertEqual(model["comparison"]["percent"], 0)
+                self.assertEqual(model["inputs"][1]["comparison"]["percent"], 10)
+                args.html = None
                 args.csv = None
                 args.max_regression_pct = 10
                 run_matrix(args)
@@ -337,6 +376,8 @@ class MatrixTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "greater than 1"):
                         run_matrix(args)
                 args.estimate_op_speedup = 2
+                with patch.object(args, "html", args.csv), self.assertRaisesRegex(ValueError, "distinct"):
+                    run_matrix(args)
                 with patch.object(args, "estimates_csv", args.csv), self.assertRaisesRegex(ValueError, "distinct"):
                     run_matrix(args)
                 # The estimate exceeds the target. The measured result must still fail.

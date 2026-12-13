@@ -186,6 +186,10 @@ def export_html(sources, core, output, baselines=None, allow_plan_change=False):
         dataset(source, core, baselines[i] if i < len(baselines) else None, allow_plan_change)
         for i, source in enumerate(sources)
     ]
+    write_html(data, output)
+
+
+def write_html(data, output):
     # Keep even user-supplied filenames inside the inert JSON script element.
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")

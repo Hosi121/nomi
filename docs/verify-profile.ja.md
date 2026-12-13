@@ -386,8 +386,11 @@ HTML では先頭から順に比較元と対応づける。モデルを増減率
 `matrix` は保存した計測を使って、入力の欠落と速度目標を別々に判定する。たとえば P4 の話者照合だけなら、3 秒用と 6 秒用にそれぞれ公式 WAV 3 本と合成入力 4 種を用意し、同じビルドで合計 14 件を実行する。
 
 ```sh
-python3 "$v" matrix "$b/speaker-runs" --filter sv_tdnn_tiny --csv "$b/speaker.csv"
+python3 "$v" matrix "$b/speaker-runs" --filter sv_tdnn_tiny \
+  --csv "$b/speaker.csv" --html "$b/speaker.html"
 ```
+
+`--html` で入力別の時間を比べられる。上部のリンクから、全入力のうち ESP-DL に対する速度比が最も低い入力を開ける。`--baseline` と比べて遅くなった入力があれば、増加率が最大の入力を優先する。モデルを選び、写真、音声、合成入力のボタンを切り替えると演算の内訳も切り替わる。演算別の時間に差があれば、固定入力との中央値の差が最も大きい演算にリンクから移動できる。モデル一覧の時間と速度比は実入力だけで集計し、複数の音声はモデルごとに幾何平均を取る。
 
 - `--filter` は固定カタログのパスの部分一致。`--chip s3` または `--chip p4` も使える。指定しないと両チップの全件が必要。
 - 各ディレクトリ以下の `report.json` を読み、Nomi と ESP-DL の両方の UART ログを再解析する。`failure.json`、出力の不一致、入力の欠落や重複、同一チップ内の別ビルドの混入はエラー。別プランや別ビルドの計測は別ディレクトリで管理する。
@@ -444,7 +447,7 @@ do
     --bus "$bus" --audio-image "$b/wav/merged-binary.bin" --jobs 2 || exit 1
 done
 python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
-  --csv target/matrix.csv --min-speedup 1.2 --min-win-rate 0.9
+  --csv target/matrix.csv --html target/matrix.html --min-speedup 1.2 --min-win-rate 0.9
 ```
 
 まず `--filter human_face_detect_msr` で 1 件を試せる。話者照合を含まない場合は `--audio-image` を省略できる。`--prepare-only` で推論の比較を始める前にモデルと入力を確認できる。話者照合の前処理だけはこの段階でも ESP-EMU で実行する。音声の特徴量は ESP-DL の公式 WAV から、画像は固定した bus.jpg または ESP-DL のサンプルから [変換手順](../tools/prepare_profile_photo.py) に沿って作る。画像は一部に切り出しを含む。同じテンソルを使う速度比較であり、検出精度や話者の識別率は評価しない。

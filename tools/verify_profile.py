@@ -823,6 +823,7 @@ def main():
     matrix.add_argument("--filter", default="", help="substring in pinned catalog paths")
     matrix.add_argument("--cores", type=int, choices=(1, 2), default=2)
     matrix.add_argument("--csv", type=Path, help="new per-input CSV")
+    matrix.add_argument("--html", type=Path, help="new offline report with a selector for each verified input")
     matrix.add_argument(
         "--estimate-op-speedup", type=float, metavar="FACTOR",
         help="estimate the real-input score if one operator category at a time runs FACTOR times faster",
