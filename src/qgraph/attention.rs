@@ -59,12 +59,17 @@ fn precise(table: &[f32], distance: f32) -> f32 {
 
 #[inline(always)]
 fn exp_at(table: &[f32], i: usize, distance: f32) -> f32 {
-    let d = distance - i as f32 * (1. / 64.);
+    // i < 2048, so i / 64 is exact. Compute the negative residual
+    // directly since every polynomial step uses the same sign.
+    #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+    let r = nomi_esp_kernels::mul_sub(i as f32, 1. / 64., distance);
+    #[cfg(not(all(feature = "esp32p4-fp", target_arch = "riscv32")))]
+    let r = i as f32 * (1. / 64.) - distance;
     // The P4 softmax evaluates all three Horner steps with one rounding
     // each. One ulp here can move the output across a half-even tie.
-    let p = fused(-d, 1. / 6., 0.5);
-    let p = fused(-d, p, 1.);
-    table[i] * fused(-d, p, 1.)
+    let p = fused(r, 1. / 6., 0.5);
+    let p = fused(r, p, 1.);
+    table[i] * fused(r, p, 1.)
 }
 
 fn tile_weights(weights: &mut [u32], table: &[f32; 2048], peak: f32, mut sum: f32) -> f32 {

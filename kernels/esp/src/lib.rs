@@ -145,6 +145,20 @@ pub fn mul_add(w: f32, x: f32, sum: f32) -> f32 {
     result
 }
 
+/// Compute w*x - y with the same single rounding as the P4 multiply-add.
+#[cfg(all(feature = "p4", target_arch = "riscv32"))]
+#[inline(always)]
+pub fn mul_sub(w: f32, x: f32, y: f32) -> f32 {
+    let result: f32;
+    // Only FP registers are touched.
+    unsafe {
+        core::arch::asm!("fmsub.s {result}, {w}, {x}, {y}",
+            result = lateout(freg) result, w = in(freg) w, x = in(freg) x, y = in(freg) y,
+            options(pure, nomem, nostack));
+    }
+    result
+}
+
 /// Correctly rounded single-precision square root for P4 normalization.
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]
 #[inline(always)]
