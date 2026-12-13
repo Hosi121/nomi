@@ -616,13 +616,6 @@ def main():
     diff = commands.add_parser("compare", help="compare two verified measurements or two complete catalogs")
     diff.add_argument("baseline", type=Path)
     diff.add_argument("candidate", type=Path)
-    diff.add_argument("--allow-plan-change", action="store_true", help="compare different packs of the same model")
-    diff.add_argument(
-        "--require-new-firmware", action="store_true", help="fail if both Nomi firmware images have the same SHA-256"
-    )
-    diff.add_argument(
-        "--max-regression-pct", type=float, help="fail if any clean median regresses beyond this percent"
-    )
     pick = commands.add_parser("choose", help="choose the fastest measured plan and core count within budget")
     pick.add_argument("reports", nargs="+", type=Path, help="comparable reports from the same firmware and host")
     pick.add_argument(
@@ -650,7 +643,6 @@ def main():
     html.add_argument(
         "--baseline", nargs="+", type=Path, help="compare sources in order with these earlier measurements"
     )
-    html.add_argument("--allow-plan-change", action="store_true", help="compare different packs of the same model")
     matrix = commands.add_parser(
         "matrix", help="verify complete pinned real and synthetic inputs, summarize per chip"
     )
@@ -661,6 +653,20 @@ def main():
     matrix.add_argument("--filter", default="", help="substring in pinned catalog paths")
     matrix.add_argument("--cores", type=int, choices=(1, 2), default=2)
     matrix.add_argument("--csv", type=Path, help="new per-input CSV")
+    matrix.add_argument(
+        "--baseline", nargs="+", type=Path, help="compare to a complete earlier matrix by model and input digest"
+    )
+    for command in (diff, html, matrix):
+        command.add_argument(
+            "--allow-plan-change", action="store_true", help="compare different packs of the same model"
+        )
+    for command in (diff, matrix):
+        command.add_argument(
+            "--require-new-firmware", action="store_true", help="fail if the Nomi firmware SHA-256 is unchanged"
+        )
+        command.add_argument(
+            "--max-regression-pct", type=float, help="fail if any compared median regresses beyond this percent"
+        )
     matrix.add_argument(
         "--min-speedup", type=float, default=0, help="minimum real-input geometric mean per chip"
     )

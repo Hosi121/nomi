@@ -7,13 +7,21 @@ import tempfile
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
 from inference_profile import validate
 from prepare_profile_photo import example
-from profile_matrix import captures, collect, pattern_hashes, run_matrix, summarize
+from profile_matrix import (
+    captures,
+    collect,
+    compare_matrices,
+    pattern_hashes,
+    run_matrix,
+    summarize,
+)
 from run_profile_matrix import run_one, workloads
 from test_verify_profile import paired_fixture, reference_uart, uart
 from verify_profile import reuse
@@ -145,22 +153,123 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(win_rate, 0.5)
         self.assertAlmostEqual(speed, 2)
 
+    def options(self, root):
+        return Namespace(
+            sources=[root],
+            top=1,
+            cores=2,
+            chip="s3",
+            filter="model.espdl",
+            min_speedup=0,
+            min_win_rate=0,
+            csv=root / "matrix.csv",
+            baseline=None,
+            require_new_firmware=False,
+            allow_plan_change=False,
+            max_regression_pct=None,
+        )
+
+    def test_comparison_requires_unchanged_reference_and_matching_protocol(self):
+        rows = self.measure()
+        baseline = {(r["model_sha256"], r["input_sha256"]): (p, r) for p, r in self.series}
+        other = deepcopy(baseline)
+        with self.assertRaisesRegex(ValueError, "same Nomi firmware"):
+            compare_matrices(rows, baseline, other, False, True)
+        r = other["e" * 64, self.photo][1]
+        for record, key, new in (
+            (r["espdl"], "firmware_sha256", "0" * 64),
+            (r["espdl"], "target", {}),
+            (r, "emulator_sha256", "0" * 64),
+            (r, "op_sha256", []),
+        ):
+            with patch.dict(record, {key: new}), self.assertRaises(ValueError):
+                compare_matrices(rows, baseline, other, True, False)
+        with self.assertRaisesRegex(ValueError, "incomparable matrix inputs"):
+            compare_matrices(rows, baseline, {}, True, False)
+
+    def test_repacking_uses_staged_times_and_skips_operator_matching(self):
+        rows = self.measure()
+        baseline = {(r["model_sha256"], r["input_sha256"]): (p, r) for p, r in self.series}
+        other = deepcopy(baseline)
+        for _, r in other.values():
+            r["pack_sha256"] = "7" * 64
+            for frame in r["nomi"]["samples"]:
+                frame["input_us"] += 8
+                if frame["kind"] == "ops":
+                    frame["ops_us"][1] -= 4
+        with self.assertRaisesRegex(ValueError, "pack or plan"):
+            compare_matrices(rows, baseline, other, False, False)
+        compare_matrices(rows, baseline, other, True, False)
+        for r in rows:
+            self.assertEqual(
+                (r["comparison"], r["before_us"], r["after_us"]),
+                ("incl. input", 130, 138),
+            )
+            self.assertEqual((r["changed_category"], r["category_change_us"]), ("Wide.Lookup", -4))
+            self.assertEqual(r["changed_op"], "")
+            self.assertFalse(r["ranges_overlap"])
+
+    def test_baseline_verifies_both_log_sets_before_checking_synthetic_regressions(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            old, new = root / "old", root / "new"
+            old.mkdir()
+            new.mkdir()
+            self.write(old)
+            for _, report in self.series:
+                report["nomi"]["firmware_sha256"] = "2" * 64
+            self.write(new)
+            # Change the fixed sample only. Both its report and UART must agree.
+            directory = new / self.series[0][0]
+            path = directory / "report.json"
+            r = json.loads(path.read_text())
+            for frame in r["nomi"]["samples"]:
+                if frame["cores"] == 2 and frame["kind"] == "clean":
+                    frame["us"] += 12
+            path.write_text(json.dumps(r))
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"models": [self.model]}))
+            args = self.options(new)
+            args.max_regression_pct = 9.9
+            args.require_new_firmware = True
+            with (
+                patch("profile_matrix.CATALOG", catalog),
+                patch("profile_matrix.real_inputs", return_value=self.pins),
+            ):
+                with self.assertRaisesRegex(ValueError, "require --baseline"):
+                    run_matrix(args)
+                args.baseline = [old]
+                with self.assertRaisesRegex(ValueError, "nomi UART"):
+                    run_matrix(args)
+                self.assertFalse(args.csv.exists())
+                log = directory / "nomi.log"
+                lines = log.read_text()
+                for t in (120, 121, 115):
+                    lines = lines.replace(f"kind=clean us={t} ", f"kind=clean us={t + 12} ")
+                log.write_text(lines)
+                directory.rename(new / "unrelated-name")
+                with self.assertRaisesRegex(ValueError, "fixed.*10.000%"):
+                    run_matrix(args)
+                rows = list(csv.DictReader(args.csv.read_text().splitlines()))
+                fixed = next(r for r in rows if r["input"] == "fixed")
+                self.assertEqual((fixed["comparison"], fixed["change_us"]), ("clean", "12"))
+                args.csv = None
+                args.max_regression_pct = 10
+                run_matrix(args)
+                (old / self.photo / "nomi.log").unlink()
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    run_matrix(args)
+
     def test_thresholds_after_validation_and_exclusive_csv(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp)
             self.write(root)
             catalog = root / "catalog.json"
             catalog.write_text(json.dumps({"models": [self.model]}))
-            args = Namespace(
-                sources=[root],
-                top=1,
-                cores=2,
-                chip="s3",
-                filter="model.espdl",
-                min_speedup=1.2,
-                min_win_rate=0.9,
-                csv=root / "matrix.csv",
-            )
+            args = self.options(root)
+            args.min_speedup, args.min_win_rate = 1.2, 0.9
             with (
                 patch("profile_matrix.CATALOG", catalog),
                 patch("profile_matrix.real_inputs", return_value=self.pins),

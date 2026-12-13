@@ -10,13 +10,17 @@ from pathlib import Path
 from statistics import geometric_mean, median
 
 from inference_profile import (
+    comparable,
     describe,
     durations,
+    groups,
     load,
     operator_samples,
+    profile,
     reference_us,
     require,
     same_plan,
+    samples,
     stack_free,
     staged,
 )
@@ -200,6 +204,102 @@ def ratios(rows, field):
     return {key: geometric_mean(values) for key, values in per_model.items()}
 
 
+def audit(models, pins, sources, core):
+    """Index only after checking coverage and duplicates on each side separately."""
+    selected = {m["model_sha256"] for m in models}
+    reports = [(p, r) for p, r in captures(sources) if r["model_sha256"] in selected]
+    rows = collect(models, pins, reports, core)
+    return rows, {(r["model_sha256"], r["input_sha256"]): (p, r) for p, r in reports}
+
+
+def timing_change(before, after, core, same_pack, include_input):
+    def times(report):
+        return [r["us"] + (r["input_us"] if include_input else 0) for r in samples(report, core, "clean")]
+
+    left, right = times(before), times(after)
+    old, new = median(left), median(right)
+    # Compare real instrumented frames. Operator indices are meaningful
+    # only for the exact same graph. Categories survive fusion/repacking.
+    a, b = groups(before, core), groups(after, core)
+    changes = {k: b.get(k, 0) - a.get(k, 0) for k in sorted(a.keys() | b.keys())}
+    category = max(changes, key=lambda k: abs(changes[k]))
+    op = delta = ""
+    if same_pack:
+        x, y = (profile(r, core)["ops_us"] for r in (before, after))
+        diffs = [v - u for u, v in zip(x, y, strict=True)]
+        i = max(range(len(diffs)), key=lambda i: abs(diffs[i]))
+        if diffs[i]:
+            op, delta = i, diffs[i]
+    return {
+        "comparison": "incl. input" if include_input else "clean",
+        "before_us": old,
+        "after_us": new,
+        "change_us": new - old,
+        "change_pct": 100 * (new - old) / old,
+        "baseline_speedup": old / new,
+        "ranges_overlap": min(left) <= max(right) and min(right) <= max(left),
+        "changed_category": category if changes[category] else "",
+        "category_change_us": changes[category],
+        "changed_op": op,
+        "op_change_us": delta,
+        "arena_change_bytes": after["graph"]["arena_bytes"] - before["graph"]["arena_bytes"],
+        "stack_free_change_bytes": stack_free(after) - stack_free(before) if core == 2 else "",
+        "baseline_plan": before["plan"],
+        "baseline_pack_sha256": before["pack_sha256"],
+        "baseline_firmware_sha256": before["nomi"]["firmware_sha256"],
+        "baseline_host_sha256": before["host_sha256"],
+    }
+
+
+def compare_matrices(rows, baseline, candidate, allow_plan_change, require_new):
+    require(baseline.keys() == candidate.keys(), "incomparable matrix inputs")
+    staged_chips = set()
+    same = {}
+    for key, (path, after) in candidate.items():
+        _, before = baseline[key]
+        same[key] = comparable(before, after, allow_plan_change)
+        for field in ("target", "firmware_sha256"):
+            require(
+                before["espdl"][field] == after["espdl"][field],
+                f"changed ESP-DL {field}: {path}",
+            )
+        require(
+            not require_new or before["nomi"]["firmware_sha256"] != after["nomi"]["firmware_sha256"],
+            f"same Nomi firmware: {path}",
+        )
+        if not same[key] or before["plan"] != after["plan"]:
+            staged_chips.add(after["chip"])
+    for row in rows:
+        key = row["model_sha256"], row["input_sha256"]
+        path, before = baseline[key]
+        _, after = candidate[key]
+        row.update(timing_change(before, after, row["cores"], same[key], row["chip"] in staged_chips))
+        row["baseline_directory"] = str(path)
+
+
+def summarize_changes(rows, top):
+    scores = ratios([r for r in rows if r["real"]], "baseline_speedup")
+    regressions = [r for r in rows if r["change_us"] > 0]
+    print(
+        f"  vs baseline ({rows[0]['comparison']})  {sum(v > 1 for v in scores.values())}/{len(scores)} "
+        f"real-input model wins | before/after {geometric_mean(scores.values()):.4f}x | "
+        f"{len(regressions)}/{len(rows)} slower inputs"
+    )
+    gains = [r for r in rows if r["real"] and r["change_us"] < 0]
+    for row in (
+        sorted(regressions, key=lambda r: -r["change_pct"])[:top]
+        + sorted(gains, key=lambda r: r["change_us"])[:top]
+    ):
+        overlap = " (ranges overlap)" if row["ranges_overlap"] else ""
+        change = ""
+        if row["changed_category"]:
+            change = f" | largest group change {row['changed_category']} {row['category_change_us'] / 1000:+.3f} ms (instrumented)"
+        print(
+            f"  {row['change_pct']:+.2f}% {row['model']} {row['input']} | "
+            f"{row['before_us'] / 1000:.3f} -> {row['after_us'] / 1000:.3f} ms{overlap}{change}"
+        )
+
+
 def summarize(rows, top):
     real = [r for r in rows if r["real"]]
     synthetic = [r for r in rows if not r["real"]]
@@ -226,15 +326,35 @@ def summarize(rows, top):
 
 
 def run_matrix(args):
-    for value, label in ((args.min_speedup, "--min-speedup"), (args.min_win_rate, "--min-win-rate")):
-        require(math.isfinite(value) and value >= 0, f"{label} must be finite and nonnegative")
+    for value, label in (
+        (args.min_speedup, "--min-speedup"),
+        (args.min_win_rate, "--min-win-rate"),
+    ):
+        require(
+            math.isfinite(value) and value >= 0,
+            f"{label} must be finite and nonnegative",
+        )
     require(args.min_win_rate <= 1, "--min-win-rate is a fraction from 0 to 1")
+    limit = args.max_regression_pct
+    require(
+        args.baseline or not (limit is not None or args.allow_plan_change or args.require_new_firmware),
+        "matrix comparison options require --baseline",
+    )
+    if limit is not None:
+        require(
+            math.isfinite(limit) and limit >= 0,
+            "--max-regression-pct must be finite and nonnegative",
+        )
     models = [
         m
         for m in json.loads(CATALOG.read_text())["models"]
         if (not args.chip or Path(m["path"]).parent.name == args.chip) and args.filter in m["path"]
     ]
-    rows = collect(models, real_inputs(CATALOG.parent), captures(args.sources), args.cores)
+    pins = real_inputs(CATALOG.parent)
+    rows, candidate = audit(models, pins, args.sources, args.cores)
+    if args.baseline:
+        _, baseline = audit(models, pins, args.baseline, args.cores)
+        compare_matrices(rows, baseline, candidate, args.allow_plan_change, args.require_new_firmware)
     if args.csv:
         with args.csv.open("x", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=rows[0].keys())
@@ -242,7 +362,19 @@ def run_matrix(args):
             writer.writerows(rows)
     failed = []
     for chip in sorted({r["chip"] for r in rows}):
-        wins, speedup = summarize([r for r in rows if r["chip"] == chip], args.top)
+        subset = [r for r in rows if r["chip"] == chip]
+        wins, speedup = summarize(subset, args.top)
+        if args.baseline:
+            summarize_changes(subset, args.top)
         if wins < args.min_win_rate or speedup < args.min_speedup:
             failed.append(chip)
-    require(not failed, "real-input target missed on " + ", ".join(failed))
+    problems = ["real-input target missed on " + ", ".join(failed)] if failed else []
+    if limit is not None:
+        slower = [r for r in rows if r["change_pct"] > limit]
+        if slower:
+            worst = max(slower, key=lambda r: r["change_pct"])
+            problems.append(
+                f"{len(slower)} inputs exceed {limit:g}% regression, worst: {worst['chip']} "
+                f"{worst['model']} {worst['input']} (+{worst['change_pct']:.3f}%)"
+            )
+    require(not problems, "\n".join(problems))

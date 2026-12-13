@@ -252,6 +252,22 @@ python3 "$v" matrix "$b/speaker-runs" --filter sv_tdnn_tiny --csv "$b/speaker.cs
 
 CSV の `delta_vs_fixed_us` は同一モデルの固定入力に対する推論時間の差。正なら遅くなった。`hot_op` はその入力で最も時間がかかった演算、`moved_op` は固定入力から中央値の変化が最も大きい演算。変化がなければ空欄。`moved_ranges_overlap` が真なら両者の標本範囲が重なる。演算別の値は計測付き実行で得た調査用の値なので、採否は計測用フックを外した全体時間で決める。
 
+### 一括で変更前後を比べる
+
+例えば P4 の顔検出 MSR で、ファームの更新によって時間が延びた入力がないかを調べる。
+
+```sh
+python3 "$v" matrix "$b/after" --baseline "$b/before" \
+  --chip p4 --filter human_face_detect_msr --require-new-firmware \
+  --max-regression-pct 2 --csv "$b/msr-change.csv"
+```
+
+両方の計測を独立に検証してから、モデルと入力の SHA-256 で対応づける。ESP-DL のファーム、シミュレータ、対象チップ、クロック、コア数、反復数、出力が一致することを確認する。`--require-new-firmware` は、古い Nomi ファームを両方に指定するミスを検出する。
+
+通常は推論時間を比較する。パックやプランの変更を許す場合は `--allow-plan-change` を付ける。いずれかが変わったチップでは、全件とも入力の読み込みを含む時間で比較する。パックが変わった行では、演算番号を対応づけず、種類別の時間差を表示する。
+
+上の例では合成入力を含む 1 件でも中央値が 2% を超えて延びると、CSV を保存してエラー終了する。2% は指定例。CSV の `change_us` は変更後から変更前を引いた値で、負の値が短縮を示す。`ranges_overlap` は反復の最小値から最大値までの範囲が重なることを表す。原因を調べるときは `changed_category` と `changed_op` で差の大きい種類と演算を特定し、`baseline_directory` と `directory` を `compare` に渡す。演算別の時間は別の計測回から取得するため、差の合計と通常推論の差は一致しない場合がある。
+
 ### 入力を作って同じ条件で測り直す
 
 [一括実行スクリプト](../tools/run_profile_matrix.py) はチップごとに使う。上の共通ファームを S3 と P4 の両方で用意し、P4 では話者照合の前処理ファームもビルドする。画像の再作成には NumPy と Pillow が必要。入力は NumPy 2.4.2 と Pillow 12.1.1 で確認した。
