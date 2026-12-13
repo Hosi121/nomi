@@ -1359,6 +1359,16 @@ nomi_rne_end \name
 
 // INT16 samples times INT8 coefficients. Expand two sets of eight
 // coefficients per load. No expanded copy is needed in flash or RAM.
+.macro nomi_w8_taps
+    .irp lane,0,2,4
+        esp.vldext.s8.ip q1, q2, a2, 16
+        esp.vsmulas.s16.qacc q1, q0, \lane
+        esp.vsmulas.s16.qacc q2, q0, (\lane+1)
+    .endr
+    esp.vldext.s8.ip q1, q2, a2, 16
+    esp.vsmulas.s16.qacc q1, q0, 6
+.endm
+
 .macro nomi_packed_s16_w8 name, words
 nomi_rne_begin \name
     nomi_proj16_params
@@ -1367,6 +1377,28 @@ nomi_rne_begin \name
     mv t6, a2
     .option push
     .option norvc
+    // For aligned rows with two or more complete input vectors the
+    // final MAC of each group can also fetch the next eight samples.
+    or t3, a1, t0
+    or t3, t3, t4
+    andi t3, t3, 15
+    bnez t3, 1f
+    li t3, 4
+    bltu a4, t3, 1f
+    srli a4, a4, 1
+    addi a4, a4, -1
+    esp.lp.setup 1, t2, 4f
+    mv a2, t6
+    nomi_repeat_bias
+    esp.vld.128.ip q0, a1, 16
+    esp.lp.setup 0, a4, 2f
+    nomi_w8_taps
+2:  esp.vsmulas.s16.qacc.ld.incp q0, a1, q2, q0, 7
+    nomi_w8_taps
+    esp.vsmulas.s16.qacc q2, q0, 7
+    nomi_proj16_store \words
+    j 5f
+1:
     esp.lp.setup 1, t2, 4f
     mv a2, t6
     nomi_repeat_bias
@@ -1379,6 +1411,7 @@ nomi_rne_begin \name
     esp.vsmulas.s16.qacc q1, q0, 2
 2:  esp.vsmulas.s16.qacc q2, q0, 3
     nomi_proj16_store \words
+5:
     .option pop
 nomi_rne_end \name
 .endm
