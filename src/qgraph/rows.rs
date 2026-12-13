@@ -397,6 +397,60 @@ mod tests {
     }
 
     #[test]
+    fn scale_blocks_check_every_shift_byte_and_ignore_inactive_lanes() {
+        use crate::qgraph::scales;
+
+        for rounding in [Rounding::HalfUp, Rounding::HalfEven] {
+            for n in 1..=16 {
+                for index in 0..n {
+                    for shift in i8::MIN..=i8::MAX {
+                        let mut shifts = [7; 16];
+                        shifts[index] = shift;
+                        shifts[n..].fill(i8::MIN);
+                        let result = scales(&[0; 16][..n], &shifts, 9, rounding);
+                        if !(-31..=31).contains(&shift) {
+                            assert!(matches!(result, Err(Error::InvalidQuantization)));
+                            continue;
+                        }
+                        let checked = result.unwrap();
+                        let live = &shifts[..n];
+                        assert_eq!(&checked.shifts.0[..n], live);
+                        assert!(checked.shifts.0[n..].iter().all(|&s| s == live[0]));
+                        assert_eq!(checked.right_only, live.iter().all(|&s| s >= 0));
+                        let uniform = rounding == Rounding::HalfUp
+                            && live[0] > 0
+                            && live.iter().all(|&s| s == live[0]);
+                        assert_eq!(
+                            checked.uniform_half_up,
+                            uniform.then_some((live[0] - 1) as u8)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scale_blocks_check_both_bias_bounds_for_each_lane() {
+        use crate::qgraph::scales;
+
+        let max_taps = i32::MAX as usize / 16384;
+        for taps in [1, 9, 768, max_taps] {
+            let room = i32::MAX - (taps * 16384) as i32;
+            for lane in 0..16 {
+                for bias in [i32::MIN, -room - 1, -room, room, room + 1, i32::MAX] {
+                    let mut values = [0; 16];
+                    values[lane] = bias;
+                    let result = scales(&values, &[7; 16], taps, Rounding::HalfUp);
+                    assert_eq!(result.is_ok(), (-room..=room).contains(&bias));
+                }
+            }
+        }
+        assert!(scales(&[i32::MIN; 16], &[7; 16], 0, Rounding::HalfEven).is_ok());
+        assert!(scales(&[0; 16], &[7; 16], max_taps + 1, Rounding::HalfEven).is_err());
+    }
+
+    #[test]
     fn split_channel_scales_and_integer_average_match_exact_rounding() {
         let n = 8 * 6 * 16;
         let data: Vec<u8> = (0..16).map(|i| (i * 43) as u8).collect();

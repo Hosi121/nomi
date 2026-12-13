@@ -312,21 +312,32 @@ fn scales(
         return Err(Error::InvalidQuantization);
     }
     let headroom = i32::MAX as u32 - taps as u32 * 16384;
-    let mut values = [shifts[0]; 16];
-    for (j, &b) in biases.iter().enumerate() {
-        if b.unsigned_abs() > headroom && taps != 0 {
-            return Err(Error::InvalidQuantization);
+    if taps != 0 && biases.iter().any(|b| b.unsigned_abs() > headroom) {
+        return Err(Error::InvalidQuantization);
+    }
+    let values = if biases.len() == 16 {
+        *shifts.first_chunk::<16>().unwrap()
+    } else {
+        let mut tail = [shifts[0]; 16];
+        tail[..biases.len()].copy_from_slice(&shifts[..biases.len()]);
+        tail
+    };
+    // The usual right shifts occupy only the low five bits of each
+    // byte. Validate four at a time and keep signed shifts on the general path.
+    let words: [u32; 4] = bytemuck::cast(values);
+    let bits = words[0] | words[1] | words[2] | words[3];
+    if bits & 0xe0e0_e0e0 != 0 {
+        for &shift in &values[..biases.len()] {
+            Requant::new(shift, rounding)?;
         }
-        Requant::new(shifts[j], rounding)?;
-        values[j] = shifts[j];
     }
     let first = values[0];
     let uniform_half_up = (rounding == Rounding::HalfUp
         && first > 0
-        && values[..biases.len()].iter().all(|&s| s == first))
-    .then_some((first - 1) as u8);
+        && words == [u32::from_ne_bytes([first as u8; 4]); 4])
+        .then_some((first - 1) as u8);
     Ok(OutputScales {
-        right_only: values.iter().all(|&s| s >= 0),
+        right_only: bits & 0x8080_8080 == 0,
         uniform_half_up,
         shifts: Aligned(values),
         rounding,
