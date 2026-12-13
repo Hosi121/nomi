@@ -1653,15 +1653,14 @@ nomi_point8in nomi_point8in_partial8, 8
     .type \name, @function
 \name:
     entry sp, 16
-    // A row may start at a four-byte boundary or end inside a group.
-    // Keep its residual channels on the ordinary scalar weight-load path.
-    movi a11, 0
-    mov a12, a5
-    extui a13, a4, 0, 4
-    bnez a13, .Lproject_ready\@
-    srli a11, a5, 2
-    extui a12, a5, 0, 2
-.Lproject_ready\@:
+    // Consume the shortest prefix that reaches a 16-byte boundary.
+    // The last row may end even before that boundary.
+    neg a13, a4
+    extui a13, a13, 2, 2
+    minu a13, a13, a5
+    sub a12, a5, a13
+    srli a11, a12, 2
+    extui a12, a12, 0, 2
     addi a6, a6, -16
 .Lproject_strip\@:
     mov a8, a3
@@ -1669,6 +1668,10 @@ nomi_point8in nomi_point8in_partial8, 8
     mov a10, a2
     ee.ldf.128.ip f3, f2, f1, f0, a10, 16
     ee.ldf.128.ip f7, f6, f5, f4, a10, 0
+    loopnez a13, .Lproject_body\@
+    lsip f12, a9, 4
+    nomi_fp32_channel f12, \fused
+.Lproject_body\@:
     loopnez a11, .Lproject_tail\@
     ee.ldf.128.ip f15, f14, f13, f12, a9, 16
     .irp weight,f12,f13,f14,f15
@@ -1676,8 +1679,7 @@ nomi_point8in nomi_point8in_partial8, 8
     .endr
 .Lproject_tail\@:
     loopnez a12, .Lproject_store\@
-    lsi f12, a9, 0
-    addi a9, a9, 4
+    lsip f12, a9, 4
     nomi_fp32_channel f12, \fused
 .Lproject_store\@:
     ee.stf.128.ip f3, f2, f1, f0, a2, 16
