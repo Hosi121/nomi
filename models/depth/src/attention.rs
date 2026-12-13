@@ -4,16 +4,27 @@ use nomi::attention::ProjectedHead;
 use nomi_model_io::FeatureValues;
 
 const HEAD: usize = 64;
-// Eight is the S3 assembly strip width. The portable target kernel reduces
-// fourteen positions at once, so 56 also avoids its scalar tail on the P4.
-const SMALL_TILE: usize = 16;
-const LARGE_TILE: usize = 56;
 
-// Large grids amortize the query and softmax transposes. Padding the position
-// stride also allows the S3 kernel to load eight adjacent FP32 values at once.
+// (Position strip, queries per tile). QK projects over the padded key
+// stride, while the value projection runs over the query tile itself.
+fn layout(io: &impl ModelIo) -> (usize, usize) {
+    let large = io.external_ram_bytes() >= 16 << 20;
+    let tile = if large { 56 } else { 16 };
+    if super::s3_layout(io) {
+        return (8, tile);
+    }
+    // Two P4 workers handle eight rows per wave and six positions per
+    // strip. Native comparisons use the same layout at the P4 RAM budget.
+    if large && (!cfg!(target_arch = "riscv32") || conv::pointwise_row_group(HEAD, 48) == 4) {
+        return (6, 48);
+    }
+    (14, tile)
+}
+
 pub(super) fn stride(io: &impl ModelIo, tokens: usize) -> usize {
     if tokens >= 128 && !conv::POINTWISE_FMA {
-        tokens.next_multiple_of(if super::s3_layout(io) { 8 } else { 14 })
+        let (strip, _) = layout(io);
+        tokens.next_multiple_of(strip)
     } else {
         tokens
     }
@@ -53,11 +64,7 @@ pub(super) fn run(
             .map_err(|_| Error::Shape);
     }
 
-    let width = if io.external_ram_bytes() >= 16 << 20 {
-        LARGE_TILE
-    } else {
-        SMALL_TILE
-    };
+    let (_, width) = layout(io);
     let head = ProjectedHead {
         queries: n,
         keys: n,
@@ -104,8 +111,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_layouts_cover_the_224_and_518_grids() {
+        for (mib, tile, padded) in [(8, 16, [264, 1376]), (32, 48, [258, 1374])] {
+            let io = super::super::TestIo(mib << 20);
+            let (strip, queries) = layout(&io);
+            assert_eq!(queries, tile);
+            assert_eq!(queries % strip, 0);
+            for (n, pitch) in [257, 1370].into_iter().zip(padded) {
+                assert_eq!(stride(&io, n), if conv::POINTWISE_FMA { n } else { pitch });
+            }
+        }
+    }
+
+    #[test]
     fn tiled_attention_matches_each_real_query_and_excludes_stride_padding() {
-        for (n, mib) in [127, 128, 135, 136]
+        for (n, mib) in [127, 128, 135, 136, 144, 145]
             .into_iter()
             .flat_map(|n| [(n, 8), (n, 32)])
         {

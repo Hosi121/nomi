@@ -31,7 +31,7 @@ fn zeros<T: Default + Clone>(len: usize) -> Result<Vec<T>> {
     Ok(data)
 }
 
-/// Select the four-float-load S3 layout or the portable P4 layout. Native
+/// Select the four-float-load S3 layout or the P4 layout. Native
 /// comparisons model the two deployment profiles using their PSRAM budgets.
 fn s3_layout(io: &impl ModelIo) -> bool {
     cfg!(target_arch = "xtensa")
