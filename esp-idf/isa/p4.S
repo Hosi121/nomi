@@ -996,35 +996,46 @@ nomi_attention_project64:
     esp.vld.128.ip q2, a0, 16
     esp.vld.128.ip q3, a0, 16
     li a5, 4
-1:  esp.zero.qacc
+    // The query path starts at zero. The value path loads the running
+    // sums. Branch once per projection, outside the four vector groups.
     beqz a4, 2f
-    mv t4, a2
-    esp.ld.qacc.l.l.128.ip t4, 16
-    esp.ld.qacc.l.h.128.ip t4, 16
-    esp.ld.qacc.h.l.128.ip t4, 16
-    esp.ld.qacc.h.h.128.ip t4, 0
-2:  esp.vld.128.ip q4, a1, 16
-    esp.vld.128.ip q5, a1, 16
-    .irp factors,q0,q1,q2,q3
-        .irp lane,0,2,4,6,8,10,12
-            esp.vsmulas.s8.qacc.ld.incp q4, a1, q4, \factors, \lane
-            esp.vsmulas.s8.qacc.ld.incp q5, a1, q5, \factors, (\lane+1)
-        .endr
-        .ifnc \factors,q3
-            esp.vsmulas.s8.qacc.ld.incp q4, a1, q4, \factors, 14
-            esp.vsmulas.s8.qacc.ld.incp q5, a1, q5, \factors, 15
+    .option push
+    .option norvc
+    .irp accumulate,1,0
+        .if !\accumulate
+2:
         .endif
+        esp.lp.setup 0, a5, 1f
+        .if \accumulate
+            esp.ld.qacc.l.l.128.ip a2, 16
+            esp.ld.qacc.l.h.128.ip a2, 16
+            esp.ld.qacc.h.l.128.ip a2, 16
+            esp.ld.qacc.h.h.128.ip a2, -48
+        .else
+            esp.zero.qacc
+        .endif
+        esp.vld.128.ip q4, a1, 16
+        esp.vld.128.ip q5, a1, 16
+        .irp factors,q0,q1,q2,q3
+            .irp lane,0,2,4,6,8,10,12
+                esp.vsmulas.s8.qacc.ld.incp q4, a1, q4, \factors, \lane
+                esp.vsmulas.s8.qacc.ld.incp q5, a1, q5, \factors, (\lane+1)
+            .endr
+            .ifnc \factors,q3
+                esp.vsmulas.s8.qacc.ld.incp q4, a1, q4, \factors, 14
+                esp.vsmulas.s8.qacc.ld.incp q5, a1, q5, \factors, 15
+            .endif
+        .endr
+        esp.vsmulas.s8.qacc q4, q3, 14
+        esp.vsmulas.s8.qacc q5, q3, 15
+        esp.st.qacc.l.l.128.ip a2, 16
+        esp.st.qacc.l.h.128.ip a2, 16
+        esp.st.qacc.h.l.128.ip a2, 16
+        esp.st.qacc.h.h.128.ip a2, 16
+1:      add a1, a1, a3
+        ret
     .endr
-    esp.vsmulas.s8.qacc q4, q3, 14
-    esp.vsmulas.s8.qacc q5, q3, 15
-    esp.st.qacc.l.l.128.ip a2, 16
-    esp.st.qacc.l.h.128.ip a2, 16
-    esp.st.qacc.h.l.128.ip a2, 16
-    esp.st.qacc.h.h.128.ip a2, 16
-    add a1, a1, a3
-    addi a5, a5, -1
-    bnez a5, 1b
-    ret
+    .option pop
     .size nomi_attention_project64, .-nomi_attention_project64
 
 // Accumulate a final single key's value across four 16-channel strips.
