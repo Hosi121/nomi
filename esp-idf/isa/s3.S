@@ -1160,6 +1160,8 @@ nomi_rgb_strip16:
     ee.vld.128.ip q3, a4, 16
     ee.vld.128.ip q6, a4, 16
     mov a15, a4
+    l32i a8, a2, 112
+    beqz a8, .Lrgb_dense
 1:  nomi_load_bias
     mov a12, a14
     mov a4, a15
@@ -1173,6 +1175,30 @@ nomi_rgb_strip16:
     add a5, a5, a8
     j 1b
 2:  retw
+.Lrgb_dense:
+    // With no lookup, q7 can hold the signed floor across the strip.
+    // The setup above loaded -128. A ReLU changes the floor to zero.
+    l32i a7, a2, 116
+    beqz a7, 3f
+    ee.zero.q q7
+3:  l32i a7, a3, 8
+    l32i a8, a3, 20
+    l32i a9, a3, 16
+    sub a9, a9, a5
+    add a9, a9, a8
+    addi a8, a8, 16
+    quou a9, a9, a8
+    l8ui a10, a2, 64
+    loopnez a9, 4f
+    nomi_load_bias
+    mov a12, a14
+    mov a4, a15
+    nomi_rgb_rows ee, a12, a11, a4, q3, q6
+    ee.srcmb.s8.qacc q0, a10, 0
+    ee.vmax.s8 q0, q0, q7
+    add a14, a14, a7
+    ee.vst.128.xp q0, a5, a8
+4:  retw
     .size nomi_rgb_strip16, .-nomi_rgb_strip16
 
 #include "odd_row.inc"

@@ -1717,6 +1717,10 @@ nomi_rne_begin \name
     esp.vld.128.ip q6, a2, 16
     esp.vld.128.ip q7, a2, 16
     mv t6, a2
+    .if \store == 16
+        lw t4, 112(a0)
+        beqz t4, .Lrgb_dense\@
+    .endif
 1:  nomi_load_bias
     mv a4, t3
     mv a2, t6
@@ -1739,7 +1743,51 @@ nomi_rne_begin \name
     lw a4, 20(a1)
     add a3, a3, a4
     j 1b
-2:  nomi_rne_end \name
+2:  .if \store == 16
+        esp.movx.w.cfg t5
+        ret
+.Lrgb_dense\@:
+        // The end cursor follows the final sixteen-byte store. Include
+        // the final gap to recover the number of complete output pixels.
+        lw a6, 8(a1)
+        lw a7, 20(a1)
+        lw t0, 16(a1)
+        sub t0, t0, a3
+        add t0, t0, a7
+        addi a7, a7, 16
+        divu t0, t0, a7
+        mv a5, t2
+        mv a1, a7
+        addi t4, a0, 64
+        esp.vld.128.ip q3, t4, 0
+        lw t4, 116(a0)
+        beqz t4, .Lrgb_linear\@
+        .option push
+        .option norvc
+        .irp relu,1,0
+            .if !\relu
+.Lrgb_linear\@:
+            .endif
+            esp.lp.setup 0, t0, 4f
+            nomi_repeat_bias
+            mv a4, t3
+            mv a2, t6
+            nomi_rgb_rows esp, a4, a5, a2, q6, q7
+            esp.srcmb.s8.q.qacc q0, q3, 1
+            .if \relu
+                esp.zero.q q4
+                esp.vmax.s8 q0, q0, q4
+            .endif
+            add t3, t3, a6
+4:          esp.vst.128.xp q0, a3, a1
+            .if \relu
+                j 5f
+            .endif
+        .endr
+        .option pop
+5:
+    .endif
+    nomi_rne_end \name
 .endm
 nomi_rgb_strip nomi_rgb_strip16, 16
 nomi_rgb_strip nomi_rgb_strip8, 8
