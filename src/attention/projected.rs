@@ -204,25 +204,30 @@ fn project(
  */
 
 // Specialization of libm 0.2.16 expf for ordinary negative differences.
-// Leave the short-range reduction, subnormal outputs, and exceptional
-// values to libm. The exponent update is exact throughout this interval.
+// Leave tiny inputs, subnormal outputs and exceptional values to libm.
+// The exponent update is exact throughout this interval.
 #[inline(always)]
 fn softmax_exp(x: f32) -> f32 {
-    if !(0xbf85_1593..=0xc2a0_0000).contains(&x.to_bits()) {
-        return libm::expf(x);
-    }
     const LN2_HI: f32 = f32::from_bits(0x3f31_7200);
     const LN2_LO: f32 = f32::from_bits(0x35bf_be8e);
     const P1: f32 = f32::from_bits(0x3e2a_aa8f);
     const P2: f32 = f32::from_bits(0xbb35_5215);
-    let k = (core::f32::consts::LOG2_E * x - 0.5) as i32;
+    let bits = x.to_bits();
+    let k = if (0xbf85_1593..=0xc2a0_0000).contains(&bits) {
+        (core::f32::consts::LOG2_E * x - 0.5) as i32
+    } else if (0xb900_0001..=0xbf85_1592).contains(&bits) {
+        // For |x| up to 1.5 ln 2 use libm's exact half-ln-2 cutoff.
+        -i32::from(bits > 0xbeb1_7218)
+    } else {
+        return libm::expf(x);
+    };
     let hi = x - k as f32 * LN2_HI;
     let lo = k as f32 * LN2_LO;
     let r = hi - lo;
     let rr = r * r;
     let c = r - rr * (P1 + rr * P2);
     let y = 1. + (r * c / (2. - c) - lo + hi);
-    // |r| < 0.347 gives 0.7 < y < 1.42. -115 <= k <= -2,
+    // |r| < 0.347 gives 0.7 < y < 1.42. -115 <= k <= 0,
     // so every scaled value remains a normal positive float.
     f32::from_bits(y.to_bits().wrapping_add((k as u32) << 23))
 }
@@ -245,7 +250,7 @@ mod tests {
         ] {
             assert_eq!(softmax_exp(x).to_bits(), libm::expf(x).to_bits());
         }
-        for boundary in [0xbf85_1593u32, 0xc2a0_0000] {
+        for boundary in [0xb900_0001u32, 0xbeb1_7218, 0xbf85_1593, 0xc2a0_0000] {
             for bits in boundary - 2..=boundary + 2 {
                 let x = f32::from_bits(bits);
                 assert_eq!(softmax_exp(x).to_bits(), libm::expf(x).to_bits());
@@ -263,7 +268,7 @@ mod tests {
     #[test]
     fn softmax_exp_matches_every_specialized_input_in_release() {
         let step = if cfg!(debug_assertions) { 4093 } else { 1 };
-        for bits in (0xbf85_1592..=0xc2a0_0001).step_by(step) {
+        for bits in (0xb900_0000..=0xc2a0_0001).step_by(step) {
             let x = f32::from_bits(bits);
             assert_eq!(softmax_exp(x).to_bits(), libm::expf(x).to_bits(), "{x}");
         }
