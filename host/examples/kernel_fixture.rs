@@ -93,7 +93,7 @@ impl Cases {
         }
     }
 
-    fn rgb_rows(&mut self, even: bool) {
+    fn projection_strips(&mut self, even: bool) {
         // Exercise a single interior pixel, changing input alignment,
         // non-contiguous output groups, and the final clipped row.
         let table = self.constant(
@@ -101,18 +101,28 @@ impl Cases {
                 .map(|i| (i as u8).rotate_left(3))
                 .collect::<Vec<_>>(),
         );
-        for (h, w, stride, channels) in [
-            (8usize, 3usize, 1usize, 16usize),
-            (9, 8, 2, 16),
-            (9, 19, 1, 32),
-            (11, 37, 2, 48),
-            (8, 22, 2, 24),
+        for (h, w, stride, input, channels) in [
+            (8usize, 3usize, 1usize, 3usize, 16usize),
+            (9, 8, 2, 3, 16),
+            (9, 19, 1, 3, 32),
+            (11, 37, 2, 3, 48),
+            (8, 22, 2, 3, 24),
+            // A single pixel and odd strip lengths for each unrolled size,
+            // plus a three-tile control using the generic loop.
+            (1, 1, 1, 32, 16),
+            (5, 7, 1, 32, 32),
+            (1, 1, 1, 64, 32),
+            (3, 13, 1, 64, 48),
+            (3, 5, 1, 48, 16),
         ] {
-            let src = self.region(h * w * 3, 0);
+            let k = if input == 3 { 3 } else { 1 };
+            let taps = k * k * input;
+            let pitch = taps.next_multiple_of(16);
+            let src = self.region(h * w * input, 0);
             let pixels = h.div_ceil(stride) * w.div_ceil(stride);
-            let filters = (0..32 * channels.next_multiple_of(16))
+            let filters = (0..pitch * channels.next_multiple_of(16))
                 .map(|i| {
-                    if i / 16 % 32 < 27 {
+                    if i / 16 % pitch < taps {
                         (((i * 13 + i / 16) % 7) as u8).wrapping_sub(3)
                     } else {
                         0
@@ -132,18 +142,27 @@ impl Cases {
             );
             for lut in [None, Some(Lookup::RELU), Some(table)] {
                 let dst = self.region(pixels * channels, 0);
-                self.push(Op::AlignedConv {
-                    src,
-                    dst,
-                    weights,
-                    bias,
-                    shifts,
-                    hwc: [h as u32, w as u32, 3],
-                    kernel: [3; 2],
-                    stride: [stride as u32; 2],
-                    pad: [1; 2],
-                    groups: 1,
-                    lut,
+                macro_rules! conv {
+                    ($op:ident) => {
+                        Op::$op {
+                            src,
+                            dst,
+                            weights,
+                            bias,
+                            shifts,
+                            hwc: [h as u32, w as u32, input as u32],
+                            kernel: [k as u32; 2],
+                            stride: [stride as u32; 2],
+                            pad: [(k / 2) as u32; 2],
+                            groups: 1,
+                            lut,
+                        }
+                    };
+                }
+                self.push(if input == 3 {
+                    conv!(AlignedConv)
+                } else {
+                    conv!(Conv)
                 });
             }
         }
@@ -539,7 +558,7 @@ fn cases(even: bool) -> Cases {
     cases.windows(even);
     cases.depthwise(even);
     cases.projections();
-    cases.rgb_rows(even);
+    cases.projection_strips(even);
     if even {
         cases.byte_attention();
     }
