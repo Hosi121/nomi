@@ -1773,53 +1773,7 @@ impl BlockKernel for Pie {
         block.visit_with_kernel_strips(
             out,
             |region, shape, stride, lanes, cells| {
-                let strip = SmallStrip {
-                    input: region.input.as_ptr().wrapping_add(region.offset),
-                    pitch: region.pitch,
-                    step: region.step,
-                    output: cells.as_mut_ptr(),
-                    end: cells.as_mut_ptr_range().end,
-                    output_gap: stride - lanes,
-                    rows: shape[0],
-                    row_bytes: shape[1] * shape[2],
-                    lanes,
-                };
-                // Geometry covers both aligned loads in the original allocation.
-                unsafe {
-                    let kernel = match shape {
-                        [3, 3, 3] if stride.is_multiple_of(16) => nomi_rgb_strip16,
-                        #[cfg(target_arch = "riscv32")]
-                        [3, 3, 3] if lanes == 8 => nomi_rgb_strip8,
-                        #[cfg(target_arch = "riscv32")]
-                        [3, 3, 3] => nomi_rgb_strip16_split,
-                        [3, 3, 8] => nomi_8in_strip16,
-                        [3, 3, 16] => nomi_16in_strip8,
-                        [kh, kw, ic]
-                            if matches!(lanes, 1 | 3 | 16)
-                                && params.column <= Projection::RELU
-                                && kw * ic >= 16
-                                && matches!((kw * ic) % 16, 1 | 3 | 5 | 9) =>
-                        {
-                            // A row ends with 1, 3, 5 or 9 taps. The one-tap
-                            // case preloads one padded vector after the row.
-                            let width = kw * ic;
-                            if width % 16 == 1 && kh * width * 16 == weights.len() {
-                                return false;
-                            }
-                            nomi_unaligned_strip
-                        }
-                        _ => return false,
-                    };
-                    kernel(&params, &strip, weights.as_ptr());
-                }
-                if let Some(table) = block.channels.lut.filter(|_| params.needs_software_lut()) {
-                    for cell in cells.chunks_mut(stride) {
-                        for v in &mut cell[..lanes] {
-                            *v = table.apply(*v);
-                        }
-                    }
-                }
-                true
+                params.project_strip(&block.channels, region, shape, stride, lanes, cells)
             },
             |patch, cell| {
                 // Each packed tap supplies 16 aligned weights and the output has
@@ -2123,10 +2077,10 @@ fn aligned_projection(block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bo
     })
 }
 
-// Small dense filters with an unaligned pixel pitch cannot use direct strips.
-// Project the complete vectors and carry the raw accumulator into a last
-// overlapping vector. Its leading input lanes are zero, so each tap contributes
-// exactly once and the packed model needs no additional weight rows.
+// Read complete windows directly when the row kernel fits the compact
+// weights. For other pixels gather the patch and carry the accumulator into
+// a final overlapping vector. Zero its leading input lanes so each tap
+// contributes exactly once without extra weight rows.
 #[inline(never)]
 fn compact_projection(block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
     let weights = block.channels.weights;
@@ -2150,45 +2104,56 @@ fn compact_projection(block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bo
     struct Vector([i8; 16]);
     let mut suffix = Vector([0; 16]);
     let mut result = Vector([0; 16]);
-    block.visit_compact_patches(out, |input, cell| {
-        // All full tiles, the final sixteen weight rows and the aligned
-        // scratch are inside their respective slices, including at borders.
-        unsafe {
-            if tail == 0 {
-                nomi_dense16(
-                    &projection,
-                    input.as_ptr(),
-                    weights.as_ptr(),
-                    result.0.as_mut_ptr(),
-                );
-            } else {
-                let start = input.len() - tail;
-                suffix.0[16 - tail..].copy_from_slice(&input[start..]);
-                nomi_prefix16(
-                    &projection,
-                    input.as_ptr(),
-                    weights.as_ptr(),
-                    last.bias.as_mut_ptr(),
-                );
-                nomi_dense16(
-                    &last,
-                    suffix.0.as_ptr(),
-                    weights[weights.len() - 256..].as_ptr(),
-                    result.0.as_mut_ptr(),
-                );
+    block.visit_compact_strips(
+        out,
+        |region, shape, stride, lanes, cells| {
+            // The compact layout has no padding for an extra filter load.
+            // Accept only rows whose last vector needs exactly 3, 5 or 9 taps.
+            let row = shape[1] * shape[2];
+            row >= 16
+                && matches!(row % 16, 3 | 5 | 9)
+                && projection.project_strip(&block.channels, region, shape, stride, lanes, cells)
+        },
+        |input, cell| {
+            // All full tiles, the final sixteen weight rows and the aligned
+            // scratch are inside their respective slices, including at borders.
+            unsafe {
+                if tail == 0 {
+                    nomi_dense16(
+                        &projection,
+                        input.as_ptr(),
+                        weights.as_ptr(),
+                        result.0.as_mut_ptr(),
+                    );
+                } else {
+                    let start = input.len() - tail;
+                    suffix.0[16 - tail..].copy_from_slice(&input[start..]);
+                    nomi_prefix16(
+                        &projection,
+                        input.as_ptr(),
+                        weights.as_ptr(),
+                        last.bias.as_mut_ptr(),
+                    );
+                    nomi_dense16(
+                        &last,
+                        suffix.0.as_ptr(),
+                        weights[weights.len() - 256..].as_ptr(),
+                        result.0.as_mut_ptr(),
+                    );
+                }
             }
-        }
-        if let Some(table) = block
-            .channels
-            .lut
-            .filter(|_| projection.needs_software_lut())
-        {
-            for v in &mut result.0 {
-                *v = table.apply(*v);
+            if let Some(table) = block
+                .channels
+                .lut
+                .filter(|_| projection.needs_software_lut())
+            {
+                for v in &mut result.0 {
+                    *v = table.apply(*v);
+                }
             }
-        }
-        cell.copy_from_slice(&result.0);
-    })
+            cell.copy_from_slice(&result.0);
+        },
+    )
 }
 
 // Validate aligned per-pixel spans and assign the native tile count for each
@@ -2286,6 +2251,65 @@ const _: () = {
 };
 
 impl Projection {
+    fn project_strip(
+        &self,
+        channels: &nomi::qgraph::ChannelBlock<'_>,
+        region: nomi::qgraph::SmallStrip<'_>,
+        shape: [usize; 3],
+        stride: usize,
+        lanes: usize,
+        cells: &mut [i8],
+    ) -> bool {
+        let weights = channels.weights;
+        let strip = SmallStrip {
+            input: region.input.as_ptr().wrapping_add(region.offset),
+            pitch: region.pitch,
+            step: region.step,
+            output: cells.as_mut_ptr(),
+            end: cells.as_mut_ptr_range().end,
+            output_gap: stride - lanes,
+            rows: shape[0],
+            row_bytes: shape[1] * shape[2],
+            lanes,
+        };
+        // Geometry covers both aligned loads in the original allocation.
+        unsafe {
+            let kernel = match shape {
+                [3, 3, 3] if stride.is_multiple_of(16) => nomi_rgb_strip16,
+                #[cfg(target_arch = "riscv32")]
+                [3, 3, 3] if lanes == 8 => nomi_rgb_strip8,
+                #[cfg(target_arch = "riscv32")]
+                [3, 3, 3] => nomi_rgb_strip16_split,
+                [3, 3, 8] => nomi_8in_strip16,
+                [3, 3, 16] => nomi_16in_strip8,
+                [kh, kw, ic]
+                    if matches!(lanes, 1 | 3 | 16)
+                        && self.column <= Projection::RELU
+                        && kw * ic >= 16
+                        && matches!((kw * ic) % 16, 1 | 3 | 5 | 9) =>
+                {
+                    // A row ends with 1, 3, 5 or 9 taps. The one-tap
+                    // case preloads one padded vector after the row.
+                    let width = kw * ic;
+                    if width % 16 == 1 && kh * width * 16 == weights.len() {
+                        return false;
+                    }
+                    nomi_unaligned_strip
+                }
+                _ => return false,
+            };
+            kernel(self, &strip, weights.as_ptr());
+        }
+        if let Some(table) = channels.lut.filter(|_| self.needs_software_lut()) {
+            for cell in cells.chunks_mut(stride) {
+                for v in &mut cell[..lanes] {
+                    *v = table.apply(*v);
+                }
+            }
+        }
+        true
+    }
+
     // The caller preflights all S3 output blocks before writing any pixels.
     #[inline(always)]
     fn set_scales(&mut self, bias: &[i32; 16], shifts: &[i8; 16]) {

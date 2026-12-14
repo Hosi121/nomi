@@ -232,6 +232,64 @@ impl Cases {
         }
     }
 
+    fn compact_rows(&mut self) {
+        // No extra weight vector after the last tap. Include the one-tap
+        // remainder (gather only), both patch buffer sizes and clipped rows.
+        let bias = self.constant(
+            &(0..16i32)
+                .flat_map(|i| (31 - 3 * i).to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        for (k, c, stride, w) in [
+            (1usize, 17usize, 1usize, 19usize),
+            (1, 19, 1, 23),
+            (3, 17, 2, 27),
+            (3, 51, 1, 19),
+            (7, 3, 2, 45),
+            (7, 3, 2, 46),
+        ] {
+            let h = 17usize;
+            let src = self.region(h * w * c, 0);
+            let taps = k * k * c;
+            let mut filters: Vec<_> = (0..taps * 16)
+                .map(|i| (((i * 3 + i / 16 * 7) % 9) as u8).wrapping_sub(4))
+                .collect();
+            if k == 7 {
+                // This lane is safe over the narrower input range, but
+                // both signs exceed the S3 accumulator with full-range data.
+                for row in filters.chunks_exact_mut(16) {
+                    row[3] = 32;
+                    row[7] = (-32i8) as u8;
+                }
+                if w == 45 {
+                    for value in self.data(src) {
+                        *value = (*value as i8 / 2) as u8;
+                    }
+                } else {
+                    self.data(src).fill(128);
+                }
+            }
+            let weights = self.constant(&filters);
+            let shifts = self.constant(&[if k == 7 { 12 } else { 6 }; 16]);
+            for lut in [None, Some(Lookup::RELU)] {
+                let dst = self.region(h.div_ceil(stride) * w.div_ceil(stride) * 16, 0);
+                self.push(Op::Conv {
+                    src,
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    hwc: [h as u32, w as u32, c as u32],
+                    kernel: [k as u32; 2],
+                    stride: [stride as u32; 2],
+                    pad: [(k / 2) as u32; 2],
+                    groups: 1,
+                    lut,
+                });
+            }
+        }
+    }
+
     fn softmax(&mut self) {
         // A constant table gives exact half ties. The negative entries in the
         // last table and a negative scale exercise the scalar fallback.
@@ -561,6 +619,7 @@ fn cases(even: bool) -> Cases {
     let mut cases = Cases::default();
     cases.matrices();
     cases.odd_rows();
+    cases.compact_rows();
     cases.softmax();
     cases.joined();
     cases.windows(even);

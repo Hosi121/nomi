@@ -511,7 +511,19 @@ impl ConvBlock<'_> {
     pub fn visit_compact_patches(
         &self,
         out: &mut [i8],
-        mut visit: impl FnMut(&[i8], &mut [i8]),
+        visit: impl FnMut(&[i8], &mut [i8]),
+    ) -> bool {
+        self.visit_compact_strips(out, |_, _, _, _, _| false, visit)
+    }
+
+    /// Offer bounded interior runs of a compact filter before gathering
+    /// individual patches. Each run owns sixteen output lanes per pixel.
+    /// The weights end at the final tap and have no implicit lookahead.
+    pub fn visit_compact_strips(
+        &self,
+        out: &mut [i8],
+        direct: impl FnMut(SmallStrip<'_>, [usize; 3], usize, usize, &mut [i8]) -> bool,
+        visit: impl FnMut(&[i8], &mut [i8]),
     ) -> bool {
         if !self.supports_compact_patches(out) {
             return false;
@@ -524,7 +536,7 @@ impl ConvBlock<'_> {
             padded: self.spec.weight_elements() / self.spec.output().channels,
             channels: self.channels,
         }
-        .visit_rows(out, &mut |_, _, _, _| false, &mut visit);
+        .visit_with_kernel_strips(out, direct, visit);
         true
     }
 
