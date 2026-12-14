@@ -1,0 +1,133 @@
+//! Run the actual target kernels against scalar FP32, including untouched lanes.
+#![cfg_attr(not(test), no_std)]
+
+use core::ffi::CStr;
+use nomi::{
+    attention::{ProjectedHead, QUERY_TILE, Shape},
+    conv::SerialPlanes,
+};
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+mod projections;
+#[cfg(target_arch = "xtensa")]
+mod ratios;
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn fp32_checked(name: *const core::ffi::c_char, count: usize);
+    fn fp32_failure(
+        name: *const core::ffi::c_char,
+        case: usize,
+        index: usize,
+        expected: u32,
+        actual: u32,
+    ) -> !;
+}
+
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { fp32_failure(c"panic".as_ptr(), 0, 0, 0, 0) }
+}
+
+fn check(name: &CStr, case: usize, i: usize, expected: f32, actual: f32) {
+    let (a, b) = (expected.to_bits(), actual.to_bits());
+    if a != b {
+        #[cfg(test)]
+        panic!("{name:?} case={case} index={i} expected={a:08x} got={b:08x}");
+        #[cfg(not(test))]
+        unsafe {
+            fp32_failure(name.as_ptr(), case, i, a, b)
+        }
+    }
+}
+
+#[repr(align(16))]
+struct Aligned<T>(T);
+
+// Cover every four-key transpose tail, with and without physical padding.
+// A final one-query tile catches reads from the preceding tile.
+#[inline(never)]
+fn attention() -> usize {
+    const N: usize = 9;
+    const D: usize = 32;
+    const C: usize = 7;
+    const MAX: usize = 35;
+    const PITCH: usize = 48;
+    const TILE: usize = 8;
+    let input = |i: usize| (i as u32 * 691 % 1009) as f32 / 211. - 2.;
+    let q: [f32; D * N] = core::array::from_fn(input);
+    let k: [f32; D * MAX] = core::array::from_fn(|i| input(i + 37));
+    let v: [f32; C * MAX] = core::array::from_fn(|i| input(i + 53));
+    let mut padded = Aligned([f32::NAN; D * PITCH]);
+    let mut scratch = Aligned([f32::NAN; TILE * (D + PITCH + MAX + C)]);
+    let mut cases = 0;
+    for keys in 1..=MAX {
+        let shape = Shape {
+            heads: 1,
+            queries: N,
+            keys,
+            depth: D,
+            channels: C,
+        };
+        let v = &v[..keys * C];
+        for scale in [0.125, -0.25, 0., 4., 1. / 4096.] {
+            let mut expected = [0.; N * C];
+            shape
+                .run(
+                    [&q, &k[..D * keys], v],
+                    &mut expected,
+                    &mut [0.; QUERY_TILE * MAX],
+                    scale,
+                    || {},
+                )
+                .unwrap();
+            for stride in [keys, keys.next_multiple_of(24)] {
+                let head = ProjectedHead {
+                    queries: N,
+                    keys,
+                    depth: D,
+                    channels: C,
+                    tile: TILE,
+                    q_stride: N,
+                    k_stride: stride,
+                    out_stride: N,
+                };
+                let mut output = [f32::NAN; N * C];
+                let matrix = &mut padded.0[..D * stride];
+                for (dst, src) in matrix.chunks_exact_mut(stride).zip(k.chunks_exact(keys)) {
+                    dst[..keys].copy_from_slice(src);
+                    dst[keys..].fill(f32::NAN);
+                }
+                head.run(
+                    [&q, matrix, v],
+                    &mut output,
+                    &mut scratch.0,
+                    scale,
+                    &SerialPlanes,
+                )
+                .unwrap();
+                for (i, (&x, y)) in expected.iter().zip(output).enumerate() {
+                    check(c"attention", cases, i, x, y);
+                }
+                cases += 1;
+            }
+        }
+    }
+    cases
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn run_fp32_checks() {
+    #[cfg(target_arch = "xtensa")]
+    ratios::run();
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    projections::run();
+    unsafe { fp32_checked(c"attention".as_ptr(), attention()) };
+}
+
+#[test]
+fn host_attention_reference() {
+    assert_eq!(attention(), 350);
+}

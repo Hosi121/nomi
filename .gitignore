@@ -33,3 +33,7 @@ __pycache__/
 /tests/mac_trials/target/
 /tests/mac_trials/sdkconfig
 /tests/mac_trials/sdkconfig.old
+/tests/fp32/build/
+/tests/fp32/target/
+/tests/fp32/sdkconfig
+/tests/fp32/sdkconfig.old

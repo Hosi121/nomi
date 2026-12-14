@@ -386,6 +386,24 @@ target/release/nomi-host compile-budget target/fixtures/yolo11n_320.onnx \
 python3 tools/verify_arena.py "$b/arena.json" --max-arena-bytes 8388608
 ```
 
+## モデルなしで ESP の FP32 演算を検証する
+
+[`tests/fp32`](../tests/fp32) は SD カードもモデルも使わず、最初に値がずれた演算名、ケース番号、要素番号、期待値と実際の FP32 ビット列を表示する。ESP-IDF 5.5.2 の環境で実行する。S3 は Rust の `+esp`、P4 は `riscv32imafc-unknown-none-elf` が必要になる。
+
+```sh
+cargo test --locked --manifest-path tests/fp32/Cargo.toml
+for chip in esp32s3 esp32p4
+do
+  b="$PWD/target/fp32-$chip"
+  idf.py -C tests/fp32 -B "$b" -D IDF_TARGET="$chip" -D SDKCONFIG="$b/sdkconfig" build merge-bin || exit 1
+  python3 tools/check_qemu.py "$b" --esp-emu esp-emu --chip "$chip" --marker 'nomi: FP32 checks PASS' || exit 1
+done
+```
+
+両チップで、キー数、物理ストライド、スケールを変えた 350 通りの Attention を通常の実装と照合する。射影はチャンネル数 1〜35、重みの開始位置 4 通り、処理単位 1〜4 個で結果と書き込み範囲を検査する。S3 は積と加算を個別に丸める経路と融合する経路の両方で計 1,120 件、P4 は個別に丸める経路で 560 件を実行する。
+
+S3 では行の正規化 65,885 要素と指数関数の内部で使う除算 262,144 件も通常の除算と比較する。ケースは固定シードで再現できる。ホスト上の `cargo test` は Attention の入力と参照計算を確認する。ターゲット固有の命令は上のループで検査する。
+
 ## SD 上のモデルを工程別に比較する
 
 Depth Anything などの SD 版には[専用のファームウェア](../examples/model-sd/README.md#profile)を使う。`NOMI_MODEL_IO_PROFILE=ON` でビルドし、モデル、入力、ホストの期待出力を同じディレクトリに用意する。

@@ -1,0 +1,28 @@
+[package]
+name = "nomi-fp32-checks"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "checks.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+nomi = { path = "../..", features = ["esp32s3-fp", "esp32p4-fp"] }
+
+[target.'cfg(target_arch = "xtensa")'.dependencies]
+nomi-esp-kernels = { path = "../../kernels/esp", features = ["fma"] }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+nomi-esp-kernels = { path = "../../kernels/esp", features = ["p4"] }
+
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
