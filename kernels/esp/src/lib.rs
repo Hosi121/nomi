@@ -1,9 +1,9 @@
 //! FP32 instructions for the ESP32-S3 and ESP32-P4 inference backends.
 #![no_std]
-#![cfg_attr(
-    all(feature = "fma", target_arch = "xtensa"),
-    feature(asm_experimental_arch)
-)]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
+
+#[cfg(target_arch = "xtensa")]
+pub mod division;
 
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]
 core::arch::global_asm!(include_str!("project_p4.S"), fused = const cfg!(feature = "fma") as u8);

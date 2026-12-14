@@ -20,6 +20,9 @@ pub struct ProjectedHead {
     pub tile: usize,
 }
 
+// On S3 an entire row shares the reciprocal refinement and one normalizer.
+const S3_DIVISION: bool = cfg!(all(feature = "esp32s3-fp", target_arch = "xtensa"));
+
 fn size(a: usize, b: usize) -> Result<usize, Error> {
     a.checked_mul(b).ok_or(Error::SizeOverflow)
 }
@@ -77,8 +80,7 @@ impl ProjectedHead {
         let (coefficients, rest) = scratch.split_at_mut(self.tile * self.depth);
         let (scores, rest) = rest.split_at_mut(self.tile * self.k_stride);
         let (probabilities, values) = rest.split_at_mut(self.tile * self.keys);
-        let normalize_on_read =
-            self.k_stride > self.keys && !cfg!(all(feature = "esp32s3-fp", target_arch = "xtensa"));
+        let normalize_on_read = self.k_stride > self.keys && !S3_DIVISION;
         for first in (0..self.queries).step_by(self.tile) {
             let count = (self.queries - first).min(self.tile);
             for (channel, from) in q.chunks_exact(self.q_stride).enumerate() {
@@ -101,15 +103,10 @@ impl ProjectedHead {
                 &mut || {},
                 &|_, row| {
                     let (row, padding) = row.split_at_mut(self.keys);
-                    let mut max = f32::NEG_INFINITY;
-                    for score in row.iter_mut() {
-                        *score *= scale;
-                        max = max.max(*score);
-                    }
-                    let mut sum = 0.;
-                    for score in row.iter_mut() {
-                        *score = softmax_exp(*score - max);
-                        sum += *score;
+                    let sum = softmax_weights(row, scale, S3_DIVISION);
+                    #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+                    if nomi_esp_kernels::division::normalize(row, sum) {
+                        return;
                     }
                     // A padded row can carry its own divisor to the transpose.
                     // Keep a full FP32 division per element for exact rounding.
@@ -187,6 +184,40 @@ impl ProjectedHead {
     }
 }
 
+// On S3 avoid writing every score back to PSRAM in the maximum pass.
+// Positive finite scaling preserves order, including ties after rounding.
+// For other scales compare the scaled values just as in ordinary attention.
+#[inline(always)]
+fn softmax_weights(row: &mut [f32], scale: f32, defer_scale: bool) -> f32 {
+    let mut max = f32::NEG_INFINITY;
+    if defer_scale {
+        if scale > 0. && scale.is_finite() {
+            for &score in row.iter() {
+                if score > max {
+                    max = score;
+                }
+            }
+            max *= scale;
+        } else {
+            for &score in row.iter() {
+                max = max.max(score * scale);
+            }
+        }
+    } else {
+        for score in row.iter_mut() {
+            *score *= scale;
+            max = max.max(*score);
+        }
+    }
+    let mut sum = 0.;
+    for score in row.iter_mut() {
+        let scaled = if defer_scale { *score * scale } else { *score };
+        *score = softmax_exp(scaled - max);
+        sum += *score;
+    }
+    sum
+}
+
 fn project(
     input: &[f32],
     weights: &[f32],
@@ -252,7 +283,11 @@ fn softmax_exp(x: f32) -> f32 {
     let r = hi - lo;
     let rr = r * r;
     let c = r - rr * (P1 + rr * P2);
-    let y = 1. + (r * c / (2. - c) - lo + hi);
+    #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+    let term = nomi_esp_kernels::division::quotient(r * c, 2. - c);
+    #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
+    let term = r * c / (2. - c);
+    let y = 1. + (term - lo + hi);
     // |r| < 0.347 gives 0.7 < y < 1.42. -115 <= k <= 0,
     // so every scaled value remains a normal positive float.
     f32::from_bits(y.to_bits().wrapping_add((k as u32) << 23))
@@ -261,6 +296,34 @@ fn softmax_exp(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaling_once_after_the_maximum_preserves_weights_and_sum() {
+        let eq = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        for scale in [
+            0.,
+            -0.,
+            0.125,
+            -0.25,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            for mut ordinary in [
+                [-1., -0., 1., -12., 0., 1.],
+                [-f32::MAX, f32::MIN_POSITIVE, 0., -0., f32::MAX, -f32::MAX],
+                [f32::NEG_INFINITY, f32::NAN, -2., -1., -3., -0.],
+                [f32::INFINITY; 6],
+            ] {
+                let mut deferred = ordinary;
+                let expected = softmax_weights(&mut ordinary, scale, false);
+                let sum = softmax_weights(&mut deferred, scale, true);
+                assert!(eq(sum, expected));
+                assert!(ordinary.into_iter().zip(deferred).all(|(a, b)| eq(a, b)));
+            }
+        }
+    }
 
     #[test]
     fn softmax_exp_tracks_libm_across_reduction_boundaries() {
