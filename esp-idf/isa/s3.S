@@ -1480,10 +1480,35 @@ nomi_weight_squares:
         l8ui a8, a2, 64
         ee.srcmb.s8.qacc q0, a8, 0
         nomi_linear_activation
-        ee.vst.l.64.ip q0, a5, 8
         l32i a8, a2, 96
+        blti a8, 8, .Lpartial_short\@
+        // An output pitch of 4 mod 8 alternates between 8- and 4-byte
+        // alignment. Use word stores for a misaligned full block.
+        bbsi a5, 2, .Lpartial_words\@
+        ee.vst.l.64.ip q0, a5, 8
         beqi a8, 8, .Lpartial_done\@
         ee.vst.h.64.ip q0, a5, 8
+        j .Lpartial_done\@
+.Lpartial_words\@:
+        .irp lane,0,1,2,3
+            ee.movi.32.a q0, a8, \lane
+            s32i a8, a5, (4*\lane)
+        .endr
+        addi a5, a5, 16
+        j .Lpartial_done\@
+.Lpartial_short\@:
+        ee.movi.32.a q0, a9, 0
+        beqi a8, 1, .Lpartial_byte\@
+        beqi a8, 2, .Lpartial_half\@
+        s32i a9, a5, 0
+        j .Lpartial_advance\@
+.Lpartial_half\@:
+        s16i a9, a5, 0
+        j .Lpartial_advance\@
+.Lpartial_byte\@:
+        s8i a9, a5, 0
+.Lpartial_advance\@:
+        add a5, a5, a8
 .Lpartial_done\@:
     .else
         nomi_finish

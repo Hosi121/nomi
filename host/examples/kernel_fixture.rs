@@ -114,6 +114,14 @@ impl Cases {
             (1, 1, 1, 64, 32),
             (3, 13, 1, 64, 48),
             (3, 5, 1, 48, 16),
+            // Narrow heads, including full groups with a four-byte change
+            // in alignment on every pixel before the live four-lane tail.
+            (3, 5, 1, 16, 1),
+            (7, 9, 1, 96, 2),
+            (1, 1, 1, 32, 4),
+            (13, 18, 1, 96, 20),
+            (3, 9, 1, 48, 36),
+            (7, 3, 1, 16, 24),
         ] {
             let k = if input == 3 { 3 } else { 1 };
             let taps = k * k * input;
@@ -159,7 +167,7 @@ impl Cases {
                         }
                     };
                 }
-                self.push(if input == 3 {
+                self.push(if input == 3 || channels % 16 != 0 {
                     conv!(AlignedConv)
                 } else {
                     conv!(Conv)

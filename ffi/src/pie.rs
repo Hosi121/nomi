@@ -1737,10 +1737,7 @@ impl BlockKernel for Pie {
         if weights.as_ptr() as usize & 15 != 0 {
             return false;
         }
-        #[cfg(target_arch = "riscv32")]
         let band = block.pointwise_band_small(out);
-        #[cfg(target_arch = "xtensa")]
-        let band = block.pointwise_band(out);
         if block.channels.lut.is_none_or(Lookup::is_relu)
             && let Some(band) = band
         {
