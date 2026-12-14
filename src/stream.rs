@@ -301,6 +301,25 @@ pub trait ReadAt {
     }
 
     fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error>;
+
+    /// Split the caller's I/O buffer into two alternating weight tiles.
+    /// Leave this disabled for synchronous readers and small transfers.
+    fn overlap_reads(&self) -> bool {
+        false
+    }
+
+    /// Read the next tile on the calling task. Run `consume` exactly once
+    /// on the previous tile and join it before returning, even on error.
+    /// Neither the reader nor a borrowed output may escape this call.
+    fn read_while(
+        &mut self,
+        offset: u64,
+        dest: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        consume();
+        self.read_at(offset, dest)
+    }
 }
 
 /// Read a checkpoint whose last `tail.len()` bytes are already resident.
@@ -404,7 +423,7 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         mut offset: u64,
         mut bytes: u64,
         unit: usize,
-        mut f: impl FnMut(&[u8]),
+        mut f: impl FnMut(&[u8]) + Send,
     ) -> Result<(), Error> {
         let (reader, buffer) = match &mut self.storage {
             Storage::Mapped(data) => {
@@ -421,6 +440,31 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         let capacity = buffer.len() / unit * unit;
         if capacity == 0 {
             return Err(Error::ScratchTooSmall { required: unit });
+        }
+        if bytes > capacity as u64 && reader.overlap_reads() {
+            // Preserve word alignment between tile bases even for 18- and
+            // 34-byte blocks. Never split a scale from its weights.
+            let half = buffer.len() / 2 / 4 * 4;
+            let tile = half / unit * unit;
+            if tile > 0 {
+                let (mut front, mut back) = buffer.split_at_mut(half);
+                reader.read_at(offset, &mut front[..tile])?;
+                offset += tile as u64;
+                bytes -= tile as u64;
+                // This transfer exceeds the entire buffer. After priming
+                // there is always a second read, possibly a short one.
+                loop {
+                    let n = bytes.min(tile as u64) as usize;
+                    reader.read_while(offset, &mut back[..n], &mut || f(&front[..tile]))?;
+                    if bytes == n as u64 {
+                        f(&back[..n]);
+                        return Ok(());
+                    }
+                    core::mem::swap(&mut front, &mut back);
+                    offset += n as u64;
+                    bytes -= n as u64;
+                }
+            }
         }
         while bytes > 0 {
             let n = bytes.min(capacity as u64) as usize;

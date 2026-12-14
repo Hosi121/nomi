@@ -465,3 +465,130 @@ fn streamed_bf16_row_tiles_preserve_partial_logits_and_batched_projections() {
         }
     }
 }
+
+#[test]
+fn overlapping_weight_reads_keep_block_order_and_join_on_failure() {
+    use nomi::llm::Weights;
+    use std::thread;
+
+    struct Reader<'a> {
+        data: &'a [u8],
+        caller: thread::ThreadId,
+        pairs: &'a Cell<usize>,
+        fail_next: &'a Cell<bool>,
+    }
+    impl ReadAt for Reader<'_> {
+        fn overlap_reads(&self) -> bool {
+            true
+        }
+
+        fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
+            assert_eq!(thread::current().id(), self.caller);
+            self.data.read_at(offset, dst)
+        }
+
+        fn read_while(
+            &mut self,
+            offset: u64,
+            dst: &mut [u8],
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<(), Error> {
+            self.pairs.set(self.pairs.get() + 1);
+            thread::scope(|scope| {
+                scope.spawn(consume);
+                if self.fail_next.replace(false) {
+                    dst.fill(0xff);
+                    return Err(Error::ReadFailed);
+                }
+                self.read_at(offset, dst)
+            })
+        }
+    }
+
+    for precision in [
+        Precision::F32,
+        Precision::Bf16,
+        Precision::W4,
+        Precision::W8,
+    ] {
+        let header = Header {
+            config: Config {
+                dim: 34,
+                hidden: 36,
+                layers: 1,
+                heads: 1,
+                kv_heads: 1,
+                vocab: 7,
+                max_context: 8,
+            },
+            precision,
+            tied: true,
+            qkv_bias: false,
+            split_rope: false,
+            theta: 10000.,
+            epsilon: 1e-5,
+        };
+        let layout = Layout::new(header).unwrap();
+        let mut data = header.encode().unwrap().to_vec();
+        data.resize(layout.size() as usize, 0);
+        let r = layout.region(Tensor::Classifier).unwrap();
+        let (lanes, unit) = precision.block();
+        let len = r.rows * r.cols.div_ceil(lanes) * unit;
+        for (i, block) in data[r.offset as usize..][..len]
+            .chunks_exact_mut(unit)
+            .enumerate()
+        {
+            let value = ((7 * i % 17) as f32 - 8.) / 8.;
+            if precision == Precision::F32 {
+                block.copy_from_slice(&value.to_le_bytes());
+            } else {
+                block[..2].copy_from_slice(&value.to_le_bytes()[2..]);
+                for (j, b) in block[2..].iter_mut().enumerate() {
+                    *b = (197 * i + 13 * j) as u8;
+                }
+            }
+        }
+
+        let mut mapped = StreamWeights::mapped(&data).unwrap();
+        let input: Vec<_> = (0..r.cols * 5).map(|i| (i as f32 - 44.) / 9.).collect();
+        for bytes in [unit, 2 * unit - 1, 159, len, len + 3] {
+            let pairs = Cell::new(0);
+            let fail_next = Cell::new(false);
+            let reader = Reader {
+                data: &data,
+                caller: thread::current().id(),
+                pairs: &pairs,
+                fail_next: &fail_next,
+            };
+            let mut scratch = vec![0x5a; bytes + 2];
+            let mut weights =
+                StreamWeights::open(reader, layout.size(), &mut scratch[1..=bytes]).unwrap();
+            for n in [1, 5] {
+                let mut expected = vec![0.; n * r.rows];
+                let mut result = vec![f32::NAN; n * r.rows];
+                let x = &input[..r.cols * n];
+                mapped
+                    .project_many(Tensor::Classifier, x, &mut expected, n)
+                    .unwrap();
+                if bytes == 159 {
+                    fail_next.set(true);
+                    assert_eq!(
+                        weights.project_many(Tensor::Classifier, x, &mut result, n),
+                        Err(Error::ReadFailed)
+                    );
+                }
+                weights
+                    .project_many(Tensor::Classifier, x, &mut result, n)
+                    .unwrap();
+                assert!(
+                    result
+                        .iter()
+                        .zip(expected)
+                        .all(|(&v, w)| v.to_bits() == w.to_bits())
+                );
+            }
+            assert_eq!(pairs.get() > 0, bytes == 159);
+            assert_eq!((scratch[0], scratch[bytes + 1]), (0x5a, 0x5a));
+        }
+    }
+}
