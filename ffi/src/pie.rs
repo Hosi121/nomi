@@ -2,6 +2,7 @@
 use nomi::qgraph::{BlockKernel, Lookup};
 #[cfg(target_arch = "riscv32")]
 mod binary;
+mod depth;
 #[cfg(target_arch = "xtensa")]
 mod s3;
 
@@ -1537,15 +1538,7 @@ impl BlockKernel for Pie {
         for (block, (record, shift)) in blocks.enumerate() {
             let base = block * 16;
             let bias: &[i32; 16] = record[..16].try_into().unwrap();
-            #[cfg(target_arch = "riscv32")]
-            {
-                params.bias = bias.map(|v| v as u32);
-            }
-            #[cfg(target_arch = "xtensa")]
-            {
-                params.bias = nomi::qgraph::rounded_bias(bias, shift[0] as u8).unwrap().1;
-            }
-            params.shifts = *shift;
+            params.set_scales(bias, shift);
             params.output_end = out[(pixels - 1) * oc + base + 16..].as_ptr();
             // Each pixel and each bank of ic×16 weights is aligned and
             // complete. Stop after the last sixteen lanes of this block.
@@ -1560,6 +1553,10 @@ impl BlockKernel for Pie {
             }
         }
         true
+    }
+
+    fn depthwise_3x3(&self, layer: &nomi::qgraph::Depthwise3x3<'_>, out: &mut [i8]) -> bool {
+        depth::run(layer, out)
     }
 
     fn convolve(&self, block: &nomi::qgraph::ConvBlock<'_>, out: &mut [i8]) -> bool {
@@ -2292,6 +2289,20 @@ const _: () = {
 };
 
 impl Projection {
+    // The caller preflights all S3 output blocks before writing any pixels.
+    #[inline(always)]
+    fn set_scales(&mut self, bias: &[i32; 16], shifts: &[i8; 16]) {
+        #[cfg(target_arch = "riscv32")]
+        {
+            self.bias = bias.map(|v| v as u32);
+        }
+        #[cfg(target_arch = "xtensa")]
+        {
+            self.bias = nomi::qgraph::rounded_bias(bias, shifts[0] as u8).unwrap().1;
+        }
+        self.shifts = *shifts;
+    }
+
     fn set_lane16(&mut self, lane: usize, bias: i64, shift: u8) {
         #[cfg(target_arch = "xtensa")]
         {
@@ -2330,6 +2341,19 @@ impl Projection {
         self.output_end = dest.as_ptr_range().end;
     }
 
+    #[inline(always)]
+    fn row_steps(strip: &nomi::qgraph::ConvStrip<'_>, grid: nomi::qgraph::StripRows) -> [usize; 3] {
+        // Subtract the cursor advances of the inner pixel loop from
+        // each row step in the target's native address arithmetic.
+        [
+            grid.count,
+            grid.input_stride
+                .wrapping_sub(strip.pixels.wrapping_mul(strip.input_pixel_stride)),
+            grid.output_stride
+                .wrapping_sub(strip.pixels.wrapping_mul(strip.output_pixel_stride)),
+        ]
+    }
+
     // Complete 3x3 windows with linear or ReLU activation. A partial
     // block guarantees 8-byte alignment and exactly 8 or 16 live lanes.
     #[inline(always)]
@@ -2345,15 +2369,7 @@ impl Projection {
             Some(_) => nomi_depth3_partial16,
             None => nomi_depth3_strip16,
         };
-        // Subtract the cursor advances of the inner pixel loop from
-        // each row step in the target's native address arithmetic.
-        let steps = [
-            grid.count,
-            grid.input_stride
-                .wrapping_sub(strip.pixels.wrapping_mul(strip.input_pixel_stride)),
-            grid.output_stride
-                .wrapping_sub(strip.pixels.wrapping_mul(strip.output_pixel_stride)),
-        ];
+        let steps = Self::row_steps(strip, grid);
         unsafe {
             kernel(
                 self,
@@ -2398,6 +2414,18 @@ impl Projection {
         };
     }
 
+    #[inline(always)]
+    fn advance_depth_rows(&mut self) {
+        // Every filter row, including the last, moves the activation
+        // cursor down one row. Subtract those advances from the step to
+        // the next window. The final tap of a row skips the gap.
+        self.input_step = self
+            .input_step
+            .wrapping_sub(self.rows.wrapping_mul(self.input_row_stride));
+        self.input_row_stride -= (self.tiles - 1) * self.channels;
+        self.weight_row_stride -= (self.tiles - 1) * 16;
+    }
+
     // The caller provides a checked, aligned 16-channel depthwise strip.
     #[inline(always)]
     unsafe fn depth_strip(&mut self, strip: &nomi::qgraph::ConvStrip<'_>, dest: &mut [i8]) {
@@ -2407,14 +2435,7 @@ impl Projection {
             dest.as_mut_ptr(),
         );
         if self.lookup.is_null() && (2..=7).contains(&strip.columns) {
-            // Every filter row, including the last, moves the activation
-            // cursor down one row. Subtract those advances from the step
-            // to the next window. The final tap of a row skips the gap.
-            self.input_step = self
-                .input_step
-                .wrapping_sub(self.rows.wrapping_mul(self.input_row_stride));
-            self.input_row_stride -= (self.tiles - 1) * self.channels;
-            self.weight_row_stride -= (self.tiles - 1) * 16;
+            self.advance_depth_rows();
             unsafe { nomi_depth_rows16(self, x, w, y, strip.pixels) };
         } else {
             unsafe { nomi_depth_strip16(self, x, w, y) };

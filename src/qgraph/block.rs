@@ -686,6 +686,41 @@ impl ConvBlock<'_> {
     }
 }
 
+/// A band of 3×3 depthwise outputs with complete sixteen-channel blocks.
+/// Input and output pixels have the same number of channels. The padding
+/// is at most one on each side, so no visible window is smaller than 2×2.
+pub struct Depthwise3x3<'a> {
+    pub(super) spec: &'a Conv2d,
+    pub(super) first_row: usize,
+    pub input: &'a [i8],
+    pub weights: &'a [i8],
+    pub bias: &'a [i32],
+    pub shifts: &'a [i8],
+    pub rounding: Rounding,
+    pub relu: bool,
+}
+
+impl Depthwise3x3<'_> {
+    /// Describe the first sixteen channels. Subsequent blocks reuse these
+    /// runs, offset by 16 input bytes, 16 output bytes and 9×16 weight bytes
+    /// per block in the enclosing tensors. One run covers all full windows.
+    /// Each clipped row or column and each corner adds at most one run.
+    pub fn visit_first_block(
+        &self,
+        output: &mut [i8],
+        visit: impl FnMut(ConvStrip<'_>, &mut [i8], StripRows),
+    ) -> bool {
+        StripSource {
+            spec: *self.spec,
+            first_row: self.first_row,
+            base: 0,
+            input: self.input,
+            weights: &self.weights[..9 * 16],
+        }
+        .strips(output, 16, true, true, visit)
+    }
+}
+
 /// A checked depthwise INT16 band. The model stores one little-endian
 /// weight per tap and one signed 64-bit bias per channel.
 pub struct Depthwise16<'a> {
@@ -948,6 +983,92 @@ pub fn rounded_bias(bias: &[i32; 16], shift: u8) -> Option<([i32; 16], [u32; 16]
 mod tests {
     use super::*;
     use crate::Image;
+
+    #[test]
+    fn first_depthwise_block_covers_every_pixel_in_at_most_nine_runs() {
+        const C: usize = 48;
+
+        fn check(spec: &Conv2d, first_row: usize, end: usize) {
+            let image = spec.input();
+            let (height, width) = (image.height, image.width);
+            let o = spec.output();
+            let [sy, sx] = spec.stride;
+            let [py, px] = spec.padding;
+            let input = [0; 8 * 9 * C];
+            let weights = [0; 9 * C];
+            let mut output = [0; 8 * 9 * C];
+            let layer = Depthwise3x3 {
+                spec,
+                first_row,
+                input: &input[..image.elements().unwrap()],
+                weights: &weights,
+                bias: &[0; C],
+                shifts: &[0; C],
+                rounding: Rounding::HalfEven,
+                relu: false,
+            };
+            let len = (end - first_row) * o.width;
+            let mut visited = [false; 8 * 9];
+            let (mut runs, mut full) = (0, 0);
+            let start = output.as_ptr().addr();
+            assert!(
+                layer.visit_first_block(&mut output[..len * C], |s, dst, grid| {
+                    runs += 1;
+                    if (s.rows, s.columns) == (3, 3) {
+                        full += 1;
+                    } else {
+                        assert_eq!(grid.count, 1);
+                    }
+                    for row in 0..grid.count {
+                        for p in 0..s.pixels {
+                            let d = dst.as_ptr().addr() - start
+                                + row * grid.output_stride
+                                + p * s.output_pixel_stride;
+                            let pixel = d / C;
+                            assert_eq!(d % C, 0);
+                            assert!(!core::mem::replace(&mut visited[..len][pixel], true));
+                            let top = (first_row + pixel / o.width) * sy;
+                            let left = (pixel % o.width) * sx;
+                            let ky = py.saturating_sub(top);
+                            let kx = px.saturating_sub(left);
+                            let x = s.input.as_ptr().addr() - input.as_ptr().addr()
+                                + row * grid.input_stride
+                                + p * s.input_pixel_stride;
+                            assert_eq!(x, ((top + ky - py) * width + left + kx - px) * C);
+                            assert_eq!(
+                                s.weights.as_ptr().addr() - weights.as_ptr().addr(),
+                                (ky * 3 + kx) * 16
+                            );
+                            assert_eq!(s.rows, 3.min(height + py - top) - ky);
+                            assert_eq!(s.columns, 3.min(width + px - left) - kx);
+                            assert!(s.rows >= 2 && s.columns >= 2);
+                        }
+                    }
+                })
+            );
+            assert!(runs <= 9 && full <= 1);
+            assert!(visited[..len].iter().all(|&v| v));
+        }
+
+        for (height, width) in [(3, 3), (3, 7), (6, 3), (5, 5), (7, 8), (8, 9)] {
+            let image = Image {
+                height,
+                width,
+                channels: C,
+            };
+            for [sy, sx] in [[1, 1], [1, 2], [2, 1], [2, 2], [3, 4], [11, 11]] {
+                for [py, px] in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+                    let spec = Conv2d::new(image, C, [3; 2], [sy, sx], [py, px], C).unwrap();
+                    let o = spec.output();
+                    for first_row in 0..o.height {
+                        for end in first_row + 1..=o.height {
+                            check(&spec, first_row, end);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn narrow_depthwise_bands_keep_the_filter_origin_at_padded_edges() {

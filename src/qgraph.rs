@@ -13,9 +13,9 @@ pub mod transformer;
 mod transpose;
 pub mod wide;
 pub use block::{
-    ChannelBlock, ConvBlock, ConvStrip, Depthwise16, GatheredBlock, JoinedBlock, LaneBounds,
-    PATCH_CAPACITY, PointwiseBand, RangeCache, RgbStrip, SmallStrip, StripRows, pack_s3_bias,
-    rounded_bias,
+    ChannelBlock, ConvBlock, ConvStrip, Depthwise3x3, Depthwise16, GatheredBlock, JoinedBlock,
+    LaneBounds, PATCH_CAPACITY, PointwiseBand, RangeCache, RgbStrip, SmallStrip, StripRows,
+    pack_s3_bias, rounded_bias,
 };
 pub use rows::{RowExecutor, RowWork, Serial};
 
@@ -676,6 +676,11 @@ pub trait BlockKernel {
     fn pointwise_layer(&self, _layer: &PointwiseLayer<'_>, _out: &mut [i8]) -> bool {
         false
     }
+    /// Offer a whole depthwise band with right shifts and INT32 headroom
+    /// validated. Decline before writing to use the per-block path.
+    fn depthwise_3x3(&self, _layer: &Depthwise3x3<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
     /// Run a complete 16-channel block when the target can fuse its convolution
     /// and requantization. Return false before modifying any output to fall back.
     fn convolve(&self, _block: &ConvBlock<'_>, _out: &mut [i8]) -> bool {
@@ -1161,6 +1166,35 @@ impl Op {
                     // Offer all channel blocks at once. This avoids repeatedly
                     // setting up the same strip for small spatial maps.
                     let record_width = 16 + usize::from(has_limits);
+                    if groups != 1
+                        && kernel == [3, 3]
+                        && oc >= 32
+                        && oc.is_multiple_of(16)
+                        && h >= 3
+                        && w >= 3
+                        && py <= 1
+                        && px <= 1
+                        && lut.is_none_or(Lookup::is_relu)
+                        && shifts.iter().all(|&s| (0..=31).contains(&s))
+                        && bias
+                            .iter()
+                            .all(|b| b.unsigned_abs() <= i32::MAX as u32 - 9 * 16384)
+                        && backend.depthwise_3x3(
+                            &Depthwise3x3 {
+                                spec: &spec,
+                                first_row,
+                                input: x,
+                                weights,
+                                bias,
+                                shifts,
+                                rounding,
+                                relu: lut.is_some(),
+                            },
+                            out,
+                        )
+                    {
+                        return Ok(());
+                    }
                     if (rounding == Rounding::HalfEven || has_limits)
                         && !aligned
                         && groups == 1
