@@ -47,6 +47,7 @@ from inference_profile import (
 )
 from int8_inputs import pattern_bytes
 from profile_pack import attention_layout, convolution_digest, lookup_digest
+from profile_storage import publish_folder, publish_record
 from verify_espdl_catalog import CATALOG, ROOT, execute
 
 MODEL = 0x310000
@@ -182,7 +183,7 @@ def export_selection(args, report, decision):
         }
         (work / "selection.json").write_text(json.dumps(manifest, indent=2) + "\n")
         require(not out.exists() and not out.is_symlink(), f"export path already exists: {out}")
-        work.rename(out)
+        publish_folder(work, out)
     print(f"exported {report['plan']} {decision['cores']}c to {out} | SHA-256 {report['pack_sha256']}")
 
 
@@ -405,9 +406,7 @@ def run_engine(args, work, report, name, source, values, image, *, saved=None):
     check_engine(report, name)
     if name == "nomi" and args.reference_image and not report[name]["watchdogs"]:
         stamp = recorded if previous else checkpoint(args, report, report[name]["firmware_sha256"], log.read_bytes())
-        pending = args.output / (CHECKPOINT + ".tmp")
-        pending.write_text(json.dumps(stamp) + "\n")
-        pending.replace(args.output / CHECKPOINT)
+        publish_record(args.output / CHECKPOINT, json.dumps(stamp) + "\n")
     if name == "espdl":
         require(
             ("modules" in report[name]) == getattr(args, "reference_ops", False),
@@ -485,9 +484,9 @@ def sweep_operator(args):
             report["checks"].append("ESP-EMU")
         except ERRORS as exc:
             failure = {"stage": stage, "error": error_message(exc), "capture": report}
-            (args.output / "failure.json").write_text(json.dumps(failure, separators=(",", ":")) + "\n")
+            publish_record(args.output / "failure.json", json.dumps(failure, separators=(",", ":")) + "\n")
             raise
-        (args.output / "sweep.json").write_text(json.dumps(report, separators=(",", ":")) + "\n")
+        publish_record(args.output / "sweep.json", json.dumps(report, separators=(",", ":")) + "\n")
         domain = "INT8 pairs across positions" if "row_width" in info else "signed inputs"
         if info["op"] == "PRelu":
             domain += f" in each of {info['channels']} channels"
@@ -525,7 +524,7 @@ def capture(args):
             # timing or a diverging reference. Never publish it as a pass.
             reason = error_message(exc)
             failure = {"stage": stage, "error": reason, "capture": report}
-            (args.output / "failure.json").write_text(json.dumps(failure, separators=(",", ":")) + "\n")
+            publish_record(args.output / "failure.json", json.dumps(failure, separators=(",", ":")) + "\n")
             (args.output / CHECKPOINT).unlink(missing_ok=True)
             if stage != "nomi":
                 for core in report["cores"]:
@@ -601,9 +600,7 @@ def save_report(report, output):
     if "modules" in report.get("espdl", {}):
         range_csv(report, output / "reference-ranges.csv")
     # Completion is visible only after the entire report has been written.
-    pending = output / "report.tmp"
-    pending.write_text(json.dumps(report, separators=(",", ":")) + "\n")
-    pending.replace(output / "report.json")
+    publish_record(output / "report.json", json.dumps(report, separators=(",", ":")) + "\n")
     (output / CHECKPOINT).unlink(missing_ok=True)
 
 

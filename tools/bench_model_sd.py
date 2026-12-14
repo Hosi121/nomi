@@ -11,6 +11,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from profile_storage import publish_folder, publish_record
+
 
 def digest(path):
     with path.open("rb") as stream:
@@ -215,7 +217,7 @@ def save_boot(folder, base, sample):
         for ext in (".log", ".bin"):
             shutil.copyfile(base.with_suffix(ext), partial / ("guest" + ext))
         (partial / "sample.json").write_text(json.dumps(sample, indent=2) + "\n")
-        partial.rename(folder)
+        publish_folder(partial, folder)
 
 
 def save_failure(folder, base, info, number, cores, error):
@@ -241,7 +243,7 @@ def save_failure(folder, base, info, number, cores, error):
             shutil.copyfile(path, failed / ("guest" + ext))
     for path in failed.iterdir():
         record["sha256"][path.name] = digest(path)
-    (failed / "failure.json").write_text(json.dumps(record, indent=2) + "\n")
+    publish_record(failed / "failure.json", json.dumps(record, indent=2) + "\n")
     print(f"failed SD boot saved in {failed}", file=sys.stderr)
 
 
@@ -352,7 +354,7 @@ def main():
                     p.error("capture does not match this run, choose a fresh directory")
             else:
                 args.capture.mkdir(parents=True)
-                manifest.write_text(json.dumps(info, indent=2) + "\n")
+                publish_record(manifest, json.dumps(info, indent=2) + "\n")
         for number, cores in schedule(info):
             if args.capture:
                 folder = args.capture / f"round-{number}-{cores}c"
