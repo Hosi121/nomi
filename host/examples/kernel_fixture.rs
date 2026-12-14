@@ -93,6 +93,62 @@ impl Cases {
         }
     }
 
+    fn rgb_rows(&mut self, even: bool) {
+        // Exercise a single interior pixel, changing input alignment,
+        // non-contiguous output groups, and the final clipped row.
+        let table = self.constant(
+            &(0..256)
+                .map(|i| (i as u8).rotate_left(3))
+                .collect::<Vec<_>>(),
+        );
+        for (h, w, stride, channels) in [
+            (8usize, 3usize, 1usize, 16usize),
+            (9, 8, 2, 16),
+            (9, 19, 1, 32),
+            (11, 37, 2, 48),
+            (8, 22, 2, 24),
+        ] {
+            let src = self.region(h * w * 3, 0);
+            let pixels = h.div_ceil(stride) * w.div_ceil(stride);
+            let filters = (0..32 * channels.next_multiple_of(16))
+                .map(|i| {
+                    if i / 16 % 32 < 27 {
+                        (((i * 13 + i / 16) % 7) as u8).wrapping_sub(3)
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let weights = self.constant(&filters);
+            let bias = self.constant(
+                &(0..channels as i32)
+                    .flat_map(|i| (i * 11 - 71).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let shifts = self.constant(
+                &(0..channels)
+                    .map(|i| 5 + ((if even { i } else { i / 16 }) % 4) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            for lut in [None, Some(Lookup::RELU), Some(table)] {
+                let dst = self.region(pixels * channels, 0);
+                self.push(Op::AlignedConv {
+                    src,
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    hwc: [h as u32, w as u32, 3],
+                    kernel: [3; 2],
+                    stride: [stride as u32; 2],
+                    pad: [1; 2],
+                    groups: 1,
+                    lut,
+                });
+            }
+        }
+    }
+
     fn odd_rows(&mut self) {
         // Exercise all word-bank columns, compact lookup, linear and ReLU.
         let table: Vec<_> = (0..1024)
@@ -483,6 +539,7 @@ fn cases(even: bool) -> Cases {
     cases.windows(even);
     cases.depthwise(even);
     cases.projections();
+    cases.rgb_rows(even);
     if even {
         cases.byte_attention();
     }
