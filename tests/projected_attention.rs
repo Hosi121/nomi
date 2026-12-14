@@ -23,6 +23,64 @@ impl PlaneExecutor for Reversed {
 }
 
 #[test]
+fn the_first_padding_slot_carries_only_the_current_rows_denominator() {
+    let queries = 7;
+    let q = [-31., -1., -0., 0.25, 1., 2., 1e4];
+    for keys in 1..=8 {
+        let v: Vec<_> = (0..keys).map(|i| i as f32 - 2.).collect();
+        for scale in [
+            0.,
+            -0.125,
+            0.125,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::INFINITY,
+        ] {
+            let mut expected = [0.; 7];
+            Shape {
+                heads: 1,
+                queries,
+                keys,
+                depth: 1,
+                channels: 1,
+            }
+            .run(
+                [&q, &v, &v],
+                &mut expected,
+                &mut vec![0.; QUERY_TILE * keys],
+                scale,
+                || {},
+            )
+            .unwrap();
+            for k_stride in [keys, keys + 1, keys + 6] {
+                let h = ProjectedHead {
+                    queries,
+                    keys,
+                    depth: 1,
+                    channels: 1,
+                    q_stride: queries,
+                    k_stride,
+                    out_stride: queries,
+                    tile: 3,
+                };
+                let mut k = v.clone();
+                k.resize(k_stride, f32::NAN);
+                let mut output = [f32::NAN; 7];
+                let mut scratch = vec![f32::NAN; h.scratch_elements().unwrap()];
+                h.run([&q, &k, &v], &mut output, &mut scratch, scale, &Reversed)
+                    .unwrap();
+                for (x, y) in output.into_iter().zip(expected) {
+                    assert!(
+                        x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),
+                        "{x} vs {y} at {keys} keys, stride {k_stride}, scale {scale}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn strided_projection_matches_true_rectangular_attention_and_preserves_output_padding() {
     let mut state = 31u32;
     let mut sample = || {

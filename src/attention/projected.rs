@@ -77,6 +77,8 @@ impl ProjectedHead {
         let (coefficients, rest) = scratch.split_at_mut(self.tile * self.depth);
         let (scores, rest) = rest.split_at_mut(self.tile * self.k_stride);
         let (probabilities, values) = rest.split_at_mut(self.tile * self.keys);
+        let normalize_on_read =
+            self.k_stride > self.keys && !cfg!(all(feature = "esp32s3-fp", target_arch = "xtensa"));
         for first in (0..self.queries).step_by(self.tile) {
             let count = (self.queries - first).min(self.tile);
             for (channel, from) in q.chunks_exact(self.q_stride).enumerate() {
@@ -98,7 +100,7 @@ impl ProjectedHead {
                 self.keys.saturating_mul(16),
                 &mut || {},
                 &|_, row| {
-                    let row = &mut row[..self.keys];
+                    let (row, padding) = row.split_at_mut(self.keys);
                     let mut max = f32::NEG_INFINITY;
                     for score in row.iter_mut() {
                         *score *= scale;
@@ -109,12 +111,18 @@ impl ProjectedHead {
                         *score = softmax_exp(*score - max);
                         sum += *score;
                     }
-                    for score in row {
-                        *score /= sum;
+                    // A padded row can carry its own divisor to the transpose.
+                    // Keep a full FP32 division per element for exact rounding.
+                    if normalize_on_read {
+                        padding[0] = sum;
+                    } else {
+                        for score in row {
+                            *score /= sum;
+                        }
                     }
                 },
             );
-            self.transpose(scores, probabilities, executor);
+            self.transpose(scores, probabilities, normalize_on_read, executor);
             project(probabilities, v, values, self.tile, executor)?;
             for (dst, src) in output
                 .chunks_exact_mut(self.out_stride)
@@ -129,7 +137,13 @@ impl ProjectedHead {
     // Give each worker whole key columns. Four adjacent reads per score
     // row keep the stores contiguous within four independent destinations.
     // A short final query tile only fills the live prefix of each column.
-    fn transpose(self, scores: &[f32], probabilities: &mut [f32], executor: &dyn PlaneExecutor) {
+    fn transpose(
+        self,
+        scores: &[f32],
+        probabilities: &mut [f32],
+        normalize: bool,
+        executor: &dyn PlaneExecutor,
+    ) {
         let grouped = self.keys / 4 * 4;
         let (body, tail) = probabilities.split_at_mut(grouped * self.tile);
         if !body.is_empty() {
@@ -145,17 +159,29 @@ impl ProjectedHead {
                     let columns = a.iter_mut().zip(b).zip(c).zip(d);
                     for (row, (((a, b), c), d)) in scores.chunks_exact(self.k_stride).zip(columns) {
                         let values = &row[group * 4..][..4];
-                        *a = values[0];
-                        *b = values[1];
-                        *c = values[2];
-                        *d = values[3];
+                        if normalize {
+                            let sum = row[self.keys];
+                            *a = values[0] / sum;
+                            *b = values[1] / sum;
+                            *c = values[2] / sum;
+                            *d = values[3] / sum;
+                        } else {
+                            *a = values[0];
+                            *b = values[1];
+                            *c = values[2];
+                            *d = values[3];
+                        }
                     }
                 },
             );
         }
         for (i, column) in tail.chunks_exact_mut(self.tile).enumerate() {
             for (out, row) in column.iter_mut().zip(scores.chunks_exact(self.k_stride)) {
-                *out = row[grouped + i];
+                *out = if normalize {
+                    row[grouped + i] / row[self.keys]
+                } else {
+                    row[grouped + i]
+                };
             }
         }
     }
