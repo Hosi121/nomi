@@ -32,7 +32,15 @@ impl Filter {
         } else {
             zeros(output)?
         };
-        let mut weights = zeros(input * output * kernel * kernel)?;
+        Self::load(io, bias, zeros(input * output * kernel * kernel)?, kernel)
+    }
+
+    pub(super) fn load(
+        io: &mut Model<impl ModelIo>,
+        bias: Vec<f32>,
+        mut weights: Vec<f32>,
+        kernel: usize,
+    ) -> Result<Self> {
         for tile in weights.chunks_mut(16 * 1024) {
             let at = io.take(tile.len())?;
             io.read(at, tile)?;
@@ -174,5 +182,66 @@ impl<I: ModelIo> Model<'_, I> {
                 .map_err(|_| Error::Shape)?;
         }
         Ok(depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Weights<'a>(&'a [u8]);
+
+    impl ModelIo for Weights<'_> {
+        fn len(&mut self, _: u32) -> Result<u64> {
+            Ok(self.0.len() as u64)
+        }
+        fn read(&mut self, file: u32, offset: u64, out: &mut [u8]) -> Result<()> {
+            assert_eq!(file, 0);
+            assert!(out.len() <= 64 * 1024);
+            out.copy_from_slice(&self.0[offset as usize..][..out.len()]);
+            Ok(())
+        }
+        fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+            Err(Error::Io)
+        }
+    }
+
+    #[test]
+    fn resident_filter_reads_contiguous_weights_across_the_64_kib_boundary() {
+        let mut x = Map::new(48, 3, 37).unwrap();
+        for (i, v) in x.data.iter_mut().enumerate() {
+            *v = (i % 71) as f32 - 33.;
+        }
+        let weights: Vec<_> = (0..64 * 48 * 9)
+            .map(|i| (i % 19) as f32 / 11. - 1.)
+            .collect();
+        for bias in [false, true] {
+            let b = [if bias { 0.25 } else { 0. }; 64];
+            let prefix = if bias { &b[..] } else { &[] };
+            let encoded: Vec<_> = prefix
+                .iter()
+                .chain(&weights)
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mut model = Model {
+                io: &mut Weights(&encoded),
+                pos: 0,
+                end: encoded.len() as u64,
+            };
+            let y = model.conv(&x, 64, 3, 1, 1, bias).unwrap();
+            assert_eq!(model.pos, model.end);
+            let mut expected = super::super::zeros(y.data.len()).unwrap();
+            let shape = conv::Conv2d::new(x.image, 64, [3; 2], [1; 2], [1; 2], 1).unwrap();
+            conv::Layer::fp32(shape, &weights, &b, false)
+                .unwrap()
+                .run_scheduled(&x.data, &mut expected, model.io.planes())
+                .unwrap();
+            assert!(
+                expected
+                    .iter()
+                    .zip(y.data.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
     }
 }

@@ -157,6 +157,23 @@ impl<I: ModelIo> Model<'_, I> {
         let mut y = Map::new(out, target.height, target.width)?;
         let bias = if bias { self.vector(out)? } else { zeros(out)? };
         let row = x.image.channels * k * k;
+        // Reuse each patch across all outputs in the resident DPT head.
+        // Allocate the complete filter (at most 144 KiB) before consuming
+        // any weights. If it does not fit, retain the streamed reader.
+        if (k, stride, pad) == (3, 1, 1)
+            && out <= 64
+            && spatial::eligible(x.image)
+            && let Ok(weights) = zeros(out * row)
+        {
+            head::Filter::load(self, bias, weights, k)?.run_band(
+                self.io,
+                x.image,
+                0..target.height,
+                &x.data,
+                &mut y.data,
+            )?;
+            return Ok(y);
+        }
         let plane = target.height * target.width;
         // Keep complete output channels in ~64 KiB. Each P4 projection
         // worker consumes four rows, so give both a full group when possible.
