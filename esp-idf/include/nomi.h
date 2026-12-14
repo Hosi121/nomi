@@ -163,6 +163,12 @@ int32_t nomi_lm_info_tiled(const uint8_t header[64], uint32_t context, nomi_lm_i
 int32_t nomi_lm_generate_tiled(const nomi_lm_source_t *source, const nomi_lm_buffers_t *buffers,
                                const nomi_generation_t *request, const nomi_lm_batch_t *batch,
                                uint32_t kv, const nomi_logit_tiles_t *tiles);
+// CONFIG_NOMI_DUAL_CORE. Read the next weight tile while the worker computes
+// the previous one. The I/O buffer holds both tiles. All read and output
+// callbacks remain on the caller and must not reenter the same worker.
+int32_t nomi_lm_generate_dual(nomi_worker_t *worker, const nomi_lm_source_t *source,
+                              const nomi_lm_buffers_t *buffers, const nomi_generation_t *request,
+                              const nomi_lm_batch_t *batch, uint32_t kv, const nomi_logit_tiles_t *tiles);
 int32_t nomi_lm_generate_mapped_tiled(const uint8_t *model, size_t bytes, const nomi_lm_buffers_t *buffers,
                                       const nomi_generation_t *request, const nomi_lm_batch_t *batch,
                                       uint32_t kv, const nomi_logit_tiles_t *tiles);

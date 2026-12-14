@@ -318,7 +318,19 @@ void app_main(void) {
     }
     ESP_LOGI("nomi", "resident weight bytes=%u", (unsigned)source.tail_bytes);
 #endif
-    int err = nomi_lm_generate_tiled(&file,&b,&request,batch.tokens>1 ? &batch : NULL,kv,stream ? &tiles : NULL);
+    const nomi_lm_batch_t *prefill = batch.tokens > 1 ? &batch : NULL;
+    const nomi_logit_tiles_t *logits = stream ? &tiles : NULL;
+#if CONFIG_NOMI_DUAL_CORE
+    nomi_worker_t *worker = nomi_worker_create();
+    if (!worker) { ESP_LOGE("nomi", "cannot allocate weight pipeline worker"); goto done; }
+    int err = nomi_lm_generate_dual(worker, &file, &b, &request, prefill, kv, logits);
+    uint32_t jobs, stack;
+    nomi_worker_stats(worker, &jobs, &stack);
+    ESP_LOGI("nomi", "weight pipeline jobs=%" PRIu32 " free_stack=%" PRIu32, jobs, stack);
+    nomi_worker_destroy(worker);
+#else
+    int err = nomi_lm_generate_tiled(&file, &b, &request, prefill, kv, logits);
+#endif
     if (stream) {
         if (putchar('\n') == EOF || fflush(stdout)) ++result.mismatches;
         ESP_LOGI("nomi", "response first_byte_us=%" PRId64 " end_us=%" PRId64 " eos=%d",

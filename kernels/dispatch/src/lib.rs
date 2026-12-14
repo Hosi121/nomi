@@ -48,6 +48,29 @@ impl DeviceRows {
         Self(worker)
     }
 
+    /// The caller retains the reader and its mutable storage. Only the
+    /// arithmetic for the previously filled tile crosses to the other core.
+    pub fn overlap<R>(
+        &mut self,
+        remote: &mut (dyn FnMut() + Send),
+        local: impl FnOnce() -> R,
+    ) -> R {
+        if self.0.is_null() {
+            remote();
+            return local();
+        }
+        unsafe extern "C" fn consume(data: *mut c_void) {
+            let job = unsafe { &mut *data.cast::<&mut (dyn FnMut() + Send)>() };
+            job();
+        }
+        let mut job = remote;
+        // Send a pointer to the fat pointer. Join before the stack slot,
+        // the closure or any of its borrowed slices can become invalid.
+        unsafe { nomi_fork(self.0, consume, (&raw mut job).cast()) };
+        let _join = Join(self.0);
+        local()
+    }
+
     fn split<T: Send, R: Send, F>(
         &self,
         output: &mut [T],

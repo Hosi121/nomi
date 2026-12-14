@@ -206,6 +206,33 @@ impl ReadAt for &LmSource {
     }
 }
 
+#[cfg(feature = "esp-dual-core")]
+struct Pipeline<'a> {
+    source: &'a LmSource,
+    worker: crate::rows::DeviceRows,
+}
+
+#[cfg(feature = "esp-dual-core")]
+impl ReadAt for Pipeline<'_> {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
+        self.source.read_at(offset, dst)
+    }
+
+    fn overlap_reads(&self) -> bool {
+        true
+    }
+
+    fn read_while(
+        &mut self,
+        offset: u64,
+        dst: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        self.worker
+            .overlap(consume, || self.source.read_at(offset, dst))
+    }
+}
+
 /// # Safety
 /// The source and the cached last bytes of its file must remain readable
 /// throughout this call. The destination must be writable and disjoint.
@@ -381,6 +408,37 @@ pub unsafe extern "C" fn nomi_lm_generate_tiled(
     kv: u32,
     tiles: *const LogitTiles,
 ) -> i32 {
+    unsafe { stream_generation(source, b, g, batch, kv, tiles, |s| s) }
+}
+
+#[cfg(feature = "esp-dual-core")]
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nomi_lm_generate_dispatched(
+    worker: *mut c_void,
+    source: *const LmSource,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+    tiles: *const LogitTiles,
+) -> i32 {
+    unsafe {
+        stream_generation(source, b, g, batch, kv, tiles, |source| Pipeline {
+            source,
+            worker: crate::rows::DeviceRows::from_raw(worker),
+        })
+    }
+}
+
+unsafe fn stream_generation<'a, R: ReadAt>(
+    source: *const LmSource,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+    tiles: *const LogitTiles,
+    reader: impl FnOnce(&'a LmSource) -> R,
+) -> i32 {
     if !tiles.is_null() && !tiles.is_aligned() {
         return -1;
     }
@@ -405,7 +463,7 @@ pub unsafe extern "C" fn nomi_lm_generate_tiled(
     if b.io.is_null() || b.io_bytes > isize::MAX as usize || source.read_at.is_none() {
         return -1;
     }
-    let w = match StreamWeights::open(source, source.file_bytes, unsafe {
+    let w = match StreamWeights::open(reader(source), source.file_bytes, unsafe {
         slice::from_raw_parts_mut(b.io, b.io_bytes)
     }) {
         Ok(w) => w,
