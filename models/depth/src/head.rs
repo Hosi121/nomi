@@ -52,13 +52,20 @@ impl Filter {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<()> {
-        if self.kernel == 3
-            && !conv::POINTWISE_FMA
-            && super::s3_layout(io)
-            && image.width >= 32
-            && image.channels <= 64
-        {
-            return super::spatial::band(io, image, rows, input, &self.weights, &self.bias, output);
+        if self.kernel == 3 && super::spatial::eligible(image) {
+            match super::spatial::band(
+                io,
+                image,
+                rows.clone(),
+                input,
+                &self.weights,
+                &self.bias,
+                output,
+            ) {
+                // Work buffers are allocated before writing any output.
+                Err(Error::Memory) => {}
+                result => return result,
+            }
         }
         self.layer(image)?
             .run_band_scheduled(input, rows, output, io.planes())

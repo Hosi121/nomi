@@ -2,8 +2,13 @@
 use super::{Error, FeatureValues, Image, ModelIo, Result, conv};
 use core::ops::Range;
 
-// Limit the patch buffer to 252 KiB for a 64-channel map. Both cores share it.
-const PIXELS: usize = 112;
+pub(super) fn eligible(image: Image) -> bool {
+    !conv::POINTWISE_FMA
+        && image.width >= 32
+        && image.channels <= 64
+        && (!cfg!(target_arch = "riscv32")
+            || conv::pointwise_row_group(image.channels * 9, 108) == 4)
+}
 
 pub(super) fn band(
     io: &impl ModelIo,
@@ -14,47 +19,67 @@ pub(super) fn band(
     bias: &[f32],
     output: &mut [f32],
 ) -> Result<()> {
+    // Both workers share at most 252 KiB of patches. The pitch keeps
+    // eight-position S3 and six-position P4 strips off the scalar tail.
+    let (pixels, step) = if super::s3_layout(io) {
+        (112, 8)
+    } else {
+        (108, 6)
+    };
     let w = image.width;
     let n = rows.len() * w;
     let first_row = rows.start.saturating_sub(1);
     let input_height = (rows.end + 1).min(image.height) - first_row;
     let plane = input_height * w;
-    let capacity = n.min(PIXELS).next_multiple_of(8);
+    let capacity = n.min(pixels).next_multiple_of(step);
     let mut patches = FeatureValues::zeros(image.channels * 9 * capacity)?;
     let mut result = FeatureValues::zeros(bias.len() * capacity)?;
-    for first in (0..n).step_by(PIXELS) {
-        let count = (n - first).min(PIXELS);
-        let pitch = count.next_multiple_of(8);
+    for first in (0..n).step_by(pixels) {
+        let count = (n - first).min(pixels);
+        let pitch = count.next_multiple_of(step);
         let patch = &mut patches[..image.channels * 9 * pitch];
-        for (src, taps) in input
-            .chunks_exact(plane)
-            .zip(patch.chunks_exact_mut(9 * pitch))
-        {
-            for (tap, dst) in taps.chunks_exact_mut(pitch).enumerate() {
-                let (dy, dx) = (tap / 3, tap % 3);
+        // One independent plane per channel. Count both the load and
+        // the store per tap when estimating work for the second core.
+        io.planes().for_each(
+            patch,
+            9 * pitch,
+            18 * pitch,
+            &mut || {},
+            &|channel, taps| {
+                let src = &input[channel * plane..][..plane];
                 let mut col = 0;
                 while col < count {
                     let pos = first + col;
                     let x = pos % w;
-                    let y = rows.start + pos / w + dy;
+                    let top = rows.start + pos / w;
                     let width = (count - col).min(w - x);
-                    let dst = &mut dst[col..][..width];
-                    if y == 0 || y > image.height {
-                        dst.fill(0.);
-                    } else {
-                        let lo = 1usize.saturating_sub(x + dx).min(width);
-                        let hi = (w + 1).saturating_sub(x + dx).min(width);
-                        dst[..lo].fill(0.);
-                        dst[hi..].fill(0.);
-                        if lo < hi {
-                            let start = (y - 1 - first_row) * w + x + dx + lo - 1;
-                            dst[lo..hi].copy_from_slice(&src[start..][..hi - lo]);
+                    // Clip the three neighboring spans once per scanline.
+                    for (dy, line) in taps.chunks_exact_mut(3 * pitch).enumerate() {
+                        let y = top + dy;
+                        let (left, rest) = line.split_at_mut(pitch);
+                        let (middle, right) = rest.split_at_mut(pitch);
+                        let left = &mut left[col..][..width];
+                        let middle = &mut middle[col..][..width];
+                        let right = &mut right[col..][..width];
+                        if y == 0 || y > image.height {
+                            left.fill(0.);
+                            middle.fill(0.);
+                            right.fill(0.);
+                        } else {
+                            let from = &src[(y - 1 - first_row) * w..][..w];
+                            let lo = usize::from(x == 0);
+                            let hi = width - usize::from(x + width == w);
+                            left[0] = 0.;
+                            right[width - 1] = 0.;
+                            left[lo..].copy_from_slice(&from[x + lo - 1..x + width - 1]);
+                            middle.copy_from_slice(&from[x..x + width]);
+                            right[..hi].copy_from_slice(&from[x + 1..x + 1 + hi]);
                         }
                     }
                     col += width;
                 }
-            }
-        }
+            },
+        );
         let point = Image {
             channels: image.channels * 9,
             height: 1,
@@ -81,10 +106,18 @@ mod tests {
         if conv::POINTWISE_FMA {
             return; // The DPT direct spatial path is selected in this configuration.
         }
+        for width in [1, 32, 37, 107, 108, 109, 111, 112, 113, 518] {
+            for mib in [8, 32] {
+                check_strips(width, mib);
+            }
+        }
+    }
+
+    fn check_strips(width: usize, mib: usize) {
         let image = Image {
             channels: 5,
             height: 9,
-            width: 37,
+            width,
         };
         let shape = conv::Conv2d::new(image, 7, [3; 2], [1; 2], [1; 2], 1).unwrap();
         let values = |n: usize| -> alloc::vec::Vec<f32> {
@@ -112,12 +145,12 @@ mod tests {
                     &data,
                     rows.clone(),
                     &mut expect,
-                    super::super::TestIo(8 << 20).planes(),
+                    super::super::TestIo(mib << 20).planes(),
                 )
                 .unwrap();
             let mut actual = alloc::vec![0.;expect.len()];
             band(
-                &super::super::TestIo(8 << 20),
+                &super::super::TestIo(mib << 20),
                 image,
                 rows,
                 &data,
@@ -126,7 +159,13 @@ mod tests {
                 &mut actual,
             )
             .unwrap();
-            assert_eq!(expect, actual);
+            assert!(
+                expect
+                    .iter()
+                    .zip(actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "width={width}, memory={mib} MiB"
+            );
         }
     }
 }
