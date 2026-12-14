@@ -24,6 +24,8 @@ from profile_matrix import (
     pattern_hashes,
     real_inputs,
     run_matrix,
+    shape_costs,
+    shape_variant,
     summarize,
 )
 from run_profile_matrix import attach_full_runs, run, run_one, workloads
@@ -204,6 +206,49 @@ class MatrixTests(unittest.TestCase):
         self.assertAlmostEqual(conv["measured_speedup"], 0.9**0.5)
         self.assertAlmostEqual(conv["estimated_speedup"], (0.9 * 140 / 80) ** 0.5)
 
+    def test_shapes_weight_models_once_and_report_aggregate_work_per_guest_cycle(self):
+        rows = self.measure()
+        photo = next(r for r in rows if r["real"])
+        reports = {}
+        # The photo runs two identical operations. Three clips share the
+        # same geometry, but only the first two have a lookup table.
+        for index, name in enumerate(("photo", "a", "b", "c")):
+            row = photo if not index else dict(photo, model_sha256="f" * 64, input_sha256=name * 64, input=name)
+            if index:
+                rows.append(row)
+            report = paired_fixture()
+            attrs = report["graph"]["ops"][0]["Conv"]
+            attrs.update(stride=[1, 1], pad=[1, 1], shifts={"len": 4}, lut=None)
+            if index in (1, 2):
+                attrs["lut"] = {"start": index * 1024, "len": 256}
+            if not index:
+                report["graph"]["ops"][1] = deepcopy(report["graph"]["ops"][0])
+            for frame in report["nomi"]["samples"]:
+                if frame["kind"] == "ops" and index == 2:
+                    frame["ops_us"][0] = 0
+            reports[row["model_sha256"], row["input_sha256"]] = (Path(name), report)
+        costs = shape_costs(rows, reports)
+        direct, table = [r for r in costs if r["category"] == "Conv 3x3 depthwise"]
+        self.assertEqual((direct["shape"], direct["models"], direct["affected_models"]),
+                         ("1x1x4->4 s1x1", 2, 2))
+        self.assertEqual((direct["calls"], direct["macs_per_call"], direct["zero_us_calls"]), (3, 4, 0))
+        self.assertAlmostEqual(direct["macs_per_cycle"], 12 / (160 * direct["total_us"]))
+        self.assertAlmostEqual(direct["mean_share_pct"], 50 * (direct["total_us"] - 80) / 140)
+        self.assertIn("activation=none", direct["variant"])
+        self.assertIn("activation=compact", table["variant"])
+        self.assertEqual((table["calls"], table["zero_us_calls"]), (2, 1))
+        self.assertIsNone(table["macs_per_cycle"])
+        self.assertAlmostEqual(table["mean_share_pct"], 50 * 120 / (140 * 3))
+        self.assertEqual((table["example_input"], table["example_op"], table["example_us"]), ("a", 0, 120))
+        self.assertLess(sum(r["mean_share_pct"] for r in costs), 100)
+
+    def test_shape_variants_distinguish_relu_and_both_lookup_layouts(self):
+        spans = [None, {"start": 0, "len": 0}, {"start": 0, "len": 256}, {"start": 3, "len": 1021}]
+        self.assertEqual([shape_variant({"lut": span}) for span in spans],
+                         ["activation=none", "activation=relu", "activation=compact", "activation=interleaved"])
+        with self.assertRaisesRegex(ValueError, "unknown activation"):
+            shape_variant({"lut": {"start": 1, "len": 0}})
+
     def test_html_groups_real_inputs_and_links_to_the_matching_case(self):
         # The log's free-form model label must not replace the pinned name.
         for index, (path, report) in enumerate(self.series[:2]):
@@ -251,6 +296,7 @@ class MatrixTests(unittest.TestCase):
             max_regression_pct=None,
             estimate_op_speedup=None,
             estimates_csv=None,
+            shapes_csv=None,
         )
 
     def test_comparison_requires_unchanged_reference_and_matching_protocol(self):
@@ -406,6 +452,7 @@ class MatrixTests(unittest.TestCase):
             args = self.options(root)
             args.min_speedup, args.min_win_rate = 1.2, 0.9
             args.estimates_csv = root / "estimates.csv"
+            args.shapes_csv = root / "shapes.csv"
             with (
                 patch("profile_matrix.CATALOG", catalog),
                 patch("profile_matrix.real_inputs", return_value=self.pins),
@@ -421,12 +468,19 @@ class MatrixTests(unittest.TestCase):
                     run_matrix(args)
                 with patch.object(args, "estimates_csv", args.csv), self.assertRaisesRegex(ValueError, "distinct"):
                     run_matrix(args)
+                with patch.object(args, "shapes_csv", args.csv), self.assertRaisesRegex(ValueError, "distinct"):
+                    run_matrix(args)
                 # The estimate exceeds the target. The measured result must still fail.
                 with self.assertRaisesRegex(ValueError, "target missed on s3"):
                     run_matrix(args)
                 predictions = list(csv.DictReader(args.estimates_csv.read_text().splitlines()))
                 self.assertEqual(predictions[0]["category"], "Conv 3x3 depthwise")
                 self.assertAlmostEqual(float(predictions[0]["estimated_speedup"]), 1.75)
+                shapes = list(csv.DictReader(args.shapes_csv.read_text().splitlines()))
+                self.assertEqual(shapes[0]["shape"], "1x1x4")
+                self.assertAlmostEqual(float(shapes[0]["mean_share_pct"]), 100 * 120 / 140)
+                self.assertEqual(shapes[0]["macs_per_cycle"], "")
+                args.shapes_csv = None
                 self.assertEqual(len(list(csv.DictReader(args.csv.read_text().splitlines()))), 5)
                 with self.assertRaises(FileExistsError):
                     run_matrix(args)

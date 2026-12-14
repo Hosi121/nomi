@@ -529,8 +529,15 @@ do
     --bus "$bus" --audio-image "$b/wav/merged-binary.bin" --jobs 2 || exit 1
 done
 python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
-  --csv target/matrix.csv --html target/matrix.html --min-speedup 1.2 --min-win-rate 0.9
+  --csv target/matrix.csv --shapes-csv target/shapes.csv --html target/matrix.html \
+  --min-speedup 1.2 --min-win-rate 0.9
 ```
+
+`shapes.csv` でチップを選び、`mean_share_pct` の大きい行から調べる。たとえば `56x56x32->32 s1x1` は 56×56、入力 32 チャンネル、出力 32 チャンネル、縦横ストライド 1 を表す。同じ形でも ReLU、活性化なし、コンパクトな表、4 列の共有表は別々の行になる。形状を復元できない演算では出力バイト数など、記録にある範囲の情報を表示する。
+
+- `mean_share_pct` は実入力を使った計測のうち、演算別タイマーを有効にした代表フレームに占める割合。各モデル内で入力を平均し、その形が現れないモデルも 0 として全モデルを等しく重み付けする。推論の速度判定には引き続きタイマーを外した計測を使う。
+- `calls` と `total_us` は代表フレームに含まれる呼び出しの単純合計。`macs_per_cycle` は畳み込みと Attention の論理積和数を、合計時間とゲスト CPU 周波数の積で割る。2 コア時は両コアの合計処理量を表す。タイマーで 0 µs となった呼び出しがあれば、件数を `zero_us_calls` に残して処理量の欄を空にする。
+- `example_directory` には、その形を 1 回実行したときのフレーム内の割合が最も大きい入力の記録がある。`example_op` と `example_trial` から該当箇所を確認し、変更後に同じ入力で測り直す。
 
 `matrix` はチップごとに全入力から最大のアリーナ、最大のパック、2 コア時の最小の空きスタックを探す。HTML 上部の各数値から該当モデルの入力を開ける。合成入力でのみスタックが減る場合も調べられる。
 

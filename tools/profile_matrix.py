@@ -4,7 +4,7 @@ import csv
 import hashlib
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 from statistics import fmean, geometric_mean, median
@@ -15,12 +15,14 @@ from inference_profile import (
     durations,
     group_deltas,
     load,
+    mac_rate,
     operator_samples,
     profile,
     reference_us,
     require,
     same_plan,
     samples,
+    shape,
     stack_free,
     staged,
 )
@@ -206,20 +208,99 @@ def ratios(rows, field):
     return {key: geometric_mean(values) for key, values in per_model.items()}
 
 
+def real_frames(rows, captures):
+    for row in rows:
+        if not row["real"]:
+            continue
+        _, report = captures[row["model_sha256"], row["input_sha256"]]
+        # Keep the untimed part of the graph in the denominator. Independent
+        # per-operator medians can sum to more than the measured frame.
+        frame = profile(report, row["cores"])
+        require(frame["us"] > 0, "unresolved operator timer")
+        yield row, report, frame
+
+
+def shape_variant(attrs):
+    """Separate geometry and execution flags without using addresses or weight values."""
+    flags = []
+    for name in ("pad", "groups", "dilation", "upsample", "activation8", "weight8", "wide", "relu"):
+        if name in attrs:
+            value = attrs[name]
+            if isinstance(value, list):
+                value = "x".join(map(str, value))
+            flags.append(f"{name}={value}")
+    if "lut" in attrs:
+        # A parameter-free ReLU uses Lookup::RELU, distinct from no activation.
+        lut = attrs["lut"]
+        if lut is None:
+            activation = "none"
+        elif lut == {"start": 0, "len": 0}:
+            activation = "relu"
+        else:
+            activation = {256: "compact", 1021: "interleaved"}.get(lut["len"])
+            require(activation is not None, "unknown activation lookup")
+        flags.append(f"activation={activation}")
+    return " ".join(flags)
+
+
+def shape_costs(rows, captures):
+    """Rank measured shapes on one chip, weighting each model equally across its real inputs."""
+    inputs = Counter(r["model_sha256"] for r in rows if r["real"])
+    groups = defaultdict(list)
+    for row, report, frame in real_frames(rows, captures):
+        for index, (record, us) in enumerate(zip(report["graph"]["ops"], frame["ops_us"], strict=True)):
+            op, category, attrs = describe(record)
+            macs, _ = mac_rate(report, op, attrs, us)
+            geometry = shape(attrs)
+            if op == "JoinedPointwise":
+                geometry += f"->{attrs['shifts']['len']}"
+            key = category, geometry, shape_variant(attrs), macs
+            groups[key].append((us / frame["us"], row, index, frame["trial"], us))
+    result = []
+    for (category, geometry, flags, macs), calls in groups.items():
+        share, example, index, trial, example_us = max(calls, key=lambda call: call[0])
+        _, report = captures[example["model_sha256"], example["input_sha256"]]
+        mhz = report["nomi"]["target"]["cpu_mhz"]
+        elapsed = sum(call[-1] for call in calls)
+        unresolved = sum(call[-1] == 0 for call in calls)
+        # Aggregate throughput uses total work and time. A zero timer cannot
+        # establish a rate. Do not silently drop those calls from the total.
+        rate = macs * len(calls) / (mhz * elapsed) if macs is not None and not unresolved else None
+        weighted = math.fsum(part / inputs[r["model_sha256"]] for part, r, *_ in calls)
+        result.append({
+            "chip": example["chip"],
+            "cores": example["cores"],
+            "plan": example["plan"],
+            "category": category,
+            "shape": geometry,
+            "variant": flags,
+            "models": len(inputs),
+            "affected_models": len({r["model_sha256"] for _, r, *_ in calls}),
+            "mean_share_pct": 100 * weighted / len(inputs),
+            "calls": len(calls),
+            "total_us": elapsed,
+            "zero_us_calls": unresolved,
+            "macs_per_call": macs,
+            "cpu_mhz": mhz,
+            "macs_per_cycle": rate,
+            "example_model": example["model"],
+            "example_input": example["input"],
+            "example_op": index,
+            "example_trial": trial,
+            "example_us": example_us,
+            "example_share_pct": 100 * share,
+            "example_directory": example["directory"],
+        })
+    return sorted(result, key=lambda r: (-r["mean_share_pct"], r["category"], r["shape"], r["variant"]))
+
+
 def estimate_categories(rows, captures, factor):
     """Apply one hypothetical speedup at a time, preserving the real-input model weights."""
     per_model = defaultdict(list)
     examples = {}
-    for row in rows:
-        if not row["real"]:
-            continue
+    for row, report, frame in real_frames(rows, captures):
         key = row["model_sha256"]
-        _, report = captures[key, row["input_sha256"]]
-        # Keep the untimed part of the graph in the denominator. Independent
-        # per-operator medians can sum to more than the measured frame.
-        frame = profile(report, row["cores"])
         total = frame["us"]
-        require(total > 0, "unresolved operator timer")
         times = defaultdict(int)
         for i, (op, us) in enumerate(zip(report["graph"]["ops"], frame["ops_us"], strict=True)):
             category = describe(op)[1]
@@ -494,7 +575,7 @@ def run_matrix(args):
         require(math.isfinite(factor) and factor > 1, "--estimate-op-speedup must be finite and greater than 1")
     if args.estimates_csv:
         require(factor is not None, "--estimates-csv requires --estimate-op-speedup")
-    paths = [path.resolve() for path in (args.csv, args.estimates_csv, args.html) if path]
+    paths = [path.resolve() for path in (args.csv, args.estimates_csv, args.shapes_csv, args.html) if path]
     require(len(paths) == len(set(paths)), "choose distinct output paths")
     for path in paths:
         if path.exists():
@@ -525,13 +606,20 @@ def run_matrix(args):
     estimates = {}
     if factor is not None or args.html:
         estimates = {chip: estimate_categories(subset, candidate, factor or 2) for chip, subset in subsets.items()}
+    shapes = []
+    if args.shapes_csv:
+        shapes = [r for subset in subsets.values() for r in shape_costs(subset, candidate)]
     if args.html:
         from profile_report import write_html
 
         write_html([
             matrix_dataset(subset, candidate, baseline, estimates[chip], memory[chip]) for chip, subset in subsets.items()
         ], args.html)
-    for path, data in ((args.csv, rows), (args.estimates_csv, [r for group in estimates.values() for r in group])):
+    for path, data in (
+        (args.csv, rows),
+        (args.shapes_csv, shapes),
+        (args.estimates_csv, [r for group in estimates.values() for r in group]),
+    ):
         if path:
             with path.open("x", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=data[0].keys())
