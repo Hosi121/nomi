@@ -30,6 +30,8 @@ python3 tools/profile_sd.py target/depth-before --cores 2
 
 Repeat the benchmark command to resume. Each completed boot keeps its UART log and output bytes. The tool rechecks both and requires the same fixture, firmware, emulator, build settings, rounds and core list. Choose a fresh directory for a different build. A JSON report alone can be read without the raw files.
 
+If a boot fails, look in `failed-round-<round>-<cores>c-*` for `failure.json`, the UART log, the runner's error output and any output bytes recovered from that attempt. The next run retries that boot. Only verified `round-*` directories contribute to timings.
+
 After measuring a new build under `target/depth-after`, compare it with the first run.
 
 ```sh

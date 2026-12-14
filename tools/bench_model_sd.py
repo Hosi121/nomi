@@ -218,6 +218,65 @@ def save_boot(folder, base, sample):
         partial.rename(folder)
 
 
+def save_failure(folder, base, info, number, cores, error):
+    """Keep diagnostics outside the set of resumable boots."""
+    failed = Path(tempfile.mkdtemp(dir=folder.parent, prefix=f"failed-{folder.name}-"))
+    record = {
+        "format": "nomi-sd-failure-v1",
+        "manifest_sha256": fingerprint(info),
+        "round": number,
+        "cores": cores,
+        "error": type(error).__name__,
+        "reason": str(error),
+        "sha256": {},
+    }
+    if isinstance(error, subprocess.CalledProcessError):
+        record["returncode"] = error.returncode
+        if error.stderr:
+            (failed / "runner.log").write_bytes(error.stderr)
+            print(error.stderr.decode(errors="replace"), file=sys.stderr, end="")
+    for ext in (".log", ".bin"):
+        path = base.with_suffix(ext)
+        if path.is_file():
+            shutil.copyfile(path, failed / ("guest" + ext))
+    for path in failed.iterdir():
+        record["sha256"][path.name] = digest(path)
+    (failed / "failure.json").write_text(json.dumps(record, indent=2) + "\n")
+    print(f"failed SD boot saved in {failed}", file=sys.stderr)
+
+
+def run_boot(args, info, work, emulator, number, cores, base):
+    child = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("run_model_sd.py")),
+            args.model,
+            str(work),
+            args.chip,
+            str(work),
+            "--cores",
+            str(cores),
+            "--timeout",
+            str(args.timeout),
+            "--esp-emu",
+            emulator,
+        ],
+        check=True,
+        stdout=sys.stderr,
+        stderr=subprocess.PIPE if args.capture else None,
+    )
+    if child.stderr:
+        print(child.stderr.decode(errors="replace"), file=sys.stderr, end="")
+    if (
+        digest(emulator) != info["emulator_sha256"]
+        or digest(work / "merged-binary.bin") != info["firmware_sha256"]
+    ):
+        raise ValueError("emulator or firmware changed during inference")
+    if any(digest(args.fixture / f) != sha for f, sha in info["sha256"].items()):
+        raise ValueError("fixture changed during inference")
+    return sample_from(base, info, cores, number)
+
+
 def settings(build):
     config = build / "sdkconfig"
     cache = build / "CMakeCache.txt"
@@ -253,12 +312,12 @@ def main():
     p.add_argument(
         "--capture",
         type=Path,
-        help="retain raw logs and outputs, reusing only matching verified boots",
+        help="retain logs and outputs, isolating failed boots and reusing verified ones",
     )
     args = p.parse_args()
     if args.rounds < 1 or len(set(args.cores)) != len(args.cores) or args.timeout <= 0:
         p.error("choose positive --rounds and --timeout and distinct --cores")
-    fixture = args.fixture.resolve()
+    fixture = args.fixture = args.fixture.resolve()
     emulator = shutil.which(args.esp_emu)
     if not emulator:
         p.error(f"emulator not found: {args.esp_emu}")
@@ -301,33 +360,33 @@ def main():
                     samples.append(replay(folder, info, cores, number))
                     print(f"reused verified {folder.name}", file=sys.stderr)
                     continue
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).with_name("run_model_sd.py")),
-                    args.model,
-                    str(work),
-                    args.chip,
-                    str(work),
-                    "--cores",
-                    str(cores),
-                    "--timeout",
-                    str(args.timeout),
-                    "--esp-emu",
-                    emulator,
-                ],
-                check=True,
-                stdout=sys.stderr,
-            )
-            if (
-                digest(emulator) != info["emulator_sha256"]
-                or digest(fw) != info["firmware_sha256"]
-            ):
-                p.error("emulator or firmware changed during inference")
-            if any(digest(fixture / f) != info["sha256"][f] for f in files):
-                p.error("fixture changed during inference")
+                failures = sum(1 for _ in args.capture.glob(f"failed-{folder.name}-*"))
+                if failures:
+                    print(
+                        f"retrying {folder.name} after {failures} failed boot(s)",
+                        file=sys.stderr,
+                    )
             base = work / (args.chip if cores == 1 else f"{args.chip}-2c")
-            sample = sample_from(base, info, cores, number)
+            # run_model_sd preserves an older output if the next boot fails.
+            # This scratch directory may contain a previous round on that core.
+            for ext in (".log", ".bin"):
+                base.with_suffix(ext).unlink(missing_ok=True)
+            try:
+                sample = run_boot(args, info, work, emulator, number, cores, base)
+            except (
+                OSError,
+                ValueError,
+                subprocess.CalledProcessError,
+                KeyboardInterrupt,
+            ) as exc:
+                if args.capture:
+                    try:
+                        save_failure(folder, base, info, number, cores, exc)
+                    except OSError as save_error:
+                        print(
+                            f"cannot save failed SD boot ({save_error})", file=sys.stderr
+                        )
+                raise
             if args.capture:
                 save_boot(folder, base, sample)
             samples.append(sample)

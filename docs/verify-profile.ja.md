@@ -398,6 +398,8 @@ python3 tools/profile_sd.py target/depth-before
 
 中断したら同じコマンドで再開できる。完了した各回の UART ログを再解析し、実際の出力ファイルをホストの期待値と照合する。変更版は `--capture target/depth-after` と別の JSON 出力先で計測する。
 
+タイムアウト、ウォッチドッグ警告、出力の不一致などで失敗した回は、試行ごとに `failed-round-<回>-<コア数>c-*` に残る。`failure.json` に失敗理由と保存ファイルの SHA-256 がある。UART は `guest.log`、実行コマンドの標準エラーは `runner.log`、出力は `guest.bin` で、取得できたものだけを保存する。再開時は失敗した回を再実行し、検証に通った `round-*` だけを集計する。ホストの電源断などで保存処理自体が止まった場合も、未完了の回は再利用しない。
+
 ```sh
 python3 tools/profile_sd.py target/depth-after --baseline target/depth-before \
   --cores 2 --max-regression-pct 2 --csv target/depth-change.csv \

@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -48,6 +49,7 @@ class Captures(unittest.TestCase):
         base = Path(args[3]) / ("esp32p4" if cores == 1 else "esp32p4-2c")
         base.with_suffix(".log").write_text(UART.replace("cores=2", f"cores={cores}"))
         base.with_suffix(".bin").write_bytes(b"output")
+        return subprocess.CompletedProcess(args, 0)
 
     def run_bench(self, run=None):
         cmd = [
@@ -64,11 +66,12 @@ class Captures(unittest.TestCase):
             self.capture,
         ]
         stdout = io.StringIO()
+        self.stderr = io.StringIO()
         with (
             patch.object(sys, "argv", list(map(str, cmd))),
             patch.object(bench.subprocess, "run", side_effect=run or self.emulate),
             redirect_stdout(stdout),
-            redirect_stderr(io.StringIO()),
+            redirect_stderr(self.stderr),
         ):
             bench.main()
         return json.loads(stdout.getvalue())
@@ -77,7 +80,7 @@ class Captures(unittest.TestCase):
         def fail(args, **kwargs):
             if len(self.calls) == 1:
                 raise InterruptedError
-            self.emulate(args, **kwargs)
+            return self.emulate(args, **kwargs)
 
         with self.assertRaises(InterruptedError):
             self.run_bench(fail)
@@ -123,11 +126,68 @@ class Captures(unittest.TestCase):
 
     def test_bad_boot_is_never_published(self):
         def wrong_output(args, **kwargs):
-            self.emulate(args, **kwargs)
+            child = self.emulate(args, **kwargs)
             (Path(args[3]) / "esp32p4.bin").write_bytes(b"wrong!")
+            return child
 
         with self.assertRaisesRegex(ValueError, "disagrees"):
             self.run_bench(wrong_output)
+        self.assertFalse(list(self.capture.glob("round-*")))
+        (folder,) = self.capture.glob("failed-round-1-1c-*")
+        self.assertEqual((folder / "guest.bin").read_bytes(), b"wrong!")
+        failure = json.loads((folder / "failure.json").read_text())
+        self.assertEqual(failure["error"], "ValueError")
+        self.assertIn("disagrees", failure["reason"])
+        self.assertNotIn("elapsed_us", failure)
+        self.assertFalse((folder / "sample.json").exists())
+
+    def test_failed_retry_retains_only_the_current_uart_and_monitor_error(self):
+        # Rounds alternate 1, 2, 2, 1. Abort the second two-core boot
+        # after it replaces the UART but before it can extract an output.
+        def fail(args, **kwargs):
+            if len(self.calls) < 2:
+                return self.emulate(args, **kwargs)
+            base = Path(args[3]) / "esp32p4-2c"
+            self.assertFalse(base.with_suffix(".log").exists())
+            self.assertFalse(base.with_suffix(".bin").exists())
+            base.with_suffix(".log").write_bytes(b"task_wdt: core 0\xff\n")
+            raise subprocess.CalledProcessError(1, args, stderr=b"model verification failed\n")
+
+        for attempt in (1, 2):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.run_bench(fail)
+            self.assertIn("model verification failed", self.stderr.getvalue())
+            self.assertIn("failed SD boot saved", self.stderr.getvalue())
+            self.assertFalse((self.capture / "round-2-2c").exists())
+            failures = list(self.capture.glob("failed-round-2-2c-*"))
+            self.assertEqual(len(failures), attempt)
+            for folder in failures:
+                self.assertFalse((folder / "guest.bin").exists())
+                self.assertEqual((folder / "guest.log").read_bytes(), b"task_wdt: core 0\xff\n")
+                record = json.loads((folder / "failure.json").read_text())
+                self.assertEqual([record["round"], record["cores"], record["returncode"]], [2, 2, 1])
+                self.assertEqual(set(record["sha256"]), {"guest.log", "runner.log"})
+                for name, digest in record["sha256"].items():
+                    self.assertEqual(bench.digest(folder / name), digest)
+        report = self.run_bench()
+        self.assertIn("retrying round-2-2c after 2 failed", self.stderr.getvalue())
+        self.assertEqual(self.calls, [1, 2, 2, 1])
+        self.assertEqual(report, bench.load_capture(self.capture))
+        self.assertEqual(len(report["samples"]), 4)
+        self.assertEqual(len(list(self.capture.glob("failed-*"))), 2)
+
+    def test_matching_output_cannot_hide_a_watchdog_warning(self):
+        def watchdog(args, **kwargs):
+            child = self.emulate(args, **kwargs)
+            with (Path(args[3]) / "esp32p4.log").open("a") as uart:
+                uart.write("task_wdt: core 0\n")
+            return child
+
+        with self.assertRaisesRegex(ValueError, "task watchdog"):
+            self.run_bench(watchdog)
+        (folder,) = self.capture.glob("failed-round-1-1c-*")
+        self.assertEqual((folder / "guest.bin").read_bytes(), b"output")
+        self.assertIn("task_wdt:", (folder / "guest.log").read_text())
         self.assertFalse(list(self.capture.glob("round-*")))
 
     def test_validate_every_boot_in_json(self):
