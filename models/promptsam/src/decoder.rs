@@ -43,17 +43,31 @@ impl Prompts {
         let labels = model.floats(4 * 256)?;
         let output_tokens = model.floats(5 * 256)?;
         let mut dense = Features::zeros(256, grid * grid)?;
-        for y in 0..grid {
-            for x in 0..grid {
-                position(
-                    (x as f32 + 0.5) / grid as f32,
-                    (y as f32 + 0.5) / grid as f32,
-                    &gaussian,
-                    &mut dense,
-                    y * grid + x,
-                );
-            }
+        // Each output plane is independent. Preserve the point encoder's
+        // coordinates and rounding, including non-power-of-two grids.
+        let mut coords = [0f32; 64];
+        let coords = coords.get_mut(..grid).ok_or(Error::Shape)?;
+        for (i, x) in coords.iter_mut().enumerate() {
+            *x = 2. * ((i as f32 + 0.5) / grid as f32) - 1.;
         }
+        let n = grid * grid;
+        model
+            .io
+            .planes()
+            .for_each(&mut dense.values, n, n * 16, &mut || {}, &|plane, out| {
+                let i = plane % 128;
+                let (a, b) = (gaussian[i], gaussian[i + 128]);
+                for (row, &y) in out.chunks_exact_mut(grid).zip(coords.iter()) {
+                    for (v, &x) in row.iter_mut().zip(coords.iter()) {
+                        let angle = (x * a + y * b) * core::f32::consts::TAU;
+                        *v = if plane < 128 {
+                            libm::sinf(angle)
+                        } else {
+                            libm::cosf(angle)
+                        };
+                    }
+                }
+            });
         Ok(Self {
             gaussian,
             labels,
@@ -218,7 +232,9 @@ fn upscale(
     }
     drop(phases);
     model.group_norm_batch(&mut outputs)?;
-    outputs.iter_mut().for_each(Features::gelu);
+    for x in &mut outputs {
+        x.gelu(model.io.planes());
+    }
     Ok(outputs)
 }
 
@@ -375,6 +391,34 @@ mod tests {
         }
         fn write(&mut self, _file: u32, _offset: u64, _data: &[u8]) -> Result<()> {
             Err(Error::Io)
+        }
+    }
+
+    #[test]
+    fn dense_planes_match_point_coordinates_on_odd_and_even_grids() {
+        for grid in [4, 7, 16, 24, 64] {
+            let mut io = Weights::default();
+            let mut model = Model::new(&mut io, 0, u64::MAX).unwrap();
+            let prompts = Prompts::load(&mut model, grid).unwrap();
+            let mut expected = Features::zeros(256, grid * grid).unwrap();
+            for y in 0..grid {
+                for x in 0..grid {
+                    position(
+                        (x as f32 + 0.5) / grid as f32,
+                        (y as f32 + 0.5) / grid as f32,
+                        &prompts.gaussian,
+                        &mut expected,
+                        y * grid + x,
+                    );
+                }
+            }
+            assert!(
+                expected
+                    .values
+                    .iter()
+                    .zip(prompts.dense.values.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
         }
     }
 

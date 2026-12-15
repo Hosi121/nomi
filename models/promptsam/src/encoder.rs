@@ -105,7 +105,7 @@ fn feed_forward(model: &mut Model<'_, impl ModelIo>, image: &mut Features) -> Re
         model.position = weights_at;
         model.norm(&mut x, 1e-6)?;
         let mut hidden = model.linear(&x, 4 * width)?;
-        hidden.gelu();
+        hidden.gelu(model.io.planes());
         // Reuse the normalized input for the contraction once the expansion has consumed it.
         model.conv_into(&hidden, None, true, &mut x)?;
         if n == image.positions {

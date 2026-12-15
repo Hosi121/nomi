@@ -65,7 +65,7 @@ pub(super) fn mask_logits(
         layer
             .run_scheduled(&input.values, &mut phases.values, executor)
             .map_err(|_| Error::Shape)?;
-        phases.gelu();
+        phases.gelu(executor);
         for (j, channel) in phases.values.chunks_exact(4 * n).enumerate() {
             let [a, b, c] = vectors.map(|v| v.values[start + j]);
             for (((u, v), w), &pixel) in first
@@ -263,7 +263,7 @@ mod tests {
                 .unwrap()
                 .run_scheduled(&input.values, &mut full.values, &nomi::conv::SerialPlanes)
                 .unwrap();
-            full.gelu();
+            full.gelu(&nomi::conv::SerialPlanes);
             let side = grid * 2;
             for (i, head) in vectors.iter().enumerate() {
                 for y in 0..side {

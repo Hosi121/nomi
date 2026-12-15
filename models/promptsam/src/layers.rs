@@ -46,10 +46,13 @@ impl Features {
         Ok(x)
     }
 
-    pub fn gelu(&mut self) {
-        for x in self.values.iter_mut() {
-            *x = 0.5 * *x * (1. + libm::erff(*x * core::f32::consts::FRAC_1_SQRT_2));
-        }
+    pub fn gelu(&mut self, executor: &dyn PlaneExecutor) {
+        let cost = self.values.len().saturating_mul(16);
+        executor.for_ranges(&mut self.values, cost, &mut || {}, &|_, data| {
+            for x in data {
+                *x = 0.5 * *x * (1. + libm::erff(*x * core::f32::consts::FRAC_1_SQRT_2));
+            }
+        });
     }
 
     pub fn token(&self, index: usize) -> Result<Self> {
@@ -336,10 +339,14 @@ impl<'a, I: ModelIo> Model<'a, I> {
     ) -> Result<Vec<Features>> {
         let mut y = self.linear_batch(x, hidden)?;
         for _ in 1..layers {
-            y.iter_mut().for_each(Features::gelu);
+            for features in &mut y {
+                features.gelu(self.io.planes());
+            }
             y = self.linear_batch(&y, hidden)?;
         }
-        y.iter_mut().for_each(Features::gelu);
+        for features in &mut y {
+            features.gelu(self.io.planes());
+        }
         self.linear_batch(&y, out)
     }
 }
