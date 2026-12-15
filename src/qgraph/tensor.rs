@@ -189,10 +189,9 @@ impl TensorOp {
                                 [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1].map(|v| v * c);
                             // If all corrected Q14 taps are multiples of 256, the
                             // same interpolation is exact with signed Q6 weights.
-                            if round == Rounding::HalfEven
-                                && taps
-                                    .iter()
-                                    .all(|&t| t & 255 == 0 && i8::try_from(t >> 8).is_ok())
+                            if taps
+                                .iter()
+                                .all(|&t| t & 255 == 0 && i8::try_from(t >> 8).is_ok())
                             {
                                 let rows = [0, 1, 2, 3].map(|k| {
                                     (
@@ -200,7 +199,7 @@ impl TensorOp {
                                         (taps[k] >> 8) as i8,
                                     )
                                 });
-                                if kernel.mix_i8(&rows, 6, pixel) {
+                                if kernel.bilinear_i8(&rows, round, pixel) {
                                     continue;
                                 }
                             }

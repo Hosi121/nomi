@@ -76,6 +76,27 @@ impl Cases {
         }
     }
 
+    fn bilinear(&mut self) {
+        use nomi::qgraph::tensor::TensorOp;
+        for (h, w, c, oh, ow, skew) in [
+            (3, 5, 16, 6, 10, 0),
+            (4, 7, 96, 8, 14, 0),
+            (4, 6, 32, 7, 11, 0),
+            (9, 7, 24, 18, 14, 0),
+            (3, 5, 16, 6, 10, 1),
+            (2, 2, 32, 1, 1, 0),
+        ] {
+            let src = self.region(h * w * c, skew);
+            let dst = self.region(oh * ow * c, 0);
+            self.push(Op::Tensor(TensorOp::Bilinear {
+                src,
+                dst,
+                hwc: [h as u32, w as u32, c as u32],
+                output: [oh as u32, ow as u32],
+            }));
+        }
+    }
+
     fn matrices(&mut self) {
         // Two batches per shape. Cover partial panels, odd input and output
         // addresses, and the 400- and 100-wide attention heads.
@@ -714,6 +735,7 @@ fn cases(even: bool) -> Cases {
         cases.byte_attention();
     }
     cases.interleaves();
+    cases.bilinear();
     cases
 }
 

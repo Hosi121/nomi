@@ -1363,6 +1363,40 @@ nomi_unaligned_strip:
 nomi_small_strip nomi_8in_strip16, 8, 16
 nomi_small_strip nomi_16in_strip8, 16, 8
 
+// Four signed Q6 taps and a single half-up rounding increment.
+    .section .text.nomi_bilinear_q6,"ax",@progbits
+    .p2align 2
+    .global nomi_bilinear_q6
+    .type nomi_bilinear_q6, @function
+nomi_bilinear_q6:
+    entry sp, 16
+    l32i a6, a5, 0
+    l32i a7, a5, 4
+    l32i a8, a5, 8
+    l32i a9, a5, 12
+    ee.movi.32.q q0, a4, 0
+    movi a10, 6
+    movi a11, 0x101
+    slli a12, a11, 16
+    or a11, a11, a12
+    ee.movi.32.q q6, a11, 0
+    ee.movi.32.q q6, a11, 1
+    ee.movi.32.q q6, a11, 2
+    ee.movi.32.q q6, a11, 3
+    movi a11, 32
+    ee.movi.32.q q7, a11, 0
+    loopnez a3, 1f
+    ee.zero.qacc
+    ee.vsmulas.s8.qacc.ld.incp q1, a6, q6, q7, 0
+    ee.vsmulas.s8.qacc.ld.incp q2, a7, q1, q0, 0
+    ee.vsmulas.s8.qacc.ld.incp q3, a8, q2, q0, 1
+    ee.vsmulas.s8.qacc.ld.incp q4, a9, q3, q0, 2
+    ee.vsmulas.s8.qacc q4, q0, 3
+    ee.srcmb.s8.qacc q1, a10, 0
+    ee.vst.128.ip q1, a2, 16
+1:  retw
+    .size nomi_bilinear_q6, .-nomi_bilinear_q6
+
 // Interleave two byte planes. Keep both source rotations inside one row.
     .section .text.nomi_interleave,"ax",@progbits
     .p2align 2

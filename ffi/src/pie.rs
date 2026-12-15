@@ -85,6 +85,8 @@ unsafe extern "C" {
     fn nomi_sub_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize);
     #[cfg(target_arch = "riscv32")]
     fn nomi_mul_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize, shift: u32);
+    #[cfg(all(target_arch = "xtensa", feature = "espdl-transformer"))]
+    fn nomi_bilinear_q6(out: *mut i8, blocks: usize, taps: u32, inputs: *const *const i8);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_mix_one(out: *mut i8, blocks: usize, taps: u32, shift: u32, x: *const i8);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
@@ -1176,6 +1178,32 @@ impl BlockKernel for Pie {
                 out.len() / 16,
                 limits.0.as_ptr().cast(),
             );
+        }
+        true
+    }
+
+    #[cfg(all(target_arch = "xtensa", feature = "espdl-transformer"))]
+    fn bilinear_i8(
+        &self,
+        rows: &[(&[i8], i8); 4],
+        round: nomi::quant::Rounding,
+        out: &mut [i8],
+    ) -> bool {
+        if round != nomi::quant::Rounding::HalfUp
+            || out.is_empty()
+            || (out.as_ptr().addr() | out.len()) & 15 != 0
+            || rows
+                .iter()
+                .any(|(src, _)| src.len() != out.len() || src.as_ptr().addr() & 15 != 0)
+        {
+            return false;
+        }
+        let inputs = rows.map(|(src, _)| src.as_ptr());
+        let taps = u32::from_le_bytes(rows.map(|(_, t)| t as u8));
+        // Four byte products and the half increment fit each signed
+        // 20-bit accumulator. All operands cover the same aligned blocks.
+        unsafe {
+            nomi_bilinear_q6(out.as_mut_ptr(), out.len() / 16, taps, inputs.as_ptr());
         }
         true
     }
