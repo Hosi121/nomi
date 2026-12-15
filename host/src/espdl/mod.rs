@@ -1,4 +1,5 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
+mod channels;
 mod detector;
 mod energy;
 mod exp;
@@ -77,6 +78,7 @@ fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
                         && matches!(
                             (n.op.as_str(), f.op.as_str()),
                             ("Conv" | "SubpixelConv2x", "Swish" | "SigmoidProduct")
+                                | ("LaneConv", "LeakyRelu")
                                 | ("Softmax", "QuantizeLinear")
                         )
                 }),
@@ -364,7 +366,8 @@ impl Compiler<'_> {
             );
         }
         match n.op.as_str() {
-            "Conv" | "Gemm" | "SubpixelConv2x" => {
+            "ChannelCopy" => self.copy_channels(n, &mut ops)?,
+            "Conv" | "LaneConv" | "Gemm" | "SubpixelConv2x" => {
                 let subpixel = n.op == "SubpixelConv2x";
                 ensure!(matches!(n.ins.len(), 2 | 3));
                 let relu = match n.text("activation")? {
@@ -393,10 +396,20 @@ impl Compiler<'_> {
                     usize::try_from(n.int("group")?)?
                 };
                 let out = *self.shapes[y].last().context("missing filters")?;
-                ensure!(groups == 1 || (groups == ic && out == ic));
                 let input_exp = self.exp(x)?;
                 let output_exp = self.exp(&n.outs[0])?;
                 let w = &self.g.constants[&n.ins[1]];
+                let physical = (ic, out);
+                let (ic, out) = if n.op == "LaneConv" {
+                    if groups == 1 {
+                        (w.dims[2], w.dims[3])
+                    } else {
+                        (groups, groups)
+                    }
+                } else {
+                    physical
+                };
+                ensure!(groups == 1 || (groups == ic && out == ic));
                 let b = n
                     .ins
                     .get(2)
@@ -487,6 +500,22 @@ impl Compiler<'_> {
                 for &s in &shifts {
                     scale(i32::from(s as i8), self.rounding)?;
                 }
+                let (ic, out, groups, taps) = if n.op == "LaneConv" {
+                    let (ic, filters) = physical;
+                    let depthwise = groups != 1;
+                    let width = if depthwise {
+                        taps
+                    } else {
+                        elems(&[kh, kw, ic])?
+                    };
+                    packed = channels::weights(&packed, taps, out, width, filters)?;
+                    constant_bias.resize(filters * 4, 0);
+                    // Retain uniform shifts within the final S3 vector.
+                    shifts.resize(filters, shifts[out - 1]);
+                    (ic, filters, if depthwise { ic } else { 1 }, width)
+                } else {
+                    (ic, out, groups, taps)
+                };
                 // One scalar affine map over a whole image has only 256
                 // possible inputs. Evaluate the exact quantizer at compile time.
                 if (ic, out, taps) == (1, 1, 1)
@@ -1023,6 +1052,9 @@ fn compile_graph(
         normalize::schedule_widening(&mut g);
     }
     insert_zeros::fuse(&mut g, &shapes)?;
+    if !small {
+        channels::align(&mut g, &mut shapes)?;
+    }
     let (joined, skip) = joined_inputs(&g, &shapes)?;
     let steps: Vec<_> = steps(&g)
         .into_iter()

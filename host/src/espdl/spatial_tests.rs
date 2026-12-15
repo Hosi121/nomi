@@ -145,3 +145,105 @@ fn linear_resize_accepts_the_exported_half_pixel_modes_without_antialiasing() {
         [0, 4, 12, 16, 8, 12, 20, 24, 24, 28, 36, 40, 32, 36, 44, 48]
     );
 }
+
+#[test]
+fn private_channel_padding_preserves_fanout_and_crosses_the_last_filter_block() {
+    use nomi::qgraph::Op;
+    for (ic, c, oc) in [(24, 58, 116), (16, 37, 17), (64, 116, 64), (16, 232, 48)] {
+        let conv = |x: &str, w: &str, b: &str, y: &str, k: i64, group: i64| {
+            node(
+                "Conv",
+                &[x, w, b],
+                y,
+                &[
+                    ("group", Attr::Int(group)),
+                    ("activation", Attr::Text("Linear".into())),
+                    ("kernel_shape", Attr::Ints(vec![k; 2])),
+                    ("strides", Attr::Ints(vec![1, 1])),
+                    ("pads", Attr::Ints(vec![k / 2; 4])),
+                ],
+            )
+        };
+        let nodes = vec![
+            conv("x", "w", "b", "p", 1, 1),
+            node("LeakyRelu", &["p"], "a", &[("lut", Attr::Text("t".into()))]),
+            conv("a", "f", "d", "z", 3, c as i64),
+            conv("z", "v", "q", "y", 1, 1),
+        ];
+        let bytes = |n| {
+            (0..n)
+                .map(|i| ((i * 17 + 3) % 13) as i8 - 6)
+                .collect::<Vec<_>>()
+        };
+        let weights = [bytes(ic * c), bytes(c * 9), bytes(c * oc)];
+        let bias: Vec<u8> = (0..c.max(oc))
+            .flat_map(|i| (i as i32 - 50).to_le_bytes())
+            .collect();
+        let table: Vec<_> = (i8::MIN..=i8::MAX)
+            .map(|v| v.max(v / 4).saturating_add(1) as u8)
+            .collect();
+        let input = bytes(5 * 6 * ic);
+        for chip in ["s3", "p4"] {
+            let compile = |mode| {
+                let mut g = graph(&[1, 5, 6, ic], nodes.clone(), &["a", "y", "z"]);
+                for (i, (w, b, dims, count)) in [
+                    ("w", "b", vec![1, 1, ic, c], c),
+                    ("f", "d", vec![3, 3, c, 1], c),
+                    ("v", "q", vec![1, 1, c, oc], oc),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let exp = if chip == "s3" {
+                        vec![-4]
+                    } else {
+                        (0..count).map(|j| -4 - (j % 3) as i32).collect()
+                    };
+                    g.constants.insert(
+                        w.into(),
+                        Tensor {
+                            dtype: 3,
+                            dims,
+                            exp: exp.clone(),
+                            raw: bytemuck::cast_slice(&weights[i]),
+                        },
+                    );
+                    g.constants.insert(
+                        b.into(),
+                        Tensor {
+                            dtype: 6,
+                            dims: vec![count],
+                            exp,
+                            raw: &bias[..4 * count],
+                        },
+                    );
+                }
+                g.constants.insert(
+                    "t".into(),
+                    Tensor {
+                        dtype: 3,
+                        dims: vec![256],
+                        exp: vec![0],
+                        raw: &table,
+                    },
+                );
+                compile_graph(g, chip, mode, None).unwrap()
+            };
+            let fast = compile(PlanMode::Full);
+            let small = compile(PlanMode::Small);
+            let fast = Model::load(&fast).unwrap();
+            let small = Model::load(&small).unwrap();
+            assert_eq!(run(&fast, &input), run(&small, &input));
+            let depth = |m: &Model<'_>| {
+                m.operations()
+                    .find_map(|o| match o.unwrap() {
+                        Op::Conv { groups, .. } if groups > 1 => Some(groups as usize),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(depth(&small), c);
+            assert_eq!(depth(&fast), c.next_multiple_of(16));
+        }
+    }
+}
