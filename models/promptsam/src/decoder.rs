@@ -19,11 +19,62 @@ pub const PAD: Point = Point {
     label: -1,
 };
 
+// The first layer projects the same image on every click. Save the
+// projection only after its full filter read and computation succeed.
+// A hit advances the stream to the recorded end of this exact operator.
+struct Frozen {
+    values: Features,
+    ready: Option<(u64, u64)>,
+}
+impl Frozen {
+    fn new(n: usize) -> Result<Self> {
+        Ok(Self {
+            values: Features::zeros(128, n)?,
+            ready: None,
+        })
+    }
+    fn run(
+        &mut self,
+        model: &mut Model<'_, impl ModelIo>,
+        image: &Features,
+        dense: Option<&Features>,
+    ) -> Result<()> {
+        let start = model.position;
+        if let Some((at, end)) = self.ready {
+            if start != at {
+                return Err(Error::Format);
+            }
+            model.position = end;
+        } else {
+            let temp;
+            let input = if let Some(dense) = dense {
+                temp = image.plus(dense)?;
+                &temp
+            } else {
+                image
+            };
+            model.conv_into(input, None, true, &mut self.values)?;
+            self.ready = Some((start, model.position));
+        }
+        Ok(())
+    }
+    fn slice(&self) -> &[Features] {
+        core::slice::from_ref(&self.values)
+    }
+}
+
+pub(super) struct ImageProjections {
+    key: Frozen,
+    value: Frozen,
+    query: Frozen,
+}
+
 pub struct Prompts {
     gaussian: Vec<f32>,
     labels: Vec<f32>,
     output_tokens: Vec<f32>,
     dense: Features,
+    pub(super) reused: Option<ImageProjections>,
     grid: usize,
 }
 
@@ -34,6 +85,23 @@ fn position(x: f32, y: f32, gaussian: &[f32], output: &mut Features, token: usiz
         let angle = (x * gaussian[i] + y * gaussian[128 + i]) * core::f32::consts::TAU;
         output.values[i * output.positions + token] = libm::sinf(angle);
         output.values[(128 + i) * output.positions + token] = libm::cosf(angle);
+    }
+}
+
+impl ImageProjections {
+    pub fn bytes(positions: usize) -> Result<usize> {
+        let n = 128usize.checked_mul(positions).ok_or(Error::Shape)?;
+        nomi_model_io::FeatureValues::allocation_bytes(n)?
+            .checked_mul(3)
+            .ok_or(Error::Shape)
+    }
+
+    pub fn new(positions: usize) -> Result<Self> {
+        Ok(Self {
+            key: Frozen::new(positions)?,
+            value: Frozen::new(positions)?,
+            query: Frozen::new(positions)?,
+        })
     }
 }
 
@@ -73,6 +141,7 @@ impl Prompts {
             labels,
             output_tokens,
             dense,
+            reused: None,
             grid,
         })
     }
@@ -141,16 +210,20 @@ fn project_attention(
 
 fn finish_attention(
     model: &mut Model<'_, impl ModelIo>,
-    q: Vec<Features>,
-    k: Vec<Features>,
-    v: Vec<Features>,
+    q: impl AsRef<[Features]>,
+    k: impl AsRef<[Features]>,
+    v: impl AsRef<[Features]>,
     width: usize,
 ) -> Result<Vec<Features>> {
-    let count = q.len().max(k.len());
+    let count = q.as_ref().len().max(k.as_ref().len());
     let mut output = Vec::new();
     output.try_reserve_exact(count).map_err(|_| Error::Memory)?;
     for i in 0..count {
-        let (q, k, v) = (sample(&q, i), sample(&k, i), sample(&v, i));
+        let (q, k, v) = (
+            sample(q.as_ref(), i),
+            sample(k.as_ref(), i),
+            sample(v.as_ref(), i),
+        );
         output.push(attend(
             model.io.planes(),
             [&q.values, &k.values, &v.values],
@@ -173,6 +246,7 @@ fn token_to_image(
     images: &[Features],
     dense: &Features,
     stage_weights: bool,
+    reuse: Option<&mut ImageProjections>,
 ) -> Result<Vec<Features>> {
     if stage_weights {
         let attention = super::staged::CrossAttention::load(model)?;
@@ -186,6 +260,14 @@ fn token_to_image(
         return Ok(outputs);
     }
     let q = model.linear_batch(&positioned(tokens, pe)?, 128)?;
+    if let Some(c) = reuse {
+        let [image] = images else {
+            return Err(Error::Shape);
+        };
+        c.key.run(model, image, Some(dense))?;
+        c.value.run(model, image, None)?;
+        return finish_attention(model, q, c.key.slice(), c.value.slice(), 128);
+    }
     let k = model.linear_batch(&try_map(images, &mut |image| image.plus(dense))?, 128)?;
     let v = model.linear_batch(images, 128)?;
     finish_attention(model, q, k, v, 128)
@@ -197,7 +279,17 @@ fn image_to_token(
     dense: &Features,
     tokens: &[Features],
     pe: &[Features],
+    reuse: Option<&mut ImageProjections>,
 ) -> Result<Vec<Features>> {
+    if let Some(c) = reuse {
+        let [image] = images else {
+            return Err(Error::Shape);
+        };
+        c.query.run(model, image, Some(dense))?;
+        let k = model.linear_batch(&positioned(tokens, pe)?, 128)?;
+        let v = model.linear_batch(tokens, 128)?;
+        return finish_attention(model, c.query.slice(), k, v, 128);
+    }
     let q = model.linear_batch(&try_map(images, &mut |image| image.plus(dense))?, 128)?;
     let k = model.linear_batch(&positioned(tokens, pe)?, 128)?;
     let v = model.linear_batch(tokens, 128)?;
@@ -257,7 +349,7 @@ fn positioned(inputs: &[Features], pe: &[Features]) -> Result<Vec<Features>> {
 
 pub(super) fn decode(
     model: &mut Model<'_, impl ModelIo>,
-    prompts: &Prompts,
+    prompts: &mut Prompts,
     image: &Features,
     points: &[[Point; 6]],
     w: usize,
@@ -274,14 +366,14 @@ pub(super) fn decode(
             &keys
         };
         if layer != 0 {
-            model.io.phase(c"decoder");
+            model.phase(c"decoder");
             add_each(&mut queries, &pe)?;
         }
         let update = project_attention(model, &queries, &queries, &queries, 256)?;
         add_each(&mut queries, update)?;
         model.norm_batch(&mut queries, 1e-5)?;
         let stage_conditioned = stage_weights && layer != 0;
-        model.io.phase(c"token_to_image");
+        model.phase(c"token_to_image");
         let update = token_to_image(
             model,
             &queries,
@@ -289,14 +381,19 @@ pub(super) fn decode(
             image_states,
             &prompts.dense,
             stage_conditioned,
+            if layer == 0 {
+                prompts.reused.as_mut()
+            } else {
+                None
+            },
         )?;
         add_each(&mut queries, update)?;
         model.norm_batch(&mut queries, 1e-5)?;
-        model.io.phase(c"query_mlp");
+        model.phase(c"query_mlp");
         let update = model.mlp_batch(&queries, 2048, 256, 1)?;
         add_each(&mut queries, update)?;
         model.norm_batch(&mut queries, 1e-5)?;
-        model.io.phase(c"image_to_token");
+        model.phase(c"image_to_token");
         if stage_conditioned {
             let attention = super::staged::CrossAttention::load(model)?;
             for ((image, token), pos) in keys.iter_mut().zip(&queries).zip(&pe) {
@@ -304,8 +401,18 @@ pub(super) fn decode(
                 image.add(&update)?;
             }
         } else {
-            let mut image_updates =
-                image_to_token(model, image_states, &prompts.dense, &queries, &pe)?;
+            let mut image_updates = image_to_token(
+                model,
+                image_states,
+                &prompts.dense,
+                &queries,
+                &pe,
+                if layer == 0 {
+                    prompts.reused.as_mut()
+                } else {
+                    None
+                },
+            )?;
             for (i, update) in image_updates.iter_mut().enumerate() {
                 for (dst, &old) in update
                     .values
@@ -320,16 +427,24 @@ pub(super) fn decode(
         }
         model.norm_batch(&mut keys, 1e-5)?;
     }
-    model.io.phase(c"token_to_image");
-    let update = token_to_image(model, &queries, &pe, &keys, &prompts.dense, stage_weights)?;
+    model.phase(c"token_to_image");
+    let update = token_to_image(
+        model,
+        &queries,
+        &pe,
+        &keys,
+        &prompts.dense,
+        stage_weights,
+        None,
+    )?;
     add_each(&mut queries, update)?;
     drop(pe);
     model.norm_batch(&mut queries, 1e-5)?;
-    model.io.phase(c"upscale");
+    model.phase(c"upscale");
     let features = upscale(model, keys, prompts.grid, stage_weights)?;
     // The four-phase transpose filter precedes the three hypernetworks in
     // the archive. Retain its 33,280 bytes so the stream remains sequential.
-    model.io.phase(c"hypernet");
+    model.phase(c"hypernet");
     let bias = model.floats(32 * 4)?;
     let weights = model.floats(32 * 4 * 64)?;
     let mut vectors = Vec::new();
@@ -339,7 +454,7 @@ pub(super) fn decode(
     }
     let ious = model.mlp_batch(&try_map(&queries, &mut |q| q.token(0))?, 256, 4, 2)?;
     drop(queries);
-    model.io.phase(c"mask_logits");
+    model.phase(c"mask_logits");
     let mut masks = Vec::new();
     masks
         .try_reserve_exact(features.len())
@@ -460,6 +575,73 @@ mod tests {
     }
 
     #[test]
+    fn image_projections_are_reused_across_distinct_prompts_only() {
+        #[derive(Default)]
+        struct ReadAt(usize);
+        impl ModelIo for ReadAt {
+            fn len(&mut self, _: u32) -> Result<u64> {
+                Ok(u64::MAX)
+            }
+            fn read(&mut self, file: u32, at: u64, out: &mut [u8]) -> Result<()> {
+                self.0 += out.len();
+                Weights { bytes: at as usize }.read(file, at, out)
+            }
+            fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+                Err(Error::Io)
+            }
+        }
+        let feature = |positions, seed| {
+            let mut f = Features::zeros(256, positions).unwrap();
+            for (i, x) in f.values.iter_mut().enumerate() {
+                *x = (((i + seed) * 23 % 79) as f32 - 39.) / 64.;
+            }
+            f
+        };
+        let image = [feature(5, 11)];
+        let dense = feature(5, 2);
+        let mut cache = ImageProjections::new(5).unwrap();
+        for (i, seed) in [7, 11, 3].into_iter().enumerate() {
+            let tokens = [feature(11, seed)];
+            let positions = [feature(11, seed + 9)];
+            let project = |mut cache: Option<&mut ImageProjections>| {
+                let mut file = ReadAt::default();
+                let mut model = Model::new(&mut file, 0, u64::MAX).unwrap();
+                let q = token_to_image(
+                    &mut model,
+                    &tokens,
+                    &positions,
+                    &image,
+                    &dense,
+                    false,
+                    cache.as_deref_mut(),
+                )
+                .unwrap();
+                let k =
+                    image_to_token(&mut model, &image, &dense, &tokens, &positions, cache).unwrap();
+                (q, k, model.position, file.0)
+            };
+            let (q, k, end, reads) = project(None);
+            let (cq, ck, at, actual) = project(Some(&mut cache));
+            assert_eq!(at, end);
+            assert_eq!(reads - actual, if i == 0 { 0 } else { 3 * 128 * 257 * 4 });
+            for (a, b) in q.iter().chain(&k).zip(cq.iter().chain(&ck)) {
+                assert!(
+                    a.values
+                        .iter()
+                        .zip(b.values.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+        let mut file = ReadAt::default();
+        let mut wrong = Model::new(&mut file, 4, u64::MAX).unwrap();
+        assert_eq!(
+            cache.key.run(&mut wrong, &image[0], Some(&dense)),
+            Err(Error::Format)
+        );
+    }
+
+    #[test]
     fn staged_cross_attention_matches_tiled_projections_in_both_directions() {
         let feature = |positions, seed| {
             let mut f = Features::zeros(256, positions).unwrap();
@@ -474,8 +656,10 @@ mod tests {
         let dense = feature(17, 13);
         let mut source = Weights::default();
         let mut model = Model::new(&mut source, 0, u64::MAX).unwrap();
-        let tiled =
-            token_to_image(&mut model, &tokens, &positions, &images, &dense, false).unwrap();
+        let tiled = token_to_image(
+            &mut model, &tokens, &positions, &images, &dense, false, None,
+        )
+        .unwrap();
         assert_eq!(source.bytes, CrossAttention::BYTES);
         let mut staged_source = Weights::default();
         let mut staged_model = Model::new(&mut staged_source, 0, u64::MAX).unwrap();
@@ -486,6 +670,7 @@ mod tests {
             &images,
             &dense,
             true,
+            None,
         )
         .unwrap();
         for (a, b) in tiled.iter().zip(&staged) {
@@ -494,7 +679,7 @@ mod tests {
         assert_eq!(staged_source.bytes, source.bytes);
         let mut source = Weights::default();
         let mut model = Model::new(&mut source, 0, u64::MAX).unwrap();
-        let tiled = image_to_token(&mut model, &images, &dense, &tokens, &positions).unwrap();
+        let tiled = image_to_token(&mut model, &images, &dense, &tokens, &positions, None).unwrap();
         let mut source = Weights::default();
         let mut model = Model::new(&mut source, 0, u64::MAX).unwrap();
         let matrices = CrossAttention::load(&mut model).unwrap();

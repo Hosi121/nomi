@@ -15,9 +15,12 @@ def main():
     data = args.input.read_bytes()
     if data[:8] == b"ESAMRGB1":
         w, h, _, count = struct.unpack_from("<4I", data, 8)
-    elif data[:8] == b"ESAMDEC1" and data[12:20] in (b"ESAMEMB1", b"ESAMEMS1"):
+    elif data[:8] in (b"ESAMDEC1", b"ESAMSEQ1"):
+        offset = 16 if data[:8] == b"ESAMSEQ1" else 12
+        if len(data) < offset + 24 or data[offset:offset + 8] not in (b"ESAMEMB1", b"ESAMEMS1"):
+            p.error("invalid image cache")
         count, = struct.unpack_from("<I", data, 8)
-        w, h = struct.unpack_from("<2I", data, 20)
+        w, h = struct.unpack_from("<2I", data, offset + 8)
     else:
         p.error("expected image+queries or cache+queries input")
     mask_bytes = (w * h + 7) // 8

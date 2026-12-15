@@ -80,6 +80,8 @@ pub struct Model<'a, I> {
     pub position: u64,
     pub end: u64,
     tile: Vec<f32>,
+    pub weights: super::weights::Weights,
+    pub trace_parts: bool,
 }
 
 impl<'a, I: ModelIo> Model<'a, I> {
@@ -89,7 +91,15 @@ impl<'a, I: ModelIo> Model<'a, I> {
             position: start,
             end,
             tile: filled(16384, 0.)?,
+            weights: super::weights::Weights::default(),
+            trace_parts: true,
         })
+    }
+
+    pub fn phase(&mut self, name: &'static core::ffi::CStr) {
+        if self.trace_parts {
+            self.io.phase(name);
+        }
     }
 
     pub fn floats(&mut self, count: usize) -> Result<Vec<f32>> {
@@ -98,8 +108,7 @@ impl<'a, I: ModelIo> Model<'a, I> {
             return Err(Error::Format);
         }
         let mut data = filled(count, 0f32)?;
-        self.io
-            .read(0, self.position, bytemuck::cast_slice_mut(&mut data))?;
+        self.weights.read(self.io, self.position, &mut data)?;
         self.position = end;
         Ok(data)
     }
@@ -249,9 +258,9 @@ impl<'a, I: ModelIo> Model<'a, I> {
         let plane = image.height * image.width;
         for first in (0..width).step_by(tile_rows) {
             let rows = (width - first).min(tile_rows);
-            let weights = &mut self.tile[..rows * row];
-            self.io
-                .read(0, self.position, bytemuck::cast_slice_mut(weights))?;
+            let weights =
+                self.weights
+                    .tile(self.io, self.position, &mut self.tile[..rows * row])?;
             self.position += (weights.len() * 4) as u64;
             let shape = Conv2d::new(image, rows, [k; 2], [1; 2], [k / 2; 2], 1)
                 .map_err(|_| Error::Shape)?;

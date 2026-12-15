@@ -32,15 +32,22 @@ impl FeatureValues {
         self.buffer.truncate(self.first.saturating_add(len));
     }
 
-    pub fn zeros(len: usize) -> Result<Self, Error> {
+    /// Requested allocation including alignment slack, before allocator overhead.
+    pub fn allocation_bytes(len: usize) -> Result<usize, Error> {
         let extra = if cfg!(target_arch = "xtensa") { 3 } else { 0 };
-        let capacity = len.checked_add(extra).ok_or(Error::Shape)?;
+        len.checked_add(extra)
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .ok_or(Error::Shape)
+    }
+
+    pub fn zeros(len: usize) -> Result<Self, Error> {
+        let capacity = Self::allocation_bytes(len)? / size_of::<f32>();
         let mut buffer: Vec<f32> = Vec::new();
         buffer
             .try_reserve_exact(capacity)
             .map_err(|_| Error::Memory)?;
         buffer.resize(capacity, 0.);
-        let first = if extra == 0 || len == 0 {
+        let first = if capacity == len || len == 0 {
             0
         } else {
             buffer.as_ptr().align_offset(16)

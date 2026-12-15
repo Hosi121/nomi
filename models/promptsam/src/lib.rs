@@ -10,6 +10,7 @@ mod layers;
 mod masks;
 mod session;
 mod staged;
+mod weights;
 pub use session::{EncodedImage, Point, Predictor};
 type Result<T> = core::result::Result<T, Error>;
 
@@ -44,11 +45,19 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     let mut header = [0u8; 24];
     io.read(1, 0, &mut header[..12])?;
     let input_size = io.len(1)?;
+    let mut interactive = None;
     let (image, mut position, queries) = match &header[..8] {
-        b"ESAMDEC1" => {
+        b"ESAMDEC1" | b"ESAMSEQ1" => {
             let count = word(&header, 8);
-            let image = EncodedImage::load(io, 1, 12)?;
-            let position = 12 + image.serialized_size() as u64;
+            let offset = if &header[..8] == b"ESAMSEQ1" {
+                io.read(1, 12, &mut header[12..16])?;
+                interactive = Some(word(&header, 12));
+                16
+            } else {
+                12
+            };
+            let image = EncodedImage::load(io, 1, offset)?;
+            let position = offset + image.serialized_size() as u64;
             (image, position, count)
         }
         b"ESAMRGB1" | b"ESAMENC1" => {
@@ -78,13 +87,23 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     }
     let stride = image.dims.bytes_per_query() as u64;
     let mut predictor = Predictor::new(io, image)?;
-    let capacity = predictor.batch_capacity().min(queries);
+    let capacity = if let Some(budget) = interactive {
+        predictor.reserve_reuse(budget)?;
+        1
+    } else {
+        predictor.batch_capacity().min(queries)
+    };
     let mut pending = Vec::new();
     pending
         .try_reserve_exact(capacity)
         .map_err(|_| Error::Memory)?;
     let mut offset = 0u64;
     for i in 0..queries {
+        if interactive.is_some() {
+            // Include prompt reads and mask writes. Finish each response
+            // before reading any bytes of the next prompt.
+            predictor.begin_query(i == 0);
+        }
         let mut count = [0u8; 4];
         predictor.io().read(1, position, &mut count)?;
         let count = word(&count, 0);

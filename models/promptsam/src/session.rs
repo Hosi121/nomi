@@ -184,6 +184,7 @@ pub struct Predictor<'a, I> {
     prompts: decoder::Prompts,
     model: Model<'a, I>,
     start: u64,
+    retained: usize,
 }
 
 impl<'a, I: ModelIo> Predictor<'a, I> {
@@ -201,7 +202,50 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
             prompts,
             model,
             start,
+            retained: 0,
         })
+    }
+
+    /// Retain image-only projections and then as many decoder weights as
+    /// fit in this extra heap budget. Returns the number of bytes requested
+    /// from the allocator, excluding allocator overhead. Data is populated
+    /// during prediction. The model file must remain unchanged for the session.
+    ///
+    /// Call with zero to release retained data. A failed reservation preserves
+    /// the current cache. Replacing one nonempty cache can temporarily need
+    /// both allocations. Leave space for the ordinary per-query workspace.
+    pub fn reserve_reuse(&mut self, bytes: usize) -> Result<usize> {
+        let positions = self.image.features.positions;
+        let projection_bytes = decoder::ImageProjections::bytes(positions)?;
+        let use_images = bytes >= projection_bytes;
+        let image_bytes = if use_images { projection_bytes } else { 0 };
+        let weights =
+            super::weights::Weights::reserve(self.start, self.model.end, bytes - image_bytes)?;
+        let retained = image_bytes + weights.bytes();
+        let images = if use_images {
+            Some(decoder::ImageProjections::new(positions)?)
+        } else {
+            None
+        };
+        self.prompts.reused = images;
+        self.model.weights = weights;
+        self.retained = retained;
+        Ok(retained)
+    }
+
+    fn working_ram(&self) -> usize {
+        self.model
+            .io
+            .external_ram_bytes()
+            .min(32 << 20)
+            .saturating_sub(self.retained)
+    }
+
+    pub(super) fn begin_query(&mut self, first: bool) {
+        self.model.trace_parts = false;
+        self.model
+            .io
+            .phase(if first { c"first_query" } else { c"next_query" });
     }
 
     /// Write the three scores and masks for a fresh query at the specified offset.
@@ -258,7 +302,7 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
         let per_query = 640 * tokens * size_of::<f32>() + (256 << 10);
         // The largest supported board has 32 MiB. Also bound native callers
         // that use the default, unspecified RAM budget.
-        let ram = self.model.io.external_ram_bytes().min(32 << 20);
+        let ram = self.working_ram();
         (ram.saturating_sub(shared) / per_query).max(1)
     }
 
@@ -269,7 +313,7 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
             return tiled;
         }
         let bytes = positions * size_of::<f32>();
-        let ram = self.model.io.external_ram_bytes().min(32 << 20);
+        let ram = self.working_ram();
         // The first shared-image projection retains input and output for all
         // prompts; subsequent layers project one conditioned image at a time.
         let shared = 512 * bytes + (256 << 10);
@@ -293,11 +337,11 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
         while !queries.is_empty() {
             let n = batch.min(queries.len());
             self.model.position = self.start;
-            self.model.io.phase(c"decoder");
+            self.model.phase(c"decoder");
             let stage_weights = n > self.projection_capacity();
             let masks = match decoder::decode(
                 &mut self.model,
-                &self.prompts,
+                &mut self.prompts,
                 &self.image.features,
                 &queries[..n],
                 shape.width,
@@ -315,7 +359,7 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
             if self.model.position != self.model.end {
                 return Err(Error::Format);
             }
-            self.model.io.phase(c"output");
+            self.model.phase(c"output");
             for m in masks {
                 m.write(
                     self.model.io,
@@ -333,5 +377,70 @@ impl<'a, I: ModelIo> Predictor<'a, I> {
 
     pub(super) fn io(&mut self) -> &mut I {
         self.model.io
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const END: u32 = 16 + 10_240 + (4 << 20);
+    struct File;
+
+    impl ModelIo for File {
+        fn len(&mut self, _file: u32) -> Result<u64> {
+            Ok(END.into())
+        }
+        fn read(&mut self, file: u32, at: u64, out: &mut [u8]) -> Result<()> {
+            assert_eq!(file, 0);
+            if at == 0 {
+                out[..8].copy_from_slice(b"EFFSAMT1");
+                out[8..12].copy_from_slice(&16u32.to_le_bytes());
+                out[12..].copy_from_slice(&END.to_le_bytes());
+            } else {
+                out.fill(0);
+            }
+            Ok(())
+        }
+        fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+            Err(Error::Io)
+        }
+        fn external_ram_bytes(&self) -> usize {
+            8 << 20
+        }
+    }
+
+    #[test]
+    fn reserving_reuse_accounts_for_working_ram_and_can_be_undone() {
+        let image = EncodedImage {
+            dims: Dimensions::new(64, 64, 64).unwrap(),
+            features: Features::zeros(256, 16).unwrap(),
+            backbone: Backbone::Tiny,
+        };
+        let mut file = File;
+        let mut p = Predictor::new(&mut file, image).unwrap();
+        let capacity = p.batch_capacity();
+        let projections = decoder::ImageProjections::bytes(16).unwrap();
+        assert_eq!(p.reserve_reuse(11).unwrap(), 8);
+        assert!(p.prompts.reused.is_none());
+        assert_eq!(p.reserve_reuse(projections).unwrap(), projections);
+        assert!(p.prompts.reused.is_some());
+        assert_eq!(p.model.weights.bytes(), 0);
+        let retained = projections + (4 << 20);
+        assert_eq!(p.reserve_reuse(8 << 20).unwrap(), retained);
+        assert_eq!(p.working_ram(), (8 << 20) - retained);
+        assert!(p.batch_capacity() < capacity);
+
+        // Force a capacity overflow without depending on system memory limits.
+        p.model.end = u64::MAX;
+        assert_eq!(p.reserve_reuse(usize::MAX), Err(Error::Memory));
+        p.model.end = END.into();
+        assert!(p.prompts.reused.is_some());
+        assert_eq!(p.model.weights.bytes(), 4 << 20);
+        assert_eq!(p.working_ram(), (8 << 20) - retained);
+        assert_eq!(p.reserve_reuse(0).unwrap(), 0);
+        assert!(p.prompts.reused.is_none());
+        assert_eq!(p.model.weights.bytes(), 0);
+        assert_eq!(p.batch_capacity(), capacity);
     }
 }

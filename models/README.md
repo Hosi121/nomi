@@ -42,6 +42,37 @@ cargo run --release --manifest-path models/runner/Cargo.toml --features promptsa
 python3 models/promptsam/verify.py "$d/input.bin" "$d/reference.bin" "$d/output.bin"
 ```
 
+If you have all prompts at once, use `Predictor::predict_many` or the default
+`cache.py decode` to share work within each batch. For interactive use, call
+`Predictor::reserve_reuse(bytes)` once and then call `predict` for each click.
+The predictor keeps three image projections if they fit and uses the remaining
+budget for decoder weights. The first prediction fills the cache. Keep the
+checkpoint unchanged and allow room for the usual working set in addition to
+the returned allocation size. Reuse defaults to zero. Pass zero to release it.
+
+Replay the three example queries one at a time with and without 4 MiB of extra
+RAM. Each response is written before the following query is read. Both runs
+must match the original, batched output.
+
+```sh
+enc="$d/encode"
+mkdir -p "$enc"
+cp "$d/model.bin" "$enc/"
+python3 models/promptsam/cache.py encode "$d/input.bin" "$enc/input.bin"
+cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$enc"
+queries='[[[78,50,1],[82,59,1]],[[92,57,1],[78,52,0]],[[85,35,2],[115,86,3]]]'
+for bytes in 0 4194304; do
+  run="$d/clicks-$bytes"
+  mkdir -p "$run"
+  cp "$d/model.bin" "$run/"
+  python3 models/promptsam/cache.py decode "$enc/output.bin" "$queries" "$run/input.bin" \
+    --interactive --reuse-bytes "$bytes"
+  cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$run"
+  cmp "$d/output.bin" "$run/output.bin"
+  python3 models/promptsam/verify.py "$run/input.bin" "$d/reference.bin" "$run/output.bin"
+done
+```
+
 ## Whisper tiny and tiny.en
 
 Use a 16 kHz mono PCM16 clip of up to 30 seconds. Allow 76.2 MB for the weights and 24 MiB for scratch. The examples use JFK and JSUT audio. For your own audio add `--wav FILE`. [JSUT audio terms](https://huggingface.co/datasets/FluidInference/JSUT-basic5000/blob/cd13cc9c9fe70d8d4f62ffe6fbbb872aef79835c/README_en.txt)
