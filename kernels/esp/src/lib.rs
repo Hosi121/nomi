@@ -267,3 +267,8 @@ fn accumulator_rounds_once() {
         check((state as i64) >> (state & 31));
     }
 }
+
+#[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
+mod spatial;
+#[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
+pub use spatial::Spatial3;

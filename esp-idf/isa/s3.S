@@ -1744,3 +1744,97 @@ nomi_point8in nomi_point8in_partial8, 8
 
     nomi_fp32_project nomi_project8, 0
     nomi_fp32_project nomi_project8_fma, 1
+
+// FP32 CHW 3x3. Keep partial sums across all input channels.
+#include "../../kernels/esp/src/window3.inc"
+.macro sample3 offset
+    lsi f13, a10, \offset
+.endm
+.macro tap3 acc, weight
+    mul.s f14, \weight, f13
+    add.s \acc, \acc, f14
+.endm
+
+.macro s3_strip3 step, size, left, right
+    lsi f0, a2, 0
+    lsi f1, a2, 4
+    lsi f2, a2, 8
+    lsi f3, a2, 12
+    .if \size >= 6
+        lsi f4, a2, 16
+        lsi f5, a2, 20
+    .endif
+    .if \size == 8
+        lsi f6, a2, 24
+        lsi f7, a2, 28
+    .endif
+    mov a10, a3
+    mov a11, a4
+    mov a12, a6
+.Lchannel3\@:
+    loop a9, .Ladvance3\@
+    lsi f10, a11, 0
+    lsi f11, a11, 4
+    lsi f12, a11, 8
+    addi a11, a11, 12
+    window3 \step, \size, \left, \right
+    add a10, a10, a7
+.Ladvance3\@:
+    add a10, a10, a8
+    add a11, a11, a5
+    addi a12, a12, -1
+    bnez a12, .Lchannel3\@
+    ssi f0, a2, 0
+    ssi f1, a2, 4
+    ssi f2, a2, 8
+    ssi f3, a2, 12
+    .if \size >= 6
+        ssi f4, a2, 16
+        ssi f5, a2, 20
+    .endif
+    .if \size == 8
+        ssi f6, a2, 24
+        ssi f7, a2, 28
+    .endif
+    .if !\right
+        addi a2, a2, (4*\size)
+        addi a3, a3, (4*\size*\step-4*\left)
+    .endif
+.endm
+
+// a2 = output row, a3 = first input tap, a4 = first filter tap.
+// a5 points to [channels, row bytes, plane gap, tap rows, filter gap].
+// After removing the two four-pixel edges, an extra pair of pixels goes
+// on the left and a remaining group of four goes on the right.
+.macro s3_window3 name, step
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    entry sp, 16
+    l32i a6, a5, 0
+    l32i a7, a5, 4
+    l32i a8, a5, 8
+    l32i a9, a5, 12
+    l32i a5, a5, 16
+    srli a13, a7, (3+\step)
+    addi a13, a13, -2
+    bbsi a7, (2+\step), 1f
+    s3_strip3 \step, 4, 1, 0
+    j 2f
+1:  s3_strip3 \step, 6, 1, 0
+2:  srli a14, a13, 1
+    beqz a14, 4f
+3:  s3_strip3 \step, 8, 0, 0
+    addi a14, a14, -1
+    bnez a14, 3b
+4:  bbsi a13, 0, 5f
+    s3_strip3 \step, 4, 0, 1
+    retw
+5:  s3_strip3 \step, 8, 0, 1
+    retw
+    .size \name, .-\name
+.endm
+s3_window3 nomi_window3_s1, 1
+s3_window3 nomi_window3_s2, 2

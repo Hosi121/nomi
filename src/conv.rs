@@ -502,6 +502,40 @@ fn add_pointwise_range(out: &mut [f32], weights: &[f32], source: &[f32], stride:
     }
 }
 
+// Accumulate all input channels of one group into a single output plane.
+fn add_spatial(
+    s: Conv2d,
+    filters: &[f32],
+    input: &[f32],
+    input_rows: Range<usize>,
+    out: &mut [f32],
+    output_y: usize,
+) {
+    #[cfg(any(
+        all(feature = "esp32s3-fp", target_arch = "xtensa"),
+        all(feature = "esp32p4-fp", target_arch = "riscv32")
+    ))]
+    if s.kernel == [3, 3]
+        && s.padding == [1, 1]
+        && s.stride[0] == s.stride[1]
+        && (nomi_esp_kernels::Spatial3 {
+            input,
+            weights: filters,
+            width: s.input.width,
+            height: input_rows.len(),
+            step: s.stride[0],
+        })
+        .add(out, output_y == 0)
+    {
+        return;
+    }
+    let area = input_rows.len() * s.input.width;
+    let taps = s.kernel[0] * s.kernel[1];
+    for (filter, plane) in filters.chunks_exact(taps).zip(input.chunks_exact(area)) {
+        accumulate_spatial_plane(s, filter, plane, input_rows.start, out, output_y);
+    }
+}
+
 // Add one input channel into one output channel, in kernel row/column order.
 fn accumulate_spatial_plane(
     s: Conv2d,
@@ -764,17 +798,7 @@ impl<'a> Layer<'a, Fp32<'a>> {
                 if pointwise {
                     add_pointwise(out, filters, group);
                 } else {
-                    for (filter, plane) in filters.chunks_exact(kh * kw).zip(group.chunks_exact(ip))
-                    {
-                        accumulate_spatial_plane(
-                            s,
-                            filter,
-                            plane,
-                            input_rows.start,
-                            out,
-                            rows.start,
-                        );
-                    }
+                    add_spatial(s, filters, group, input_rows.clone(), out, rows.start);
                 }
                 if self.math.use_silu {
                     for v in out {

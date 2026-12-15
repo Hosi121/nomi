@@ -11,6 +11,7 @@ use nomi::{
 mod projections;
 #[cfg(target_arch = "xtensa")]
 mod ratios;
+mod spatial;
 
 #[cfg(not(test))]
 unsafe extern "C" {
@@ -124,10 +125,16 @@ pub extern "C" fn run_fp32_checks() {
     ratios::run();
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     projections::run();
+    unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
     unsafe { fp32_checked(c"attention".as_ptr(), attention()) };
 }
 
 #[test]
 fn host_attention_reference() {
     assert_eq!(attention(), 350);
+}
+
+#[test]
+fn host_spatial_reference() {
+    assert!(spatial::run() > 100);
 }
