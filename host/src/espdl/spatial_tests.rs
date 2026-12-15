@@ -150,6 +150,27 @@ fn row_bands_preserve_residuals_resize_phases_and_multiple_outputs() {
                 op.unwrap(),
                 Op::Conv { pad: [0, 1], .. } | Op::AlignedConv { pad: [0, 1], .. }
             )));
+            if limit == 22_000 {
+                // The two roots both need a. At this budget enough rows
+                // can survive the pooling branch to avoid a second full pass.
+                let produced: u32 = model
+                    .operations()
+                    .map(|op| match op.unwrap() {
+                        Op::Conv {
+                            dst,
+                            hwc: [_, _, 8],
+                            ..
+                        }
+                        | Op::AlignedConv {
+                            dst,
+                            hwc: [_, _, 8],
+                            ..
+                        } => dst.len,
+                        _ => 0,
+                    })
+                    .sum();
+                assert!((98 * 10 * 8..2 * 98 * 10 * 8).contains(&produced));
+            }
             assert_eq!(run(&model, &input), expected);
         }
         let mut exported = make();

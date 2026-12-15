@@ -215,6 +215,43 @@ struct Graph {
     outputs: Vec<usize>,
 }
 
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    map: usize,
+    rows: Rows,
+}
+
+// A materialized result may have one part that reads a saved suffix and
+// another that rebuilds the same producer. They share the output buffer.
+#[derive(Clone, Copy)]
+struct Segment {
+    root: usize,
+    range: Rows,
+    step: u32,
+    reuse: bool,
+}
+
+fn macs(op: &Op, bytes: u32) -> u128 {
+    match op {
+        Op::Conv {
+            hwc,
+            kernel,
+            groups,
+            ..
+        }
+        | Op::AlignedConv {
+            hwc,
+            kernel,
+            groups,
+            ..
+        } => [bytes, hwc[2] / groups, kernel[0], kernel[1]]
+            .map(u128::from)
+            .into_iter()
+            .product(),
+        _ => 0,
+    }
+}
+
 pub(super) struct Plan {
     pub(super) peak: u32,
     pub(super) ops: Vec<u8>,
@@ -238,12 +275,52 @@ pub(super) fn plan(
     }
     // Prefer fewer bands, limiting both halo work and plan growth.
     for rows in [64, 48, 32, 24, 20, 16, 12, 8, 4, 2, 1] {
-        let Some((program, buffers)) = graph.schedule(&sliced, rows)? else {
+        let Some((mut program, mut buffers)) = graph.schedule(&sliced, rows, None)? else {
             break;
         };
-        let (peak, layout) = arena::plan_vectors(&program.lives)?;
+        let (mut peak, mut layout) = arena::plan_vectors(&program.lives)?;
         if peak > limit {
             continue;
+        }
+        // Keep the ordinary solution as a fallback. A checkpoint must
+        // reduce work in the emitted graph and pass actual arena placement.
+        if let Some(map) = graph.repeated_conv(&sliced) {
+            let target = &graph.maps[map];
+            let mut best = program.macs();
+            let mut previous = 0;
+            let mut saved = 0;
+            for parts in [8, 7, 6, 4, 2] {
+                let count = ((limit / 16 * parts) / target.pitch).min(target.height);
+                if count == 0 || count == previous {
+                    continue;
+                }
+                previous = count;
+                let cache = Checkpoint {
+                    map,
+                    rows: Rows {
+                        lo: target.height - count,
+                        hi: target.height,
+                    },
+                };
+                let Some((trial, slots)) = graph.schedule(&sliced, rows, Some(cache))? else {
+                    continue;
+                };
+                let work = trial.macs();
+                if work >= best {
+                    continue;
+                }
+                let (bytes, spans) = arena::plan_vectors(&trial.lives)?;
+                if bytes <= limit {
+                    (program, buffers, peak, layout, best, saved) =
+                        (trial, slots, bytes, spans, work, count);
+                }
+            }
+            if saved != 0 {
+                eprintln!(
+                    "retaining {saved}/{} rows of {}",
+                    target.height, target.name
+                );
+            }
         }
         let mut spans = HashMap::new();
         for index in std::iter::once(0).chain(graph.outputs.iter().copied()) {
@@ -267,8 +344,9 @@ pub(super) fn plan(
             arena::report("i8", peak, &bindings)
         });
         eprintln!(
-            "rebuilding {rows}-row bands in {} operations",
-            program.calls.len()
+            "rebuilding bands in {} operations, {} convolution MACs including padding",
+            program.calls.len(),
+            program.macs()
         );
         return Ok(Some(Plan {
             peak,
@@ -324,6 +402,13 @@ struct Program {
 }
 
 impl Program {
+    fn macs(&self) -> u128 {
+        self.calls
+            .iter()
+            .map(|(op, views)| macs(op, views.last().unwrap().len))
+            .sum()
+    }
+
     fn reserve(&mut self, map: &Map, rows: Rows) -> Buffer {
         let id = self.lives.len();
         self.names.push(if rows.len() == map.height {
@@ -462,38 +547,201 @@ impl Graph {
             .collect()
     }
 
-    fn schedule(
-        &self,
-        sliced: &[bool],
-        rows: u32,
-    ) -> Result<Option<(Program, Vec<Option<Buffer>>)>> {
-        let mut program = Program::default();
-        let mut buffers = vec![None; self.maps.len()];
+    // Count distinct materialized consumers, not the number of bands. A
+    // residual that fans out and joins within one band is already shared.
+    fn repeated_conv(&self, sliced: &[bool]) -> Option<usize> {
+        let mut uses = vec![0; self.maps.len()];
         for (root, map) in self.maps.iter().enumerate() {
+            if sliced[root] || !map.inputs.iter().any(|&v| sliced[v]) {
+                continue;
+            }
+            let rows = Rows {
+                lo: 0,
+                hi: map.height,
+            };
+            for (i, need) in self.requests(sliced, root, rows).into_iter().enumerate() {
+                if need.is_some() && sliced[i] {
+                    uses[i] += 1;
+                }
+            }
+        }
+        self.maps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, map)| {
+                let [op] = map.ops.as_slice() else {
+                    return None;
+                };
+                let work = macs(op, map.len());
+                (uses[i] > 1 && work != 0).then_some((work, i))
+            })
+            .max()
+            .map(|(_, i)| i)
+    }
+
+    // Postpone expanded side outputs until their first reader. Preserve the
+    // relative order of operations that move to the same slot.
+    fn late_order(&self) -> Vec<usize> {
+        let mut at = vec![self.maps.len(); self.maps.len()];
+        for (i, map) in self.maps.iter().enumerate().rev() {
+            if !matches!(map.axis, Axis::Enlarge(_))
+                && !matches!(map.ops.as_slice(), [Op::Lut { .. }])
+            {
+                at[i] = i;
+            }
+            for &j in &map.inputs {
+                at[j] = at[j].min(at[i]);
+            }
+        }
+        let mut order: Vec<_> = (0..self.maps.len()).collect();
+        order.sort_by_key(|&i| at[i]);
+        order
+    }
+
+    // Requests are monotone in the first output row, including halos.
+    // Find the first suffix that can read the saved rows without a seam.
+    fn split(&self, sliced: &[bool], root: usize, cache: Checkpoint) -> u32 {
+        let height = self.maps[root].height;
+        let mut lo = 0;
+        let mut hi = height;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.requests(
+                sliced,
+                root,
+                Rows {
+                    lo: mid,
+                    hi: height,
+                },
+            )[cache.map]
+            {
+                None => return height,
+                Some(x) if x.lo >= cache.rows.lo => hi = mid,
+                _ => lo = mid + 1,
+            }
+        }
+        lo
+    }
+
+    fn segments(&self, sliced: &[bool], rows: u32, cache: Option<Checkpoint>) -> Vec<Segment> {
+        let mut out = Vec::new();
+        let mut stored = false;
+        let order = if cache.is_some() {
+            self.late_order()
+        } else {
+            (0..self.maps.len()).collect()
+        };
+        for root in order {
             if sliced[root] {
                 continue;
             }
+            let map = &self.maps[root];
             let all = Rows {
                 lo: 0,
                 hi: map.height,
             };
-            let output = program.reserve(map, all);
+            let mut prefix = Segment {
+                root,
+                range: all,
+                step: rows,
+                reuse: false,
+            };
+            if let Some(c) = cache
+                && map.inputs.iter().any(|&i| sliced[i])
+            {
+                if !matches!(map.axis, Axis::Pool(_)) {
+                    prefix.step *= 2;
+                }
+                if root > c.map {
+                    prefix.range.hi = self.split(sliced, root, c);
+                }
+                if prefix.range.hi < map.height {
+                    let step = (rows / 2).max(1);
+                    let suffix = Segment {
+                        root,
+                        step,
+                        range: Rows {
+                            lo: prefix.range.hi,
+                            ..all
+                        },
+                        reuse: true,
+                    };
+                    // Produce the saved part last on the first pass and
+                    // consume it first on the return pass. Its slot can then
+                    // be reused by wider bands for the unsaved rows.
+                    if !stored {
+                        out.push(prefix);
+                        out.push(Segment {
+                            root: c.map,
+                            range: c.rows,
+                            step,
+                            reuse: false,
+                        });
+                        out.push(suffix);
+                        stored = true;
+                        continue;
+                    }
+                    out.push(suffix);
+                }
+            }
+            out.push(prefix);
+        }
+        out
+    }
+
+    fn schedule(
+        &self,
+        sliced: &[bool],
+        rows: u32,
+        cache: Option<Checkpoint>,
+    ) -> Result<Option<(Program, Vec<Option<Buffer>>)>> {
+        let mut program = Program::default();
+        let mut buffers = vec![None; self.maps.len()];
+        let mut saved = None;
+        for Segment {
+            root,
+            range,
+            step,
+            reuse,
+        } in self.segments(sliced, rows, cache)
+        {
+            if range.lo == range.hi {
+                continue;
+            }
+            let map = &self.maps[root];
+            let all = Rows {
+                lo: 0,
+                hi: map.height,
+            };
+            let output = if sliced[root] {
+                program.reserve(map, range)
+            } else {
+                buffers[root].unwrap_or_else(|| program.reserve(map, all))
+            };
             if root == 0 {
                 program.lives[output.id].first = 0;
-            } else if !map.inputs.iter().any(|&i| sliced[i]) {
+            } else if !map.inputs.iter().any(|&i| sliced[i]) && !sliced[root] {
                 self.emit(&mut program, &buffers, root, output, None)?;
             } else {
-                for lo in (0..map.height).step_by(rows as usize) {
+                let mut local = sliced.to_vec();
+                if reuse {
+                    let index = cache.context("missing checkpoint")?.map;
+                    buffers[index] = saved;
+                    local[index] = false;
+                }
+                for lo in (range.lo..range.hi).step_by(step as usize) {
                     let wanted = Rows {
                         lo,
-                        hi: lo.saturating_add(rows).min(map.height),
+                        hi: lo.saturating_add(step).min(range.hi),
                     };
-                    self.band(&mut program, &mut buffers, sliced, root, output, wanted)?;
-                    // Avoid growing a pathological schedule without bound.
+                    self.band(&mut program, &mut buffers, &local, root, output, wanted)?;
                     if program.calls.len() > 4096 {
                         return Ok(None);
                     }
                 }
+            }
+            if sliced[root] {
+                saved = Some(output);
             }
             buffers[root] = Some(output);
         }
@@ -504,15 +752,7 @@ impl Graph {
         Ok(Some((program, buffers)))
     }
 
-    fn band(
-        &self,
-        program: &mut Program,
-        buffers: &mut [Option<Buffer>],
-        sliced: &[bool],
-        root: usize,
-        output: Buffer,
-        wanted: Rows,
-    ) -> Result<()> {
+    fn requests(&self, sliced: &[bool], root: usize, wanted: Rows) -> Vec<Option<Rows>> {
         // Backwards propagation unions the halo of every path to a given
         // producer. Then emit in topological order, once per producer.
         let mut needed = vec![None; root + 1];
@@ -527,6 +767,19 @@ impl Graph {
                 }
             }
         }
+        needed
+    }
+
+    fn band(
+        &self,
+        program: &mut Program,
+        buffers: &mut [Option<Buffer>],
+        sliced: &[bool],
+        root: usize,
+        output: Buffer,
+        wanted: Rows,
+    ) -> Result<()> {
+        let needed = self.requests(sliced, root, wanted);
         for (i, request) in needed.into_iter().enumerate() {
             let Some(request) = request else { continue };
             let map = &self.maps[i];
@@ -572,6 +825,10 @@ impl Graph {
                 let &v = sources.next().context("band input")?;
                 let buf = buffers[v].context("band buffer")?;
                 let x = window.map_or(buf.rows, |p| p.0);
+                ensure!(
+                    buf.rows.lo <= x.lo && x.hi <= buf.rows.hi,
+                    "missing halo rows"
+                );
                 inputs.push(buf.view(x, self.maps[v].pitch));
             }
             let y = if let Some((x, y)) = window {
