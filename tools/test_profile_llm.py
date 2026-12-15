@@ -1,0 +1,193 @@
+"""Check the weight pipeline against the same logit reference on every boot."""
+
+import argparse
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+import profile_llm as profile
+
+SETTINGS = """CONFIG_IDF_TARGET="esp32s3"
+CONFIG_NOMI_SD_WEIGHT_CACHE_MIB=0
+CONFIG_NOMI_GENERATE_TOKENS=3
+CONFIG_NOMI_PREFILL_BATCH=5
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160
+CONFIG_SPIRAM_SPEED=40
+"""
+
+UART = """[INFO cli::run] SD card: card.img (32 MiB, read-only)
+[INFO cli::run] Starting emulation (chip=esp32s3, batch_size=50000)
+I (3) boot: chip revision: v0.0
+I (32) esp_psram: Speed: 40MHz
+I (120) cpu_start: cpu freq: 160000000 Hz
+I (140) nomi: LLM start model=4096 arena=2048 io=512 prefill=128 setup_us=20
+I (141) nomi: step=0 token=1 model_bytes=4200 reads=9 elapsed_us=900 read_us=500 yield_us=10 other_us=390 request_us=950
+I (143) nomi: step=1 token=2 model_bytes=4096 reads=8 elapsed_us=600 read_us=400 yield_us=20 other_us=180 request_us=2350
+I (144) nomi: step=2 token=0 model_bytes=4096 reads=8 elapsed_us=700 read_us=440 yield_us=20 other_us=240 request_us=3450
+I (145) nomi: weight pipeline jobs=21 free_stack=800
+I (145) nomi: heap since boot: psram_total=8388608 psram_min_free=8300000 internal_total=50000 internal_min_free=42000
+I (145) nomi: LLM PASS tokens=3 logits=9 mismatches=0 max_abs=0.0000000 status=0 bit_differences=0
+"""
+
+
+class LlmProfileTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        for name in profile.VARIANTS:
+            dest = self.folder / name
+            dest.mkdir()
+            (dest / "merged-binary.bin").write_bytes(name.encode())
+            (dest / "sdkconfig").write_text(
+                SETTINGS + ("CONFIG_NOMI_DUAL_CORE=y\n" if name == "candidate" else "")
+            )
+        self.settings = profile.configuration(self.folder)
+        self.log = self.folder / "verification.log"
+        self.log.write_text(UART)
+
+    def test_clean_inference_excludes_reference_io(self):
+        result = profile.sample(self.log, self.settings, "candidate")
+        self.assertEqual(result["first_us"], 950)
+        self.assertEqual(result["decode_us"], 650)
+        self.assertEqual(result["inference_us"], 2200)
+        self.assertEqual(result["internal_upper_bytes"], 8000)
+        self.assertEqual(result["free_stack"], 800)
+        self.assertEqual(result["read_us"], 1340)
+        with self.assertRaisesRegex(ValueError, "unexpected worker"):
+            profile.sample(self.log, self.settings, "baseline")
+
+    def test_rejects_tolerated_rounding_and_inconsistent_or_failed_boot(self):
+        for old, new in [
+            ("bit_differences=0", "bit_differences=1"),
+            ("bit_differences=0", ""),
+            ("logits=9", "logits=0"),
+            ("logits=9", "logits=5"),
+            ("tokens=3", "tokens=2"),
+            ("LLM start", "task_wdt: fault\nnomi: LLM start"),
+            ("LLM PASS", "LLM FAIL"),
+            ("step=1", "step=0"),
+            ("token=0", "token=3"),
+            ("other_us=180", "other_us=181"),
+            ("read_us=400", "read_us=400 read_us=400"),
+            ("request_us=2350", "request_us=1500"),
+            ("jobs=21", "jobs=0"),
+            ("psram_total=8388608", "psram_total=1"),
+            ("160000000", "240000000"),
+            ("Speed: 40MHz", "Speed: 80MHz"),
+            ("read-only", "read-write"),
+        ]:
+            with self.subTest(change=(old, new)), self.assertRaises(ValueError):
+                self.log.write_text(UART.replace(old, new))
+                profile.sample(self.log, self.settings, "candidate")
+        with self.assertRaises(ValueError):
+            self.log.write_text(UART + UART)
+            profile.sample(self.log, self.settings, "candidate")
+
+    def test_nonmedian_boot_must_also_match(self):
+        result = profile.sample(self.log, self.settings, "candidate")
+        for change in ("token", "model_bytes"):
+            with self.subTest(field=change), self.assertRaisesRegex(ValueError, "traffic"):
+                changed = deepcopy(result)
+                changed["steps"][1][change] -= 1
+                profile.compare({"baseline": [result] * 3, "candidate": [result, changed, result]})
+        changed = deepcopy(result)
+        changed["steps"][0]["reads"] *= 2
+        groups = {"baseline": [result], "candidate": [changed]}
+        self.assertEqual(profile.compare(groups)["decode_us"]["speedup"], 1)
+
+    def test_changed_sdk_options_are_not_a_worker_comparison(self):
+        (self.folder / "candidate/sdkconfig").write_text(SETTINGS.replace("BATCH=5", "BATCH=3"))
+        with self.assertRaisesRegex(ValueError, "SDK settings"):
+            profile.configuration(self.folder)
+
+    def test_real_capture_and_offline_recheck_paths(self):
+        card = self.folder / "card"
+        card.write_bytes(b"read only test fixture")
+        args = argparse.Namespace(
+            folder=self.folder / "out",
+            baseline=self.folder / "baseline",
+            candidate=self.folder / "candidate",
+            sd=card,
+            esp_emu="test-emu",
+            timeout=10,
+            rounds=2,
+            resume_from=None,
+            csv=self.folder / "steps.csv",
+            min_worker_stack_bytes=512,
+            max_regression_pct=0,
+        )
+
+        def run(cmd, check):
+            self.assertTrue(check)
+            self.assertIn("--fail-on-reset", cmd)
+            self.assertEqual(cmd[cmd.index("--sd") + 1], str(card))
+            boot = Path(cmd[2])
+            text = UART
+            if boot.parent.name == "baseline":
+                text = "\n".join(line for line in text.splitlines() if "weight pipeline" not in line)
+            (boot / "verification.log").write_text(text)
+
+        with (
+            patch.object(profile.shutil, "which", return_value=str(self.log)),
+            patch.object(profile.subprocess, "run", side_effect=run) as mocked,
+        ):
+            report = profile.capture(args)
+            self.assertEqual(mocked.call_count, 4)
+        stored = json.loads((args.folder / "summary.json").read_text())
+        self.assertEqual(report, profile.audit(args.folder))
+        self.assertEqual(report, stored)
+        with redirect_stdout(io.StringIO()):
+            profile.display(report, args)
+            args.csv = None
+            args.min_worker_stack_bytes = 801
+            with self.assertRaisesRegex(ValueError, "stack"):
+                profile.display(report, args)
+            args.min_worker_stack_bytes = 512
+            stored["medians"]["decode_us"]["change_pct"] = 1
+            with self.assertRaisesRegex(ValueError, "decode_us"):
+                profile.display(stored, args)
+        self.assertEqual(len((self.folder / "steps.csv").read_text().splitlines()), 13)
+        for filename in ("candidate/boot-2/verification.log", "baseline/merged-binary.bin", "manifest.json"):
+            path = args.folder / filename
+            data = path.read_bytes()
+            path.write_bytes(data + b" ")
+            with self.assertRaises(ValueError):
+                profile.audit(args.folder)
+            path.write_bytes(data)
+
+        # Only the last worker boot was interrupted. The first three must
+        # be rechecked in order before launching the single missing boot.
+        args.resume_from = args.folder
+        args.folder = self.folder / "resumed"
+        (args.resume_from / "summary.json").unlink()
+        last = args.resume_from / "candidate/boot-2"
+        (last / "boot.json").unlink()
+        (last / "verification.log").write_text("booting")
+        with (
+            patch.object(profile.shutil, "which", return_value=str(self.log)),
+            patch.object(profile.subprocess, "run", side_effect=run) as mocked,
+        ):
+            self.assertEqual(profile.capture(args), report)
+            mocked.assert_called_once()
+            self.assertEqual(Path(mocked.call_args.args[0][2]), args.folder / "candidate/boot-2")
+        self.assertEqual((last / "verification.log").read_text(), "booting")
+        for invalid in ("nomi: LLM FAIL", UART.replace("bit_differences=0", "bit_differences=1")):
+            (last / "verification.log").write_text(invalid)
+            with self.assertRaises(ValueError):
+                profile.verified_prefix(args.resume_from, report["manifest"])
+        (last / "verification.log").write_text("")
+        (args.resume_from / "candidate/boot-1/boot.json").unlink()
+        with self.assertRaisesRegex(ValueError, "gap"):
+            profile.verified_prefix(args.resume_from, report["manifest"])
+        with self.assertRaisesRegex(ValueError, "different capture"):
+            profile.verified_prefix(args.resume_from, {**report["manifest"], "sd_sha256": "different"})
+
+
+if __name__ == "__main__":
+    unittest.main()
