@@ -12,6 +12,7 @@ from profile_int8 import trace_events
 from verify_arena import verify as verify_arena
 
 WATCHDOG = "task_wdt: Task watchdog got triggered"
+GUEST_ERROR = re.compile(r"^(?:\x1b\[[0-9;]*m)*E \(\d+\) (.+)", re.MULTILINE)
 
 
 def require(condition, message):
@@ -55,6 +56,13 @@ def parse_uart(log, *, prepared=False):
         "opt": header[10],
     }
     extra = {}
+    # Some ESP-DL kernels log an error and return without writing their
+    # destination. A later layer may hide the stale bytes, even on all inputs.
+    for error in GUEST_ERROR.finditer(log):
+        if watchdogs and error[1].startswith("task_wdt:"):
+            continue  # Keep the separate timeline for failed watchdog runs.
+        extra["guest_error"] = error[1].strip()
+        break
     if header[11]:
         require(header[1] == "espdl" and header[2] == "p4", "unexpected reference compiler option")
         extra["ltdetr_fp_contract"] = header[11]
@@ -241,6 +249,8 @@ def sequence(cores, rounds, instrument):
 def check_engine(report, name):
     engine = report[name]
     require(engine["engine"] == name, f"expected {name} firmware")
+    if "guest_error" in engine:
+        raise ValueError(f"{name} firmware error: {engine['guest_error']}")
     if "ltdetr_fp_contract" in engine:
         require(
             name == "espdl" and report["chip"] == "p4" and engine["ltdetr_fp_contract"] == "off",

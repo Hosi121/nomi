@@ -255,6 +255,16 @@ class SequenceTests(unittest.TestCase):
 
 
 class FailedReplayTests(unittest.TestCase):
+    def test_logged_kernel_error_invalidates_even_matching_final_output(self):
+        error = "E (416) Conv: Negative mac_shift (-1) is not supported on PIE v1."
+        for name, log in [("nomi", uart()), ("espdl", reference_uart())]:
+            with self.subTest(engine=name):
+                report = paired_fixture()
+                entry = error if name == "nomi" else f"\x1b[0;31m{error}\x1b[0m"
+                report[name].update(parse_uart(log.replace("I (42) nomi: profile done", f"{entry}\nI (42) nomi: profile done")))
+                with self.assertRaisesRegex(ValueError, f"{name} firmware error: Conv: Negative mac_shift"):
+                    validate(report)
+
     def setUp(self):
         self.report = fixture()
         self.report["graph"]["ops"][1] = {"Tensor": {"Bilinear": {"dst": {"start": 16, "len": 4}}}}
