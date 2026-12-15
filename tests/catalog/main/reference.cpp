@@ -21,7 +21,7 @@ static bool profile_source(profile_t *p) {
 // With one stage per module, run(count, i, mode) calls the same forward()
 // as the normal plan. Keep profiling, hashing and UART out of clean samples.
 static bool probe_modules(dl::Model &model, const std::vector<std::string> &nodes,
-                          dl::runtime_mode_t runtime, unsigned cores) {
+                          dl::runtime_mode_t runtime, unsigned cores, unsigned base) {
     auto *graph = model.get_fbs_model();
     graph->load_map();
     for (size_t i = 0; i < nodes.size(); ++i) {
@@ -42,7 +42,7 @@ static bool probe_modules(dl::Model &model, const std::vector<std::string> &node
         }
         char hex[65];
         finish_digest(&ctx, hex);
-        ESP_LOGI("nomi", "probe cores=%u op=%u bytes=%u hash=%s", cores, (unsigned)i, (unsigned)bytes, hex);
+        ESP_LOGI("nomi", "probe cores=%u op=%u bytes=%u hash=%s", cores, base + (unsigned)i, (unsigned)bytes, hex);
     }
     graph->clear_map();
     return true;
@@ -77,6 +77,8 @@ extern "C" void app_main() {
     }
     if (!mode) {
         p.req.cores = 1;
+        p.req.chunks = 1;
+        p.req.rounds = 0;
         for (int i = 0; i < input->get_size(); ++i) {
             int value = (size_t(i) * 37) % 65;
             if (input->dtype == dl::DATA_TYPE_INT8) input->get_element_ptr<int8_t>()[i] = value;
@@ -98,16 +100,20 @@ extern "C" void app_main() {
         graph->clear_map();
     }
     std::vector<int64_t> times(nodes.size());
+    const unsigned chunks = p.req.chunks;
     for (unsigned cores = 1; cores <= 2; ++cores) {
         if (!(p.req.cores & cores)) continue;
         const auto runtime = cores == 2 ? dl::RUNTIME_MODE_MULTI_CORE : dl::RUNTIME_MODE_SINGLE_CORE;
         const unsigned runs = p.req.rounds * (nodes.empty() ? 1 : 2);
-        for (unsigned run = 0; run <= runs; ++run) {
+        for (unsigned step = 0; step < (runs + 1) * chunks; ++step) {
+            const unsigned run = step / chunks;
+            const unsigned chunk = step % chunks;
+            if (chunks > 1 && chunk == 0) model.reset();
             const bool instrument = run > p.req.rounds;
             const unsigned trial = instrument ? run - p.req.rounds : run;
             if (mode) vTaskDelay(1);
             const int64_t prepare = esp_timer_get_time();
-            if (mode) memcpy(input->get_element_ptr<uint8_t>(), p.input, size);
+            if (mode) memcpy(input->get_element_ptr<uint8_t>(), (const uint8_t *)p.input + chunk * size, size);
             const int64_t start = esp_timer_get_time();
             if (instrument) {
                 int64_t previous = start;
@@ -131,7 +137,7 @@ extern "C" void app_main() {
                 ESP_ERROR_CHECK(mbedtls_sha256_update(&ctx, tensor->get_element_ptr<uint8_t>(), count));
                 bytes += count;
             }
-            if (mode) log_frame(cores, trial, instrument ? "ops" : trial ? "clean" : "warmup", elapsed,
+            if (mode) log_frame(cores, trial * chunks + chunk, instrument ? "ops" : trial ? "clean" : "warmup", elapsed,
                                 start - prepare, 0, 0, &ctx, bytes);
             else print_digest(&ctx, bytes);
             if (instrument) {
@@ -140,11 +146,14 @@ extern "C" void app_main() {
             }
         }
         if (!nodes.empty()) {
-            vTaskDelay(1);
-            memcpy(input->get_element_ptr<uint8_t>(), p.input, size);
-            if (!probe_modules(model, nodes, runtime, cores)) {
-                ESP_LOGE("nomi", "cannot inspect reference module output");
-                return;
+            if (chunks > 1) model.reset();
+            for (unsigned j = 0; j < chunks; ++j) {
+                vTaskDelay(1);
+                memcpy(input->get_element_ptr<uint8_t>(), (const uint8_t *)p.input + j * size, size);
+                if (!probe_modules(model, nodes, runtime, cores, j * nodes.size())) {
+                    ESP_LOGE("nomi", "cannot inspect reference module output");
+                    return;
+                }
             }
         }
     }

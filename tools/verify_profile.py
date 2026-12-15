@@ -52,7 +52,7 @@ from verify_espdl_catalog import CATALOG, ROOT, execute
 
 MODEL = 0x310000
 PROFILE = MODEL + 16 * 1024**2
-REQUEST = struct.Struct("<4s6I4x")
+REQUEST = struct.Struct("<4s7I")
 SPEAKER = CATALOG.parent / "speaker_profiles.json"
 ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, subprocess.CalledProcessError)
 
@@ -203,6 +203,7 @@ def prepare(args, work):
     else:
         source_digest = sha(args.model.read_bytes())
         pack, meta, placement = compile_pack(args.host, args.model, args.chip, args.plan, work)
+    require(not meta.get("stateful"), "stateful model requires tools/profile_sequence.py")
     src, dst = work / "input.bin", work / "output.bin"
     values = (
         args.input.read_bytes()
@@ -345,13 +346,38 @@ def prior_reference(args, report):
     }
 
 
+def run_catalog(args, work, log, snapshot, data, values, report, name, *, chunks=1, check_ops=False):
+    """Write a catalog request bound to the snapshot used for the firmware digest."""
+    prefix = struct.pack("<I12x", len(data)) if name == "nomi" else b""
+    require(len(prefix) + len(data) <= PROFILE - MODEL, "model exceeds 16 MiB partition")
+    require(REQUEST.size + len(values) <= 12 * 1024**2, "input exceeds profile partition")
+    require(1 <= chunks <= 65535 and len(values) % chunks == 0, "invalid sequence extent")
+    with (work / "merged-binary.bin").open("wb") as f:
+        f.write(snapshot)
+        f.seek(MODEL)
+        f.write(prefix)
+        f.write(data)
+        f.seek(PROFILE)
+        f.write(REQUEST.pack(
+            b"NPS1" if chunks > 1 else b"NPR2",
+            len(data),
+            len(values) // chunks,
+            len(report["graph"]["ops"]),
+            report["rounds"],
+            sum(report["cores"]),
+            int(check_ops),
+            chunks if chunks > 1 else 0,
+        ))
+        f.write(values)
+    run_guest(work, log, args.chip, args.esp_emu, args.timeout, "nomi: profile done", "nomi: catalog bytes=")
+
+
 def run_engine(args, work, report, name, source, values, image, *, saved=None):
     data = source.read_bytes()
     require(
         sha(data) == report["pack_sha256" if name == "nomi" else "model_sha256"],
         "model or pack changed after host verification",
     )
-    prefix = struct.pack("<I12x", len(data)) if name == "nomi" else b""
     # A rebuild can replace the original image while the simulator is running.
     # Hash exactly the snapshot that is about to receive this request.
     snapshot = firmware_snapshot(image)
@@ -362,8 +388,6 @@ def run_engine(args, work, report, name, source, values, image, *, saved=None):
     if name == "espdl" and (args.output / CHECKPOINT).exists():
         stamp = json.loads((args.output / CHECKPOINT).read_text())
         require(sha(snapshot) == stamp["reference_sha256"], "ESP-DL firmware changed during paired capture")
-    require(len(prefix) + len(data) <= PROFILE - MODEL, "model exceeds 16 MiB partition")
-    require(REQUEST.size + len(values) <= 12 * 1024**2, "input exceeds profile partition")
     log = args.output / (name + ".log")
     previous = getattr(args, "resume_from", None) if name == "nomi" else None
     if saved is not None:
@@ -381,26 +405,8 @@ def run_engine(args, work, report, name, source, values, image, *, saved=None):
         )
         log.write_bytes(raw)
     else:
-        firmware = work / "merged-binary.bin"
-        with firmware.open("wb") as f:
-            f.write(snapshot)
-            f.seek(MODEL)
-            f.write(prefix)
-            f.write(data)
-            f.seek(PROFILE)
-            f.write(
-                REQUEST.pack(
-                    b"NPR2",
-                    len(data),
-                    len(values),
-                    len(report["graph"]["ops"]),
-                    report["rounds"],
-                    sum(report["cores"]),
-                    int(args.check_ops if name == "nomi" else getattr(args, "reference_ops", False)),
-                )
-            )
-            f.write(values)
-        run_guest(work, log, args.chip, args.esp_emu, args.timeout, "nomi: profile done", "nomi: catalog bytes=")
+        check_ops = args.check_ops if name == "nomi" else getattr(args, "reference_ops", False)
+        run_catalog(args, work, log, snapshot, data, values, report, name, check_ops=check_ops)
     report[name] = parse_uart(log.read_text(errors="replace"))
     report[name]["firmware_sha256"] = sha(snapshot)
     check_engine(report, name)

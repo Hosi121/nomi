@@ -79,7 +79,7 @@ static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *inf
 #ifdef CONFIG_NOMI_DUAL_CORE
     if (worker) nomi_worker_stats(worker, &jobs, &stack);
 #endif
-    log_frame(worker ? 2 : 1, trial, trace ? "ops" : trial ? "clean" : "warmup",
+    log_frame(worker ? 2 : 1, trial, trace ? "ops" : trial < p->req.chunks ? "warmup" : "clean",
               elapsed, info->input_bytes ? start - prepare : 0, jobs, stack, &ctx, total);
     if (trace) {
         int64_t prev = start;
@@ -94,8 +94,9 @@ static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *inf
 static bool profile(const uint8_t *model, size_t bytes, const nomi_i8_info_t *info,
                     int8_t *arena, profile_t *p) {
     uint32_t count;
+    const unsigned chunks = p->req.chunks;
     if (bytes != p->req.model_bytes || nomi_i8_input_bytes(model, bytes, &count) ||
-        count != p->req.input_bytes) {
+        count != p->req.input_bytes || nomi_i8_is_stateful(model, bytes) != (chunks > 1)) {
         ESP_LOGE("nomi", "profile model/input length mismatch");
         return false;
     }
@@ -120,23 +121,32 @@ static bool profile(const uint8_t *model, size_t bytes, const nomi_i8_info_t *in
         }
         // Keep UART, digests, and instrumented frames out of the clean series.
         bool ok = true;
+        profile_t step = *p;
         for (unsigned i = 0; ok && i <= 2 * p->req.rounds; ++i) {
             bool trace = i > p->req.rounds;
-            vTaskDelay(1);
-            ok = sample(model, bytes, info, arena, p, worker, trace ? i - p->req.rounds : i, trace);
+            const unsigned trial = trace ? i - p->req.rounds : i;
+            if (chunks > 1) ok = nomi_i8_reset_state(model, bytes, arena, info->arena_bytes) == 0;
+            for (unsigned j = 0; ok && j < chunks; ++j) {
+                vTaskDelay(1);
+                step.input = (const uint8_t *)p->input + j * count;
+                ok = sample(model, bytes, info, arena, &step, worker, trial * chunks + j, trace);
+            }
         }
         if (ok && p->req.check_ops) {
 #ifdef CONFIG_NOMI_DUAL_CORE
             // Let the idle tasks run between the last timed sample and the
             // diagnostic replay, just as between two complete samples.
             vTaskDelay(1);
-            const nomi_i8_reader_t reader = {p, read_input};
+            const nomi_i8_reader_t reader = {&step, read_input};
             memset(arena, 0, info->arena_bytes);
             probe_cores = cores;
             recorded = 0;
-            int err = nomi_i8_observe(worker, model, bytes, arena, info->arena_bytes, &reader, observe);
-            ok = !err && recorded == capacity;
-            if (!ok) ESP_LOGE("nomi", "probe failed (%d), recorded %u/%u ops", err, recorded, capacity);
+            for (unsigned j = 0; ok && j < chunks; ++j) {
+                step.input = (const uint8_t *)p->input + j * count;
+                int err = nomi_i8_observe(worker, model, bytes, arena, info->arena_bytes, &reader, observe);
+                ok = !err && recorded == capacity * (j + 1);
+                if (!ok) ESP_LOGE("nomi", "probe failed (%d), recorded %u/%u ops", err, recorded, capacity * (j + 1));
+            }
 #else
             ESP_LOGE("nomi", "operator replay requires CONFIG_NOMI_DUAL_CORE");
             ok = false;

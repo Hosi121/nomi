@@ -149,6 +149,24 @@ python3 "$v" show "$dir/profile" --ranges-csv "$dir/ranges.csv"
 
 `first` と `last` は両端を含む。両側とも代表回の演算ごとの時間を一度ずつ集計し、演算の外側の時間は除く。区間は時間差の調査候補で、同じ計算範囲である保証はない。分岐やデータの再配置がある場合は、前後の区間や元の `reference.csv` も確認する。
 
+### 連続した入力で時系列モデルの履歴を検査する
+
+ESP-DL の `StreamingCache` は過去のフレームを次の推論に渡す。同じ入力を何度も流すと状態が進むので、独立した入力の `verify_profile.py run` と区別する。上でビルドした両ファームと、固定した ESP-DL の公式チュートリアルを使う。
+
+```sh
+t="$espdl/examples/tutorial/how_to_deploy_streaming_model/test_streaming_model/main/models/esp32$chip"
+python3 tools/profile_sequence.py "$chip" "$t/streaming_model.espdl" "$nomi" "$b/sequence" \
+  --reference-image "$ref" --batch-model "$t/model.espdl" --chunks 16 --rounds 3
+```
+
+既定の入力は再現可能な乱数列。上の例では 1 回に 3 フレーム × 16 チャネルの INT8 を渡す。実データなら `--input` にモデルのバイト順で 16 回分を連結した 768 B のファイルを指定する。状態は各系列の先頭だけでリセットする。初回の系列、通常計測 3 周、演算別計測 3 周のすべてで各回の出力を検査する。両コア設定で Nomi の各演算の出力をホストと照合し、各キャッシュの履歴を ESP-DL と照合する。さらに `--batch-model` を指定すると、24 フレーム分が揃った時点から毎回、直近 24 フレームを通常版でホスト実行した結果とも照合する。この例では 9 窓になる。
+
+- `steps.csv` で更新ごとの中央値と、入力コピーを含めた時間を確認する。系列のリセットは計測外。
+- `operators.csv` には計測合計が中央値に最も近い回の演算時間と、別の検証走行による出力の SHA-256 が残る。
+- `sequence.json` は全照合の成功時だけ保存する。同じコマンドに `--recheck` を加えると、UART ログと入力・モデル・ビルドの一致を調べ、ホストで全ステップを再実行して CSV と JSON を検査する。ESP-EMU は起動しない。
+
+アプリでは `nomi_i8_is_stateful` が 1 を返すパックごとに、系列が異なる場合は別々のゼロ初期化済みアリーナを使う。次の呼び出しでは入力範囲だけを更新する。欠落、推論失敗、系列の切り替え時には `nomi_i8_reset_state` を呼んでから再開する。Rust では `Model::is_stateful` と `Model::reset_state` が対応する。ホストでは `nomi-host run-quant-sequence MODEL.q8 INPUT.bin OUTPUT.bin` が各回の出力を順に連結する。画像を行単位で読み込む `--plan stream` と時系列の状態保持は独立の機能で、この検証には `full` と `small` を使える。
+
 ### 話者照合を公式 WAV から再現する
 
 共通ファームを `chip=p4` で用意する。[前処理専用のテスト](../tests/speaker_input) は同じ ESP-DL の `SpeakerVerification` をそのままビルドして、メルフィルタバンク、平均の減算、INT16 量子化を実行する。テスト用の呼び出し元だけに `-fno-access-control` を指定して非公開の入力を取り出す。下の例では、分散を求める途中の二乗が両側で一致することも検証する。

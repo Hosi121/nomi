@@ -16,7 +16,7 @@
 typedef struct {
     char magic[4];
     uint32_t model_bytes, input_bytes, ops, rounds, cores;
-    uint32_t check_ops, reserved;
+    uint32_t check_ops, chunks; // NPS1: complete ordered inputs, NPR2: reserved zero
 } profile_request_t;
 static_assert(sizeof(profile_request_t) == 32, "NPR2 request size");
 
@@ -33,10 +33,12 @@ static inline int open_profile(profile_t *p) {
     if (!part) return 0;
     if (esp_partition_read(part, 0, r, sizeof(*r)) != ESP_OK) return -1;
     if (!memcmp(r->magic, "\xff\xff\xff\xff", 4) || !memcmp(r->magic, "\0\0\0\0", 4)) return 0;
-    if (memcmp(r->magic, "NPR2", 4) || !r->model_bytes || !r->input_bytes || r->check_ops > 1 ||
-        r->input_bytes > part->size - sizeof(*r) || !r->ops || r->ops > 65535 ||
+    if (!memcmp(r->magic, "NPR2", 4) && r->chunks == 0) r->chunks = 1;
+    else if (memcmp(r->magic, "NPS1", 4) || r->chunks < 2 || r->chunks > 65535) return -1;
+    if (!r->model_bytes || !r->input_bytes || r->check_ops > 1 ||
+        r->input_bytes > (part->size - sizeof(*r)) / r->chunks || !r->ops || r->ops > 65535 ||
         !r->rounds || r->rounds > 100 || !r->cores || r->cores > 3 ||
-        esp_partition_mmap(part, sizeof(*r), r->input_bytes, ESP_PARTITION_MMAP_DATA,
+        esp_partition_mmap(part, sizeof(*r), r->input_bytes * r->chunks, ESP_PARTITION_MMAP_DATA,
                            &p->input, &p->handle) != ESP_OK) return -1;
     return 1;
 }
@@ -66,7 +68,7 @@ static inline void log_profile(const profile_t *p, const char *engine, const voi
              CONFIG_ESPTOOLPY_FLASHMODE, CONFIG_ESPTOOLPY_FLASHFREQ, CONFIG_FREERTOS_HZ, opt, extra);
     char source[65], input[65];
     hash_bytes(model, p->req.model_bytes, source);
-    hash_bytes(p->input, p->req.input_bytes, input);
+    hash_bytes(p->input, p->req.input_bytes * p->req.chunks, input);
     ESP_LOGI("nomi", "payload model=%s input=%s arena=%u mode=%s", source, input, arena, input_mode);
 }
 

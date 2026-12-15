@@ -157,6 +157,76 @@ def paired_fixture():
     return validate(r)
 
 
+def sequence_fixture():
+    result = paired_fixture()
+    result["graph"]["stateful"] = True
+    result["graph"]["ops"][0] = {"Wide": {"StreamingCache": {"dst": {"start": 12, "len": 4}}}}
+    result["espdl"]["modules"][0] = "StreamingCache"
+    result["steps"] = [
+        {"output_sha256": c * 64, "op_sha256": [d * 64, "d" * 64]} for c, d in (("c", "d"), ("3", "4"))
+    ]
+    for name in ("nomi", "espdl"):
+        engine = result[name]
+        engine["samples"] = [
+            {**row, "trial": row["trial"] * 2 + j, "output_sha256": step["output_sha256"]}
+            for row in engine["samples"]
+            for j, step in enumerate(result["steps"])
+        ]
+        for rows in engine["probes"].values():
+            rows.extend([{**rows[0], "sha256": "4" * 64}, rows[1].copy()])
+    return result
+
+
+class SequenceTests(unittest.TestCase):
+    def test_verify_every_step_and_diagnose_missing_history(self):
+        from profile_sequence import summaries
+
+        result = sequence_fixture()
+        rows = summaries(result)
+        self.assertEqual(len(rows["steps.csv"].splitlines()), 5)
+        self.assertEqual(len(rows["operators.csv"].splitlines()), 17)
+        for probes in result["espdl"]["probes"].values():
+            probes[2]["sha256"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "step 1.*history"):
+            summaries(result)
+
+    def test_invalid_sequence_is_not_a_speed_measurement(self):
+        from profile_sequence import summaries
+
+        for engine in ("nomi", "espdl"):
+            for mutate in (
+                lambda data: data["samples"].pop(),
+                lambda data: data["samples"][0].update(trial=1),
+                lambda data: data["samples"][3].update(output_sha256="0" * 64),
+                lambda data: data["probes"]["2"].pop(),
+                lambda data: data.update(watchdogs=1),
+                lambda data: data["target"].update(cpu_mhz=80),
+            ):
+                result = sequence_fixture()
+                mutate(result[engine])
+                with self.assertRaises(ValueError):
+                    summaries(result)
+
+    def test_parallel_caches_must_keep_the_same_history_between_steps(self):
+        from profile_sequence import summaries
+
+        result = sequence_fixture()
+        result["espdl"]["modules"][1] = "StreamingCache"
+        result["graph"]["ops"][1] = {"Wide": {"StreamingCache": {"dst": {"start": 16, "len": 4}}}}
+        result["steps"][0]["op_sha256"][1] = "8" * 64
+        result["steps"][1]["op_sha256"][1] = "8" * 64
+        for rows in result["nomi"]["probes"].values():
+            rows[1]["sha256"] = rows[3]["sha256"] = "8" * 64
+        for rows in result["espdl"]["probes"].values():
+            rows[0], rows[1] = rows[1], rows[0]
+            rows[2], rows[3] = rows[3], rows[2]
+        summaries(result)
+        for rows in result["espdl"]["probes"].values():
+            rows[2], rows[3] = rows[3], rows[2]
+        with self.assertRaisesRegex(ValueError, "step 1.*history"):
+            summaries(result)
+
+
 class ProfileTests(unittest.TestCase):
     def test_packed_replay_uses_the_supplied_bytes_without_conversion(self):
         with tempfile.TemporaryDirectory() as folder:
