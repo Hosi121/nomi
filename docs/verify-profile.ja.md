@@ -61,6 +61,24 @@ P4 の一部の INT16 畳み込みと全結合は `Wide.PackedConv`、パディ�
 | `reference-ranges.csv` | `--reference-ops` 指定時に、順序の対応が取れた出力を境界にして集計した区間ごとの時間差 |
 | `trace-1c.json`、`trace-2c.json` | Perfetto または `esp-profile wall` で見る演算順と時間の内訳。両コアの作業が合流した 1 本の時系列 |
 
+### 長時間の推論とタスクウォッチドッグ
+
+Nomi 単独で長いグラフを検証する場合、更新した catalog ファームウェアで次を実行できる。
+
+```sh
+python3 "$v" run "$chip" "$model" "$nomi" "$b/cooperative" \
+  --plan small --cores 2 --cooperative --check-ops --timeout 43200
+```
+
+`--cooperative` は各回の開始または前回の待機終了から 500 ms 以上経過した演算境界で `vTaskDelay(1)` を呼ぶ。
+通常の計測と区別するため、このモードを IDF などと同じ比較条件に含める。ESP-DL とのペア計測には使えない。
+計測時間にはタイマーの確認と待ち時間を含む。演算別の時間からは待ち時間だけを外し、
+`trace-*.json` に待機した位置と長さを記録する。`report.json` の各サンプルでは `delays` が回数、
+`delay_us` が合計、演算別の計測回では `waits_us` が各演算の直後の待ち時間を表す。
+ひとつの演算の途中では制御を渡せない。ウォッチドッグ警告を含む計測はこのモードでも失敗として保存する。
+
+### 変換済みパックの再検証
+
 `tune` で選んだパックや自作のテスト用グラフをそのまま検証するには、`run` または `sweep` に `--packed` を付ける。たとえば `full` のパックで、全演算の出力をホストと照合してから第 0 演算だけを再生できる。
 
 ```sh

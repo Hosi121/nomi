@@ -5,8 +5,31 @@ static int64_t *ends;
 static unsigned capacity, recorded;
 static nomi_i8_plan_t *plan;
 
+// Explicitly requested only. Yield between operators after both cores finish.
+// Charge the delay to the whole frame and keep it out of kernel attribution.
+enum { YIELD_US = 500000 };
+static int64_t next_yield, delay_us;
+static unsigned delays;
+static uint32_t *waits;
+
+static void allow_idle(void) {
+    const int64_t now = esp_timer_get_time();
+    if (now >= next_yield) {
+        vTaskDelay(1);
+        const int64_t resumed = esp_timer_get_time();
+        next_yield = resumed + YIELD_US;
+        delay_us += resumed - now;
+        ++delays;
+    }
+}
+
 static void after_op(void) {
-    if (recorded < capacity) ends[recorded] = esp_timer_get_time();
+    if (recorded < capacity) ends[recorded] = esp_timer_get_time() - delay_us;
+    if (next_yield) {
+        const int64_t before = delay_us;
+        allow_idle();
+        if (recorded < capacity) waits[recorded] = (uint32_t)(delay_us - before);
+    }
     ++recorded;
 }
 
@@ -18,7 +41,8 @@ static void observe(const int8_t *data, size_t bytes) {
     hash_bytes(data, bytes, hex);
     ESP_LOGI("nomi", "probe cores=%u op=%u bytes=%u hash=%s", probe_cores, recorded, (unsigned)bytes, hex);
     ++recorded;
-    if (recorded % 32 == 0) vTaskDelay(1);
+    if (next_yield) allow_idle();
+    else if (recorded % 32 == 0) vTaskDelay(1);
 }
 #endif
 
@@ -33,13 +57,16 @@ static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *inf
                    int8_t *arena, profile_t *p, nomi_worker_t *worker, unsigned trial, bool trace) {
     const nomi_i8_reader_t reader = {p, read_input};
     recorded = 0;
-    void (*hook)(void) = trace ? after_op : NULL;
+    const bool yield = p && cooperative(p);
+    void (*hook)(void) = trace ? after_op : yield ? allow_idle : NULL;
+    delay_us = delays = 0;
     int err;
     const int64_t prepare = esp_timer_get_time();
     if (p && info->input_bytes) {
         memcpy(arena + info->input_offset, p->input, info->input_bytes);
     }
     const int64_t start = esp_timer_get_time();
+    next_yield = yield ? start + YIELD_US : 0;
     if (plan) {
         const nomi_i8_reader_t *source = info->input_bytes ? NULL : &reader;
 #ifdef CONFIG_NOMI_DUAL_CORE
@@ -63,7 +90,7 @@ static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *inf
     const int64_t elapsed = esp_timer_get_time() - start;
     if (err || (trace && recorded != capacity)) {
 #ifdef CONFIG_NOMI_DUAL_CORE
-        // A clean sample has no hook. On a failed stateless request only,
+        // A clean sample has no op timestamps. On a failed stateless request only,
         // replay the original input and hash each completed destination.
         // Never accept the replay in place of the failed measurement.
         if (!trace && p && p->req.check_ops && p->req.chunks == 1) {
@@ -106,10 +133,12 @@ static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *inf
 #endif
     log_frame(worker ? 2 : 1, trial, trace ? "ops" : trial < p->req.chunks ? "warmup" : "clean",
               elapsed, info->input_bytes ? start - prepare : 0, jobs, stack, &ctx, total);
+    if (yield) ESP_LOGI("nomi", "delays count=%u us=%" PRId64, delays, delay_us);
     if (trace) {
         int64_t prev = start;
         for (unsigned i = 0; i < recorded; ++i) {
-            ESP_LOGI("nomi", "op=%u us=%" PRId64, i, ends[i] - prev);
+            if (yield) ESP_LOGI("nomi", "op=%u us=%" PRId64 " delay_us=%u", i, ends[i] - prev, (unsigned)waits[i]);
+            else ESP_LOGI("nomi", "op=%u us=%" PRId64, i, ends[i] - prev);
             prev = ends[i];
         }
     }
@@ -127,11 +156,13 @@ static bool profile(const uint8_t *model, size_t bytes, const nomi_i8_info_t *in
     }
     capacity = p->req.ops;
     ends = heap_caps_malloc(capacity * sizeof(*ends), MALLOC_CAP_8BIT);
-    if (!ends) {
+    if (cooperative(p)) waits = heap_caps_malloc(capacity * sizeof(*waits), MALLOC_CAP_8BIT);
+    if (!ends || (cooperative(p) && !waits)) {
         ESP_LOGE("nomi", "cannot allocate timestamps for %u ops", capacity);
         return false;
     }
     log_profile(p, "nomi", model, info->arena_bytes, info->input_bytes ? "resident" : "stream");
+    if (cooperative(p)) ESP_LOGI("nomi", "cooperative interval_us=%d", YIELD_US);
     if (!memcmp(p->req.magic, "NPP1", 4)) {
         size_t plan_bytes;
         const int64_t start = esp_timer_get_time();
@@ -233,6 +264,7 @@ void app_main(void) {
         if (profile(mapped, bytes, &info, arena, &p)) ESP_LOGI("nomi", "profile done");
         heap_caps_free(plan);
         free(ends);
+        free(waits);
         esp_partition_munmap(p.handle);
     } else if (!info.input_bytes || nomi_quant_element_bytes(mapped, bytes, -1, &width)) {
         ESP_LOGE("nomi", "invalid resident input");

@@ -307,6 +307,49 @@ class FailedReplayTests(unittest.TestCase):
 
 
 class ProfileTests(unittest.TestCase):
+    def test_cooperative_delays_stay_in_frame_and_out_of_kernels(self):
+        lines = []
+        for line in uart().splitlines():
+            lines.append(line)
+            if "payload model=" in line:
+                lines.append("I (42) nomi: cooperative interval_us=500000")
+            if "nomi: op=" in line:
+                lines[-1] += " delay_us=3000" if "op=0 us=210" in line else " delay_us=0"
+            if "nomi: sample " in line:
+                if "cores=1 trial=1 kind=ops" in line:
+                    lines[-1] = line.replace(" us=230 ", " us=503230 ")
+                    lines.append("I (42) nomi: delays count=1 us=3000")
+                else:
+                    if "cores=1 trial=3 kind=ops" in line:
+                        lines[-1] = line.replace(" us=220 ", " us=600000 ")
+                    lines.append("I (42) nomi: delays count=0 us=0")
+        raw = "\n".join(lines)
+        r = fixture()
+        r["nomi"].update(parse_uart(raw))
+        validate(r)
+        frame = r["nomi"]["samples"][4]
+        self.assertEqual(frame["us"], 503230)
+        self.assertEqual(frame["delay_us"], 3000)
+        self.assertEqual(frame["ops_us"], [210, 15])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.json"
+            trace(r, 1, path)
+            events = json.loads(path.read_text())["traceEvents"]
+            self.assertEqual((events[2]["name"], events[2]["dur"], events[3]["ts"]), ("vTaskDelay", 3000, 3210))
+        with self.assertRaisesRegex(ValueError, "incomparable"):
+            comparable(fixture(), r, allow_plan_change=True)
+        for invalid in (
+            raw.replace("delays count=1", "delays count=2"),
+            raw.replace("delays count=1", "delays count=0"),
+            raw.replace("delay_us=3000", "delay_us=2999"),
+            raw.replace("op=0 us=210", "op=0 us=502210"),
+            raw.replace("I (42) nomi: delays count=1 us=3000\n", ""),
+            raw.replace("I (42) nomi: cooperative interval_us=500000\n", ""),
+        ):
+            with self.assertRaises(ValueError):
+                r["nomi"].update(parse_uart(invalid))
+                validate(r)
+
     def test_packed_replay_uses_the_supplied_bytes_without_conversion(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

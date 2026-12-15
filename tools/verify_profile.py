@@ -354,6 +354,8 @@ def run_catalog(args, work, log, snapshot, data, values, report, name, *, chunks
     require(REQUEST.size + len(values) <= 12 * 1024**2, "input exceeds profile partition")
     require(1 <= chunks <= 65535 and len(values) % chunks == 0, "invalid sequence extent")
     require(not prepared or name == "nomi", "only Nomi can use a prepared plan")
+    coop = getattr(args, "cooperative", False)
+    require(not coop or (name == "nomi" and chunks == 1 and not prepared), "unsupported cooperative request")
     magic = b"NPP1" if prepared else b"NPS1" if chunks > 1 else b"NPR2"
     with (work / "merged-binary.bin").open("wb") as f:
         f.write(snapshot)
@@ -362,7 +364,7 @@ def run_catalog(args, work, log, snapshot, data, values, report, name, *, chunks
         f.write(data)
         f.seek(PROFILE)
         f.write(REQUEST.pack(
-            magic,
+            b"NPY1" if coop else magic,
             len(data),
             len(values) // chunks,
             len(report["graph"]["ops"]),
@@ -411,6 +413,10 @@ def run_engine(args, work, report, name, source, values, image, *, saved=None):
         check_ops = args.check_ops if name == "nomi" else getattr(args, "reference_ops", False)
         run_catalog(args, work, log, snapshot, data, values, report, name, check_ops=check_ops)
     report[name] = parse_uart(log.read_text(errors="replace"))
+    require(
+        ("cooperative_us" in report[name]["target"]) == getattr(args, "cooperative", False),
+        "cooperative mode differs from request",
+    )
     report[name]["firmware_sha256"] = sha(snapshot)
     check_engine(report, name)
     if name == "nomi" and args.reference_image and not report[name]["watchdogs"]:
@@ -762,6 +768,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="compile, verify and time one model")
+    run.add_argument(
+        "--cooperative", action="store_true",
+        help="allow idle tasks at operator boundaries every 500 ms and time delays (Nomi only)",
+    )
     sweep = commands.add_parser("sweep", help="verify every signed input of one isolated unary operator")
     sweep.add_argument("--op", type=int, required=True, help="zero-based operator to check")
     sweep.set_defaults(input=None, expected=None, pattern="fixed", rounds=1, reference_image=None, check_ops=True)
@@ -1000,6 +1010,7 @@ def main():
             catalog(args)
             return
         if args.command == "run":
+            require(not (args.cooperative and args.reference_image), "--cooperative needs a standalone Nomi run")
             if args.pc_period is not None:
                 require(args.pc_elf and args.pc_period > 0, "positive --pc-period requires --pc-elf")
             if args.pc_elf:

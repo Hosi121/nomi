@@ -72,6 +72,10 @@ def parse_uart(log, *, prepared=False):
         lines[1],
     )
     require(data, "missing model/input identity")
+    coop = lines[2] == "cooperative interval_us=500000"
+    if coop:
+        require(header[1] == "nomi" and not prepared, "unexpected cooperative mode")
+        target["cooperative_us"] = 500000
     if prepared:
         record = re.fullmatch(r"prepared bytes=([1-9]\d*) setup_us=([1-9]\d*) memory=psram", lines[2])
         require(header[1] == "nomi" and record, "missing prepared plan measurement")
@@ -80,7 +84,12 @@ def parse_uart(log, *, prepared=False):
         extra["prepared"] = {"bytes": size, "setup_us": int(record[2]), "memory": "psram"}
     samples = []
     probes = {}
-    for line in lines[3 if prepared else 2:-1]:
+    for line in lines[3 if prepared or coop else 2:-1]:
+        if coop and samples and "delay_us" not in samples[-1]:
+            delay = re.fullmatch(r"delays count=(\d+) us=(\d+)", line)
+            require(delay, "missing cooperative delay record")
+            samples[-1].update(delays=int(delay[1]), delay_us=int(delay[2]))
+            continue
         module = re.fullmatch(r"module=(\d+) type=([a-zA-Z0-9_.:/+-]+)", line)
         if module:
             require(header[1] == "espdl" and not samples, "unexpected reference module")
@@ -98,13 +107,15 @@ def parse_uart(log, *, prepared=False):
             require(len(rows) == int(probe[2]), f"expected probe {len(rows)}, got {probe[2]}")
             rows.append({"bytes": int(probe[3]), "sha256": probe[4]})
             continue
-        op = re.fullmatch(r"op=(\d+) us=(\d+)", line)
+        op = re.fullmatch(r"op=(\d+) us=(\d+) delay_us=(\d+)" if coop else r"op=(\d+) us=(\d+)", line)
         if op:
             require(samples and samples[-1]["kind"] == "ops", "op outside instrumented frame")
             require(str(samples[-1]["cores"]) not in probes, "op after diagnostic replay started")
             times = samples[-1]["ops_us"]
             require(int(op[1]) == len(times), f"expected op {len(times)}, got {op[1]}")
             times.append(int(op[2]))
+            if coop:
+                samples[-1].setdefault("waits_us", []).append(int(op[3]))
             continue
         m = re.fullmatch(
             r"sample cores=([12]) trial=(\d+) kind=(warmup|clean|ops) us=(\d+) "
@@ -259,6 +270,12 @@ def check_engine(report, name):
     require(integer(engine.get("watchdogs", 0)), "invalid watchdog counter")
     require(digest(engine["firmware_sha256"]), "invalid firmware hash")
     target = engine["target"]
+    coop = "cooperative_us" in target
+    if coop:
+        require(
+            name == "nomi" and target["cooperative_us"] == 500000 and "espdl" not in report,
+            "unexpected cooperative mode",
+        )
     require(
         target["chip"] == report["chip"]
         and target["psram_bytes"] == (8 if report["chip"] == "s3" else 32) * 1024**2,
@@ -313,13 +330,30 @@ def check_engine(report, name):
         require(mode != "stream" or row["input_us"] == 0, f"{where} unexpected resident copy")
         if core == 1 or name == "espdl":
             require(row["jobs"] == row["stack"] == 0, f"{where} unexpected worker counters")
+        require(("delay_us" in row) == ("delays" in row) == coop, f"{where} missing or unexpected delays")
+        require(("waits_us" in row) == (coop and kind == "ops"), f"{where} missing or unexpected waits")
+        if coop:
+            require(
+                integer(row["delays"]) and integer(row["delay_us"])
+                and row["delays"] <= op_count
+                and (row["delays"] or not row["delay_us"])
+                and row["delays"] * target["cooperative_us"] + row["delay_us"] <= row["us"],
+                f"{where} invalid cooperative delays",
+            )
+            if kind == "ops":
+                waits = row["waits_us"]
+                require(
+                    isinstance(waits, list) and len(waits) == op_count and all(integer(t) for t in waits)
+                    and sum(waits) == row["delay_us"] and sum(bool(t) for t in waits) <= row["delays"],
+                    f"{where} inconsistent delays at operator boundaries",
+                )
         times = row["ops_us"]
         require(
             isinstance(times, list) and len(times) == (op_count if kind == "ops" else 0),
             f"{where} operator count mismatch",
         )
         require(
-            all(integer(t) for t in times) and sum(times) <= row["us"],
+            all(integer(t) for t in times) and sum(times) + row.get("delay_us", 0) <= row["us"],
             f"{where} operator intervals exceed measured duration",
         )
 
@@ -833,7 +867,10 @@ def trace(report, cores, output, diagnostic=None):
         meta["invalid_timing"] = diagnostic
     if "isolated" in report:
         meta["isolated_operator"] = report["isolated"]["index"]
-    events = trace_events([describe(op) for op in report["graph"]["ops"]], frame["us"], frame["ops_us"], meta)
+    events = trace_events(
+        [describe(op) for op in report["graph"]["ops"]], frame["us"], frame["ops_us"], meta,
+        waits=frame.get("waits_us"),
+    )
     output.write_text(json.dumps({"traceEvents": events}, separators=(",", ":")) + "\n")
 
 
@@ -1205,6 +1242,13 @@ def summary(report, top):
             f" | instrumented #{frame['trial']} {total / 1000:.3f} ms ({100 * (total / middle - 1):+.1f}%)"
             f" | outside ops {total - sum(frame['ops_us'])} us"
         )
+        if "cooperative_us" in target:
+            delay = median(row["delay_us"] for row in samples(report, cores, "clean"))
+            print(
+                f"  cooperative every {target['cooperative_us']} us at op boundaries"
+                f" | delays included, clean median {delay:g} us"
+                f" | trace {frame['delays']} delays, {frame['delay_us']} us outside ops"
+            )
         if "espdl" in report:
             other = reference_us(report, cores)
             note = (

@@ -68,7 +68,7 @@ def captured_frames(log, model, count):
     return result
 
 
-def trace_events(ops, total, times, metadata):
+def trace_events(ops, total, times, metadata, *, waits=None):
     # One lane for one synchronous inference. Worker execution is included
     # in each operator's interval between consecutive returns to the caller.
     events = [
@@ -84,9 +84,8 @@ def trace_events(ops, total, times, metadata):
         }
     ]
     start = 0
-    for i, ((op, category, attrs), duration) in enumerate(
-        zip(ops, times, strict=True), start=metadata.get("isolated_operator", 0)
-    ):
+    for index, ((op, category, attrs), duration) in enumerate(zip(ops, times, strict=True)):
+        i = index + metadata.get("isolated_operator", 0)
         events.append(
             {
                 "ph": "X",
@@ -100,6 +99,12 @@ def trace_events(ops, total, times, metadata):
             }
         )
         start += duration
+        if waits and waits[index]:
+            events.append({
+                "ph": "X", "ts": start, "dur": waits[index], "pid": 1, "tid": 1,
+                "cat": "runtime", "name": "vTaskDelay", "args": {"after": i},
+            })
+            start += waits[index]
     return events
 
 
