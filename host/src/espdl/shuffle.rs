@@ -161,10 +161,7 @@ fn cancel(g: &mut Graph<'_>, shapes: &mut Shapes) -> Result<()> {
         }
         // A lookup is independent for each byte. Move it before the layout
         // change so that a later inverse permutation can still cancel it.
-        if matches!(
-            n.op.as_str(),
-            "RequantizeLinear" | "LUT" | "LeakyRelu" | "Relu"
-        ) && n.ins.len() == 1
+        if super::channels::byte_lookup(g, &n)
             && n.outs.len() == 1
             && let Some(src) = last.get(&n.ins[0])
             && g.vals[&n.outs[0]].dtype == 3

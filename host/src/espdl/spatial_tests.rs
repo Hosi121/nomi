@@ -288,7 +288,7 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
             cut.outs.push("v".into());
             nodes.extend([
                 cut,
-                node("RequantizeLinear", &["u"], "q", &[]),
+                node("RequantizeLinear", &["u", "scale", "zero"], "q", &[]),
                 trans("q", "l0", &[0, 2, 3, 1]),
                 trans("v", "r0", &[0, 2, 3, 1]),
                 cat("l0", "r0", "y", 3),
@@ -312,6 +312,24 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
             let mut g = graph(&[1, H, W, channels], nodes.clone(), &outs);
             if split {
                 g.vals.insert("v".into(), g.vals["u"].clone());
+                g.constants.insert(
+                    "scale".into(),
+                    Tensor {
+                        dtype: 1,
+                        dims: vec![],
+                        raw: &[0, 0, 128, 63],
+                        exp: vec![0],
+                    },
+                );
+                g.constants.insert(
+                    "zero".into(),
+                    Tensor {
+                        dtype: 3,
+                        dims: vec![],
+                        raw: &[0],
+                        exp: vec![0],
+                    },
+                );
             }
             for (name, data) in [("shape5", &a), ("shape4", &b), ("sizes", &sizes)] {
                 g.constants.insert(

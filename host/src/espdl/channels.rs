@@ -7,6 +7,18 @@ use std::collections::{HashMap, HashSet};
 
 type Shapes = HashMap<String, Vec<usize>>;
 
+pub(super) fn byte_lookup(g: &Graph<'_>, n: &Node) -> bool {
+    match n.op.as_str() {
+        "Relu" | "LeakyRelu" | "LUT" => n.ins.len() == 1,
+        "RequantizeLinear" => n.ins[1..].iter().all(|v| {
+            g.constants
+                .get(v)
+                .is_some_and(|t| t.dims.iter().all(|&d| d == 1))
+        }),
+        _ => false,
+    }
+}
+
 fn can_widen(c: usize) -> bool {
     c >= 24 && !c.is_multiple_of(16) && c.next_multiple_of(16) <= c + c / 3
 }
@@ -35,8 +47,8 @@ fn compatible(g: &Graph<'_>, shapes: &Shapes, n: &Node) -> bool {
                 _ => false,
             }
         }
-        "MaxPool" | "Relu" | "LeakyRelu" | "LUT" | "RequantizeLinear" => n.ins.len() == 1,
-        _ => false,
+        "MaxPool" => n.ins.len() == 1,
+        _ => byte_lookup(g, n),
     }
 }
 
