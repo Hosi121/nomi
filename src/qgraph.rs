@@ -1629,6 +1629,19 @@ impl Op {
                     for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
                         let pos = first + i;
                         let start = (pos / ow * sy * w + pos % ow * sx) * c;
+                        if [kh, kw] == [1, 3] && (factor == 1. / 3. || factor == 2. / 3.) {
+                            // The reciprocal has error 1/3072. Even at sum = -384
+                            // this moves the product by only 1/8, less than the
+                            // 1/6 distance to a rounding boundary for either factor.
+                            let multiplier = if factor == 2. / 3. { 683 } else { 341 };
+                            let (left, rest) = x[start..][..3 * c].split_at(c);
+                            let (mid, right) = rest.split_at(c);
+                            for (((a, b), d), o) in left.iter().zip(mid).zip(right).zip(pixel) {
+                                let sum = i32::from(*a) + i32::from(*b) + i32::from(*d);
+                                *o = ((sum * multiplier + 512) >> 10).clamp(-128, 127) as i8;
+                            }
+                            continue;
+                        }
                         if [kh, kw] == [3, 2] && factor == 1. / 3. {
                             for (ch, o) in pixel.iter_mut().enumerate() {
                                 let value =

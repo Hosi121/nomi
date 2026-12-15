@@ -878,6 +878,38 @@ mod tests {
     }
 
     #[test]
+    fn three_frame_average_matches_every_signed_byte_sum() {
+        let sums = -384i32..=381;
+        let c = sums.clone().count();
+        let n = 6 * c;
+        let mut data = vec![0i8; n + 2 * c];
+        for (ch, sum) in sums.clone().enumerate() {
+            for t in 0..3 {
+                let value = sum.div_euclid(3) + i32::from((t as i32) < sum.rem_euclid(3));
+                data[t * c + ch] = i8::try_from(value).unwrap();
+                data[(t + 4) * c - 1 - ch] = i8::try_from(value).unwrap();
+            }
+        }
+        for factor in [1. / 3., 2. / 3., 1. / 6.] {
+            let op = Op::AveragePool {
+                src: span(0, n),
+                dst: span(n, 2 * c),
+                hwc: [2, 3, c as u32],
+                kernel: [1, 3],
+                stride: [1, 1],
+                factor,
+            };
+            for mode in [Rounding::HalfEven, Rounding::HalfUp] {
+                op.execute_with(&[], mode, &mut data, &Portable, &Threads)
+                    .unwrap();
+                for (sum, &value) in sums.clone().chain(sums.clone().rev()).zip(&data[n..]) {
+                    assert_eq!(value, mode.to_i8(sum as f32 * factor));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scaled_three_by_two_pool_preserves_every_signed_sum() {
         use crate::qgraph::{third_of_six, wide::round_f32};
         for sum in 6 * i32::from(i16::MIN)..=6 * i32::from(i16::MAX) {
