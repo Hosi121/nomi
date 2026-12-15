@@ -69,12 +69,15 @@ P4 の一部の INT16 畳み込みと全結合は `Wide.PackedConv`、パディ�
 上限をバイト単位で指定し、超過するパックの生成を止めるには次のコマンドを使う。
 
 ```sh
-target/release/nomi-host compile-espdl-budget "$chip" "$model" "$b/bounded.q8" \
-  7864320 --arena-report "$b/bounded.arena.json"
-python3 tools/verify_arena.py "$b/bounded.arena.json"
-python3 "$v" run "$chip" "$b/bounded.q8" "$nomi" "$b/bounded-run" \
-  --packed --plan small --cores 2 --cooperative --check-ops --timeout 43200
+python3 "$v" run "$chip" "$model" "$nomi" "$b/bounded-run" \
+  --plan budget --max-arena-bytes 7864320 --cores 2 --cooperative --check-ops --timeout 43200
+python3 tools/verify_arena.py "$b/bounded-run/report.json"
 ```
+
+全体の検証では元の `.espdl` からホスト用の `full` も作り、同じ入力の全出力がバイト単位で一致したときだけゲストを起動する。
+`full` 自体がターゲットに収まる必要はない。計測は制限付きのパックだけで行う。
+`report.json` の `compile_arena_bytes` で指定値、`full_host` で元の配置の作業領域や演算数を確認できる。
+変換だけを行う場合は `target/release/nomi-host compile-espdl-budget "$chip" "$model" "$b/bounded.q8" 7864320 --arena-report "$b/bounded.arena.json"` を使う。
 
 上限は入出力を含む推論用の作業領域だけに適用する。計測器や他のタスクのメモリ、PSRAM の空き領域の断片化も考慮する。
 対象はバッチ 1 の状態を持たない NHWC INT8 グラフの一部。
@@ -438,6 +441,8 @@ python3 "$v" tune "$chip" "$cat_model" "$nomi" "$b/tuned-cat" \
 成功すると `$b/tuned-cat/selected/` にパック、配置表、選択理由が揃う。各候補の計測記録は `$b/tuned-cat/<プラン>/fixed/` と `holdout-1/` などに残り、`show` や `compare` で確認できる。予算に収まる候補がない場合や、写真での遅れが 5% を超える場合はパックを書き出さない。
 
 - カタログ掲載モデルでは登録された全プランを使う。その他のモデルでは `full` と `small` を試す。`--plans` で候補を指定できる。同じバイト列になったプランは `selection.json` の `equivalent_plans` に記録する。
+- `--max-arena-bytes` 以下の候補がなく、既定の候補に `small` があるときは、指定した容量で行方向の分割を試す。明示的に候補を絞る場合は `--plans budget --max-arena-bytes 7864320` のように指定する。長い推論では `tune` でも `--cooperative` を使える。
+- 作業領域がチップの PSRAM 容量を超える候補、パックがモデル用パーティションに入らない候補は起動せず、`selection.json` の `not_measured` にサイズと理由を残す。利用者指定の上限だけを超える候補は従来通り比較のために計測する。
 - `--reference-image` を付けると入力ごとに先頭の候補で ESP-DL を実行し、残りの候補にも同じ入出力の SHA-256 を要求する。参照実行のあるプランを `reference_plan` に記録する。
 - `--holdout` には量子化済みの入力ファイルを複数渡せる。カタログの固定入力と登録済みの写真・音声で `full` を計測済みなら、`--reuse-full` に固定入力、続いて採点用入力と同じ順で記録ディレクトリを渡す。元のログ、ビルド、計測条件、入出力を再検査する。
 

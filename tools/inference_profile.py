@@ -436,7 +436,7 @@ def validate(report):
         if "lookup_sha256" in scope:
             lookup_identity(report)
     require(
-        report["plan"] in ("full", "small", "stream")
+        report["plan"] in ("full", "small", "stream", "budget")
         and meta["streams_input"] is (report["plan"] == "stream" and not isolated),
         "plan/input mode mismatch",
     )
@@ -453,6 +453,14 @@ def validate(report):
         and meta["input_bytes"] % meta["input_element_bytes"] == 0,
         "invalid arena or input size",
     )
+    if report["plan"] == "budget":
+        limit = report.get("compile_arena_bytes")
+        require(
+            integer(limit, 1) and meta["arena_bytes"] <= limit < 2**32 and (isolated or "full_host" in report),
+            "missing or violated compiled arena limit or full host check",
+        )
+    else:
+        require("compile_arena_bytes" not in report, "unexpected compiler limit")
     require(
         integer(report["output_bytes"], 1)
         and isinstance(meta["outputs"], list)
@@ -485,9 +493,18 @@ def validate(report):
         isinstance(report["checks"], list)
         and all(isinstance(c, str) for c in report["checks"])
         and "host" in report["checks"]
+        and ("full host" in report["checks"]) == ("full_host" in report)
         and ("ESP-DL flash" in report["checks"]) == ("espdl" in report),
         "inconsistent output checks",
     )
+    if "full_host" in report:
+        full = report["full_host"]
+        require(
+            not isolated and report["plan"] in ("budget", "small") and isinstance(full, dict)
+            and digest(full.get("pack_sha256")) and full.get("output_sha256") == report["output_sha256"]
+            and integer(full.get("arena_bytes"), 1) and integer(full.get("ops"), 1),
+            "invalid full host comparison",
+        )
     check_engine(report, "nomi")
     require(report["nomi"].get("watchdogs", 0) == 0, "nomi watchdog interrupted the profile")
     if "reused_reference" in report:
@@ -709,6 +726,10 @@ def comparable(base, candidate, allow_plan_change=False):
     ):
         require(base[key] == candidate[key], f"incomparable {key}")
     require(base["nomi"]["target"] == candidate["nomi"]["target"], "incomparable IDF, clock or device")
+    require(
+        allow_plan_change or base.get("compile_arena_bytes") == candidate.get("compile_arena_bytes"),
+        "incomparable compiler budget",
+    )
     for key in ("rounding", "input_bytes", "input_element_bytes", "outputs"):
         require(base["graph"][key] == candidate["graph"][key], f"incomparable graph {key}")
     require(not same or base["graph"] == candidate["graph"], "conflicting metadata for the same pack")
@@ -1143,6 +1164,7 @@ def same_plan(first, r, core=None):
 
 def same_build(first, r, core=None):
     """Match executable, graph and target without comparing sample distributions."""
+    require(first.get("compile_arena_bytes") == r.get("compile_arena_bytes"), "incomparable compiler budget")
     for key in ("index", "source_pack_sha256"):
         require(
             first.get("isolated", {}).get(key) == r.get("isolated", {}).get(key), "incomparable operator scope"
@@ -1215,6 +1237,11 @@ def summary(report, top):
             f"isolated operator #{op_index(report, 0)} including dispatch | input staging restores the entire arena"
         )
     print(f"verified {report['output_bytes']} B {report['output_sha256']} ({', '.join(report['checks'])})")
+    if full := report.get("full_host"):
+        print(
+            f"full host output matched | arena {full['arena_bytes']:,} -> {meta['arena_bytes']:,} B"
+            f" | ops {full['ops']} -> {len(meta['ops'])}"
+        )
     if report.get("espdl", {}).get("ltdetr_fp_contract") and "ltdetr" in report["model"].lower():
         print("ESP-DL LT-DETRv2 private operators: -ffp-contract=off")
     if "op_sha256" in report:

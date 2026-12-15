@@ -307,6 +307,27 @@ class FailedReplayTests(unittest.TestCase):
 
 
 class ProfileTests(unittest.TestCase):
+    def test_compiler_budget_requires_matching_host_output_and_size(self):
+        r = fixture()
+        r["plan"] = "budget"
+        r["compile_arena_bytes"] = 512
+        with self.assertRaisesRegex(ValueError, "full host"):
+            validate(r)
+        r["checks"].append("full host")
+        r["full_host"] = {
+            "pack_sha256": "f" * 64, "arena_bytes": 800, "output_sha256": r["output_sha256"], "ops": 1,
+        }
+        validate(r)
+        for limit in (None, 511, 1 << 32, 1.0):
+            with self.assertRaisesRegex(ValueError, "arena limit"):
+                validate({**r, "compile_arena_bytes": limit})
+        other = {**r, "compile_arena_bytes": 600}
+        with self.assertRaisesRegex(ValueError, "compiler budget"):
+            comparable(r, other)
+        r["full_host"]["output_sha256"] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "full host"):
+            validate(r)
+
     def test_cooperative_delays_stay_in_frame_and_out_of_kernels(self):
         lines = []
         for line in uart().splitlines():

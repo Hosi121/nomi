@@ -58,7 +58,7 @@ class TuningTest(unittest.TestCase):
     def packed(plan):
         return (b"s" if plan == "stream" else b"f") * 80
 
-    def compile(self, host, model, chip, plan, work):
+    def compile(self, host, model, chip, plan, work, *, arena_limit=None):
         path = work / "model.q8"
         path.write_bytes(self.packed(plan))
         return path, self.graph(plan), {}
@@ -116,6 +116,46 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(record["holdouts"][0]["input_sha256"], sha(b"real"))
         self.assertEqual(record["holdouts"][0]["full_arena_bytes"], 512)
         self.assertGreater(record["holdouts"][0]["full_us"], record["holdouts"][0]["selected_us"])
+
+    def test_static_limits_exclude_impossible_boot_and_retry_a_tighter_plan(self):
+        original = self.graph
+
+        def sizes(plan):
+            meta = original(plan)
+            if plan == "full":
+                meta["arena_bytes"] = (8 << 20) + 1
+            if plan == "small":
+                meta["file_bytes"] = 16 << 20
+            return meta
+
+        self.graph = sizes
+        self.args.plans = None
+        self.args.max_arena_bytes = 600
+        self.assertEqual(self.run_selection(), ("budget", 2))
+        self.assertEqual(self.measurements, [("budget", self.fixed, True), ("budget", b"real", True)])
+        decision = self.exported[0][2]
+        self.assertEqual([r["plan"] for r in decision["not_measured"]], ["full", "small"])
+        self.assertEqual(decision["reference_plan"], "budget")
+
+        self.measurements.clear()
+        self.args.plans = ["full", "small"]
+        with self.assertRaisesRegex(ValueError, "no plan fits"):
+            self.run_selection()
+        self.assertFalse(self.measurements)
+        self.args.plans = ["budget"]
+        self.args.max_arena_bytes = None
+        with self.assertRaisesRegex(ValueError, "--max-arena-bytes"):
+            self.run_selection()
+
+    def test_default_fallback_keeps_runnable_comparison_outside_user_budget(self):
+        self.args.plans = None
+        self.args.max_arena_bytes = 400
+        original = self.graph
+        self.graph = lambda plan: {**original(plan), "arena_bytes": 400 if plan == "budget" else 512}
+        self.packed = lambda plan: (b"b" if plan == "budget" else b"f") * 80
+        self.assertEqual(self.run_selection(), ("budget", 2))
+        self.assertEqual([r[0] for r in self.measurements], ["full", "full", "budget", "budget"])
+        self.assertFalse(self.exported[0][2]["holdouts"][0]["full_eligible"])
 
     def test_only_the_reference_plan_rechecks_saved_espdl_logs(self):
         saved = self.args.output.parent / "saved"

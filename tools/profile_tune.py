@@ -10,6 +10,8 @@ from int8_inputs import pattern_bytes
 from profile_matrix import real_inputs
 from verify_profile import (
     CATALOG,
+    MODEL,
+    PROFILE,
     capture,
     compile_pack,
     export_selection,
@@ -23,7 +25,12 @@ def plans_for(args, model):
     supported = model["host_plans"] if model else ["full", "small"]
     plans = args.plans or supported
     require(plans and len(set(plans)) == len(plans), "expected distinct plans")
-    require(not model or set(plans) <= set(supported), "unsupported plan for this catalog model")
+    available = set(supported)
+    if "small" in available:
+        available.add("budget")
+    require(not model or set(plans) <= available, "unsupported plan for this catalog model")
+    if "budget" in plans:
+        require(args.max_arena_bytes, "budget needs --max-arena-bytes")
     require(
         not args.reuse_full or (model and "full" in plans), "--reuse-full needs a pinned model and full plan"
     )
@@ -33,13 +40,28 @@ def plans_for(args, model):
 
 def compile_candidates(args, plans):
     """Compare the whole compiled pack, including the graph and all parameter bytes."""
-    candidates, aliases = {}, {}
+    candidates, aliases, skipped = {}, {}, []
+    psram = (8 if args.chip == "s3" else 32) << 20
+    limit = args.max_arena_bytes
     with tempfile.TemporaryDirectory(prefix="nomi-candidates-") as tmp:
-        for plan in plans:
+        # Keep a full timing baseline when it can run, even if the caller
+        # sets a tighter limit. Never boot an impossible firmware request.
+        fallback = not args.plans and "small" in plans and limit
+        for plan in [*plans, *(["budget"] if fallback else [])]:
+            if plan == "budget" and fallback and any(g["arena_bytes"] <= limit for _, g in candidates.values()):
+                continue
             work = Path(tmp) / plan
             work.mkdir()
-            pack, meta, _ = compile_pack(args.host, args.model, args.chip, plan, work)
+            pack, meta, _ = compile_pack(args.host, args.model, args.chip, plan, work, arena_limit=limit)
             digest = sha(pack.read_bytes())
+            if meta["arena_bytes"] > psram or meta["file_bytes"] + 16 > PROFILE - MODEL:
+                why = "arena exceeds PSRAM" if meta["arena_bytes"] > psram else "pack exceeds model partition"
+                skipped.append({
+                    "plan": plan, "pack_sha256": digest, "reason": why,
+                    "arena_bytes": meta["arena_bytes"], "pack_bytes": meta["file_bytes"],
+                })
+                print(f"not measured: {plan} {why} ({meta['arena_bytes']} B arena, {meta['file_bytes']} B pack)", flush=True)
+                continue
             if digest in candidates:
                 other, graph = candidates[digest]
                 require(graph == meta, "inconsistent graph for equivalent plans")
@@ -47,7 +69,9 @@ def compile_candidates(args, plans):
                 print(f"same pack: {plan} = {other}", flush=True)
             else:
                 candidates[digest] = (plan, meta)
-    return candidates, aliases
+    require(candidates, "no plan fits the PSRAM and model partition")
+    require(not args.reuse_full or not any(x["plan"] == "full" for x in skipped), "cannot reuse an oversized full pack")
+    return candidates, aliases, skipped
 
 
 def tune(args, *, pinned_export=None):
@@ -74,7 +98,7 @@ def tune(args, *, pinned_export=None):
         not model or Path(model["path"]).parent.name == args.chip, "catalog model belongs to another chip"
     )
     require(not args.reuse_from or model, "--reuse-from needs a pinned model")
-    candidates, aliases = compile_candidates(args, plans_for(args, model))
+    candidates, aliases, skipped = compile_candidates(args, plans_for(args, model))
     first = next(iter(candidates.values()))[1]
     size = first["input_bytes"]
     fixed = sha(pattern_bytes("fixed", size, first["input_element_bytes"]))
@@ -136,6 +160,8 @@ def tune(args, *, pinned_export=None):
     def publish(report, decision):
         params = Namespace(export=args.output / "selected", host=args.host, model=args.model)
         decision["equivalent_plans"] = aliases
+        if skipped:
+            decision["not_measured"] = skipped
         if args.reference_image:
             decision["reference_plan"] = train[0]["plan"]
             decision["reference_firmware_sha256"] = reference

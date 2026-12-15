@@ -141,12 +141,18 @@ def inspect_pack(host, pack):
     return meta
 
 
-def compile_pack(host, model, chip, plan, work):
+def compile_pack(host, model, chip, plan, work, *, arena_limit=None):
     command = "compile-espdl" if plan == "full" else f"compile-espdl-{plan}"
     pack = work / "model.q8"
     layout = work / "arena.json"
-    execute(host, command, chip, model, pack, "--arena-report", layout)
+    options = []
+    if plan == "budget":
+        require(type(arena_limit) is int and 0 < arena_limit < 2**32, "budget needs --max-arena-bytes in 1..2^32-1")
+        options.append(str(arena_limit))
+    execute(host, command, chip, model, pack, *options, "--arena-report", layout)
     meta = inspect_pack(host, pack)
+    if plan == "budget":
+        require(meta["arena_bytes"] <= arena_limit, "compiler exceeded the requested arena budget")
     placement = json.loads(layout.read_text())
     placement_info(placement, meta)
     return pack, meta, placement
@@ -166,7 +172,9 @@ def export_selection(args, report, decision):
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         work = Path(temp) / "selected"
         work.mkdir()
-        pack, meta, placement = compile_pack(args.host, args.model, report["chip"], report["plan"], work)
+        pack, meta, placement = compile_pack(
+            args.host, args.model, report["chip"], report["plan"], work, arena_limit=report.get("compile_arena_bytes"),
+        )
         check_sources()
         require(sha(pack.read_bytes()) == report["pack_sha256"], "rebuilt pack differs from selected profile")
         require(meta == report["graph"], "rebuilt graph differs from selected profile")
@@ -182,15 +190,36 @@ def export_selection(args, report, decision):
             )},
             **decision,
         }
+        for key in ("compile_arena_bytes", "full_host"):
+            if key in report:
+                manifest[key] = report[key]
         (work / "selection.json").write_text(json.dumps(manifest, indent=2) + "\n")
         require(not out.exists() and not out.is_symlink(), f"export path already exists: {out}")
         publish_folder(work, out)
     print(f"exported {report['plan']} {decision['cores']}c to {out} | SHA-256 {report['pack_sha256']}")
 
 
+def check_full_host(args, work, meta, src, output):
+    """Independently run the unbounded host plan even when it cannot boot on the chip."""
+    folder = work / "unbounded"
+    folder.mkdir()
+    pack, original, _ = compile_pack(args.host, args.model, args.chip, "full", folder)
+    for key in ("rounding", "input_bytes", "input_element_bytes", "outputs"):
+        require(original[key] == meta[key], f"full host plan differs in {key}")
+    dest = folder / "output.bin"
+    execute(args.host, "run-quant", pack, src, dest)
+    expected = dest.read_bytes()
+    require(expected == output, f"bounded output differs from full host plan (expected {sha(expected)}, got {sha(output)})")
+    return {
+        "pack_sha256": sha(pack.read_bytes()), "output_sha256": sha(expected),
+        "arena_bytes": original["arena_bytes"], "ops": len(original["ops"]),
+    }
+
+
 def prepare(args, work):
     host_digest = sha(args.host.read_bytes())
     if getattr(args, "packed", False):
+        require(args.plan != "budget", "budget requires the original .espdl model")
         require(not args.reference_image, "--packed requires a Nomi pack, omit --reference-image")
         # Snapshot once so inspection, host replay and target execution all
         # consume the same bytes even if a build replaces the source file.
@@ -203,7 +232,9 @@ def prepare(args, work):
         placement = None
     else:
         source_digest = sha(args.model.read_bytes())
-        pack, meta, placement = compile_pack(args.host, args.model, args.chip, args.plan, work)
+        pack, meta, placement = compile_pack(
+            args.host, args.model, args.chip, args.plan, work, arena_limit=getattr(args, "max_arena_bytes", None),
+        )
     require(not meta.get("stateful"), "stateful model requires tools/profile_sequence.py")
     src, dst = work / "input.bin", work / "output.bin"
     values = (
@@ -239,6 +270,11 @@ def prepare(args, work):
     else:
         execute(*command)
     output = dst.read_bytes()
+    full = None
+    if not isolated and placement is not None and (
+        args.plan == "budget" or (args.plan == "small" and getattr(args, "cooperative", False))
+    ):
+        full = check_full_host(args, work, meta, src, output)
     require(sha(args.host.read_bytes()) == host_digest, "host binary changed during conversion or replay")
     require(sha(args.model.read_bytes()) == source_digest, "source model changed during conversion")
     emulator = shutil.which(args.esp_emu)
@@ -276,6 +312,11 @@ def prepare(args, work):
     elif placement is not None:
         report["placement"] = placement
     report["checks"] = verify_host(args, report, output)
+    if args.plan == "budget":
+        report["compile_arena_bytes"] = args.max_arena_bytes
+    if full:
+        report["checks"].append("full host")
+        report["full_host"] = full
     if args.check_ops:
         report["op_sha256"] = hashes
     return report, pack, values
@@ -599,6 +640,8 @@ def reuse(args, directory, row, *, real_pin=None):
     require(
         "isolated" not in r
         and args.check_ops == ("op_sha256" in r)
+        and getattr(args, "cooperative", False) == ("cooperative_us" in r["nomi"]["target"])
+        and (args.plan != "budget" or r["compile_arena_bytes"] == args.max_arena_bytes)
         and getattr(args, "reference_ops", False) == ("modules" in r.get("espdl", {}))
         and bool(args.reference_image) == ("espdl" in r),
         "cannot reuse different verification settings",
@@ -768,10 +811,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="compile, verify and time one model")
-    run.add_argument(
-        "--cooperative", action="store_true",
-        help="allow idle tasks at operator boundaries every 500 ms and time delays (Nomi only)",
-    )
     sweep = commands.add_parser("sweep", help="verify every signed input of one isolated unary operator")
     sweep.add_argument("--op", type=int, required=True, help="zero-based operator to check")
     sweep.set_defaults(input=None, expected=None, pattern="fixed", rounds=1, reference_image=None, check_ops=True)
@@ -784,7 +823,10 @@ def main():
     batch.set_defaults(input=None, expected=None, pattern="fixed", op=None)
     tune = commands.add_parser("tune", help="measure distinct plans on fixed input, validate and export the winner")
     tune.set_defaults(pattern="fixed", expected=None, op=None, check_ops=True, reference_ops=False)
-    tune.add_argument("--plans", nargs="+", choices=("full", "small", "stream"), help="default: catalog plans or full small")
+    plans = ["full", "small", "stream", "budget"]
+    tune.add_argument(
+        "--plans", nargs="+", choices=plans, help="catalog plans or full small by default. budget uses --max-arena-bytes",
+    )
     tune.add_argument("--holdout", nargs="+", default=[], type=Path, help="other raw tensors to test the fixed choice")
     previous = tune.add_mutually_exclusive_group()
     previous.add_argument("--reuse-full", nargs="+", type=Path, help="verified full runs for fixed then each pinned holdout")
@@ -802,7 +844,12 @@ def main():
         command.add_argument("image", type=Path, help="tests/catalog Nomi merged-binary.bin")
         command.add_argument("output", type=Path, help="new or empty report directory")
         if command != tune:
-            command.add_argument("--plan", choices=["full", "small", "stream"], default="full")
+            command.add_argument("--plan", choices=plans if command == run else plans[:3], default="full")
+        if command in (run, tune):
+            command.add_argument(
+                "--cooperative", action="store_true",
+                help="allow idle tasks at operator boundaries every 500 ms and time delays (Nomi only)",
+            )
         command.add_argument("--cores", choices=["1", "2", "both"], default="both")
         command.add_argument("--esp-emu", default="esp-emu")
         command.add_argument("--timeout", type=int, default=1800, help="wall seconds per firmware")
@@ -971,6 +1018,8 @@ def main():
             return
         for budget in (args.max_arena_bytes, args.max_pack_bytes, args.min_worker_stack_bytes):
             require(budget is None or budget >= 0, "memory limits must be nonnegative")
+        if args.command in ("run", "tune"):
+            require(not (args.cooperative and args.reference_image), "--cooperative needs a standalone Nomi run")
         if args.command in ("choose", "tune"):
             limit = args.max_regret_pct
             require(
@@ -1010,7 +1059,6 @@ def main():
             catalog(args)
             return
         if args.command == "run":
-            require(not (args.cooperative and args.reference_image), "--cooperative needs a standalone Nomi run")
             if args.pc_period is not None:
                 require(args.pc_elf and args.pc_period > 0, "positive --pc-period requires --pc-elf")
             if args.pc_elf:
