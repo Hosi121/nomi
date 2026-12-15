@@ -1912,6 +1912,50 @@ nomi_rne_begin nomi_unaligned_strip
 nomi_small_strip nomi_8in_strip16, 8, 16
 nomi_small_strip nomi_16in_strip8, 16, 8
 
+// Interleave two byte planes. Each output row is 2*pairs bytes. The Rust
+// caller checks that the optional eight pairs fit one aligned input vector.
+    .section .text.nomi_interleave,"ax",@progbits
+    .p2align 2
+    .global nomi_interleave
+    .type nomi_interleave, @function
+nomi_interleave:
+    srli t2, a4, 4
+    andi t3, a4, 8
+    andi t4, a0, 15
+1:  mv t0, a0
+    mv t1, a1
+    bnez t4, 3f
+    esp.lp.setup 0, t2, 2f
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q1, a1, 16
+    esp.vzip.8 q0, q1
+    esp.vst.128.ip q0, a2, 16
+2:  esp.vst.128.ip q1, a2, 16
+    j 5f
+3:  esp.lp.setup 0, t2, 4f
+    esp.ld.128.usar.ip q2, a0, 16
+    esp.ld.128.usar.ip q3, a0, 0
+    esp.src.q q0, q2, q3
+    esp.ld.128.usar.ip q4, a1, 16
+    esp.ld.128.usar.ip q5, a1, 0
+    esp.src.q q1, q4, q5
+    esp.vzip.8 q0, q1
+    esp.vst.128.ip q0, a2, 16
+4:  esp.vst.128.ip q1, a2, 16
+5:  beqz t3, 6f
+    esp.ld.128.usar.ip q2, a0, 0
+    esp.ld.128.usar.ip q3, a1, 0
+    esp.src.q q0, q2, q2
+    esp.src.q q1, q3, q3
+    esp.vzip.8 q0, q1
+    esp.vst.128.ip q0, a2, 16
+6:  add a0, t0, a5
+    add a1, t1, a5
+    addi a3, a3, -1
+    bnez a3, 1b
+    ret
+    .size nomi_interleave, .-nomi_interleave
+
     .section .text.nomi_copy_rows, "ax", @progbits
     .p2align 2
     .global nomi_copy_rows

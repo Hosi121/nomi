@@ -1363,6 +1363,49 @@ nomi_unaligned_strip:
 nomi_small_strip nomi_8in_strip16, 8, 16
 nomi_small_strip nomi_16in_strip8, 16, 8
 
+// Interleave two byte planes. Keep both source rotations inside one row.
+    .section .text.nomi_interleave,"ax",@progbits
+    .p2align 2
+    .global nomi_interleave
+    .type nomi_interleave, @function
+nomi_interleave:
+    entry sp, 16
+    srli a10, a6, 4
+    extui a11, a2, 0, 4
+1:  mov a8, a2
+    mov a9, a3
+    bnez a11, 3f
+    loopnez a10, 2f
+    ee.vld.128.ip q0, a8, 16
+    ee.vld.128.ip q1, a9, 16
+    ee.vzip.8 q0, q1
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q1, a4, 16
+2:  j 5f
+3:  loopnez a10, 5f
+    ee.ld.128.usar.ip q2, a8, 16
+    ee.ld.128.usar.ip q3, a8, 0
+    ee.src.q q0, q2, q3
+    ee.ld.128.usar.ip q4, a9, 16
+    ee.ld.128.usar.ip q5, a9, 0
+    ee.src.q q1, q4, q5
+    ee.vzip.8 q0, q1
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q1, a4, 16
+5:  bbci a6, 3, 6f
+    ee.ld.128.usar.ip q2, a8, 0
+    ee.ld.128.usar.ip q3, a9, 0
+    ee.src.q q0, q2, q2
+    ee.src.q q1, q3, q3
+    ee.vzip.8 q0, q1
+    ee.vst.128.ip q0, a4, 16
+6:  add a2, a2, a7
+    add a3, a3, a7
+    addi a5, a5, -1
+    bnez a5, 1b
+    retw
+    .size nomi_interleave, .-nomi_interleave
+
     .section .text.nomi_copy_rows, "ax", @progbits
     .p2align 2
     .global nomi_copy_rows

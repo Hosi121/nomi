@@ -294,6 +294,61 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_interleaved_bands_respect_both_sources_and_offsets() {
+        use crate::qgraph::wide::WideOp;
+        for (stride, start, pairs) in [
+            (24, 0, 12),
+            (64, 29, 32),
+            (128, 58, 64),
+            (240, 116, 120),
+            (16, 0, 16),
+        ] {
+            let rows = 9;
+            let n = stride * rows;
+            let size = 2 * pairs * rows;
+            let mut arena: Vec<_> = (0..2 * n + size + 1)
+                .map(|i| (i * 129 + i / 17) as i8)
+                .collect();
+            let expected = arena.clone();
+            let op = |start: usize, pairs: usize, dst| {
+                Op::Wide(WideOp::Interleave {
+                    left: span(0, n),
+                    right: span(n, n),
+                    dst,
+                    stride: stride as u32,
+                    start: start as u32,
+                    pairs: pairs as u32,
+                })
+            };
+            let dst = span(2 * n, size);
+            op(start, pairs, dst)
+                .execute_with(&[], Rounding::HalfUp, &mut arena, &Portable, &Threads)
+                .unwrap();
+            assert_eq!(&arena[..2 * n], &expected[..2 * n]);
+            assert_eq!(arena.last(), expected.last());
+            for i in 0..rows {
+                for j in 0..pairs {
+                    let x = i * stride + start + j;
+                    let y = 2 * n + 2 * (i * pairs + j);
+                    assert_eq!(arena[y..y + 2], [expected[x], expected[n + x]]);
+                }
+            }
+            for invalid in [
+                op(start, 0, dst),
+                op(stride - pairs + 1, pairs, dst),
+                op(start, pairs, span(2 * n, size - 1)),
+                op(start, pairs, span(n, size)),
+            ] {
+                assert!(
+                    invalid
+                        .execute_with(&[], Rounding::HalfEven, &mut arena, &Portable, &Serial)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn padded_windows_clip_rows_and_write_only_live_lanes_on_both_bands() {
         use crate::qgraph::{BlockKernel, ConvBlock};
         use core::sync::atomic::{AtomicUsize, Ordering};

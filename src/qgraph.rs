@@ -475,6 +475,17 @@ pub trait BlockKernel {
     ) -> bool {
         false
     }
+    /// Interleave equal-width channel intervals from two NHWC byte tensors.
+    /// Input rows have `stride` bytes. Output rows have `pairs * 2` bytes.
+    fn interleave(
+        &self,
+        _left: &[u8],
+        _right: &[u8],
+        _out: &mut [i8],
+        _layout: [usize; 3],
+    ) -> bool {
+        false
+    }
     /// Copy equal-width channel rows between disjoint tensors with byte strides.
     fn copy_rows(
         &self,
@@ -984,6 +995,7 @@ impl Op {
                 | W::PackedConv3x3 { dst, .. }
                 | W::PackedConvW8 { dst, .. }
                 | W::StreamingCache { dst, .. }
+                | W::Interleave { dst, .. }
                 | W::Binary { dst, .. }
                 | W::Average { dst, .. },
             ) => dst,

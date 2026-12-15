@@ -264,6 +264,16 @@ pub enum WideOp {
         src: Span,
         dst: Span,
     },
+    /// Interleave a common channel interval of two NHWC byte tensors.
+    /// One output pixel has `2 * pairs` channels in left, right order.
+    Interleave {
+        left: Span,
+        right: Span,
+        dst: Span,
+        stride: u32,
+        start: u32,
+        pairs: u32,
+    },
 }
 
 #[inline]
@@ -399,6 +409,48 @@ impl WideOp {
     ) -> Result<(), Error> {
         let arena = bytemuck::cast_slice_mut::<i8, u8>(arena);
         match self {
+            Self::Interleave {
+                left,
+                right,
+                dst,
+                stride,
+                start,
+                pairs,
+            } => {
+                let (sources, out) = separate(arena, dst)?;
+                let (a, b) = (sources.get(left)?, sources.get(right)?);
+                let [stride, start, pairs] = [stride, start, pairs].map(|n| n as usize);
+                let width = product(&[2, pairs])?;
+                if start.checked_add(pairs).is_none_or(|end| end > stride)
+                    || !out.len().is_multiple_of(width)
+                    || a.len() != product(&[out.len() / width, stride])?
+                    || b.len() != a.len()
+                {
+                    return Err(Error::Length);
+                }
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(width, 1),
+                    |kernel, first, out| {
+                        let range = first * stride..(first + out.len() / width) * stride;
+                        let (a, b) = (&a[range.clone()], &b[range]);
+                        if kernel.interleave(a, b, out, [stride, start, pairs]) {
+                            return Ok(());
+                        }
+                        let mut offset = start;
+                        for pixel in out.chunks_exact_mut(width) {
+                            let x = &a[offset..offset + pairs];
+                            let y = &b[offset..offset + pairs];
+                            for ((pair, &l), &r) in pixel.chunks_exact_mut(2).zip(x).zip(y) {
+                                pair.copy_from_slice(&[l as i8, r as i8]);
+                            }
+                            offset += stride;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
             Self::StreamingCache { src, dst } => {
                 let (sources, out) = separate(arena, dst)?;
                 let input = sources.get(src)?;

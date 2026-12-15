@@ -56,6 +56,14 @@ unsafe extern "C" {
     fn nomi_sum16(sums: *mut u32, input: *const i8, stride: usize, pixels: usize);
     #[cfg(target_arch = "riscv32")]
     fn nomi_sum8_s16(sums: *mut i64, input: *const u8, stride: usize, pixels: usize);
+    fn nomi_interleave(
+        left: *const u8,
+        right: *const u8,
+        out: *mut i8,
+        rows: usize,
+        pairs: usize,
+        stride: usize,
+    );
     fn nomi_copy_rows(
         input: *const i8,
         out: *mut i8,
@@ -491,6 +499,38 @@ impl BlockKernel for Pie {
                     out.len() / 2,
                 )
             }
+        }
+        true
+    }
+    fn interleave(&self, left: &[u8], right: &[u8], out: &mut [i8], layout: [usize; 3]) -> bool {
+        let [stride, start, pairs] = layout;
+        if pairs < 16
+            || !pairs.is_multiple_of(8)
+            || pairs > usize::MAX / 2
+            || start.checked_add(pairs).is_none_or(|end| end > stride)
+            || (left.as_ptr().addr() | right.as_ptr().addr() | out.as_ptr().addr() | stride) & 15
+                != 0
+            || (!pairs.is_multiple_of(16) && start % 16 > 8)
+            || out.is_empty()
+            || !out.len().is_multiple_of(2 * pairs)
+        {
+            return false;
+        }
+        let rows = out.len() / (2 * pairs);
+        if rows.checked_mul(stride) != Some(left.len()) || left.len() != right.len() {
+            return false;
+        }
+        // Each unaligned 16-byte interval lies in two complete, aligned
+        // vectors of the same row. A final half vector fits in just one.
+        unsafe {
+            nomi_interleave(
+                left.as_ptr().add(start),
+                right.as_ptr().add(start),
+                out.as_mut_ptr(),
+                rows,
+                pairs,
+                stride,
+            );
         }
         true
     }

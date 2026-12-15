@@ -49,6 +49,33 @@ impl Cases {
         self.ops.extend(postcard::to_allocvec(&op).unwrap());
     }
 
+    fn interleaves(&mut self) {
+        for (stride, start, pairs, skew) in [
+            (16, 0, 16, 0),
+            (64, 29, 32, 0),
+            (128, 58, 64, 0),
+            (240, 116, 120, 0),
+            (240, 0, 232, 0),
+            (32, 8, 24, 0),
+            (48, 13, 24, 0),
+            (24, 12, 12, 0),
+            (64, 0, 32, 1),
+        ] {
+            let rows = 17;
+            let left = self.region(rows * stride, skew);
+            let right = self.region(rows * stride, 0);
+            let dst = self.region(rows * pairs * 2, 0);
+            self.push(Op::Wide(WideOp::Interleave {
+                left,
+                right,
+                dst,
+                stride: stride as u32,
+                start,
+                pairs: pairs as u32,
+            }));
+        }
+    }
+
     fn matrices(&mut self) {
         // Two batches per shape. Cover partial panels, odd input and output
         // addresses, and the 400- and 100-wide attention heads.
@@ -686,6 +713,7 @@ fn cases(even: bool) -> Cases {
     if even {
         cases.byte_attention();
     }
+    cases.interleaves();
     cases
 }
 
