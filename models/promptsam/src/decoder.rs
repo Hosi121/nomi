@@ -258,12 +258,14 @@ pub(super) fn decode(
             &keys
         };
         if layer != 0 {
+            model.io.phase(c"decoder");
             add_each(&mut queries, &pe)?;
         }
         let update = project_attention(model, &queries, &queries, &queries, 256)?;
         add_each(&mut queries, update)?;
         model.norm_batch(&mut queries, 1e-5)?;
         let stage_conditioned = stage_weights && layer != 0;
+        model.io.phase(c"token_to_image");
         let update = token_to_image(
             model,
             &queries,
@@ -274,9 +276,11 @@ pub(super) fn decode(
         )?;
         add_each(&mut queries, update)?;
         model.norm_batch(&mut queries, 1e-5)?;
+        model.io.phase(c"query_mlp");
         let update = model.mlp_batch(&queries, 2048, 256, 1)?;
         add_each(&mut queries, update)?;
         model.norm_batch(&mut queries, 1e-5)?;
+        model.io.phase(c"image_to_token");
         if stage_conditioned {
             let attention = super::staged::CrossAttention::load(model)?;
             for ((image, token), pos) in keys.iter_mut().zip(&queries).zip(&pe) {
@@ -300,13 +304,16 @@ pub(super) fn decode(
         }
         model.norm_batch(&mut keys, 1e-5)?;
     }
+    model.io.phase(c"token_to_image");
     let update = token_to_image(model, &queries, &pe, &keys, &prompts.dense, stage_weights)?;
     add_each(&mut queries, update)?;
     drop(pe);
     model.norm_batch(&mut queries, 1e-5)?;
+    model.io.phase(c"upscale");
     let features = upscale(model, keys, prompts.grid, stage_weights)?;
     // The four-phase transpose filter precedes the three hypernetworks in
     // the archive. Retain its 33,280 bytes so the stream remains sequential.
+    model.io.phase(c"hypernet");
     let bias = model.floats(32 * 4)?;
     let weights = model.floats(32 * 4 * 64)?;
     let mut vectors = Vec::new();
@@ -316,6 +323,7 @@ pub(super) fn decode(
     }
     let ious = model.mlp_batch(&try_map(&queries, &mut |q| q.token(0))?, 256, 4, 2)?;
     drop(queries);
+    model.io.phase(c"mask_logits");
     let mut masks = Vec::new();
     masks
         .try_reserve_exact(features.len())
