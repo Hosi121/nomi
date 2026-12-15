@@ -62,7 +62,23 @@ static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *inf
     }
     const int64_t elapsed = esp_timer_get_time() - start;
     if (err || (trace && recorded != capacity)) {
-        ESP_LOGE("nomi", "inference failed (%d), recorded %u/%u ops", err, recorded, capacity);
+#ifdef CONFIG_NOMI_DUAL_CORE
+        // A clean sample has no hook. On a failed stateless request only,
+        // replay the original input and hash each completed destination.
+        // Never accept the replay in place of the failed measurement.
+        if (!trace && p && p->req.check_ops && p->req.chunks == 1) {
+            memset(arena, 0, info->arena_bytes);
+            probe_cores = worker ? 2 : 1;
+            ESP_LOGI("nomi", "diagnostic replay cores=%u initial_error=%d", probe_cores, err);
+            const int retry = plan
+                ? nomi_i8_observe_plan(worker, plan, arena, info->arena_bytes, &reader, observe)
+                : nomi_i8_observe(worker, model, bytes, arena, info->arena_bytes, &reader, observe);
+            ESP_LOGE("nomi", "inference failed (%d), replay=%d completed=%u/%u", err, retry, recorded, capacity);
+            return false;
+        }
+#endif
+        if (trace) ESP_LOGE("nomi", "inference failed (%d), recorded %u/%u ops", err, recorded, capacity);
+        else ESP_LOGE("nomi", "inference failed (%d), uninstrumented sample", err);
         return false;
     }
     mbedtls_sha256_context ctx;

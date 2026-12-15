@@ -27,6 +27,7 @@ from inference_profile import (
     compare_inputs,
     describe,
     durations,
+    failed_replay,
     groups,
     load,
     module_csv,
@@ -531,6 +532,14 @@ def capture(args):
             # A valid Nomi replay can still help diagnose an interrupted
             # timing or a diverging reference. Never publish it as a pass.
             reason = error_message(exc)
+            log = args.output / "nomi.log"
+            if stage == "nomi" and "op_sha256" in report and log.is_file():
+                try:
+                    detail = failed_replay(report, log.read_text(errors="replace"))
+                except ERRORS as diagnostic:
+                    detail = error_message(diagnostic)
+                if detail:
+                    reason += f"\n{detail}"
             failure = {"stage": stage, "error": reason, "capture": report}
             publish_record(args.output / "failure.json", json.dumps(failure, separators=(",", ":")) + "\n")
             (args.output / CHECKPOINT).unlink(missing_ok=True)

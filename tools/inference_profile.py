@@ -174,19 +174,60 @@ def check_probes(report, name):
     require(set(probes) == set(map(str, report["cores"])), "missing diagnostic replay")
     for core, results in probes.items():
         require(isinstance(results, list) and len(results) == len(ops), f"{core}c incomplete diagnostic replay")
-        for i, (record, expected, actual) in enumerate(zip(ops, hashes, results)):
-            _, category, attrs = describe(record)
-            count = attrs["dst"]["len"]
-            require(
-                isinstance(actual, dict) and integer(actual.get("bytes")) and digest(actual.get("sha256")),
-                f"{core}c invalid probe for operator #{op_index(report, i)}",
-            )
-            if actual["bytes"] != count or actual["sha256"] != expected:
-                raise ValueError(
-                    f"{core}c first divergent operator #{op_index(report, i)} {category} {shape(attrs)}: "
-                    f"destination starts at arena offset {attrs['dst']['start']}, "
-                    f"expected {count} B {expected}, got {actual['bytes']} B {actual['sha256']}"
-                )
+        for i, actual in enumerate(results):
+            check_destination(report, core, i, actual)
+
+
+def check_destination(report, core, i, actual):
+    _, category, attrs = describe(report["graph"]["ops"][i])
+    expected = report["op_sha256"][i]
+    count = attrs["dst"]["len"]
+    require(
+        isinstance(actual, dict) and integer(actual.get("bytes")) and digest(actual.get("sha256")),
+        f"{core}c invalid probe for operator #{op_index(report, i)}",
+    )
+    if actual["bytes"] != count or actual["sha256"] != expected:
+        raise ValueError(
+            f"{core}c first divergent operator #{op_index(report, i)} {category} {shape(attrs)}: "
+            f"destination starts at arena offset {attrs['dst']['start']}, "
+            f"expected {count} B {expected}, got {actual['bytes']} B {actual['sha256']}"
+        )
+
+
+def failed_replay(report, log):
+    """Diagnose a failed clean frame without accepting a partial run as a profile."""
+    lines = [line.split("nomi: ", 1)[1].strip() for line in log.splitlines() if "nomi: " in line]
+    starts = [i for i, line in enumerate(lines) if line.startswith("diagnostic replay ")]
+    if not starts:
+        return ""
+    require(len(starts) == 1, "ambiguous failure replay")
+    start = starts[0]
+    header = re.fullmatch(r"diagnostic replay cores=([12]) initial_error=(-?\d+)", lines[start])
+    end = re.fullmatch(r"inference failed \((-?\d+)\), replay=(-?\d+) completed=(\d+)/(\d+)", lines[-1])
+    require(header and end and end[1] == header[2] and int(end[1]) != 0, "incomplete failure replay")
+    core, completed, total = int(header[1]), int(end[3]), int(end[4])
+    payload = f"payload model={report['pack_sha256']} input={report['input_sha256']} "
+    identities = [line for line in lines if line.startswith("payload ")]
+    require(len(identities) == 1 and identities[0].startswith(payload), "failure replay payload mismatch")
+    ops = report["graph"]["ops"]
+    probes = lines[start + 1 : -1]
+    require(core in report["cores"] and total == len(ops) == len(report["op_sha256"]), "wrong failure replay")
+    require(len(probes) == completed <= total, "failure replay count mismatch")
+    for i, line in enumerate(probes):
+        match = re.fullmatch(rf"probe cores={core} op={i} bytes=(\d+) hash=([0-9a-f]{{64}})", line)
+        require(match, f"missing or unordered failure probe #{i}")
+        check_destination(report, core, i, {"bytes": int(match[1]), "sha256": match[2]})
+    prefix = f"{core}c diagnostic replay matched {completed}/{total} destinations"
+    if completed == total:
+        return f"{prefix}. Original sample remains invalid."
+    require(int(end[2]) != 0, "successful failure replay lacks destinations")
+    op, category, attrs = describe(ops[completed])
+    hint = ""
+    if end[2] == "-2" and op.split(".")[0] in (
+        "Tensor", "Transformer", "Attention", "Detector", "BlockedAttention", "BlockedKeyValueAttention",
+    ):
+        hint = ". Check CONFIG_NOMI_ESPDL_TRANSFORMER in the target firmware"
+    return f"{prefix}. First incomplete operator #{op_index(report, completed)} {category} {shape(attrs)}{hint}"
 
 
 def sequence(cores, rounds, instrument):

@@ -23,6 +23,7 @@ from inference_profile import (
     convolution_macs,
     describe,
     durations,
+    failed_replay,
     group_deltas,
     groups,
     load,
@@ -251,6 +252,48 @@ class SequenceTests(unittest.TestCase):
             rows[2], rows[3] = rows[3], rows[2]
         with self.assertRaisesRegex(ValueError, "step 1.*history"):
             summaries(result)
+
+
+class FailedReplayTests(unittest.TestCase):
+    def setUp(self):
+        self.report = fixture()
+        self.report["graph"]["ops"][1] = {"Tensor": {"Bilinear": {"dst": {"start": 16, "len": 4}}}}
+        self.log = "\n".join([
+            *uart().splitlines()[:2],
+            "I (45) nomi: diagnostic replay cores=2 initial_error=-2",
+            f"I (46) nomi: probe cores=2 op=0 bytes=4 hash={'d' * 64}",
+            "E (47) nomi: inference failed (-2), replay=-2 completed=1/2",
+        ])
+
+    def test_stops_at_first_unobserved_operator(self):
+        detail = failed_replay(self.report, self.log)
+        self.assertIn("matched 1/2", detail)
+        self.assertIn("#1 Tensor.Bilinear", detail)
+        self.assertIn("CONFIG_NOMI_ESPDL_TRANSFORMER", detail)
+        self.assertEqual(failed_replay(self.report, uart()), "")
+        with self.assertRaisesRegex(ValueError, "completion"):
+            parse_uart(self.log)
+
+    def test_rejects_corrupt_prefix_or_mismatched_workload(self):
+        for old, new in [
+            ("op=0", "op=1"),
+            ("bytes=4", "bytes=6"),
+            ("a" * 64, "c" * 64),
+            ("b" * 64, "c" * 64),
+            ("completed=1", "completed=0"),
+            ("replay=-2", "replay=0"),
+        ]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                failed_replay(self.report, self.log.replace(old, new))
+        with self.assertRaisesRegex(ValueError, "first divergent operator #0"):
+            failed_replay(self.report, self.log.replace("d" * 64, "e" * 64))
+
+    def test_clean_error_cannot_be_cleared_by_a_matching_retry(self):
+        finish = f"I (46) nomi: probe cores=2 op=1 bytes=4 hash={'d' * 64}\n"
+        log = self.log.replace("E (47)", finish + "E (47)").replace("replay=-2 completed=1", "replay=0 completed=2")
+        self.assertIn("remains invalid", failed_replay(self.report, log))
+        with self.assertRaises(ValueError):
+            parse_uart(log)
 
 
 class ProfileTests(unittest.TestCase):
