@@ -260,3 +260,39 @@ pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
     g.nodes = nodes;
     Ok(())
 }
+
+/// A private quantized sigmoid consumed by x * sigmoid(x) is a lookup
+/// on x. Preserve both rounding boundaries using its exported byte table.
+pub(super) fn fold_sigmoid_products(g: &mut Graph<'_>) -> Result<()> {
+    let mut uses = HashMap::new();
+    for name in g.nodes.iter().flat_map(|n| &n.ins).chain(&g.outputs) {
+        *uses.entry(name.clone()).or_insert(0) += 1;
+    }
+    for n in std::mem::take(&mut g.nodes) {
+        if n.op == "Mul"
+            && let [a, b] = n.ins.as_slice()
+            && let Some(prev) = g.nodes.last_mut()
+            && prev.op == "Sigmoid"
+            && let ([x], [sig], [out]) =
+                (prev.ins.as_slice(), prev.outs.as_slice(), n.outs.as_slice())
+            && ((a == sig && b == x) || (a == x && b == sig))
+            && uses[sig] == 1
+            && [x, sig, out]
+                .iter()
+                .all(|k| g.vals.get(*k).is_some_and(|v| v.dtype == 3))
+        {
+            let shift = g.vals[out]
+                .exp
+                .checked_sub(g.vals[x].exp)
+                .and_then(|s| s.checked_sub(g.vals[sig].exp))
+                .context("sigmoid product shift")?;
+            prev.op = "SigmoidProduct".into();
+            prev.attrs
+                .insert("shift".into(), Attr::Int(i64::from(shift)));
+            prev.outs = n.outs;
+        } else {
+            g.nodes.push(n);
+        }
+    }
+    Ok(())
+}

@@ -376,3 +376,66 @@ fn temporal_cache_rejects_incompatible_layouts_and_quantization() {
         assert!(compile_graph(g, "p4", PlanMode::Full, None).is_err());
     }
 }
+
+#[test]
+fn sigmoid_products_keep_both_quantization_steps_and_public_intermediates() {
+    use nomi::qgraph::Op;
+    let inputs: Vec<_> = (-128i8..=127).collect();
+    // Deliberately include non-monotone, negative and odd table entries:
+    // evaluating a floating swish in place of this table is not equivalent.
+    let table: Vec<_> = (0..=255u8)
+        .map(|i| i.wrapping_mul(71).wrapping_add(31))
+        .collect();
+    for (chip, rounding) in [
+        ("s3", nomi::quant::Rounding::HalfUp),
+        ("p4", nomi::quant::Rounding::HalfEven),
+    ] {
+        let expected: Vec<_> = inputs
+            .iter()
+            .zip(&table)
+            .map(|(&x, &y)| rounding.to_i8(f32::from(x) * f32::from(y as i8) / 64.))
+            .collect();
+        for inputs_order in [["x", "a"], ["a", "x"]] {
+            for expose in [false, true] {
+                let mut g = graph(
+                    &[1, 16, 16],
+                    vec![
+                        node(
+                            "Sigmoid",
+                            &["x"],
+                            "a",
+                            &[("lut", Attr::Text("table".into()))],
+                        ),
+                        node("Mul", &inputs_order, "y", &[]),
+                    ],
+                    &["y"],
+                );
+                g.vals.get_mut("a").unwrap().exp = -6;
+                g.constants.insert(
+                    "table".into(),
+                    Tensor {
+                        dims: vec![256],
+                        dtype: 3,
+                        exp: vec![-6],
+                        raw: &table,
+                    },
+                );
+                if expose {
+                    g.outputs.push("a".into());
+                }
+                let blob = compile_graph(g, chip, PlanMode::Full, None).unwrap();
+                let model = Model::load(&blob).unwrap();
+                let out = run(&model, &inputs);
+                assert_eq!(out[0], expected);
+                assert_eq!(model.operations().count(), if expose { 2 } else { 1 });
+                assert!(matches!(
+                    model.operations().next().unwrap().unwrap(),
+                    Op::Lut { .. }
+                ));
+                if expose {
+                    assert_eq!(bytemuck::cast_slice::<i8, u8>(&out[1]), table);
+                }
+            }
+        }
+    }
+}

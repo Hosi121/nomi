@@ -72,7 +72,8 @@ fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
                             && g.vals.get(&n.ins[0]).is_some_and(|x| x.dtype == 5))
                         && matches!(
                             (n.op.as_str(), f.op.as_str()),
-                            ("Conv" | "SubpixelConv2x", "Swish") | ("Softmax", "QuantizeLinear")
+                            ("Conv" | "SubpixelConv2x", "Swish" | "SigmoidProduct")
+                                | ("Softmax", "QuantizeLinear")
                         )
                 }),
             _ => None,
@@ -223,6 +224,28 @@ impl Compiler<'_> {
         self.tables.insert(*table, span);
         Ok(span)
     }
+    fn activation_table(&mut self, n: &Node, relu: bool) -> Result<Span> {
+        let t = self
+            .g
+            .constants
+            .get(n.text("lut")?)
+            .context("missing activation table")?;
+        ensure!(t.dtype == 3);
+        let mut bytes: [u8; 256] = t.raw.try_into().context("expected 256 activation codes")?;
+        if n.op == "SigmoidProduct" {
+            let q = Requant::new(n.int("shift")?.try_into()?, self.rounding)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            for (i, v) in bytes.iter_mut().enumerate() {
+                *v = q.apply((i as i32 - 128) * i32::from(*v as i8)) as u8;
+            }
+        }
+        if relu {
+            let zero = bytes[128];
+            bytes[..128].fill(zero);
+        }
+        self.store_table(&bytes)
+    }
+
     fn exp(&self, name: &str) -> Result<i32> {
         if let Some(v) = self.g.vals.get(name) {
             return Ok(v.exp);
@@ -575,16 +598,7 @@ impl Compiler<'_> {
                     span
                 };
                 let lut = if let Some(f) = fused {
-                    let t = &self.g.constants[f.text("lut")?];
-                    ensure!(t.dtype == 3 && t.raw.len() == 256);
-                    if relu {
-                        // Every negative intermediate reaches the next lookup at zero.
-                        let mut bytes = t.raw.to_vec();
-                        bytes[..128].fill(t.raw[128]);
-                        Some(self.store_table(&bytes)?)
-                    } else {
-                        Some(self.store_table(t.raw)?)
-                    }
+                    Some(self.activation_table(f, relu)?)
                 } else if relu {
                     Some(self.store_table(&table(&|v| v.max(0)))?)
                 } else {
@@ -740,14 +754,12 @@ impl Compiler<'_> {
                 });
                 self.add_copy(&mut ops, (x, y), &shape, &strides(&shape)?, &write, (0, 0))?;
             }
-            "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LUT" => {
-                let t = &self.g.constants[n.text("lut")?];
-                ensure!(t.dtype == 3 && t.raw.len() == 256);
-                let bytes = t.raw;
+            "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LUT"
+            | "SigmoidProduct" => {
                 ops.push(Op::Lut {
                     src,
                     dst,
-                    table: self.store_table(bytes)?,
+                    table: self.activation_table(n, false)?,
                 });
             }
             "RequantizeLinear" | "Mul" => {
@@ -998,6 +1010,7 @@ fn compile_graph(
     );
     let mut shapes = shape::infer(&g)?;
     temporal::trim(&mut g, &mut shapes)?;
+    normalize::fold_sigmoid_products(&mut g)?;
     if small {
         normalize::schedule_widening(&mut g);
     }
