@@ -178,6 +178,32 @@ def sequence_fixture():
 
 
 class SequenceTests(unittest.TestCase):
+    def test_preparation_is_explicit_and_bounded(self):
+        from profile_sequence import payback
+
+        record = "I (42) nomi: prepared bytes=1904 setup_us=184 memory=psram"
+        lines = uart().splitlines()
+        lines.insert(2, record)
+        raw = "\n".join(lines)
+        engine = parse_uart(raw, prepared=True)
+        self.assertEqual(engine["prepared"], {"bytes": 1904, "setup_us": 184, "memory": "psram"})
+        self.assertEqual(payback(293, 214, 184), 3)
+        self.assertEqual(payback(293, 201, 184), 2)
+        self.assertIsNone(payback(293, 293, 184))
+        self.assertIsNone(payback(293, 295, 184))
+        with self.assertRaises(ValueError):
+            parse_uart(raw)
+        for invalid in (
+            uart(),
+            raw.replace(record, record + "\n" + record),
+            raw.replace("=184 ", "=0 "),
+            raw.replace("=1904 ", "=8388608 "),
+            raw.replace("memory=psram", "memory=internal"),
+            raw.replace("engine=nomi", "engine=espdl"),
+        ):
+            with self.assertRaises(ValueError):
+                parse_uart(invalid, prepared=True)
+
     def test_verify_every_step_and_diagnose_missing_history(self):
         from profile_sequence import summaries
 

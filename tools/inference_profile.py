@@ -31,7 +31,7 @@ def op_index(report, index):
     return report["isolated"]["index"] if "isolated" in report else index
 
 
-def parse_uart(log):
+def parse_uart(log, *, prepared=False):
     """Accept one complete request. Op records belong to the preceding ops frame."""
     watchdogs = log.count(WATCHDOG)
     lines = [line.split("nomi: ", 1)[1].strip() for line in log.splitlines() if "nomi: " in line]
@@ -64,9 +64,15 @@ def parse_uart(log):
         lines[1],
     )
     require(data, "missing model/input identity")
+    if prepared:
+        record = re.fullmatch(r"prepared bytes=([1-9]\d*) setup_us=([1-9]\d*) memory=psram", lines[2])
+        require(header[1] == "nomi" and record, "missing prepared plan measurement")
+        size = int(record[1])
+        require(size + int(data[3]) <= target["psram_bytes"], "plan and arena exceed PSRAM")
+        extra["prepared"] = {"bytes": size, "setup_us": int(record[2]), "memory": "psram"}
     samples = []
     probes = {}
-    for line in lines[2:-1]:
+    for line in lines[3 if prepared else 2:-1]:
         module = re.fullmatch(r"module=(\d+) type=([a-zA-Z0-9_.:/+-]+)", line)
         if module:
             require(header[1] == "espdl" and not samples, "unexpected reference module")

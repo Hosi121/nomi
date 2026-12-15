@@ -26,14 +26,17 @@ typedef struct {
     esp_partition_mmap_handle_t handle;
 } profile_t;
 
-static inline int open_profile(profile_t *p) {
+static inline int open_profile(profile_t *p, bool allow_plan) {
     const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
                                                           ESP_PARTITION_SUBTYPE_ANY, "profile");
     profile_request_t *r = &p->req;
     if (!part) return 0;
     if (esp_partition_read(part, 0, r, sizeof(*r)) != ESP_OK) return -1;
     if (!memcmp(r->magic, "\xff\xff\xff\xff", 4) || !memcmp(r->magic, "\0\0\0\0", 4)) return 0;
-    if (!memcmp(r->magic, "NPR2", 4) && r->chunks == 0) r->chunks = 1;
+    // NPP1 requests an explicitly prepared Nomi plan with 1..65535 inputs.
+    if (allow_plan && !memcmp(r->magic, "NPP1", 4)) {
+        if (!r->chunks || r->chunks > 65535) return -1;
+    } else if (!memcmp(r->magic, "NPR2", 4) && r->chunks == 0) r->chunks = 1;
     else if (memcmp(r->magic, "NPS1", 4) || r->chunks < 2 || r->chunks > 65535) return -1;
     if (!r->model_bytes || !r->input_bytes || r->check_ops > 1 ||
         r->input_bytes > (part->size - sizeof(*r)) / r->chunks || !r->ops || r->ops > 65535 ||

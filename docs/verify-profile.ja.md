@@ -167,6 +167,22 @@ python3 tools/profile_sequence.py "$chip" "$t/streaming_model.espdl" "$nomi" "$b
 
 アプリでは `nomi_i8_is_stateful` が 1 を返すパックごとに、系列が異なる場合は別々のゼロ初期化済みアリーナを使う。次の呼び出しでは入力範囲だけを更新する。欠落、推論失敗、系列の切り替え時には `nomi_i8_reset_state` を呼んでから再開する。Rust では `Model::is_stateful` と `Model::reset_state` が対応する。ホストでは `nomi-host run-quant-sequence MODEL.q8 INPUT.bin OUTPUT.bin` が各回の出力を順に連結する。画像を行単位で読み込む `--plan stream` と時系列の状態保持は独立の機能で、この検証には `full` と `small` を使える。
 
+#### 繰り返し推論で計画を再利用する
+
+短い推論では毎回の演算列の読み取りが目立つ。上の計測を対照に、同じファームで初回だけ演算を展開する場合を比べられる。
+
+```sh
+python3 tools/profile_sequence.py "$chip" "$t/streaming_model.espdl" "$nomi" "$b/prepared" \
+  --reference-image "$ref" --batch-model "$t/model.espdl" --chunks 16 --rounds 3 \
+  --prepared --baseline "$b/sequence"
+```
+
+`--prepared` では Nomi だけが PSRAM に演算列を保持する。時間の計測と演算ごとの出力照合で同じ展開済み計画を使う。追加バイト数はアリーナと別に記録し、準備時間には必要量の計算、確保、展開を含める。`--baseline` は通常版の UART、CSV、JSON を同じ入力・両ファームのハッシュ・ホストの期待値で再検査する。両方を再検査するには上のコマンドに `--recheck` を付ける。
+
+回収までの更新回数は、準備時間を 1 回あたりの推論時間の中央値の差で割り、切り上げた推定値。入力コピー、履歴の初期化、計測用フックは推論時間から除く。差がゼロ以下なら回収できない。短い系列やメモリに余裕のない場合は通常版を使える。
+
+Rust は `Model::operation_count` 個の `Op::EMPTY` を用意して `Model::prepare` に渡す。ESP-IDF は [nomi.h](../esp-idf/include/nomi.h) の `nomi_i8_plan_size` で必要量を調べ、16 バイト境界の領域を `nomi_i8_plan_init` に渡す。成功後は `nomi_i8_run_plan` または `nomi_i8_run_plan_dual` を繰り返し呼べる。元のパックと展開先は最後の推論が完了するまで移動・変更・解放しない。展開先はビルド固有で、永続化しない。複数の系列で共有できるのはパックと展開済み計画で、アリーナは系列ごとに分ける。
+
 ### 話者照合を公式 WAV から再現する
 
 共通ファームを `chip=p4` で用意する。[前処理専用のテスト](../tests/speaker_input) は同じ ESP-DL の `SpeakerVerification` をそのままビルドして、メルフィルタバンク、平均の減算、INT16 量子化を実行する。テスト用の呼び出し元だけに `-fno-access-control` を指定して非公開の入力を取り出す。下の例では、分散を求める途中の二乗が両側で一致することも検証する。

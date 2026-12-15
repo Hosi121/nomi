@@ -68,7 +68,7 @@ extern "C" void app_main() {
     if (std::is_permutation(names.begin(), names.end(), detector.begin(), detector.end())) names = detector;
 
     profile_t p = {};
-    const int mode = open_profile(&p);
+    const int mode = open_profile(&p, false);
     const size_t size = input->get_size() * dl::dtype_sizeof(input->dtype);
     if (mode < 0 || (mode && (p.req.input_bytes != size || !profile_source(&p)))) {
         ESP_LOGE("nomi", "invalid reference profile request");

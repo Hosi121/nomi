@@ -3,6 +3,7 @@
 
 static int64_t *ends;
 static unsigned capacity, recorded;
+static nomi_i8_plan_t *plan;
 
 static void after_op(void) {
     if (recorded < capacity) ends[recorded] = esp_timer_get_time();
@@ -39,6 +40,14 @@ static bool sample(const uint8_t *model, size_t bytes, const nomi_i8_info_t *inf
         memcpy(arena + info->input_offset, p->input, info->input_bytes);
     }
     const int64_t start = esp_timer_get_time();
+    if (plan) {
+        const nomi_i8_reader_t *source = info->input_bytes ? NULL : &reader;
+#ifdef CONFIG_NOMI_DUAL_CORE
+        if (worker) err = nomi_i8_run_plan_dual(worker, plan, arena, info->arena_bytes, source, hook);
+        else
+#endif
+        err = nomi_i8_run_plan(plan, arena, info->arena_bytes, source, hook);
+    } else
 #ifdef CONFIG_NOMI_DUAL_CORE
     if (worker) {
         err = info->input_bytes
@@ -107,6 +116,18 @@ static bool profile(const uint8_t *model, size_t bytes, const nomi_i8_info_t *in
         return false;
     }
     log_profile(p, "nomi", model, info->arena_bytes, info->input_bytes ? "resident" : "stream");
+    if (!memcmp(p->req.magic, "NPP1", 4)) {
+        size_t plan_bytes;
+        const int64_t start = esp_timer_get_time();
+        if (nomi_i8_plan_size(model, bytes, &plan_bytes) ||
+            !(plan = heap_caps_aligned_alloc(16, plan_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) ||
+            nomi_i8_plan_init(model, bytes, plan, plan_bytes)) {
+            ESP_LOGE("nomi", "cannot prepare decoded plan");
+            return false;
+        }
+        const int64_t setup_us = esp_timer_get_time() - start;
+        ESP_LOGI("nomi", "prepared bytes=%u setup_us=%" PRId64 " memory=psram", (unsigned)plan_bytes, setup_us);
+    }
     for (unsigned cores = 1; cores <= 2; ++cores) {
         if (!(p->req.cores & cores)) continue;
         nomi_worker_t *worker = NULL;
@@ -143,7 +164,9 @@ static bool profile(const uint8_t *model, size_t bytes, const nomi_i8_info_t *in
             recorded = 0;
             for (unsigned j = 0; ok && j < chunks; ++j) {
                 step.input = (const uint8_t *)p->input + j * count;
-                int err = nomi_i8_observe(worker, model, bytes, arena, info->arena_bytes, &reader, observe);
+                int err = plan
+                    ? nomi_i8_observe_plan(worker, plan, arena, info->arena_bytes, &reader, observe)
+                    : nomi_i8_observe(worker, model, bytes, arena, info->arena_bytes, &reader, observe);
                 ok = !err && recorded == capacity * (j + 1);
                 if (!ok) ESP_LOGE("nomi", "probe failed (%d), recorded %u/%u ops", err, recorded, capacity * (j + 1));
             }
@@ -186,12 +209,13 @@ void app_main(void) {
         return;
     }
     profile_t p;
-    int mode = open_profile(&p);
+    int mode = open_profile(&p, true);
     uint32_t width;
     if (mode < 0) {
         ESP_LOGE("nomi", "invalid profile request");
     } else if (mode) {
         if (profile(mapped, bytes, &info, arena, &p)) ESP_LOGI("nomi", "profile done");
+        heap_caps_free(plan);
         free(ends);
         esp_partition_munmap(p.handle);
     } else if (!info.input_bytes || nomi_quant_element_bytes(mapped, bytes, -1, &width)) {

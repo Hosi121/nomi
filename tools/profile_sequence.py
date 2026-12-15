@@ -4,6 +4,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import shutil
 import tempfile
 from collections import Counter
@@ -186,14 +187,44 @@ def summaries(report):
     return {"steps.csv": times.getvalue().encode(), "operators.csv": operations.getvalue().encode()}
 
 
+def recheck(folder, report, records):
+    for name, data in records.items():
+        require((folder / name).read_bytes() == data, f"saved {name} differs from replay")
+    document = (json.dumps(report, indent=2) + "\n").encode()
+    require((folder / "sequence.json").read_bytes() == document, "saved sequence.json differs from replay")
+
+
+def unprepared(folder, report):
+    """Rebuild the control record with the exact same assets and host expectations."""
+    control = {k: v for k, v in report.items() if k not in ("nomi", "espdl")}
+    for name in ("nomi", "espdl"):
+        raw = (folder / f"{name}.log").read_bytes()
+        engine = parse_uart(raw.decode(errors="replace"))
+        require(engine["target"] == report[name]["target"], f"different {name} target settings")
+        control[name] = {
+            **engine,
+            "firmware_sha256": report[name]["firmware_sha256"],
+            "uart_sha256": sha(raw),
+        }
+    recheck(folder, control, summaries(control))
+    return control
+
+
+def payback(before, after, setup_us):
+    """First update count covering setup at the two observed median rates."""
+    return math.ceil(setup_us / (before - after)) if before > after else None
+
+
 def run(args):
     folder = args.output
+    require(args.baseline is None or args.prepared, "--baseline requires --prepared")
     if not args.recheck:
         require(not folder.exists(), f"output already exists: {folder}")
         folder.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         report, model, packed, values = build(args, work)
+        control = None
         # Preserve raw UART on failure. Only a complete checked capture
         # gets the final sequence.json marker.
         if not args.recheck:
@@ -201,31 +232,40 @@ def run(args):
         for name, data, image in (("nomi", packed, args.image), ("espdl", model, args.reference_image)):
             snapshot = firmware_snapshot(image)
             log = folder / f"{name}.log"
+            prepared = args.prepared and name == "nomi"
             if not args.recheck:
-                run_catalog(args, work, log, snapshot, data, values, report, name, chunks=args.chunks, check_ops=True)
+                run_catalog(
+                    args, work, log, snapshot, data, values, report, name,
+                    chunks=args.chunks, check_ops=True, prepared=prepared,
+                )
             raw = log.read_bytes()
             report[name] = {
-                **parse_uart(raw.decode(errors="replace")),
+                **parse_uart(raw.decode(errors="replace"), prepared=prepared),
                 "firmware_sha256": sha(snapshot),
                 "uart_sha256": sha(raw),
             }
         records = summaries(report)
-        document = json.dumps(report, indent=2) + "\n"
-        for name, data in records.items():
-            if args.recheck:
-                require((folder / name).read_bytes() == data, f"saved {name} differs from replay")
-            else:
-                (folder / name).write_bytes(data)
         if args.recheck:
-            require((folder / "sequence.json").read_bytes() == document.encode(), "saved sequence.json differs from replay")
+            recheck(folder, report, records)
         else:
-            publish_record(folder / "sequence.json", document)
+            for name, data in records.items():
+                (folder / name).write_bytes(data)
+            publish_record(folder / "sequence.json", json.dumps(report, indent=2) + "\n")
+        if args.baseline is not None:
+            control = unprepared(args.baseline, report)
     print(f"verified {args.chunks} steps with history, {report['graph']['arena_bytes']} B arena")
+    if plan := report["nomi"].get("prepared"):
+        print(f"prepared plan uses {plan['bytes']} B of PSRAM, one-time setup {plan['setup_us']} us")
     if "batch" in report:
         print(f"verified {args.chunks + 1 - report['batch']['window_chunks']} complete windows against host batch")
     for core in report["cores"]:
         a, b = [median(durations(report, core, engine=k)) for k in ("nomi", "espdl")]
         print(f"{core}c median per chunk across {args.rounds} replays | Nomi {a:g} us | ESP-DL {b:g} us | {b/a:.3f}x")
+        if control is not None:
+            before = median(durations(control, core))
+            count = payback(before, a, plan["setup_us"])
+            recovery = f"{count} updates" if count else "never"
+            print(f"{core}c unprepared {before:g} us | {before/a:.3f}x | estimated setup payback {recovery}")
 
 
 def main():
@@ -243,6 +283,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--recheck", action="store_true")
+    parser.add_argument("--prepared", action="store_true", help="decode Nomi operators once in PSRAM")
+    parser.add_argument("--baseline", type=Path, help="recheck an unprepared capture and estimate setup payback")
     parser.add_argument("--batch-model", type=Path, help="compare complete rolling windows against a stateless model")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--input", type=Path, help="concatenated input chunks in model byte order")
