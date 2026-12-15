@@ -17,7 +17,7 @@ mod splits;
 mod stem;
 mod strips;
 
-pub use cache::MaskCache;
+pub use cache::{MaskCache, MaskView};
 pub use mask::Predictor;
 
 const CONV: u32 = 1;

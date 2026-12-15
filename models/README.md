@@ -41,6 +41,14 @@ usable. `MaskCache::save` writes file 2 and returns a checksum. Keep the saved
 file and checksum with the source image and checkpoint. `MaskCache::load`
 reads the saved file through `nomi_model_io::CACHE_FILE`.
 
+Once loaded, `cache.select([x, y])?` returns a borrowed `MaskView` for a hit
+and `None` for background. Use `view.crop()` for the origin and dimensions
+in pixels. Iterate over `view.rows()` for packed bytes, leftmost pixel in
+bit 0, or test another pixel with `view.contains([x, y])`. An overlay can
+read the crop directly. For a dense byte mask, pass a reusable
+`side * side` buffer to `cache.predict_into([x, y], &mut buffer)?`.
+Both paths work without heap allocations or file I/O.
+
 To test the SD workflow with the same two points, run the following after
 the RGB example. `verify` compares the complete response for **every possible
 point** against PyTorch. The encoder takes no points. To try new coordinates,
