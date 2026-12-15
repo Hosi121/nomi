@@ -28,7 +28,7 @@ impl Packed {
 
     // Constant lane indices let the compiler fold the 20-bit offsets.
     #[inline(always)]
-    fn add_to(&self, sums: &mut [i32; 16]) {
+    pub(super) fn add_to(&self, sums: &mut [i32; 16]) {
         macro_rules! add {
             ($($i:literal),*) => { $(sums[$i] += self.lane($i);)* };
         }

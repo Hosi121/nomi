@@ -27,6 +27,7 @@ const _: () = {
     assert!(core::mem::offset_of!(SmallStrip, lanes) == 32);
 };
 
+#[cfg(target_arch = "riscv32")]
 #[repr(C, align(16))]
 struct Aligned([u32; 16]);
 
@@ -2160,31 +2161,22 @@ impl BlockKernel for Pie {
             return false;
         }
         #[cfg(target_arch = "xtensa")]
-        let mut raw = Aligned([0; 16]);
+        let mut raw = core::mem::MaybeUninit::<s3::Packed>::uninit();
         #[cfg(target_arch = "xtensa")]
         for (index, tile) in x.chunks(_limit.clamp(1, 4095) * 16).enumerate() {
             let start = index * _limit.clamp(1, 4095) * 256;
             // Each call reads tile.len() inputs and 16 times as many weights.
+            // The two QACC stores initialize both sets of five words. The
+            // padding between halves is never part of a lane.
             unsafe {
                 nomi_mac16(
-                    raw.0.as_mut_ptr(),
+                    raw.as_mut_ptr().cast(),
                     tile.as_ptr(),
                     weights[start..].as_ptr(),
                     tile.len() / 16,
-                )
+                );
+                raw.assume_init_ref().add_to(sums);
             };
-            for (half, out) in raw.0.chunks_exact(8).zip(sums.chunks_exact_mut(8)) {
-                for (i, s) in out.iter_mut().enumerate() {
-                    let bit = i * 20;
-                    let word = bit / 32;
-                    let shift = bit % 32;
-                    let mut v = half[word] >> shift;
-                    if shift > 12 {
-                        v |= half[word + 1] << (32 - shift);
-                    }
-                    *s += ((v << 12) as i32) >> 12;
-                }
-            }
         }
         #[cfg(target_arch = "riscv32")]
         {
