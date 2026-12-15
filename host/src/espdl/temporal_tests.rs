@@ -229,3 +229,54 @@ fn dilated_depthwise_convolution_keeps_taps_and_channel_order() {
         }
     }
 }
+
+#[test]
+fn suffix_demand_keeps_the_largest_branch_and_public_outputs() {
+    use nomi::qgraph::Op;
+    for (exposed, width) in [(None, 5), (Some("a"), 8), (Some("t"), 8)] {
+        let mut g = classifier();
+        g.nodes.insert(1, node("Add", &["x", "a"], "b", &[]));
+        g.nodes[2].ins[0] = "b".into();
+        g.vals.insert("b".into(), g.vals["a"].clone());
+        if let Some(output) = exposed {
+            g.outputs.push(output.into());
+        }
+        let pack = compile_graph(g, "s3", PlanMode::Full, None).unwrap();
+        let model = Model::load(&pack).unwrap();
+        let result = run(&model, &[3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18]);
+        assert_eq!(result[0], [21, 27, 33, -21, -27, -33]);
+        assert_eq!(model.input_bytes(), 12);
+        assert!(
+            model
+                .operations()
+                .any(|op| matches!(op.unwrap(),Op::AveragePool{hwc,..} if hwc==[1,width,2]))
+        );
+        match exposed {
+            Some("a") => assert_eq!(result[1], [1, -1, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15]),
+            Some("t") => assert_eq!(
+                result[1],
+                [4, 9, 15, 21, 27, 33, -4, -9, -15, -21, -27, -33]
+            ),
+            _ => (),
+        }
+    }
+}
+
+#[test]
+fn interior_slice_and_short_prefix_keep_the_causal_padding() {
+    for (start, end, expected) in [
+        (1i64, 3i64, &[3i8, 6, -3, -6][..]),
+        (1, i64::MAX, &[3, 6, 9, 12, 15, -3, -6, -9, -12, -15][..]),
+    ] {
+        let bounds = [start.to_le_bytes(), end.to_le_bytes()];
+        let mut g = classifier();
+        g.constants.get_mut("first").unwrap().raw = &bounds[0];
+        g.constants.get_mut("last").unwrap().raw = &bounds[1];
+        let blob = compile_graph(g, "p4", PlanMode::Full, None).unwrap();
+        let model = Model::load(&blob).unwrap();
+        assert_eq!(
+            run(&model, &[3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18])[0],
+            expected
+        );
+    }
+}

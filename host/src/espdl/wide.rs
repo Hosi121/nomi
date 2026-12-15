@@ -56,6 +56,7 @@ impl Compiler<'_> {
                 | "Concat"
                 | "Slice"
                 | "Split"
+                | "FrameTail"
                 | "SpatialPad"
         ) {
             return Ok(None);

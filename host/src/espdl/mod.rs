@@ -7,6 +7,7 @@ mod normalize;
 mod output_split;
 mod reader;
 mod shape;
+mod temporal;
 #[cfg(test)]
 mod temporal_tests;
 mod tensor;
@@ -642,6 +643,17 @@ impl Compiler<'_> {
                     });
                 }
             }
+            "FrameTail" => {
+                let d = &self.shapes[y];
+                self.add_copy(
+                    &mut ops,
+                    (x, y),
+                    d,
+                    &strides(&shape)?,
+                    &strides(d)?,
+                    (elems(&shape)? - elems(d)?, 0),
+                )?;
+            }
             "SpatialPad" => {
                 let p = n.ints("pads")?;
                 let write = strides(&self.shapes[y])?;
@@ -984,7 +996,8 @@ fn compile_graph(
             .all(|v| g.vals.get(v).is_some_and(|t| matches!(t.dtype, 3 | 5))),
         "quantized pack outputs must be INT8 or INT16"
     );
-    let shapes = shape::infer(&g)?;
+    let mut shapes = shape::infer(&g)?;
+    temporal::trim(&mut g, &mut shapes)?;
     if small {
         normalize::schedule_widening(&mut g);
     }
