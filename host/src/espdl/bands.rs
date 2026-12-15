@@ -6,7 +6,7 @@ use super::{Compiler, Node};
 use crate::arena::{self, Lifetime};
 use anyhow::{Context, Result, ensure};
 use nomi::graph::Span;
-use nomi::qgraph::{Op, tensor::TensorOp};
+use nomi::qgraph::{Op, tensor::TensorOp, wide::WideOp};
 use std::collections::HashMap;
 
 #[cfg(test)]
@@ -142,6 +142,9 @@ fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
             Some((sources.iter_mut().take_while(|s| s.len != 0).collect(), dst))
         }
         Op::Add { left, right, dst }
+        | Op::Wide(WideOp::Interleave {
+            left, right, dst, ..
+        })
         | Op::Mul {
             left, right, dst, ..
         } => Some((vec![left, right], dst)),
@@ -231,9 +234,12 @@ impl Map {
                     Axis::Whole
                 }
             }
-            [Op::Add { .. } | Op::Lut { .. } | Op::JoinedPointwise { upsample: 0, .. }] if same => {
-                Axis::Same
-            }
+            [
+                Op::Add { .. }
+                | Op::Lut { .. }
+                | Op::JoinedPointwise { upsample: 0, .. }
+                | Op::Wide(WideOp::Interleave { .. }),
+            ] if same => Axis::Same,
             [
                 Op::Fill { .. },
                 Op::Copy {
@@ -270,6 +276,7 @@ impl Map {
             {
                 Axis::Enlarge(h / hwc[0])
             }
+            [Op::Fill { .. }, copy] if same && channel_copy(copy, h) => Axis::Same,
             _ if same && self.ops.iter().all(|op| channel_copy(op, h)) => Axis::Same,
             _ => Axis::Whole,
         }

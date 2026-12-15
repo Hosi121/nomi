@@ -1037,10 +1037,24 @@ pub fn compile(
 }
 
 fn compile_graph(
-    mut g: Graph<'_>,
+    g: Graph<'_>,
     chip: &str,
     mode: PlanMode,
     report_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
+    // The regular kernels can save much more time than the band work costs.
+    // Keep the original graph for a compact-layout retry only on an explicit
+    // budget. Cloning the metadata does not copy constant tensor payloads.
+    let retry = matches!(mode, PlanMode::Budget(_)).then(|| g.clone());
+    compile_layout(g, chip, mode, report_path, retry)
+}
+
+fn compile_layout<'a>(
+    mut g: Graph<'a>,
+    chip: &str,
+    mode: PlanMode,
+    report_path: Option<&std::path::Path>,
+    retry: Option<Graph<'a>>,
 ) -> Result<Vec<u8>> {
     let small = mode != PlanMode::Full;
     let stream = mode == PlanMode::Stream;
@@ -1078,7 +1092,8 @@ fn compile_graph(
         normalize::schedule_widening(&mut g);
     }
     insert_zeros::fuse(&mut g, &shapes)?;
-    if !small {
+    let fast = !small || retry.is_some();
+    if fast {
         shuffle::fold(&mut g, &mut shapes)?;
         channels::align(&mut g, &mut shapes)?;
     }
@@ -1328,7 +1343,7 @@ fn compile_graph(
             input_view = None;
         }
     }
-    if !small && g.nodes.iter().any(|n| n.op == "LaneConv") {
+    if fast && g.nodes.iter().any(|n| n.op == "LaneConv") {
         placement = arena::plan_vectors(&life)?;
     }
     let ordinary = placement.0;
@@ -1480,6 +1495,12 @@ fn compile_graph(
         report = report_path.zip(plan.report);
     }
     if let PlanMode::Budget(n) = mode {
+        if peak > n
+            && let Some(original) = retry
+        {
+            drop(c);
+            return compile_layout(original, chip, mode, report_path, None);
+        }
         ensure!(
             peak <= n,
             "no supported band plan fits {n} bytes (ordinary plan uses {ordinary})"

@@ -185,6 +185,7 @@ impl Node {
         }
     }
 }
+#[derive(Clone)]
 pub struct Graph<'a> {
     pub nodes: Vec<Node>,
     pub constants: HashMap<String, Tensor<'a>>,
