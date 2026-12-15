@@ -265,12 +265,15 @@ void app_main(void) {
     }
     ESP_LOGI(tag, "cores=%d parallel_jobs=%" PRIu32, cores, jobs);
     for (unsigned i = 0; i < sizeof(files) / sizeof(*files); i++) {
-        if (!files[i]) continue;
 #ifdef NOMI_MODEL_IO_PROFILE
+        // A saved predictor can answer without opening the model. Report
+        // the zero counters so the verifier can check every summary field.
+        if (!files[i] && i >= 3) continue;
         ESP_LOGI(tag, "file=%u read_bytes=%" PRIu64 " write_bytes=%" PRIu64
                  " read_us=%" PRId64 " write_us=%" PRId64 " seeks=%" PRIu32 " calls=%" PRIu32,
                  i, reads[i], writes[i], read_us[i], write_us[i], seeks[i], calls[i]);
 #endif
+        if (!files[i]) continue;
         if (fclose(files[i])) rc = -1;
         if (i >= 3 && i != CACHE_FILE) {
             char path[32]; file_path(i, path);
