@@ -1,6 +1,7 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
 mod channels;
 mod detector;
+mod dilation;
 mod energy;
 mod exp;
 mod insert_zeros;
@@ -369,6 +370,7 @@ impl Compiler<'_> {
         match n.op.as_str() {
             "ChannelCopy" => self.copy_channels(n, &mut ops)?,
             "Interleave" => ops.push(self.interleave(n)?),
+            "GatherPhases" | "ScatterPhases" => self.phases(n, &mut ops)?,
             "Conv" | "LaneConv" | "Gemm" | "SubpixelConv2x" => {
                 let subpixel = n.op == "SubpixelConv2x";
                 ensure!(matches!(n.ins.len(), 2 | 3));

@@ -3,6 +3,90 @@ use super::test_graph::{graph, node, run};
 use super::{PlanMode, compile_graph};
 use nomi::qgraph::Model;
 
+fn dilated<'a>(h: usize, w: usize, dy: i64, dx: i64, weights: &'a [u8]) -> Graph<'a> {
+    let op = node(
+        "Conv",
+        &["x", "w"],
+        "y",
+        &[
+            ("activation", Attr::Text("Linear".into())),
+            ("group", Attr::Int(1)),
+            ("kernel_shape", Attr::Ints(vec![3, 3])),
+            ("strides", Attr::Ints(vec![1, 1])),
+            ("dilations", Attr::Ints(vec![dy, dx])),
+            ("pads", Attr::Ints(vec![dy, dx, dy, dx])),
+        ],
+    );
+    let mut g = graph(&[1, h, w, 2], vec![op], &["y"]);
+    g.constants.insert(
+        "w".into(),
+        Tensor {
+            dtype: 3,
+            dims: vec![3, 3, 2, 3],
+            exp: vec![0],
+            raw: weights,
+        },
+    );
+    g
+}
+
+#[test]
+fn phase_grids_preserve_dilated_taps_across_edges_and_uneven_residues() {
+    // ESP-DL stores these tail filters one complete kernel at a time.
+    let weights: Vec<_> = (0..54).map(|i| ((i * 7 + i / 2) % 11 - 5) as u8).collect();
+    for (h, w, dy, dx) in [
+        (10, 10, 8, 8),
+        (15, 19, 2, 3),
+        (12, 16, 3, 4),
+        (1, 7, 1, 2),
+        (5, 1, 3, 1),
+        (2, 3, 5, 7),
+        (1, 1, 4, 4),
+    ] {
+        let input: Vec<_> = (0..h * w * 2)
+            .map(|i| ((i * 23 + i / 8) % 53) as i8 - 26)
+            .collect();
+        let mut expected = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                for filter in weights.chunks_exact(18) {
+                    let mut sum = 0i32;
+                    for (tap, &value) in filter.iter().enumerate() {
+                        let row = y as i64 + (tap as i64 / 6 - 1) * dy;
+                        let col = x as i64 + ((tap as i64 / 2) % 3 - 1) * dx;
+                        if (row as usize) < h && (col as usize) < w {
+                            let pos = (row as usize * w + col as usize) * 2 + tap % 2;
+                            sum += i32::from(input[pos]) * i32::from(value as i8);
+                        }
+                    }
+                    expected.push(sum.clamp(-128, 127) as i8);
+                }
+            }
+        }
+        for chip in ["s3", "p4"] {
+            let pack =
+                compile_graph(dilated(h, w, dy, dx, &weights), chip, PlanMode::Full, None).unwrap();
+            let output = run(&Model::load(&pack).unwrap(), &input);
+            assert_eq!(output[0], expected, "{chip}: {h}x{w} dilation {dy}x{dx}");
+        }
+    }
+}
+
+#[test]
+fn phase_grids_reject_unsupported_geometry() {
+    for (attr, values) in [
+        ("strides", vec![1, 2]),
+        ("dilations", vec![0, 2]),
+        ("dilations", vec![2]),
+        ("pads", vec![1, 2, 1, 2]),
+        ("pads", vec![2, 2, 2, 1]),
+    ] {
+        let mut g = dilated(8, 7, 2, 2, &[1; 54]);
+        g.nodes[0].attrs.insert(attr.into(), Attr::Ints(values));
+        assert!(compile_graph(g, "p4", PlanMode::Full, None).is_err());
+    }
+}
+
 fn pool(size: usize, ceil: Option<Attr>) -> Graph<'static> {
     let mut op = node(
         "MaxPool",

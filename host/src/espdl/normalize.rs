@@ -255,7 +255,11 @@ pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
                 }
             }
         }
-        nodes.push(n);
+        if n.op == "Conv" && n.ints("dilations")? != [1, 1] {
+            super::dilation::lower(g, n, &mut nodes)?;
+        } else {
+            nodes.push(n);
+        }
     }
     g.nodes = nodes;
     Ok(())

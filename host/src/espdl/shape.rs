@@ -369,6 +369,7 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                         .filter_map(|(i, &d)| (d != 1 || !axes.contains(&i)).then_some(d))
                         .collect();
                 }
+                "GatherPhases" | "ScatterPhases" => super::dilation::infer(n, &mut y)?,
                 "SpatialPad" => {
                     let p = n.ints("pads")?;
                     ensure!(p.len() == 4);
