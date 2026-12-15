@@ -7,10 +7,14 @@ mod normalize;
 mod output_split;
 mod reader;
 mod shape;
+#[cfg(test)]
+mod spatial_tests;
 mod temporal;
 #[cfg(test)]
 mod temporal_tests;
 mod tensor;
+#[cfg(test)]
+mod test_graph;
 mod tiles;
 mod transformer;
 mod views;
@@ -754,7 +758,7 @@ impl Compiler<'_> {
                 });
                 self.add_copy(&mut ops, (x, y), &shape, &strides(&shape)?, &write, (0, 0))?;
             }
-            "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LUT"
+            "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LeakyRelu" | "LUT"
             | "SigmoidProduct" => {
                 ops.push(Op::Lut {
                     src,
@@ -762,7 +766,7 @@ impl Compiler<'_> {
                     table: self.activation_table(n, false)?,
                 });
             }
-            "RequantizeLinear" | "Mul" => {
+            "RequantizeLinear" | "Mul" | "Relu" => {
                 let mut shift = self.exp(y)? - self.exp(x)?;
                 let mut factor = 1i32;
                 if n.op == "Mul" {
@@ -772,7 +776,11 @@ impl Compiler<'_> {
                     shift -= self.exp(&n.ins[1])?;
                 }
                 let q = scale(shift, self.rounding)?;
-                let bytes = table(&|v| q.apply(i32::from(v) * factor));
+                let relu = n.op == "Relu";
+                let bytes = table(&|v| {
+                    let code = if relu { v.max(0) } else { v };
+                    q.apply(i32::from(code) * factor)
+                });
                 ops.push(Op::Lut {
                     src,
                     dst,
@@ -867,7 +875,7 @@ impl Compiler<'_> {
             }
             "Slice" => {
                 let starts = self.g.constants[&n.ins[1]].ints()?;
-                let axes = self.g.constants[&n.ins[3]].ints()?;
+                let axes = shape::slice_axes(&self.g, n, starts.len())?;
                 let s = strides(&shape)?;
                 let mut offset = 0;
                 for (start, ax) in starts.into_iter().zip(axes) {
@@ -878,7 +886,7 @@ impl Compiler<'_> {
                 self.add_copy(&mut ops, (x, y), d, &s, &strides(d)?, (offset, 0))?;
             }
             "MaxPool" => {
-                ensure!(n.int("ceil_mode")? == 0 && self.exp(x)? == self.exp(y)?);
+                ensure!(self.exp(x)? == self.exp(y)?, "max pool changes scale");
                 let (kernel, stride, pad) = geometry(n)?;
                 ops.push(Op::Pool {
                     src,

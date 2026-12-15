@@ -16,7 +16,6 @@ fn tail_after_transpose(
         || n.ints("perm")? != [0, 2, 1]
         || slice.op != "Slice"
         || slice.ins[0] != n.outs[0]
-        || slice.ins.len() != 5
     {
         return Ok(None);
     }
@@ -27,8 +26,8 @@ fn tail_after_transpose(
     if src[0] != 1 || g.vals[mid].exp != g.vals[y].exp || g.vals[mid].dtype != g.vals[y].dtype {
         return Ok(None);
     }
-    let axes = g.constants[&slice.ins[3]].ints()?;
     let ends = g.constants[&slice.ins[2]].ints()?;
+    let axes = super::shape::slice_axes(g, slice, ends.len())?;
     let frames = shapes[y][2];
     Ok((axes.len() == 1
         && axis(axes[0], 3)? == 2

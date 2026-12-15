@@ -113,6 +113,8 @@ impl Compiler<'_> {
                     scale: 2f32.powi(exp),
                 }
             }
+            // Byte ReLU can rescale using the same lookup path as requantization.
+            "Relu" if !wide && self.g.vals[y].dtype == 3 => return Ok(None),
             "Clip" | "Relu" => {
                 ensure!(wide && self.g.vals[y].dtype == 5 && self.exp(x)? == self.exp(y)?);
                 let (low, high) = if n.op == "Relu" {

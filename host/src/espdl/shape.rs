@@ -41,6 +41,17 @@ pub(super) fn slice_bound(index: i64, extent: usize) -> usize {
         extent.min(amount)
     }
 }
+
+pub(super) fn slice_axes(g: &Graph<'_>, n: &Node, count: usize) -> Result<Vec<i64>> {
+    match n.ins.get(3).filter(|s| !s.is_empty()) {
+        Some(name) => g
+            .constants
+            .get(name)
+            .context("nonconstant slice axes")?
+            .ints(),
+        None => Ok((0..i64::try_from(count)?).collect()),
+    }
+}
 pub(super) fn geometry(n: &Node) -> Result<([usize; 2], [usize; 2], [usize; 2])> {
     let k = n.ints("kernel_shape")?;
     let s = n.ints("strides")?;
@@ -142,6 +153,25 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                         (1, x[1], x[2])
                     };
                     let (k, s, p) = geometry(n)?;
+                    if n.op == "MaxPool" {
+                        let ceil = n.int_or("ceil_mode", 0)?;
+                        ensure!(matches!(ceil, 0 | 1), "invalid ceil_mode");
+                        if ceil == 1 {
+                            for (i, size) in [height, width].into_iter().enumerate() {
+                                let span = p[i]
+                                    .checked_mul(2)
+                                    .and_then(|pad| size.checked_add(pad))
+                                    .and_then(|padded| padded.checked_sub(k[i]))
+                                    .context("invalid max pool window")?;
+                                // The ordinary kernel already includes the last
+                                // window when it ends exactly at the boundary.
+                                ensure!(
+                                    s[i] != 0 && p[i] < k[i] && span % s[i] == 0,
+                                    "ceil-mode max pool needs a partial final window"
+                                );
+                            }
+                        }
+                    }
                     if x.len() == 3 {
                         ensure!(
                             k[0] == 1 && s[0] == 1 && p[0] == 0,
@@ -410,7 +440,8 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                             .context("InsertZeros shape overflow")?;
                     }
                 }
-                "Sqrt" | "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid" | "LUT" => {
+                "Sqrt" | "Swish" | "Gelu" | "HardSwish" | "HardSigmoid" | "Sigmoid"
+                | "LeakyRelu" | "LUT" => {
                     ensure!(
                         g.constants.contains_key(n.text("lut")?),
                         "undefined INT8 lookup table"
@@ -484,12 +515,15 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     }
                 }
                 "Slice" => {
-                    let (starts, ends, axes, steps) = (
-                        constant(1)?.ints()?,
-                        constant(2)?.ints()?,
-                        constant(3)?.ints()?,
-                        constant(4)?.ints()?,
-                    );
+                    ensure!((3..=5).contains(&n.ins.len()), "invalid Slice input count");
+                    let starts = constant(1)?.ints()?;
+                    let ends = constant(2)?.ints()?;
+                    let axes = slice_axes(g, n, starts.len())?;
+                    let steps = if n.ins.get(4).is_some_and(|s| !s.is_empty()) {
+                        constant(4)?.ints()?
+                    } else {
+                        vec![1; starts.len()]
+                    };
                     ensure!(
                         starts.len() == ends.len()
                             && ends.len() == axes.len()
@@ -524,8 +558,11 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     ensure!(
                         x.len() == 4
                             && x[0] == 1
-                            && n.text("coordinate_transformation_mode")? == "half_pixel"
-                            && n.int("antialias")? == 0
+                            && matches!(
+                                n.text("coordinate_transformation_mode")?,
+                                "half_pixel" | "pytorch_half_pixel"
+                            )
+                            && n.int_or("antialias", 0)? == 0
                     );
                     let sizes = constant(3)?.ints()?;
                     ensure!(sizes.len() == 4);

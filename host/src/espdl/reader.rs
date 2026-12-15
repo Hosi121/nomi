@@ -158,6 +158,14 @@ pub struct Node {
     pub attrs: HashMap<String, Attr>,
 }
 impl Node {
+    pub fn int_or(&self, k: &str, default: i64) -> Result<i64> {
+        if self.attrs.contains_key(k) {
+            self.int(k)
+        } else {
+            Ok(default)
+        }
+    }
+
     pub fn int(&self, k: &str) -> Result<i64> {
         match self.attrs.get(k) {
             Some(Attr::Int(v)) => Ok(*v),

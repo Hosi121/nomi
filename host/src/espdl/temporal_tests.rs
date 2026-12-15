@@ -1,51 +1,7 @@
-use super::reader::{Attr, Graph, Node, Tensor, Value};
+use super::reader::{Attr, Graph, Node, Tensor};
+use super::test_graph::{graph, node, run};
 use super::{PlanMode, compile_graph, shape};
 use nomi::qgraph::Model;
-use std::collections::HashMap;
-
-fn node(op: &str, inputs: &[&str], output: &str, attrs: &[(&str, Attr)]) -> Node {
-    let mut attrs: HashMap<_, _> = attrs
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.clone()))
-        .collect();
-    attrs.insert("quant_type".into(), Attr::Text("S8".into()));
-    Node {
-        op: op.into(),
-        name: output.into(),
-        ins: inputs.iter().map(|n| n.to_string()).collect(),
-        outs: vec![output.into()],
-        attrs,
-    }
-}
-
-fn graph<'a>(dims: &[usize], nodes: Vec<Node>, outputs: &[&str]) -> Graph<'a> {
-    let mut vals = HashMap::from([(
-        "x".into(),
-        Value {
-            dims: dims.to_vec(),
-            dtype: 3,
-            exp: 0,
-        },
-    )]);
-    for n in &nodes {
-        // Streaming exports can retain the training sequence length.
-        vals.insert(
-            n.outs[0].clone(),
-            Value {
-                dims: vec![1, 24, 16],
-                dtype: 3,
-                exp: 0,
-            },
-        );
-    }
-    Graph {
-        nodes,
-        outputs: outputs.iter().map(|s| s.to_string()).collect(),
-        constants: HashMap::new(),
-        input: "x".into(),
-        vals,
-    }
-}
 
 fn pool() -> Node {
     node(
@@ -95,15 +51,6 @@ fn classifier<'a>() -> Graph<'a> {
     g
 }
 
-fn run(model: &Model<'_>, input: &[i8]) -> Vec<Vec<i8>> {
-    let mut arena = vec![87; model.arena_bytes()];
-    model.input_mut(&mut arena).unwrap().copy_from_slice(input);
-    model.run(&mut arena).unwrap();
-    (0..model.output_count())
-        .map(|j| model.output(j).unwrap().0.read(&arena).unwrap().to_vec())
-        .collect()
-}
-
 #[test]
 fn causal_average_and_negative_slice_follow_the_actual_frame_count() {
     let input = [3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18];
@@ -125,6 +72,32 @@ fn causal_average_and_negative_slice_follow_the_actual_frame_count() {
             }
         }
     }
+}
+
+#[test]
+fn slice_uses_leading_axes_and_unit_steps_only_when_omitted() {
+    for args in [3, 4, 5] {
+        let mut g = classifier();
+        if args == 3 {
+            // Default axis 0 over a tensor with more than one batch.
+            g.nodes.drain(..2);
+            g.vals.get_mut("x").unwrap().dims = vec![6, 2];
+            g.nodes[0].ins[0] = "x".into();
+        }
+        g.nodes.last_mut().unwrap().ins.truncate(args);
+        let blob = compile_graph(g, "p4", PlanMode::Full, None).unwrap();
+        let model = Model::load(&blob).unwrap();
+        let input = [3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18];
+        let out = run(&model, &input);
+        if args == 3 {
+            assert_eq!(out[0], input[6..]);
+        } else {
+            assert_eq!(out[0], [9, 12, 15, -9, -12, -15]);
+        }
+    }
+    let mut g = classifier();
+    g.nodes.last_mut().unwrap().ins[4] = "t".into();
+    assert!(compile_graph(g, "s3", PlanMode::Full, None).is_err());
 }
 
 #[test]
