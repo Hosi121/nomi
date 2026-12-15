@@ -31,6 +31,16 @@ pub(super) fn broadcast(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
+pub(super) fn slice_bound(index: i64, extent: usize) -> usize {
+    // Exporters use INT64_MAX for an open upper bound, including on
+    // 32-bit hosts. Clamp to the axis before converting to a byte offset.
+    let amount = usize::try_from(index.unsigned_abs()).unwrap_or(usize::MAX);
+    if index < 0 {
+        extent.saturating_sub(amount)
+    } else {
+        extent.min(amount)
+    }
+}
 pub(super) fn geometry(n: &Node) -> Result<([usize; 2], [usize; 2], [usize; 2])> {
     let k = n.ints("kernel_shape")?;
     let s = n.ints("strides")?;
@@ -100,8 +110,10 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     ensure!(
                         x[0] == 1
                             && (x.len() == 4
-                                || (matches!(n.op.as_str(), "Conv" | "DilatedConv")
-                                    && x.len() == 3))
+                                || (matches!(
+                                    n.op.as_str(),
+                                    "Conv" | "DilatedConv" | "AveragePool"
+                                ) && x.len() == 3))
                     );
                     let (height, width, channels) = if x.len() == 4 {
                         (x[1], x[2], x[3])
@@ -109,6 +121,12 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                         (1, x[1], x[2])
                     };
                     let (k, s, p) = geometry(n)?;
+                    if x.len() == 3 {
+                        ensure!(
+                            k[0] == 1 && s[0] == 1 && p[0] == 0,
+                            "invalid temporal geometry"
+                        );
+                    }
                     let (oc, groups) = if matches!(n.op.as_str(), "Conv" | "DilatedConv") {
                         let w = constant(1)?;
                         ensure!(w.dims.len() == 4);
@@ -121,7 +139,9 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                     if n.op == "DilatedConv" {
                         k[1] = k[1]
                             .checked_sub(1)
-                            .and_then(|v| v.checked_mul(n.ints("dilations").ok()?[1] as usize))
+                            .and_then(|v| {
+                                v.checked_mul(usize::try_from(n.ints("dilations").ok()?[1]).ok()?)
+                            })
                             .and_then(|v| v.checked_add(1))
                             .context("dilated kernel")?;
                     }
@@ -299,11 +319,12 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                         .collect();
                 }
                 "SpatialPad" => {
-                    ensure!(x.len() == 4);
                     let p = n.ints("pads")?;
                     ensure!(p.len() == 4);
-                    for i in 0..2 {
-                        y[1 + i] = x[1 + i]
+                    ensure!(x.len() == 4 || (x.len() == 3 && p[0] == 0 && p[2] == 0));
+                    // NWC omits height. Walk from width back to height.
+                    for (i, axis) in (0..2).rev().zip((1..x.len() - 1).rev()) {
+                        y[axis] = x[axis]
                             .checked_add(p[i].try_into()?)
                             .and_then(|v| v.checked_add(usize::try_from(p[i + 2]).ok()?))
                             .context("padded extent")?;
@@ -453,15 +474,18 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
                             && ends.len() == axes.len()
                             && axes.len() == steps.len()
                     );
+                    let mut seen = vec![false; x.len()];
                     for j in 0..starts.len() {
                         let a = axis(axes[j], x.len())?;
                         ensure!(
-                            steps[j] == 1
-                                && starts[j] >= 0
-                                && starts[j] < ends[j]
-                                && starts[j] < x[a] as i64
+                            steps[j] == 1 && !seen[a],
+                            "non-unit step or repeated slice axis"
                         );
-                        y[a] = usize::try_from(ends[j].min(x[a] as i64) - starts[j])?;
+                        seen[a] = true;
+                        let start = slice_bound(starts[j], x[a]);
+                        let end = slice_bound(ends[j], x[a]);
+                        ensure!(start < end);
+                        y[a] = end - start;
                     }
                 }
                 "MatMul" => {

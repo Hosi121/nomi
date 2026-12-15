@@ -7,6 +7,8 @@ mod normalize;
 mod output_split;
 mod reader;
 mod shape;
+#[cfg(test)]
+mod temporal_tests;
 mod tensor;
 mod tiles;
 mod transformer;
@@ -643,7 +645,11 @@ impl Compiler<'_> {
             "SpatialPad" => {
                 let p = n.ints("pads")?;
                 let write = strides(&self.shapes[y])?;
-                let offset = usize::try_from(p[0])? * write[1] + usize::try_from(p[1])? * write[2];
+                let offset = if shape.len() == 3 {
+                    usize::try_from(p[1])? * write[1]
+                } else {
+                    usize::try_from(p[0])? * write[1] + usize::try_from(p[1])? * write[2]
+                };
                 ops.push(Op::Fill {
                     dst,
                     value: n.int("value")?.try_into()?,
@@ -663,7 +669,11 @@ impl Compiler<'_> {
                 ops.push(Op::AveragePool {
                     src,
                     dst,
-                    hwc: conv_hw()?,
+                    hwc: if shape.len() == 3 {
+                        [1, shape[1].try_into()?, shape[2].try_into()?]
+                    } else {
+                        conv_hw()?
+                    },
                     kernel: k.map(|v| v as u32),
                     stride: s.map(|v| v as u32),
                     factor: (1. / elems(&k)? as f32) * 2f32.powi(self.exp(x)? - self.exp(y)?),
@@ -837,7 +847,8 @@ impl Compiler<'_> {
                 let s = strides(&shape)?;
                 let mut offset = 0;
                 for (start, ax) in starts.into_iter().zip(axes) {
-                    offset += usize::try_from(start)? * s[axis(ax, shape.len())?];
+                    let a = axis(ax, shape.len())?;
+                    offset += shape::slice_bound(start, shape[a]) * s[a];
                 }
                 let d = &self.shapes[y];
                 self.add_copy(&mut ops, (x, y), d, &s, &strides(d)?, (offset, 0))?;

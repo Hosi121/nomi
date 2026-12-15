@@ -137,33 +137,44 @@ pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
                 n.ins[0] = scaled;
             }
         }
-        if n.op == "Conv"
+        let temporal = matches!(n.op.as_str(), "Conv" | "AveragePool")
             && n.attrs
                 .get("kernel_shape")
-                .is_some_and(|a| matches!(a,Attr::Ints(k) if k.len()==1))
-        {
-            // A temporal NWC convolution is an NHWC convolution of height one.
-            let w = g
-                .constants
-                .get(n.ins.get(1).context("missing filter")?)
-                .context("constant temporal filter")?;
-            ensure!(w.dims.len() == 3);
-            let mut w = w.clone();
-            w.dims.insert(0, 1);
-            let filter = format!("{}.temporal_filter", n.name);
-            ensure!(!g.constants.contains_key(&filter));
-            g.constants.insert(filter.clone(), w);
-            n.ins[1] = filter;
+                .is_some_and(|a| matches!(a,Attr::Ints(k) if k.len()==1));
+        if temporal {
+            if n.op == "Conv" {
+                // A temporal NWC convolution is an NHWC convolution of height one.
+                let w = g
+                    .constants
+                    .get(n.ins.get(1).context("missing filter")?)
+                    .context("constant temporal filter")?;
+                ensure!(w.dims.len() == 3);
+                let mut w = w.clone();
+                w.dims.insert(0, 1);
+                let filter = format!("{}.temporal_filter", n.name);
+                ensure!(!g.constants.contains_key(&filter) && !g.vals.contains_key(&filter));
+                g.constants.insert(filter.clone(), w);
+                n.ins[1] = filter;
+            } else {
+                ensure!(
+                    matches!(n.attrs.get("ceil_mode"), None | Some(Attr::Int(0))),
+                    "ceil-mode temporal average"
+                );
+                n.attrs
+                    .entry("dilations".into())
+                    .or_insert_with(|| Attr::Ints(vec![1]));
+            }
             for k in ["kernel_shape", "strides", "dilations"] {
                 let v = n.ints(k)?;
-                ensure!(v.len() == 1);
+                ensure!(v.len() == 1 && v[0] > 0);
                 n.attrs.insert(k.into(), Attr::Ints(vec![1, v[0]]));
             }
             if n.ints("dilations")?[1] != 1 {
+                ensure!(n.op == "Conv", "dilated average pool");
                 n.op = "DilatedConv".into();
             }
             let p = n.ints("pads")?;
-            ensure!(p.len() == 2 && p[0] == p[1]);
+            ensure!(p.len() == 2 && p.iter().all(|&n| n >= 0));
             n.attrs
                 .insert("pads".into(), Attr::Ints(vec![0, p[0], 0, p[1]]));
         }
@@ -185,7 +196,10 @@ pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
                 n.op = "Gemm".into();
             }
         }
-        if matches!(n.op.as_str(), "Conv" | "MaxPool" | "AveragePool") {
+        if matches!(
+            n.op.as_str(),
+            "Conv" | "DilatedConv" | "MaxPool" | "AveragePool"
+        ) {
             if n.op == "Conv" && !n.attrs.contains_key("kernel_shape") {
                 let w = n
                     .ins
@@ -206,7 +220,8 @@ pub(super) fn normalize(g: &mut Graph<'_>) -> Result<()> {
                     .entry("pads".into())
                     .or_insert_with(|| Attr::Ints(vec![0; 4]));
                 let pads = n.ints("pads")?;
-                if pads.len() == 4 && pads[..2] != pads[2..] && n.op != "AveragePool" {
+                if pads.len() == 4 && pads[..2] != pads[2..] && (n.op != "AveragePool" || temporal)
+                {
                     // Leave the symmetric part on the kernel, and explicitly
                     // materialize only the extra padding on either side.
                     let h = pads[0].min(pads[2]);
