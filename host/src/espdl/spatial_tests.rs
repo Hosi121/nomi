@@ -231,6 +231,66 @@ fn linear_resize_accepts_the_exported_half_pixel_modes_without_antialiasing() {
 }
 
 #[test]
+fn narrow_pointwise_masks_keep_their_output_width_and_single_scores_stay_compact() {
+    use nomi::qgraph::Op;
+    for (ic, oc, w, aligned) in [
+        (240, 2, 16, true),
+        (256, 1, 17, true),
+        (256, 2, 1, false),
+        (608, 2, 32, false),
+    ] {
+        let filter: Vec<_> = (0..ic * oc).map(|k| ((k * 7 + k / 2) % 9) as u8).collect();
+        let input: Vec<_> = (0..ic * w).map(|i| (i % 17) as i8 - 8).collect();
+        for chip in ["s3", "p4"] {
+            let proj = node(
+                "Conv",
+                &["x", "w"],
+                "y",
+                &[
+                    ("group", Attr::Int(1)),
+                    ("activation", Attr::Text("Linear".into())),
+                    ("kernel_shape", Attr::Ints(vec![1; 2])),
+                    ("strides", Attr::Ints(vec![1; 2])),
+                    ("pads", Attr::Ints(vec![0; 4])),
+                ],
+            );
+            let mut g = graph(&[1, 1, w, ic], vec![proj], &["y"]);
+            g.constants.insert(
+                "w".into(),
+                Tensor {
+                    dtype: 3,
+                    dims: vec![1, 1, ic, oc],
+                    exp: vec![0],
+                    raw: &filter,
+                },
+            );
+            let pack = compile_graph(g, chip, PlanMode::Full, None).unwrap();
+            let model = Model::load(&pack).unwrap();
+            assert_eq!(
+                matches!(
+                    model.operations().next().unwrap().unwrap(),
+                    Op::AlignedConv { .. }
+                ),
+                aligned
+            );
+            let output = run(&model, &input);
+            let mut expected = Vec::new();
+            for x in input.chunks_exact(ic) {
+                for weights in filter.chunks_exact(ic) {
+                    let sum: i32 = x
+                        .iter()
+                        .zip(weights)
+                        .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                        .sum();
+                    expected.push(sum.clamp(-128, 127) as i8);
+                }
+            }
+            assert_eq!(output[0], expected);
+        }
+    }
+}
+
+#[test]
 fn classifier_padding_survives_the_channel_reduction_and_preserves_other_users() {
     use nomi::qgraph::Op;
     for (channels, expose) in [(31, false), (56, true), (1000, false)] {

@@ -565,6 +565,14 @@ impl Compiler<'_> {
                     && hwc[..2] == [1, 1]
                     && ic.is_multiple_of(16)
                     && (9..16).contains(&out);
+                // Amortize the padded filter over at least a vector's worth
+                // of pixels. A single score needs only the compact weights.
+                let narrow_head = [kh, kw] == [1, 1]
+                    && stride == [1, 1]
+                    && hwc[0].saturating_mul(hwc[1]) >= 16
+                    && ic.is_multiple_of(16)
+                    && ic <= nomi::qgraph::PATCH_CAPACITY
+                    && out <= 2;
                 // Direct P4 strips rotate the input at each pixel. Limit the
                 // padded weights to row widths and tails the kernel accepts.
                 let uneven = self.rounding == Rounding::HalfEven
@@ -576,6 +584,7 @@ impl Compiler<'_> {
                 let aligned = !subpixel
                     && groups == 1
                     && (vector_head
+                        || narrow_head
                         || short_tail
                         || uneven
                         || (out <= 16 || rgb || pointwise_tail) && taps <= 144)
