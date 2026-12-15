@@ -86,6 +86,55 @@ fn coord(i: usize, size: usize, target: usize, round: Rounding) -> (usize, usize
         i32::from(round_f32((1. - (p - start as f32)) * 16384., round)),
     )
 }
+
+// For an even power-of-two magnification the horizontal half-pixel phases
+// between adjacent samples are 1, 3, ..., 2s-1 in units of 1/(2s). Vertical
+// coefficients also have denominator 2s. When (2s)^2 divides 16384, none
+// of the four products needs a Q14 correction. Keep both passes unrounded.
+fn resize_narrow(
+    input: &[i8],
+    [h, w, c]: [usize; 3],
+    scale: usize,
+    first: usize,
+    out: &mut [i8],
+    round: Rounding,
+) {
+    let pitch = w * c;
+    let edge = scale / 2 * c;
+    let unit = (scale * 2) as i32;
+    let shift = (unit.trailing_zeros() * 2) as i8;
+    for (row, line) in out.chunks_exact_mut(pitch * scale).enumerate() {
+        let (a, b, weight) = coord(first + row, h, h * scale, round);
+        let top = &input[a * pitch..][..pitch];
+        let bottom = &input[b * pitch..][..pitch];
+        let above = weight >> (14 - shift / 2);
+        let column = |i| i32::from(top[i]) * above + i32::from(bottom[i]) * (unit - above);
+        let (left, rest) = line.split_at_mut(edge);
+        let (middle, right) = rest.split_at_mut(rest.len() - edge);
+        for channel in 0..c {
+            let mut prev = column(channel);
+            let start = requantize(prev * unit, shift, round);
+            for p in left.chunks_exact_mut(c) {
+                p[channel] = start;
+            }
+            for (x, group) in middle.chunks_exact_mut(scale * c).enumerate() {
+                let next = column((x + 1) * c + channel);
+                let step = next - prev;
+                let mut sum = prev * unit + step;
+                for p in group.chunks_exact_mut(c) {
+                    p[channel] = requantize(sum, shift, round);
+                    sum += 2 * step;
+                }
+                prev = next;
+            }
+            let end = requantize(prev * unit, shift, round);
+            for p in right.chunks_exact_mut(c) {
+                p[channel] = end;
+            }
+        }
+    }
+}
+
 impl TensorOp {
     pub(super) fn execute<K: BlockKernel>(
         self,
@@ -160,6 +209,24 @@ impl TensorOp {
                 let [oh, ow] = output.map(|v| v as usize);
                 if x.len() != product(&[h, w, c])? || out.len() != product(&[oh, ow, c])? {
                     return Err(Error::Length);
+                }
+                let scale = ow / w;
+                if c <= 4
+                    && matches!(scale, 2 | 4 | 8 | 16 | 32 | 64)
+                    && w * scale == ow
+                    && h.checked_mul(scale) == Some(oh)
+                    && oh.max(ow) <= 1 << 23
+                {
+                    let input = bytemuck::cast_slice(x);
+                    return executor.run(
+                        backend,
+                        bytemuck::cast_slice_mut(out),
+                        RowWork::new(ow * c, 4),
+                        |_, first, rows| {
+                            resize_narrow(input, [h, w, c], scale, first, rows, round);
+                            Ok(())
+                        },
+                    );
                 }
                 executor.run(
                     backend,

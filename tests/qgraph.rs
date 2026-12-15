@@ -498,6 +498,55 @@ fn bilinear_half_pixel_edges_and_half_even_ties() {
 }
 
 #[test]
+#[cfg(feature = "espdl-transformer")]
+fn narrow_bilinear_rows_match_unrounded_four_tap_interpolation() {
+    use nomi::qgraph::tensor::TensorOp;
+    for (h, w, c, s) in [
+        (1, 1, 1, 2),
+        (3, 5, 2, 4),
+        (5, 1, 4, 8),
+        (1, 4, 3, 16),
+        (2, 3, 2, 32),
+        (2, 2, 1, 64),
+    ] {
+        let (oh, ow) = (h * s, w * s);
+        let n = h * w * c;
+        let mut data = vec![0i8; n + oh * ow * c];
+        for (i, v) in data[..n].iter_mut().enumerate() {
+            *v = (i * 47 + 127) as i8;
+        }
+        let op = Op::Tensor(TensorOp::Bilinear {
+            src: span(0, n as u32),
+            dst: span(n as u32, (oh * ow * c) as u32),
+            hwc: [h as u32, w as u32, c as u32],
+            output: [oh as u32, ow as u32],
+        });
+        let pos = |i: usize, size: usize| {
+            let p = ((i as f32 + 0.5) / s as f32 - 0.5).clamp(0., (size - 1) as f32);
+            let f = p - p.floor();
+            [(p as usize, 1. - f), (p.ceil() as usize, f)]
+        };
+        for round in [Rounding::HalfUp, Rounding::HalfEven] {
+            data[n..].fill(-3);
+            op.execute(&[], round, &mut data).unwrap();
+            for (index, &actual) in data[n..].iter().enumerate() {
+                let mut expected = 0.;
+                for (y, wy) in pos(index / c / ow, h) {
+                    for (x, wx) in pos(index / c % ow, w) {
+                        expected += f32::from(data[(y * w + x) * c + index % c]) * wy * wx;
+                    }
+                }
+                assert_eq!(
+                    actual,
+                    round.to_i8(expected),
+                    "{h}x{w}x{c} scale {s} at {index}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn padded_single_pixel_classifier_exceeds_patch_capacity_and_writes_only_live_lanes() {
     let channels = 1280;
     let mut arena = vec![0i8; channels + 16];
