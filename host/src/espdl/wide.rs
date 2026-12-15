@@ -203,12 +203,11 @@ impl Compiler<'_> {
                     "Relu" => true,
                     v => bail!("unsupported activation {v}"),
                 };
-                // Complete 16-lane INT8 blocks already have exactly the
-                // joined kernel's filter order. Keep wide arithmetic for
-                // unsupported shifts or any possible INT32 overflow.
+                // Only reduce in i32 when every intermediate is bounded,
+                // including bias. Depthwise and dense filters both keep
+                // complete INT8 blocks in tap-major order.
                 if !a16
                     && w8
-                    && groups == 1
                     && hwc[0] == 1
                     && k[0] == 1
                     && p == [0, 0]
@@ -220,25 +219,68 @@ impl Compiler<'_> {
                         let b = i64::from_le_bytes(v.try_into().unwrap());
                         taps as i64 <= (i64::from(i32::MAX) - b.abs()) / 16384
                     })
-                    && let Some((sources, sizes, frames)) =
-                        temporal_views(src, channels, k[1], dilation)
                 {
-                    ensure!(elems(&[frames as usize, oc])? == dst.len as usize);
-                    let compact: Vec<u8> = biases
-                        .chunks_exact(8)
-                        .flat_map(|v| v[..4].iter().copied())
-                        .collect();
-                    return Ok(Some(Op::JoinedPointwise {
-                        sources,
-                        channels: sizes,
-                        upsample: 0,
-                        spatial: [frames, 1],
-                        dst,
-                        weights: self.store(t.raw, 16)?,
-                        bias: self.store(&compact, 4)?,
-                        shifts: self.store(&shifts, 1)?,
-                        lut: relu.then_some(Lookup::RELU),
-                    }));
+                    let compact = || {
+                        biases
+                            .chunks_exact(8)
+                            .flat_map(|v| v[..4].iter().copied())
+                            .collect::<Vec<_>>()
+                    };
+                    let extent = (k[1] - 1)
+                        .checked_mul(dilation)
+                        .and_then(|v| v.checked_add(1))
+                        .context("dilated kernel")?;
+                    if groups == channels && (hwc[1].is_multiple_of(dilation) || extent <= 9) {
+                        let (height, width, kernel, weights) = if hwc[1].is_multiple_of(dilation) {
+                            // A strip of adjacent frames forms one image row.
+                            // Walking vertically reads one in every d frames.
+                            (
+                                hwc[1] / dilation,
+                                dilation,
+                                [k[1], 1],
+                                self.store(t.raw, 16)?,
+                            )
+                        } else {
+                            // A partial last row cannot be reinterpreted. Insert
+                            // zero taps in the small filter, not in every frame.
+                            let mut filter = vec![0; elems(&[oc, extent])?];
+                            for (i, block) in t.raw.chunks_exact(16).enumerate() {
+                                let offset = ((i / k[1]) * extent + (i % k[1]) * dilation) * 16;
+                                filter[offset..][..16].copy_from_slice(block);
+                            }
+                            (1, hwc[1], [1, extent], self.store(&filter, 16)?)
+                        };
+                        return Ok(Some(Op::Conv {
+                            src,
+                            dst,
+                            weights,
+                            bias: self.store(&compact(), 4)?,
+                            shifts: self.store(&shifts, 1)?,
+                            hwc: [height.try_into()?, width.try_into()?, channels.try_into()?],
+                            kernel: kernel.map(|v| v as u32),
+                            pad: [0, 0],
+                            stride: [1, 1],
+                            groups: groups.try_into()?,
+                            lut: relu.then_some(Lookup::RELU),
+                        }));
+                    }
+                    if groups == 1
+                        && let Some((sources, sizes, frames)) =
+                            temporal_views(src, channels, k[1], dilation)
+                    {
+                        ensure!(elems(&[frames as usize, oc])? == dst.len as usize);
+                        return Ok(Some(Op::JoinedPointwise {
+                            sources,
+                            channels: sizes,
+                            upsample: 0,
+                            spatial: [frames, 1],
+                            dst,
+                            weights: self.store(t.raw, 16)?,
+                            bias: self.store(&compact(), 4)?,
+                            shifts: self.store(&shifts, 1)?,
+                            lut: relu.then_some(Lookup::RELU),
+                        }));
+                    }
                 }
                 // Preserve the export's eight-output order when PIE can feed
                 // an entire input window to its signed halfword accumulators.

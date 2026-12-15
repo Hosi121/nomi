@@ -161,3 +161,71 @@ fn invalid_time_geometry_and_slice_bounds_fail_during_import() {
     }
     assert!(compile_graph(g, "p4", PlanMode::Full, None).is_err());
 }
+
+#[test]
+fn dilated_depthwise_convolution_keeps_taps_and_channel_order() {
+    use nomi::qgraph::Op;
+    for (frames, dilation, channels, fast) in [
+        (10, 2, 16, true),
+        (11, 2, 32, true),
+        (12, 3, 32, true),
+        (13, 3, 16, true),
+        (11, 2, 17, false),
+        (14, 5, 16, false),
+    ] {
+        let operator = node(
+            "Conv",
+            &["x", "w"],
+            "y",
+            &[
+                ("group", Attr::Int(channels as i64)),
+                ("activation", Attr::Text("Linear".into())),
+                ("kernel_shape", Attr::Ints(vec![3])),
+                ("strides", Attr::Ints(vec![1])),
+                ("dilations", Attr::Ints(vec![dilation as i64])),
+                ("pads", Attr::Ints(vec![0, 0])),
+            ],
+        );
+        let weights = |ch: usize, tap: usize| ((ch * 3 + tap * 2) % 9) as i32 - 4;
+        let mut raw = Vec::new();
+        for base in (0..channels).step_by(16) {
+            for tap in 0..3 {
+                for ch in base..(base + 16).min(channels) {
+                    raw.push(weights(ch, tap) as u8);
+                }
+            }
+        }
+        let input: Vec<_> = (0..frames * channels)
+            .map(|i| (i * 59 % 255) as u8 as i8)
+            .collect();
+        let expected: Vec<i8> = (0..(frames - 2 * dilation) * channels)
+            .map(|i| {
+                (0..3)
+                    .map(|t| {
+                        i32::from(input[i + t * dilation * channels]) * weights(i % channels, t)
+                    })
+                    .sum::<i32>()
+                    .clamp(-128, 127) as i8
+            })
+            .collect();
+        for chip in ["s3", "p4"] {
+            let mut g = graph(&[1, frames, channels], vec![operator.clone()], &["y"]);
+            g.constants.insert(
+                "w".into(),
+                Tensor {
+                    dims: vec![3, channels, 1],
+                    raw: &raw,
+                    dtype: 3,
+                    exp: vec![0],
+                },
+            );
+            let pack = compile_graph(g, chip, PlanMode::Full, None).unwrap();
+            let model = Model::load(&pack).unwrap();
+            assert_eq!(
+                matches!(model.operations().next().unwrap().unwrap(), Op::Conv { .. }),
+                fast
+            );
+            assert_eq!(run(&model, &input)[0], expected);
+        }
+    }
+}
