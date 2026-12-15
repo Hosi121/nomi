@@ -946,6 +946,12 @@ fn average_channels(
 }
 
 impl Op {
+    /// Initial value for caller-owned slots passed to [Model::prepare].
+    pub const EMPTY: Self = Self::Fill {
+        dst: Span { start: 0, len: 0 },
+        value: 0,
+    };
+
     /// Destination occupied by this operator when its row workers have joined.
     pub fn destination(&self) -> Span {
         use Op::*;
@@ -2236,11 +2242,16 @@ fn notify(mut completed: impl FnMut()) -> impl FnMut(&Op, &[i8]) -> Result<(), E
     }
 }
 
+enum Program<'a> {
+    Pack(&'a [u8]),
+    Ready(&'a [Op]),
+}
+
 // Little-endian header words after magic: arena bytes, input start/len/exponent,
 // output count, operation bytes, weight bytes, target rounding (0 S3, 1 P4).
 pub struct Model<'a> {
     words: &'a [u32],
-    ops: &'a [u8],
+    program: Program<'a>,
     weights: &'a [u8],
     rounding: Rounding,
 }
@@ -2275,7 +2286,7 @@ impl<'a> Model<'a> {
         };
         let model = Self {
             words,
-            ops,
+            program: Program::Pack(ops),
             weights,
             rounding,
         };
@@ -2403,7 +2414,48 @@ impl<'a> Model<'a> {
     }
     /// Decode plan metadata without executing operators or allocating the arena.
     pub fn operations(&self) -> impl Iterator<Item = Result<Op, Error>> + '_ {
-        crate::graph::decode_plan(self.ops)
+        let (bytes, prepared): (&[u8], &[Op]) = match self.program {
+            Program::Pack(bytes) => (bytes, &[]),
+            Program::Ready(ops) => (&[], ops),
+        };
+        crate::graph::decode_plan(bytes).chain(prepared.iter().cloned().map(Ok))
+    }
+
+    /// Required number of [Op] slots. Decodes metadata, without running any kernels.
+    pub fn operation_count(&self) -> Result<usize, Error> {
+        match self.program {
+            Program::Ready(ops) => Ok(ops.len()),
+            Program::Pack(bytes) => {
+                crate::graph::decode_plan::<Op>(bytes).try_fold(0, |n, op| op.map(|_| n + 1))
+            }
+        }
+    }
+
+    /// Decode once into caller-owned slots (initially [Op::EMPTY]). The result
+    /// borrows the original model and the used prefix of the slots. Independent
+    /// streams can share it with separate arenas. On failure slots may have
+    /// changed. ScratchTooSmall reports the required number of slots.
+    pub fn prepare<'b>(&self, slots: &'b mut [Op]) -> Result<Model<'b>, Error>
+    where
+        'a: 'b,
+    {
+        let mut required = 0;
+        for op in self.operations() {
+            let op = op?;
+            if let Some(slot) = slots.get_mut(required) {
+                *slot = op;
+            }
+            required += 1;
+        }
+        let ops = slots
+            .get(..required)
+            .ok_or(Error::ScratchTooSmall { required })?;
+        Ok(Model {
+            words: self.words,
+            program: Program::Ready(ops),
+            weights: self.weights,
+            rounding: self.rounding,
+        })
     }
 
     pub fn run(&self, arena: &mut [i8]) -> Result<(), Error> {
@@ -2498,12 +2550,11 @@ impl<'a> Model<'a> {
             .ok_or(Error::ScratchTooSmall {
                 required: self.arena_bytes(),
             })?;
-        for op in self.operations() {
-            let op = op?;
+        let mut execute = |op: &Op| {
             if matches!(op, Op::Wide(wide::WideOp::StreamingCache { .. })) && !self.is_stateful() {
                 return Err(Error::InvalidModel);
             }
-            if let Op::ReadInput { dst, offset } = &op {
+            if let Op::ReadInput { dst, offset } = op {
                 if !streamed
                     || offset
                         .checked_add(dst.len)
@@ -2519,7 +2570,19 @@ impl<'a> Model<'a> {
             } else {
                 op.execute_with(self.weights, self.rounding, arena, backend, executor)?;
             }
-            completed(&op, arena)?;
+            completed(op, arena)
+        };
+        match self.program {
+            Program::Pack(bytes) => {
+                for op in crate::graph::decode_plan(bytes) {
+                    execute(&op?)?;
+                }
+            }
+            Program::Ready(ops) => {
+                for op in ops {
+                    execute(op)?;
+                }
+            }
         }
         Ok(())
     }

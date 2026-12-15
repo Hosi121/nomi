@@ -316,6 +316,9 @@ fn temporal_caches_survive_arena_reuse_and_reset_independently() {
                 let mut blob = compile_graph(g, "s3", mode, None).unwrap();
                 let model = Model::load(&blob).unwrap();
                 assert!(model.is_stateful());
+                let mut slots = vec![nomi::qgraph::Op::EMPTY; model.operation_count().unwrap()];
+                let prepared = model.prepare(&mut slots).unwrap();
+                assert!(prepared.is_stateful());
                 assert!(!model.streams_input());
                 assert_eq!(model.input_bytes() as usize, frames * 2 * width);
                 let output = model.output(0).unwrap().0;
@@ -328,6 +331,9 @@ fn temporal_caches_survive_arena_reuse_and_reset_independently() {
                 let mut prefixes = [vec![0; 4 * width], vec![0; 4 * width]];
                 for t in 0..10 {
                     for (j, arena) in arenas.iter_mut().enumerate() {
+                        // Share one decoded plan across histories, and resume
+                        // either history with the original mapping.
+                        let model = if t % 3 == 1 { &model } else { &prepared };
                         let x: Vec<i8> = (0..frames * 2 * width)
                             .map(|i| (t * 31 + i + j * 41) as i8)
                             .collect();

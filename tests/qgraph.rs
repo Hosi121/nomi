@@ -354,64 +354,85 @@ fn row_reader_retries_and_checks_each_source_extent_before_calling_back() {
 
     let words = pack(2);
     let model = Model::load(bytemuck::cast_slice(&words)).unwrap();
-    assert_eq!(model.input_bytes(), 5);
-    assert!(model.streams_input());
-    let mut arena = [0; 6];
-    assert_eq!(model.run(&mut arena), Err(Error::ReadFailed));
-    assert_eq!(
-        model.run_from_reader(&mut arena, |offset, dst| {
-            if offset != 0 {
-                return Err(Error::ReadFailed);
-            }
-            dst.fill(9);
-            Ok(())
-        }),
-        Err(Error::ReadFailed)
-    );
-    model
-        .run_from_reader(&mut arena, |offset, dst| {
-            dst.copy_from_slice(&[1, 2, 3, 4, 5][offset..][..dst.len()]);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(arena, [1, 2, 3, 3, 4, 5]);
+    assert_eq!(model.operation_count(), Ok(2));
+    assert!(matches!(
+        model.prepare(&mut [Op::EMPTY]),
+        Err(Error::ScratchTooSmall { required: 2 })
+    ));
+    let mut slots = [const { Op::EMPTY }; 3];
+    let prepared = model.prepare(&mut slots).unwrap();
+    assert_eq!(prepared.operation_count(), Ok(2));
+    assert_eq!(prepared.operations().count(), 2);
+    for model in [&model, &prepared] {
+        assert_eq!(model.input_bytes(), 5);
+        assert!(model.streams_input());
+        let mut arena = [0; 6];
+        assert_eq!(model.run(&mut arena), Err(Error::ReadFailed));
+        assert_eq!(
+            model.run_from_reader(&mut arena, |offset, dst| {
+                if offset != 0 {
+                    return Err(Error::ReadFailed);
+                }
+                dst.fill(9);
+                Ok(())
+            }),
+            Err(Error::ReadFailed)
+        );
+        model
+            .run_from_reader(&mut arena, |offset, dst| {
+                dst.copy_from_slice(&[1, 2, 3, 4, 5][offset..][..dst.len()]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(arena, [1, 2, 3, 3, 4, 5]);
 
-    let mut observed = Vec::new();
-    model
-        .run_observed(
+        let mut observed = Vec::new();
+        model
+            .run_observed(
+                &mut arena,
+                |offset, dst| {
+                    dst.copy_from_slice(&[9, 8, 7, 6, 5][offset..][..dst.len()]);
+                    Ok(())
+                },
+                |dst| {
+                    observed.push(dst.to_vec());
+                    Ok(())
+                },
+                &nomi::qgraph::Portable,
+                &nomi::qgraph::Serial,
+            )
+            .unwrap();
+        assert_eq!(observed, [[9, 8, 7], [7, 6, 5]]);
+        let mut reads = 0;
+        let result = model.run_observed(
             &mut arena,
-            |offset, dst| {
-                dst.copy_from_slice(&[9, 8, 7, 6, 5][offset..][..dst.len()]);
+            |_, dst| {
+                reads += 1;
+                dst.fill(1);
                 Ok(())
             },
-            |dst| {
-                observed.push(dst.to_vec());
-                Ok(())
-            },
+            |_| Err(Error::ReadFailed),
             &nomi::qgraph::Portable,
             &nomi::qgraph::Serial,
-        )
-        .unwrap();
-    assert_eq!(observed, [[9, 8, 7], [7, 6, 5]]);
-    let mut reads = 0;
-    let result = model.run_observed(
-        &mut arena,
-        |_, dst| {
-            reads += 1;
-            dst.fill(1);
-            Ok(())
-        },
-        |_| Err(Error::ReadFailed),
-        &nomi::qgraph::Portable,
-        &nomi::qgraph::Serial,
-    );
-    assert_eq!((result, reads), (Err(Error::ReadFailed), 1));
+        );
+        assert_eq!((result, reads), (Err(Error::ReadFailed), 1));
+    }
+
+    // Metadata can be valid while the serialized plan contains an invalid enum.
+    let mut broken = words.clone();
+    bytemuck::cast_slice_mut::<u32, u8>(&mut broken)[52] = 127;
+    let broken = Model::load(bytemuck::cast_slice(&broken)).unwrap();
+    assert_eq!(broken.operation_count(), Err(Error::InvalidModel));
+    assert!(matches!(
+        broken.prepare(&mut slots),
+        Err(Error::InvalidModel)
+    ));
 
     let bad = pack(u32::MAX);
     let mut calls = 0;
     let result = Model::load(bytemuck::cast_slice(&bad))
         .unwrap()
-        .run_from_reader(&mut arena, |_, _| {
+        .run_from_reader(&mut [0; 6], |_, _| {
             calls += 1;
             Ok(())
         });

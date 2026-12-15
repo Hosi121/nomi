@@ -548,6 +548,22 @@ pub unsafe extern "C" fn nomi_i8_observe_dispatched(
     reader: *const QuantReader,
     observe: Option<extern "C" fn(*const i8, usize)>,
 ) -> i32 {
+    let model = match unsafe { quantized(ptr, len) } {
+        Ok(model) => model,
+        Err(e) => return e,
+    };
+    unsafe { observe_i8(worker, &model, arena, arena_bytes, reader, observe) }
+}
+
+#[cfg(feature = "esp-dual-core")]
+unsafe fn observe_i8(
+    worker: *mut core::ffi::c_void,
+    model: &nomi::qgraph::Model<'_>,
+    arena: *mut i8,
+    arena_bytes: usize,
+    reader: *const QuantReader,
+    observe: Option<extern "C" fn(*const i8, usize)>,
+) -> i32 {
     if reader.is_null()
         || !reader.is_aligned()
         || arena.is_null()
@@ -557,10 +573,6 @@ pub unsafe extern "C" fn nomi_i8_observe_dispatched(
     }
     let (Some(read), Some(observe)) = (quant_read(unsafe { &*reader }), observe) else {
         return -1;
-    };
-    let model = match unsafe { quantized(ptr, len) } {
-        Ok(model) => model,
-        Err(e) => return e,
     };
     let arena = unsafe { slice::from_raw_parts_mut(arena, arena_bytes) };
     let rows = unsafe { rows::DeviceRows::from_raw(worker) };
@@ -587,13 +599,24 @@ unsafe fn run_i8(
     after_op: Option<extern "C" fn()>,
     reader: Option<&QuantReader>,
 ) -> i32 {
-    if arena.is_null() || arena_bytes > isize::MAX as usize {
-        return -1;
-    }
     let m = match unsafe { quantized(ptr, len) } {
         Ok(m) => m,
         Err(e) => return e,
     };
+    unsafe { execute_i8(_worker, &m, arena, arena_bytes, after_op, reader) }
+}
+
+unsafe fn execute_i8(
+    _worker: *mut core::ffi::c_void,
+    m: &nomi::qgraph::Model<'_>,
+    arena: *mut i8,
+    arena_bytes: usize,
+    after_op: Option<extern "C" fn()>,
+    reader: Option<&QuantReader>,
+) -> i32 {
+    if arena.is_null() || arena_bytes > isize::MAX as usize {
+        return -1;
+    }
     let backend = quant_backend();
     let arena = unsafe { slice::from_raw_parts_mut(arena, arena_bytes) };
     let completed = || {
@@ -621,6 +644,7 @@ mod llm;
     any(target_arch = "xtensa", target_arch = "riscv32")
 ))]
 mod pie;
+mod plan;
 
 #[cfg(feature = "video")]
 mod video;

@@ -64,6 +64,18 @@ typedef struct {
 int32_t nomi_i8_run_from_reader(const uint8_t *model, size_t bytes, int8_t *arena,
                                 size_t arena_bytes, const nomi_i8_reader_t *reader, void (*after_op)(void));
 
+// Optional reusable decoded plan. Query the size and allocate that many
+// 16-byte-aligned bytes (PSRAM is fine). Keep both the mapped model and the
+// initialized storage immutable and at the same addresses until the last run
+// returns. Only a successful init yields a plan. No destructor is needed.
+// Each simultaneous run or independent stream needs its own initialized
+// arena. Pass a null reader for resident input already in the arena.
+typedef struct nomi_i8_plan nomi_i8_plan_t;
+int32_t nomi_i8_plan_size(const uint8_t *model, size_t bytes, size_t *plan_bytes);
+int32_t nomi_i8_plan_init(const uint8_t *model, size_t bytes, nomi_i8_plan_t *plan, size_t plan_bytes);
+int32_t nomi_i8_run_plan(const nomi_i8_plan_t *plan, int8_t *arena, size_t arena_bytes,
+                         const nomi_i8_reader_t *reader, void (*after_op)(void));
+
 // CONFIG_NOMI_DUAL_CORE. Create on the inference task; the persistent worker
 // is pinned to the opposite core and reserves a 4096-byte stack. Independent
 // callers can share a worker. Inference callbacks run on the caller. Do not
@@ -86,6 +98,13 @@ int32_t nomi_i8_run_dual(nomi_worker_t *worker, const uint8_t *model, size_t byt
 int32_t nomi_i8_run_dual_from_reader(nomi_worker_t *worker, const uint8_t *model, size_t bytes,
                                     int8_t *arena, size_t arena_bytes, const nomi_i8_reader_t *reader,
                                     void (*after_op)(void));
+int32_t nomi_i8_run_plan_dual(nomi_worker_t *worker, const nomi_i8_plan_t *plan,
+                             int8_t *arena, size_t arena_bytes, const nomi_i8_reader_t *reader,
+                             void (*after_op)(void));
+// Same replay and callback contract as nomi_i8_observe.
+int32_t nomi_i8_observe_plan(nomi_worker_t *worker, const nomi_i8_plan_t *plan,
+                             int8_t *arena, size_t arena_bytes, const nomi_i8_reader_t *reader,
+                             void (*observe)(const int8_t *, size_t));
 // A null reader uses the resident CHW input. All hooks execute on the caller.
 typedef struct {
     void *user;
