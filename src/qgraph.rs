@@ -1166,6 +1166,25 @@ impl Op {
                 };
                 // S3 dense 1×1 and 3×3 records can append a weight-energy limit to
                 // each sixteen bias words. Original packs have only bias words.
+                // A dense vector may append one shared, weight-certified
+                // number of tiles per zero-initialized partial. Strip it
+                // before partitioning the filters. Earlier readers reject
+                // this record count, and older packs keep their input scan.
+                let (bias, spill) = if bias.len().checked_sub(oc) == Some(oc / 16 + 1) {
+                    let (&interval, records) = bias.split_last().ok_or(Error::InvalidShape)?;
+                    if !oc.is_multiple_of(16)
+                        || [h, w, kh, kw] != [1; 4]
+                        || pad != [0, 0]
+                        || stride != [1, 1]
+                        || !ic.is_multiple_of(16)
+                        || !(1..=(ic / 16).min(4095)).contains(&(interval as usize))
+                    {
+                        return Err(Error::InvalidShape);
+                    }
+                    (records, Some(interval as usize))
+                } else {
+                    (bias, None)
+                };
                 let has_limits = bias.len() != oc;
                 if has_limits
                     && !(rounding == Rounding::HalfUp
@@ -1376,7 +1395,7 @@ impl Op {
                     let taps = kh * kw * ig;
                     let input_limit =
                         if [h, w, kh, kw] == [1; 4] && [py, px] == [0, 0] && groups == 1 {
-                            backend.input_tile_limit(x)
+                            spill.or_else(|| backend.input_tile_limit(x))
                         } else {
                             None
                         };

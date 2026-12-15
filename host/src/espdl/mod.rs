@@ -628,10 +628,16 @@ impl Compiler<'_> {
                     && ic.is_multiple_of(16)
                     && out.is_multiple_of(16)
                 {
-                    self.store(
-                        &energy::bias_records(b, &packed, &shifts, pointwise_limit),
-                        4,
-                    )?
+                    let mut records = energy::bias_records(b, &packed, &shifts, pointwise_limit);
+                    if pointwise_limit
+                        && hwc[..2] == [1, 1]
+                        && pad == [0, 0]
+                        && stride == [1, 1]
+                        && ic >= 256
+                    {
+                        energy::add_spill_interval(&mut records, &packed, ic);
+                    }
+                    self.store(&records, 4)?
                 } else {
                     self.store(b, 4)?
                 };

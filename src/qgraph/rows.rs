@@ -84,9 +84,14 @@ mod tests {
 
     #[test]
     fn single_pixel_filters_split_only_at_complete_packed_records() {
-        for (channels, outputs, limits) in [(32, 32, false), (17, 48, false), (1536, 80, true)] {
+        for (channels, outputs, limits, spill) in [
+            (32, 32, false, None),
+            (17, 48, false, None),
+            (1536, 80, true, None),
+            (1536, 80, true, Some(1)),
+        ] {
             let record = 16 + usize::from(limits);
-            let bias_words = outputs / 16 * record;
+            let bias_words = outputs / 16 * record + usize::from(spill.is_some());
             let weights = channels * outputs;
             let mut words = vec![0u32; bias_words + (weights + outputs).div_ceil(4)];
             for (i, value) in words[..bias_words].iter_mut().enumerate() {
@@ -95,6 +100,9 @@ mod tests {
                 } else {
                     (i as i32 * 983 - 27013) as u32
                 };
+            }
+            if let Some(interval) = spill {
+                words[bias_words - 1] = interval;
             }
             let data: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
             let start = bias_words * 4;
@@ -129,6 +137,15 @@ mod tests {
                 op.execute_with(data, round, &mut input, &Portable, &Threads)
                     .unwrap();
                 assert_eq!(input, expected);
+                if spill.is_some() {
+                    for invalid in [0u32, channels as u32 / 16 + 1, u32::MAX] {
+                        data[start - 4..start].copy_from_slice(&invalid.to_le_bytes());
+                        assert_eq!(
+                            op.execute(data, round, &mut input),
+                            Err(Error::InvalidShape)
+                        );
+                    }
+                }
             }
         }
     }

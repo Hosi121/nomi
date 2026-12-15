@@ -83,13 +83,18 @@ impl Cases {
             (128, 128, false, 0),
             (1024, 64, false, 0),
             (1536, 80, !even, 0),
+            (784, 80, !even, 0),
             (1536, 64, false, 1),
         ] {
             let src = self.region(ic, skew);
             let dst = self.region(oc, 0);
+            let certified = extended && ic == 784;
             let weights = self.constant(
                 &(0..ic * oc)
-                    .map(|i| ((i * 37) ^ (i / 31)) as u8)
+                    .map(|i| {
+                        let w = ((i * 37) ^ (i / 31)) as i8;
+                        if certified { (w >> 3) as u8 } else { w as u8 }
+                    })
                     .collect::<Vec<_>>(),
             );
             let mut records = Vec::new();
@@ -98,6 +103,11 @@ impl Cases {
                 if extended && i % 16 == 15 {
                     records.extend_from_slice(&0u32.to_le_bytes());
                 }
+            }
+            if certified {
+                // 15 tiles * 16 inputs * 16 max weight * 128 fit 20 bits.
+                // 49 input tiles include a short final interval.
+                records.extend_from_slice(&15u32.to_le_bytes());
             }
             let bias = self.constant(&records);
             let shifts = self.constant(&(0..oc).map(|i| (10 + i % 8) as u8).collect::<Vec<_>>());
