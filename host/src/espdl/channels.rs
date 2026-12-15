@@ -47,7 +47,7 @@ fn compatible(g: &Graph<'_>, shapes: &Shapes, n: &Node) -> bool {
                 _ => false,
             }
         }
-        "MaxPool" => n.ins.len() == 1,
+        "MaxPool" | "GlobalAveragePool" => n.ins.len() == 1,
         _ => byte_lookup(g, n),
     }
 }
@@ -66,14 +66,29 @@ pub(super) fn align(g: &mut Graph<'_>, shapes: &mut Shapes) -> Result<()> {
     // Short eight-lane tails have dedicated kernels. On wider maps,
     // padding also unlocks the dense projections before and after them.
     let candidates: Vec<_> = g.nodes.iter().map(|n| compatible(g, shapes, n)).collect();
+    // A partial classifier vector also makes the *whole* pixel stride
+    // unaligned. Keep its padding through the independent channel sums so
+    // that trimming copies one vector of scores, not a complete feature map.
+    let pooled: HashSet<_> = g
+        .nodes
+        .iter()
+        .zip(&candidates)
+        .filter(|(n, ok)| **ok && n.op == "GlobalAveragePool")
+        .map(|(n, _)| &n.ins[0])
+        .collect();
     let mut selected = HashSet::new();
     for (n, &ok) in g.nodes.iter().zip(&candidates) {
-        if ok && n.op == "Conv" && n.int("group")? > 1 {
+        if !ok || n.op != "Conv" {
+            continue;
+        }
+        if n.int("group")? > 1 {
             let x = &n.ins[0];
             let c = shapes[x][3];
             if can_widen(c) && (c >= 48 || !c.is_multiple_of(8)) {
                 selected.insert(x.clone());
             }
+        } else if pooled.contains(&n.outs[0]) && can_widen(shapes[&n.outs[0]][3]) {
+            selected.insert(n.outs[0].clone());
         }
     }
     if selected.is_empty() {

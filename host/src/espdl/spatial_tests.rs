@@ -231,6 +231,57 @@ fn linear_resize_accepts_the_exported_half_pixel_modes_without_antialiasing() {
 }
 
 #[test]
+fn classifier_padding_survives_the_channel_reduction_and_preserves_other_users() {
+    use nomi::qgraph::Op;
+    for (channels, expose) in [(31, false), (56, true), (1000, false)] {
+        let nodes = vec![
+            node("Relu", &["x"], "r", &[]),
+            node("Concat", &["x", "r"], "c", &[("axis", Attr::Int(3))]),
+            node(
+                "Conv",
+                &["c", "w"],
+                "z",
+                &[
+                    ("group", Attr::Int(1)),
+                    ("activation", Attr::Text("Relu".into())),
+                    ("kernel_shape", Attr::Ints(vec![1; 2])),
+                    ("strides", Attr::Ints(vec![1; 2])),
+                    ("pads", Attr::Ints(vec![0; 4])),
+                ],
+            ),
+            node("GlobalAveragePool", &["z"], "y", &[]),
+        ];
+        let weights: Vec<_> = (0..32 * channels)
+            .map(|i| ((i * 3 + i / 9) % 13) as u8)
+            .collect();
+        let input: Vec<_> = (0..6 * 16).map(|i| (i * 7 % 23) as i8 - 15).collect();
+        for chip in ["s3", "p4"] {
+            let compile = |mode| {
+                let outputs: &[_] = if expose { &["z", "y"] } else { &["y"] };
+                let mut g = graph(&[1, 2, 3, 16], nodes.clone(), outputs);
+                g.constants.insert(
+                    "w".into(),
+                    Tensor {
+                        dtype: 3,
+                        dims: vec![1, 1, 32, channels],
+                        exp: vec![-3],
+                        raw: &weights,
+                    },
+                );
+                compile_graph(g, chip, mode, None).unwrap()
+            };
+            let (full, small) = (compile(PlanMode::Full), compile(PlanMode::Small));
+            let (full, small) = (Model::load(&full).unwrap(), Model::load(&small).unwrap());
+            let outputs = run(&full, &input);
+            assert_eq!(outputs, run(&small, &input));
+            assert_eq!(outputs.last().unwrap().len(), channels);
+            assert!(full.operations().any(|op| matches!(op.unwrap(),
+                Op::GlobalAverage { dst, .. } if dst.len as usize == channels.next_multiple_of(16))));
+        }
+    }
+}
+
+#[test]
 fn private_channel_padding_preserves_fanout_and_crosses_the_last_filter_block() {
     use nomi::qgraph::Op;
     for (ic, c, oc) in [(24, 58, 116), (16, 37, 17), (64, 116, 64), (16, 232, 48)] {
