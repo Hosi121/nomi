@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import re
@@ -88,12 +89,53 @@ def speedup(total, part):
     return total / (total - part / 2)
 
 
-def compare_inputs(before, after, allow_model_change=False):
+def interactive_budgets(before, after, paths):
+    """Authenticate the original requests. Only the four-byte RAM budget may differ."""
+    for key in ("firmware_sha256", "emulator_sha256", "sdkconfig_sha256"):
+        if not before.get(key) or before[key] != after.get(key):
+            raise ValueError(f"interactive comparison needs identical {key}")
+    requests = []
+    budgets = []
+    for report, path in zip((before, after), paths, strict=True):
+        data = path.read_bytes()
+        if (
+            report["model"] != "promptsam"
+            or len(data) != report["bytes"]["input.bin"]
+            or hashlib.sha256(data).hexdigest() != report["sha256"]["input.bin"]
+            or data[:8] != b"ESAMSEQ1"
+            or data[16:24] not in (b"ESAMEMB1", b"ESAMEMS1")
+        ):
+            raise ValueError("expected the original interactive EfficientSAM input.bin")
+        count = int.from_bytes(data[8:12], "little")
+        if count < 2:
+            raise ValueError("need at least two prompts to compare reuse")
+        for sample in report["samples"]:
+            stages = sample.get("stages", {})
+            if (
+                stages.get("first_query", {}).get("visits") != 1
+                or stages.get("next_query", {}).get("visits") != count - 1
+            ):
+                raise ValueError("incomplete query timing counters")
+        requests.append((data[:12], data[16:]))
+        budgets.append(int.from_bytes(data[12:16], "little"))
+    if requests[0] != requests[1]:
+        raise ValueError("interactive requests differ outside the reuse budget")
+    return budgets
+
+
+def compare_inputs(before, after, allow_model_change=False, prompt_inputs=None):
     for key in ("model", "chip", "emulator_sha256", "sdkconfig_sha256", "options"):
         if before.get(key) != after.get(key):
             raise ValueError(f"baseline uses a different {key}")
+    budgets = None
+    if prompt_inputs is not None:
+        if allow_model_change:
+            raise ValueError("reuse comparisons require the original model")
+        budgets = interactive_budgets(before, after, prompt_inputs)
     for key in ("sha256", "bytes"):
         for name in ("input.bin", "output.bin", "cache.bin"):
+            if budgets and name == "input.bin":
+                continue
             if before[key].get(name) != after[key].get(name):
                 raise ValueError(f"baseline differs in {name}")
     if any(
@@ -108,6 +150,16 @@ def compare_inputs(before, after, allow_model_change=False):
         )
     if not after.get("emulator_sha256") or not after.get("sdkconfig_sha256"):
         print("Warning: emulator or SDK configuration identity unavailable.")
+    return budgets
+
+
+def query_times(report, cores):
+    """Median across boots of the first response and of each boot's mean follow-up."""
+    runs = [s["stages"] for s in report["samples"] if s["cores"] == cores]
+    return {
+        name: statistics.median(run[name]["elapsed_us"] / run[name]["visits"] for run in runs)
+        for name in ("first_query", "next_query")
+    }
 
 
 def phase_rows(sample, other):
@@ -149,7 +201,7 @@ def overview(report, cores):
     }
 
 
-def export_html(path, report, baseline, modes, raw, raw_baseline):
+def export_html(path, report, baseline, modes, raw, raw_baseline, budgets=None):
     def identity(source, checked):
         return {
             "checked": checked,
@@ -184,6 +236,11 @@ def export_html(path, report, baseline, modes, raw, raw_baseline):
                 "phases": phases,
             }
         )
+        if budgets:
+            data["profiles"][-1]["reuse"] = [
+                {"bytes": size, **query_times(source, cores)}
+                for source, size in zip((baseline, report), budgets, strict=True)
+            ]
     text = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     with path.open("x", encoding="utf-8") as stream:
@@ -258,6 +315,10 @@ def main():
         "report", type=Path, help="benchmark JSON or raw capture directory"
     )
     parser.add_argument("--baseline", type=Path, help="compare matching requests")
+    parser.add_argument(
+        "--prompt-inputs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+        help="verify two original ESAMSEQ1 input.bin files and compare reuse budgets",
+    )
     parser.add_argument("--cores", type=int, choices=(1, 2))
     parser.add_argument(
         "--html",
@@ -287,6 +348,8 @@ def main():
         parser.error("expected a nonnegative heap limit")
     if args.allow_model_change and not args.baseline:
         parser.error("--allow-model-change needs --baseline")
+    if args.prompt_inputs and not args.baseline:
+        parser.error("--prompt-inputs needs --baseline")
     limit = args.max_regression_pct
     if limit is not None and (
         not args.baseline or not math.isfinite(limit) or limit < 0
@@ -298,8 +361,9 @@ def main():
         report = load(args.report)
         baseline = load(args.baseline) if args.baseline else None
         modes = {s["cores"] for s in report["samples"]}
+        budgets = None
         if baseline:
-            compare_inputs(baseline, report, args.allow_model_change)
+            budgets = compare_inputs(baseline, report, args.allow_model_change, args.prompt_inputs)
             if not args.cores and modes != {s["cores"] for s in baseline["samples"]}:
                 raise ValueError("core sets differ, choose a shared --cores value")
         rows = []
@@ -307,6 +371,14 @@ def main():
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if budgets:
+                print("Matched prompts and model, median of per-boot response times")
+                for source, size in zip((baseline, report), budgets, strict=True):
+                    times = query_times(source, mode)
+                    print(
+                        f"Reuse budget {size:,} B | first {times['first_query'] / 1000:.3f} ms | "
+                        f"mean follow-up {times['next_query'] / 1000:.3f} ms"
+                    )
             rows.extend(phases)
             peak = max(
                 s["peak_rust_heap"] for s in report["samples"] if s["cores"] == mode
@@ -335,6 +407,7 @@ def main():
                 selected,
                 args.report.is_dir(),
                 bool(args.baseline and args.baseline.is_dir()),
+                budgets,
             )
         if failures:
             raise ValueError(", ".join(failures))

@@ -491,6 +491,31 @@ python3 tools/profile_sd.py target/depth-after --baseline target/depth-before \
 - 速度の判定には起動ごとの経過時間の中央値を使う。工程の内訳は、変更前後それぞれで中央値に最も近い1回を選ぶ。`--max-heap-bytes` は比較対象のコア数で計測した変更版の全回を検査する。対象は Rust の生存中の割り当てで、RTOS スタックは含まない。
 - 入力、キャッシュ、ホスト出力、チップ、エミュレータ、SDK 設定、モデルのビルドオプションを揃える。モデルの格納形式を変えた比較だけは `--allow-model-change` でアーカイブの違いを明示する。JSON 単体を指定した場合は集計値を検査できる。ログと出力まで再検証するには記録ディレクトリを指定する。
 
+### 同じ画像に続けて指示したときの応答時間
+
+[EfficientSAM の例](../models/README.md#efficientsam-ti-and-s) で、同じ画像と指示から
+保持上限が 0 B と 4 MiB の逐次入力を作る。両方とも同じ `promptsam` 用の
+I/O 計測付きファームを使う。
+
+```sh
+d=target/promptsam-run
+for bytes in 0 4194304; do
+  python3 tools/bench_model_sd.py promptsam "$d/clicks-$bytes" esp32s3 target/models/build-esp32s3 \
+    --cores 2 --rounds 3 --capture "target/responses-$bytes" > "target/responses-$bytes.json"
+done
+python3 tools/profile_sd.py target/responses-4194304 --baseline target/responses-0 \
+  --prompt-inputs "$d/clicks-0/input.bin" "$d/clicks-4194304/input.bin" \
+  --max-heap-bytes 8388608 --html target/responses.html
+```
+
+`--prompt-inputs` には比較元、変更後の順に計測時の入力ファイルを渡す。
+ファームとモデルの一致、各入力のハッシュ、`ESAMSEQ1` の保持上限 4 バイト以外の
+完全一致、指示数と応答回数を検査する。指示は 2 件以上必要。
+初回と、起動ごとの 2 件目以降の平均について、それぞれ起動間の中央値を示す。
+応答時間には指示の読み取りからマスクの書き込みまでが入る。画像特徴の読み出しや
+保持領域の確保は全体時間にだけ含める。まとめて処理する入力では従来どおり
+デコーダーの各工程を計測する。
+
 ## 複数モデルの順位
 
 ```sh

@@ -1,6 +1,7 @@
 """Rebuild SD measurements from the actual boot logs and output bytes."""
 
 import csv
+import hashlib
 import io
 import json
 import subprocess
@@ -28,6 +29,45 @@ I (20) nomi: model output ready
 
 
 class Captures(unittest.TestCase):
+    def test_interactive_comparison_authenticates_everything_except_the_budget(self):
+        def request(budget, payload=b"points"):
+            data = b"ESAMSEQ1" + (3).to_bytes(4, "little") + budget.to_bytes(4, "little") + b"ESAMEMB1" + payload
+            path = self.root / str(budget)
+            path.write_bytes(data)
+            return path, {
+                "model": "promptsam", "chip": "esp32p4",
+                "sdkconfig_sha256": "a" * 64, "emulator_sha256": "b" * 64,
+                "firmware_sha256": "c" * 64,
+                "sha256": {"model.bin": "d" * 64, "input.bin": hashlib.sha256(data).hexdigest(), "output.bin": "e" * 64},
+                "bytes": {"model.bin": 64, "input.bin": len(data), "output.bin": 12},
+                "samples": [
+                    {"cores": 2, "stages": {
+                        "first_query": {"visits": 1, "elapsed_us": 103},
+                        "next_query": {"visits": 2, "elapsed_us": duration},
+                    }} for duration in (81, 90, 190)
+                ],
+            }
+
+        a, before = request(0)
+        b, after = request(1024)
+        with self.assertRaisesRegex(ValueError, "input.bin"):
+            profile.compare_inputs(before, after)
+        self.assertEqual(profile.compare_inputs(before, after, prompt_inputs=[a, b]), [0, 1024])
+        self.assertEqual(profile.query_times(after, 2), {"first_query": 103, "next_query": 45})
+        with self.assertRaisesRegex(ValueError, "original interactive"):
+            profile.compare_inputs(before, after, prompt_inputs=[b, a])
+        c, changed = request(2048, b"POINTS")
+        with self.assertRaisesRegex(ValueError, "outside"):
+            profile.compare_inputs(before, changed, prompt_inputs=[a, c])
+        for field in ("firmware_sha256", "sdkconfig_sha256", "emulator_sha256"):
+            with self.assertRaises(ValueError):
+                profile.compare_inputs(before, {**after, field: "f" * 64}, prompt_inputs=[a, b])
+        with self.assertRaises(ValueError):
+            profile.compare_inputs(before, after, True, [a, b])
+        after["samples"][1]["stages"]["next_query"]["visits"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            profile.compare_inputs(before, after, prompt_inputs=[a, b])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

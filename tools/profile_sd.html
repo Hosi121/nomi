@@ -107,6 +107,11 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
   </dl>
 </article>
 <section id="setup" hidden>工程の時間を記録するには、ファームウェアを <code>NOMI_MODEL_IO_PROFILE=ON</code> でビルドして再計測してください。</section>
+<section id="queries" hidden>
+  <h3>同じ画像への応答時間 <span class="muted">1 件ずつ入力</span></h3>
+  <div id="responses" class="scroll" tabindex="0" role="region" aria-label="保持用メモリと応答時間"></div>
+  <p class="note">画像特徴、指示の順序、モデル、ファームは同一です。各指示の読み込みからマスクの書き出しまでを集計しています。初回は画像特徴の読み込みと領域確保を除きます。2 件目以降は起動ごとに平均し、各列に起動間の中央値を示しています。</p>
+</section>
 <div class="workspace" id="breakdown">
   <section>
     <div class="line"><h3>工程別の所要時間</h3>
@@ -306,6 +311,13 @@ function display(p) {
   show("ioNote", io === null ? "記録なし" : "代表回で " + time(io));
   show("heap", digits(Math.max(...now.boots.map(r => r.peak_rust_heap)) / 1048576, 2, " MiB"));
   show("heapNote", "全起動を対象に集計");
+  byId("queries").hidden = !p.reuse;
+  if (p.reuse) {
+    table("responses", ["条件", "追加メモリ上限 B", "初回 ms", "2 件目以降 ms/件"],
+      p.reuse.map((r, i) => ({
+        values: [i ? "今回" : "変更前", format(r.bytes), ms(r.first_query), ms(r.next_query)],
+      })));
+  }
   show("rounds", "今回の代表回は " + now.round + " 回目、" + time(sample.elapsed_us) + "。" +
     (before ? "変更前は " + before.round + " 回目、" + time(representative(before).elapsed_us) + "。" : ""));
   byId("sort").lastElementChild.disabled = !before;
