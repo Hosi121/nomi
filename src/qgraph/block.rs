@@ -313,7 +313,7 @@ impl GatheredBlock<'_> {
                 && matches!(i.channels % 16, 1 | 3));
         let fast_rows = i.width >= kw
             && i.height >= kh
-            && (odd || matches!((kh, kw, i.channels), (3, 3, 3 | 8 | 16 | 24)));
+            && (odd || matches!((kh, kw, i.channels), (3, 3, 1 | 3 | 8 | 16 | 24)));
         let inner_start = px.div_ceil(sx).min(o.width);
         let inner_end = if fast_rows {
             ((i.width + px - kw) / sx + 1).min(o.width)
@@ -340,12 +340,12 @@ impl GatheredBlock<'_> {
                     let direct_output = if odd {
                         matches!(lanes, 1 | 3 | 16)
                     } else {
-                        let rgb = i.channels == 3
+                        let image = matches!(i.channels, 1 | 3)
                             && o.channels.is_multiple_of(8)
                             && matches!(lanes, 8 | 16);
                         let pair = matches!((i.channels, o.channels), (8, 16) | (16, 8));
                         let align = if o.channels % 16 == 8 { 8 } else { lanes };
-                        (rgb || pair) && (cells.as_ptr() as usize).is_multiple_of(align)
+                        (image || pair) && (cells.as_ptr() as usize).is_multiple_of(align)
                     };
                     if direct_output && self.input.as_ptr() as usize & 15 == 0 {
                         // The last row starts at the highest address. Each
@@ -379,6 +379,9 @@ impl GatheredBlock<'_> {
                     if !odd || kh == 7 {
                         let patch = &mut work[..self.padded];
                         match kw * i.channels {
+                            3 => gather_rows::<3, 3>(
+                                input, pitch, step, cells, o.channels, patch, visit,
+                            ),
                             9 => gather_rows::<9, 3>(
                                 input, pitch, step, cells, o.channels, patch, visit,
                             ),
@@ -1256,6 +1259,10 @@ mod tests {
         let input =
             super::super::Aligned(core::array::from_fn::<_, { 19 * 21 * 16 }, _>(|i| i as i8));
         for (ic, oc, first_channel) in [
+            (1, 8, 0),
+            (1, 16, 0),
+            (1, 24, 0),
+            (1, 24, 16),
             (3, 8, 0),
             (3, 16, 0),
             (3, 24, 0),
@@ -1292,10 +1299,12 @@ mod tests {
                     let len = spec.output().elements().unwrap();
                     let sum = |x: &[i8]| x.iter().fold(0i8, |s, &v| s.wrapping_add(v));
                     block.visit_patches(&mut expected.0[..len], |patch, out| out.fill(sum(patch)));
-                    block.visit_with_lane_strips(
+                    let mut direct = false;
+                    block.visit_with_kernel_strips(
                         &mut actual.0[..len],
-                        |run, channels, pitch, lanes, cells| {
-                            assert_eq!((channels, pitch), (ic, oc));
+                        |run, shape, pitch, lanes, cells| {
+                            direct = true;
+                            assert_eq!((shape, pitch), ([3, 3, ic], oc));
                             assert_eq!(lanes, (oc - first_channel).min(16));
                             assert_eq!((cells.len() - 1) % pitch + 1, lanes);
                             for (pixel, out) in cells.chunks_mut(oc).enumerate() {
@@ -1315,6 +1324,9 @@ mod tests {
                         },
                         |patch, out| out.fill(sum(patch)),
                     );
+                    // Column zero touches padding. Column one starts at
+                    // stride - 1 and needs three complete input pixels.
+                    assert_eq!(direct, width >= stride + 2, "{ic}→{oc}, {width}/{stride}");
                     assert_eq!(expected.0[..len], actual.0[..len]);
                 }
             }

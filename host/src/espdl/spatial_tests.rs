@@ -408,6 +408,66 @@ fn linear_resize_accepts_the_exported_half_pixel_modes_without_antialiasing() {
 }
 
 #[test]
+fn image_stems_preserve_the_final_eight_filters_in_a_partial_vector() {
+    use nomi::qgraph::Op;
+    for ic in [1usize, 3] {
+        let taps = 9 * ic;
+        // ESP-DL interleaves complete blocks by tap, then stores the last
+        // eight filters individually. Exercise both parts with signed data.
+        let weight = |tap: usize, ch: usize| ((tap * 3 + ch * 5 + ch / 6) % 11) as i8 - 5;
+        let mut raw = Vec::new();
+        for tap in 0..taps {
+            raw.extend((0..16).map(|ch| weight(tap, ch) as u8));
+        }
+        for ch in 16..24 {
+            raw.extend((0..taps).map(|tap| weight(tap, ch) as u8));
+        }
+        let input: Vec<_> = (0..taps).map(|i| (i % 7) as i8 - 3).collect();
+        let expected: Vec<_> = (0..24)
+            .map(|ch| {
+                input
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| i32::from(x) * i32::from(weight(i, ch)))
+                    .sum::<i32>()
+                    .clamp(-128, 127) as i8
+            })
+            .collect();
+        let op = node(
+            "Conv",
+            &["x", "w"],
+            "y",
+            &[
+                ("group", Attr::Int(1)),
+                ("activation", Attr::Text("Linear".into())),
+                ("kernel_shape", Attr::Ints(vec![3; 2])),
+                ("strides", Attr::Ints(vec![1; 2])),
+                ("pads", Attr::Ints(vec![0; 4])),
+            ],
+        );
+        let mut g = graph(&[1, 3, 3, ic], vec![op], &["y"]);
+        g.constants.insert(
+            "w".into(),
+            Tensor {
+                dtype: 3,
+                dims: vec![3, 3, ic, 24],
+                exp: vec![0],
+                raw: &raw,
+            },
+        );
+        for chip in ["s3", "p4"] {
+            let pack = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+            let model = Model::load(&pack).unwrap();
+            assert!(matches!(
+                model.operations().next().unwrap().unwrap(),
+                Op::AlignedConv { .. }
+            ));
+            assert_eq!(run(&model, &input)[0], expected);
+        }
+    }
+}
+
+#[test]
 fn narrow_pointwise_masks_keep_their_output_width_and_single_scores_stay_compact() {
     use nomi::qgraph::Op;
     for (ic, oc, w, aligned) in [

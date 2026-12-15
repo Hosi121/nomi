@@ -1721,7 +1721,7 @@ nomi_rne_end nomi_scale_i8
 
 #include "rgb_rows.inc"
 
-.macro nomi_rgb_strip name, store
+.macro nomi_rgb_strip name, store, bytes=9
 nomi_rne_begin \name
     lw t3, 0(a1)
     lw t2, 4(a1)
@@ -1738,7 +1738,7 @@ nomi_rne_begin \name
     mv a4, t3
     mv a2, t6
     mv a5, t2
-    nomi_rgb_rows esp, a4, a5, a2, q6, q7
+    nomi_rgb_rows esp, a4, a5, a2, q6, q7, \bytes
     esp.srcmb.s8.q.qacc q0, q3, 1
     nomi_fused_lut
     .if \store == 16
@@ -1785,7 +1785,7 @@ nomi_rne_begin \name
             nomi_repeat_bias
             mv a4, t3
             mv a2, t6
-            nomi_rgb_rows esp, a4, a5, a2, q6, q7
+            nomi_rgb_rows esp, a4, a5, a2, q6, q7, \bytes
             esp.srcmb.s8.q.qacc q0, q3, 1
             .if \relu
                 esp.zero.q q4
@@ -1805,6 +1805,8 @@ nomi_rne_begin \name
 nomi_rgb_strip nomi_rgb_strip16, 16
 nomi_rgb_strip nomi_rgb_strip8, 8
 nomi_rgb_strip nomi_rgb_strip16_split, 2
+nomi_rgb_strip nomi_gray_strip8, 8, 3
+nomi_rgb_strip nomi_gray_strip16, 2, 3
 
 #include "odd_row.inc"
 

@@ -1283,6 +1283,51 @@ nomi_rgb_strip16:
 4:  retw
     .size nomi_rgb_strip16, .-nomi_rgb_strip16
 
+// An output pitch of 8 mod 16 alternates between the two halves of a
+// vector. Write only the live halves and keep the gap to the next pixel.
+// The caller handles non-linear lookup tables separately.
+.macro nomi_image_strip name, bytes
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    entry sp, 16
+    nomi_prepare_lut
+    l32i a14, a3, 0
+    l32i a11, a3, 4
+    addi a11, a11, -16
+    l32i a5, a3, 12
+    ee.vld.128.ip q3, a4, 16
+    ee.vld.128.ip q6, a4, 16
+    mov a15, a4
+    l32i a7, a3, 8
+    l32i a8, a3, 20
+    l32i a9, a3, 16
+    l32i a6, a3, 32
+    l32i a13, a2, 116
+    beqz a13, 1f
+    ee.zero.q q7
+1:  l8ui a10, a2, 64
+2:  nomi_load_bias
+    mov a12, a14
+    mov a4, a15
+    nomi_rgb_rows ee, a12, a11, a4, q3, q6, \bytes
+    ee.srcmb.s8.qacc q0, a10, 0
+    ee.vmax.s8 q0, q0, q7
+    ee.vst.l.64.ip q0, a5, 8
+    beqi a6, 8, 3f
+    ee.vst.h.64.ip q0, a5, 8
+3:  beq a5, a9, 4f
+    add a5, a5, a8
+    add a14, a14, a7
+    j 2b
+4:  retw
+    .size \name, .-\name
+.endm
+nomi_image_strip nomi_gray_strip, 3
+nomi_image_strip nomi_rgb_partial, 9
+
 #include "odd_row.inc"
 
 // Interior 1x1 and 3x3 windows with an odd input or output pitch.

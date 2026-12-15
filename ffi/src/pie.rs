@@ -133,6 +133,14 @@ unsafe extern "C" {
         factors: *const f32,
     );
     fn nomi_rgb_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
+    #[cfg(target_arch = "xtensa")]
+    fn nomi_rgb_partial(param: &Projection, strip: &SmallStrip, w: *const i8);
+    #[cfg(target_arch = "xtensa")]
+    fn nomi_gray_strip(param: &Projection, strip: &SmallStrip, w: *const i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_gray_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_gray_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_unaligned_strip(param: &Projection, strip: &SmallStrip, w: *const i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_rgb_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
@@ -2505,6 +2513,14 @@ impl Projection {
         unsafe {
             let kernel = match shape {
                 [3, 3, 3] if stride.is_multiple_of(16) => nomi_rgb_strip16,
+                #[cfg(target_arch = "xtensa")]
+                [3, 3, 3] if self.lookup.is_null() => nomi_rgb_partial,
+                #[cfg(target_arch = "xtensa")]
+                [3, 3, 1] if self.lookup.is_null() => nomi_gray_strip,
+                #[cfg(target_arch = "riscv32")]
+                [3, 3, 1] if lanes == 8 => nomi_gray_strip8,
+                #[cfg(target_arch = "riscv32")]
+                [3, 3, 1] => nomi_gray_strip16,
                 #[cfg(target_arch = "riscv32")]
                 [3, 3, 3] if lanes == 8 => nomi_rgb_strip8,
                 #[cfg(target_arch = "riscv32")]

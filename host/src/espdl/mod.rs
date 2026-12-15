@@ -547,11 +547,9 @@ impl Compiler<'_> {
                         table: self.store_table(&bytes)?,
                     }]);
                 }
-                let rgb = ic == 3
-                    && [kh, kw] == [3, 3]
-                    && (out.is_multiple_of(16)
-                        || (self.rounding == nomi::quant::Rounding::HalfEven
-                            && out.is_multiple_of(8)));
+                // Image strips read three adjacent pixels and can store an
+                // eight-lane final block without padding the output tensor.
+                let image = matches!(ic, 1 | 3) && [kh, kw] == [3, 3] && out.is_multiple_of(8);
                 let pointwise_tail =
                     [kh, kw] == [1, 1] && ic.is_multiple_of(16) && matches!(out % 16, 4 | 8);
                 // Short tails in a dense head otherwise fall back to a
@@ -593,7 +591,7 @@ impl Compiler<'_> {
                         || narrow_head
                         || short_tail
                         || uneven
-                        || (out <= 16 || rgb || pointwise_tail) && taps <= 144)
+                        || (out <= 16 || image || pointwise_tail) && taps <= 144)
                     && (!ic.is_multiple_of(16) || !out.is_multiple_of(16))
                     && !self.joined.contains_key(x);
                 if aligned {
