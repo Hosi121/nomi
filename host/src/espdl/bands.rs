@@ -9,6 +9,9 @@ use nomi::graph::Span;
 use nomi::qgraph::{Op, tensor::TensorOp};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod tests;
+
 // Half-open row coordinates in the original tensor, even on a cropped buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rows {
@@ -32,8 +35,17 @@ impl Rows {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Axis {
     Whole,
-    Same(u32),
-    Pool(u32),
+    Same,
+    Pad {
+        input: u32,
+        top: u32,
+    },
+    Window {
+        input: u32,
+        kernel: u32,
+        stride: u32,
+        pad: u32,
+    },
     Enlarge(u32),
 }
 
@@ -42,24 +54,53 @@ impl Axis {
     // At either image edge keep symmetric padding and discard excess rows.
     fn window(self, y: Rows, height: u32) -> (Rows, Rows) {
         match self {
-            Self::Same(radius) => {
+            Self::Same => (y, y),
+            Self::Pad { input, top } => {
+                // A band wholly in the padding still copies one real row.
+                // This keeps the ordinary Fill + Copy pair nonempty and
+                // gives the next operation a view of just the requested rows.
                 let x = Rows {
-                    lo: y.lo.saturating_sub(radius),
-                    hi: y.hi.saturating_add(radius).min(height),
+                    lo: y.lo.saturating_sub(top).min(input - 1),
+                    hi: y.hi.saturating_sub(top).clamp(1, input),
                 };
-                if y.lo - x.lo == radius && x.hi - y.hi == radius {
-                    (x, y)
-                } else {
-                    (x, x)
-                }
+                (
+                    x,
+                    y.union(Rows {
+                        lo: top + x.lo,
+                        hi: top + x.hi,
+                    }),
+                )
             }
-            Self::Pool(k) => (
-                Rows {
-                    lo: y.lo * k,
-                    hi: y.hi * k,
-                },
-                y,
-            ),
+            Self::Window {
+                input,
+                kernel,
+                stride,
+                pad,
+            } => {
+                // Coordinates before removing the padding. Axis construction
+                // verified that input + 2*pad, and hence both ends, fit.
+                let first = y.lo * stride;
+                let end = (y.hi - 1) * stride + kernel - pad;
+                if first >= pad && end <= input {
+                    return (
+                        Rows {
+                            lo: first - pad,
+                            hi: end,
+                        },
+                        y,
+                    );
+                }
+                // Align the origin to the global stride when either true
+                // image edge is in the band. Discard extra output at the
+                // interior edge, where the local padding is artificial.
+                let lo = first.saturating_sub(pad) / stride;
+                let rows = Rows {
+                    lo: lo * stride,
+                    hi: end.min(input),
+                };
+                let hi = lo + (rows.len() + 2 * pad - kernel) / stride + 1;
+                (rows, Rows { lo, hi })
+            }
             Self::Enlarge(k) => {
                 // Each half-pixel phase sees at most one additional input
                 // row on either side. A power of two preserves FP32 phases.
@@ -86,11 +127,24 @@ fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
         Op::Conv { src, dst, .. }
         | Op::AlignedConv { src, dst, .. }
         | Op::Pool { src, dst, .. }
+        | Op::GlobalAverage { src, dst, .. }
+        | Op::AveragePool { src, dst, .. }
+        | Op::AddConstant { src, dst, .. }
+        | Op::PRelu { src, dst, .. }
+        | Op::Softmax { src, dst, .. }
+        | Op::Upsample2x { src, dst, .. }
+        | Op::UpsampleNearest { src, dst, .. }
         | Op::Copy { src, dst, .. }
         | Op::PadCopy { src, dst, .. }
         | Op::Lut { src, dst, .. }
         | Op::Tensor(TensorOp::Bilinear { src, dst, .. }) => Some((vec![src], dst)),
-        Op::Add { left, right, dst } => Some((vec![left, right], dst)),
+        Op::JoinedPointwise { sources, dst, .. } => {
+            Some((sources.iter_mut().take_while(|s| s.len != 0).collect(), dst))
+        }
+        Op::Add { left, right, dst }
+        | Op::Mul {
+            left, right, dst, ..
+        } => Some((vec![left, right], dst)),
         Op::Fill { dst, .. } => Some((vec![], dst)),
         _ => None,
     }
@@ -106,8 +160,8 @@ struct Map {
     axis: Axis,
 }
 
-// Concat lowers to one copy per source. Only cut the dense pixel dimension
-// when each copy reads all source channels and stays in one output pixel.
+// Concat and Split lower to channel copies. Cut the dense pixel dimension
+// only when each transfer stays within one source and destination pixel.
 fn channel_copy(op: &Op, height: u32) -> bool {
     let Op::Copy {
         src,
@@ -115,13 +169,13 @@ fn channel_copy(op: &Op, height: u32) -> bool {
         dims: [1, 1, 1, pixels, channels],
         read: [0, 0, 0, input, 1],
         write: [0, 0, 0, output, 1],
-        from: 0,
+        from,
         to,
     } = op
     else {
         return false;
     };
-    channels == input
+    from.checked_add(*channels).is_some_and(|end| end <= *input)
         && pixels.is_multiple_of(height)
         && pixels.checked_mul(*input) == Some(src.len)
         && pixels.checked_mul(*output) == Some(dst.len)
@@ -152,30 +206,60 @@ impl Map {
                     kernel,
                     pad,
                     ..
-                },
-            ] if same
-                && hwc[0] == h
-                && stride[0] == 1
-                && kernel[0] % 2 == 1
-                && kernel[0] / 2 == pad[0] =>
-            {
-                Axis::Same(pad[0])
-            }
-            [Op::Add { .. } | Op::Lut { .. }] if same => Axis::Same(0),
-            [
-                Op::Pool {
+                }
+                | Op::Pool {
                     hwc,
                     stride,
                     kernel,
                     pad,
                     ..
                 },
-            ] if inputs_have(hwc[0])
-                && pad[0] == 0
-                && kernel[0] == stride[0]
-                && h.checked_mul(kernel[0]) == Some(hwc[0]) =>
+            ] if inputs_have(hwc[0]) => {
+                let (input, stride, kernel, pad) = (hwc[0], stride[0], kernel[0], pad[0]);
+                let extent = pad
+                    .checked_mul(2)
+                    .and_then(|p| input.checked_add(p))
+                    .and_then(|n| n.checked_sub(kernel));
+                if pad < kernel && stride != 0 && extent.is_some_and(|n| n / stride == h - 1) {
+                    Axis::Window {
+                        input,
+                        stride,
+                        kernel,
+                        pad,
+                    }
+                } else {
+                    Axis::Whole
+                }
+            }
+            [Op::Add { .. } | Op::Lut { .. } | Op::JoinedPointwise { upsample: 0, .. }] if same => {
+                Axis::Same
+            }
+            [
+                Op::Fill { .. },
+                Op::Copy {
+                    dims: [1, 1, input, width, channels],
+                    read: [0, _, src_pitch, src_channels, 1],
+                    write: [0, _, dst_pitch, dst_channels, 1],
+                    from: 0,
+                    to,
+                    ..
+                },
+            ] if inputs_have(*input)
+                && channels == src_channels
+                && channels == dst_channels
+                && width.checked_mul(*channels) == Some(*src_pitch)
+                && maps[self.inputs[0]].pitch == *src_pitch
+                && self.pitch == *dst_pitch
+                && *input <= h
+                && to / dst_pitch <= h - input
+                && (to % dst_pitch)
+                    .checked_add(*src_pitch)
+                    .is_some_and(|end| end <= *dst_pitch) =>
             {
-                Axis::Pool(kernel[0])
+                Axis::Pad {
+                    input: *input,
+                    top: to / dst_pitch,
+                }
             }
             [Op::Tensor(TensorOp::Bilinear { hwc, output, .. })]
                 if inputs_have(hwc[0])
@@ -186,25 +270,40 @@ impl Map {
             {
                 Axis::Enlarge(h / hwc[0])
             }
-            _ if same && self.ops.iter().all(|op| channel_copy(op, h)) => Axis::Same(0),
+            _ if same && self.ops.iter().all(|op| channel_copy(op, h)) => Axis::Same,
             _ => Axis::Whole,
         }
     }
 
     fn crop(&self, local: &mut Op, rows: Rows, out: Rows) {
         match local {
-            Op::Conv { hwc, pad, .. } | Op::AlignedConv { hwc, pad, .. } => {
+            Op::Conv {
+                hwc, pad, stride, ..
+            }
+            | Op::AlignedConv {
+                hwc, pad, stride, ..
+            }
+            | Op::Pool {
+                hwc, pad, stride, ..
+            } => {
                 hwc[0] = rows.len();
-                if rows != out {
+                if rows.lo + pad[0] == out.lo * stride[0] {
                     pad[0] = 0;
                 }
             }
-            Op::Pool { hwc, .. } => hwc[0] = rows.len(),
             Op::Tensor(TensorOp::Bilinear { hwc, output, .. }) => {
                 hwc[0] = rows.len();
                 output[0] = out.len();
             }
-            Op::Copy { dims, .. } => dims[3] = dims[3] / self.height * rows.len(),
+            Op::JoinedPointwise { spatial, .. } => spatial[0] = rows.len(),
+            Op::Copy { dims, to, .. } => {
+                if let Axis::Pad { top, .. } = self.axis {
+                    dims[2] = rows.len();
+                    *to = (rows.lo + top - out.lo) * self.pitch + *to % self.pitch;
+                } else {
+                    dims[3] = dims[3] / self.height * rows.len();
+                }
+            }
             _ => {}
         }
     }
@@ -458,17 +557,21 @@ impl Graph {
         let mut ids = HashMap::new();
         let mut maps = Vec::new();
         let make = |name: &str| {
-            let &[1, h, width, channels] = c.shapes.get(name)?.as_slice() else {
-                return None;
-            };
-            let height = u32::try_from(h).ok().filter(|&h| h > 0)?;
-            let pitch = u32::try_from(width.checked_mul(channels)?).ok()?;
-            if pitch == 0
-                || height.checked_mul(pitch)? != c.spans.get(name)?.len
-                || c.g.vals.get(name)?.dtype != 3
-            {
+            let bytes = c.spans.get(name)?.len;
+            if bytes == 0 || c.g.vals.get(name)?.dtype != 3 {
                 return None;
             }
+            let (height, pitch) = match c.shapes.get(name)?.as_slice() {
+                &[1, h, width, channels] => {
+                    let height = u32::try_from(h).ok()?;
+                    let pitch = u32::try_from(width.checked_mul(channels)?).ok()?;
+                    if height.checked_mul(pitch)? != bytes {
+                        return None;
+                    }
+                    (height, pitch)
+                }
+                _ => (1, bytes),
+            };
             Some(Map {
                 name: name.to_owned(),
                 height,
@@ -483,33 +586,54 @@ impl Graph {
         if schedule.len() != groups.len() {
             return None;
         }
-        for ((n, fused), mut ops) in schedule.iter().zip(groups) {
-            let [name] = fused.as_ref().unwrap_or(n).outs.as_slice() else {
+        for ((n, fused), ops) in schedule.iter().zip(groups) {
+            // Each INT8 Split result has one independent copy. Give each
+            // result its own lifetime, just like individual slice nodes.
+            let names = &fused.as_ref().unwrap_or(n).outs;
+            let results = if names.len() == 1 {
+                vec![(&names[0], ops)]
+            } else if n.op == "Split" && names.len() == ops.len() {
+                names
+                    .iter()
+                    .zip(ops.into_iter().map(|op| vec![op]))
+                    .collect()
+            } else {
                 return None;
             };
-            let mut map = make(name)?;
-            if ops.is_empty() {
-                return None;
-            }
-            for op in &mut ops {
-                let (sources, dst) = fields(op)?;
-                if *dst != c.spans[name] {
+            for (name, mut ops) in results {
+                let mut map = make(name)?;
+                if ops.is_empty() {
                     return None;
                 }
-                for src in sources {
-                    // Resolve within this operation, since unrelated values
-                    // can occupy the same address at different times.
-                    let id = n.ins.iter().find_map(|x| {
-                        let id = *ids.get(x.as_str())?;
-                        (*src == c.spans[x]).then_some(id)
-                    })?;
-                    map.inputs.push(id);
+                for op in &mut ops {
+                    let (sources, dst) = fields(op)?;
+                    if *dst != c.spans[name] {
+                        return None;
+                    }
+                    for src in sources {
+                        // Resolve within this operation, since unrelated values
+                        // can occupy the same address at different times.
+                        let id = n
+                            .ins
+                            .iter()
+                            .flat_map(|x| {
+                                c.joined
+                                    .get(x)
+                                    .map(|j| j.parts.as_slice())
+                                    .unwrap_or(std::slice::from_ref(x))
+                            })
+                            .find_map(|x| {
+                                let id = *ids.get(x.as_str())?;
+                                (*src == c.spans[x]).then_some(id)
+                            })?;
+                        map.inputs.push(id);
+                    }
                 }
+                map.ops = ops;
+                map.axis = map.axis(&maps);
+                ids.insert(name.as_str(), maps.len());
+                maps.push(map);
             }
-            map.ops = ops;
-            map.axis = map.axis(&maps);
-            ids.insert(name.as_str(), maps.len());
-            maps.push(map);
         }
         let outputs =
             c.g.outputs
@@ -539,7 +663,7 @@ impl Graph {
             .enumerate()
             .map(|(i, v)| {
                 let checkpoint = v.len() <= limit / 4
-                    && (matches!(v.axis, Axis::Pool(_))
+                    && (matches!(v.ops.as_slice(), [Op::Pool { .. }])
                         || (uses[i] > 1
                             && v.inputs.iter().all(|&j| self.maps[j].len() <= limit / 2)));
                 !fixed[i] && v.axis != Axis::Whole && !checkpoint && v.len() > limit / 8
@@ -649,7 +773,7 @@ impl Graph {
             if let Some(c) = cache
                 && map.inputs.iter().any(|&i| sliced[i])
             {
-                if !matches!(map.axis, Axis::Pool(_)) {
+                if !matches!(map.ops.as_slice(), [Op::Pool { .. }]) {
                     prefix.step *= 2;
                 }
                 if root > c.map {

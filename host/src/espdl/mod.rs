@@ -1145,6 +1145,9 @@ fn compile_graph(
         }
     }
     let mut placement = arena::plan(&life)?;
+    // If the usual small rewrites still exceed an explicit limit, the
+    // band scheduler needs the original, complete logical tensor sizes.
+    let unshared = matches!(mode, PlanMode::Budget(n) if n < placement.0).then(|| life.clone());
     let mut splits = output_split::candidates(&g, &shapes, &steps)?;
     let ids: HashMap<_, _> = names
         .iter()
@@ -1328,6 +1331,19 @@ fn compile_graph(
     if !small && g.nodes.iter().any(|n| n.op == "LaneConv") {
         placement = arena::plan_vectors(&life)?;
     }
+    let ordinary = placement.0;
+    if let Some(original) = unshared
+        && matches!(mode, PlanMode::Budget(n) if ordinary > n)
+        && !(tiled.is_empty() && skip_views.is_empty() && splits.is_empty())
+    {
+        life = original;
+        placement = arena::plan(&life)?;
+        tiled.clear();
+        splits.clear();
+        skip_views.clear();
+        input_view = None;
+        owners = (0..life.len()).collect();
+    }
     let (mut peak, mut spans) = placement;
     for (i, &owner) in owners.iter().enumerate() {
         if i != owner {
@@ -1384,8 +1400,7 @@ fn compile_graph(
         && !stateful
         && splits.is_empty()
         && tiled.is_empty()
-        && skip_views.is_empty()
-        && c.joined.is_empty();
+        && skip_views.is_empty();
     let mut groups = vec![];
     let mut extended = false;
     let mut i = 0;
@@ -1467,7 +1482,7 @@ fn compile_graph(
     if let PlanMode::Budget(n) = mode {
         ensure!(
             peak <= n,
-            "no supported band plan fits {n} bytes (ordinary plan uses {peak})"
+            "no supported band plan fits {n} bytes (ordinary plan uses {ordinary})"
         );
     }
     let mut outs = c.g.outputs.clone();
