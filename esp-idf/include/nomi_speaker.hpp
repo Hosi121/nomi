@@ -13,6 +13,7 @@ namespace nomi {
 // Keep one instance per concurrent stream. Each filter owns mutable FFT
 // scratch, so the two workers never call the same instance at the same time.
 class SpeakerInput {
+    friend class SpeakerStream;
     static constexpr int bins = 80, window = 400, step = 160;
 
     static dl::audio::SpeechFeatureConfig config() {
@@ -36,6 +37,7 @@ class SpeakerInput {
         std::span<const int16_t> pcm;
         int begin, end;
         float *features;
+        std::span<const int16_t> prefix;
         esp_err_t status = ESP_OK;
     };
 
@@ -43,15 +45,24 @@ class SpeakerInput {
         auto &job = *static_cast<Frames *>(context);
         int16_t padded[window];
         for (int t = job.begin; t < job.end; ++t) {
-            size_t offset = t * step;
+            const size_t offset = t * step;
+            const size_t start = offset < job.prefix.size() ? 0 : offset - job.prefix.size();
             const int16_t *frame = padded;
-            if (offset + window <= job.pcm.size()) {
-                frame = job.pcm.data() + offset;
+            if (offset >= job.prefix.size() && start + window <= job.pcm.size()) {
+                frame = job.pcm.data() + start;
             } else {
                 std::memset(padded, 0, sizeof(padded));
-                if (offset < job.pcm.size()) {
-                    auto tail = job.pcm.subspan(offset);
-                    std::memcpy(padded, tail.data(), tail.size_bytes());
+                // The prefix is at most two frame shifts (320 samples).
+                size_t n = 0;
+                if (offset < job.prefix.size()) {
+                    auto old = job.prefix.subspan(offset);
+                    std::memcpy(padded, old.data(), old.size_bytes());
+                    n = old.size();
+                }
+                if (start < job.pcm.size()) {
+                    auto tail = job.pcm.subspan(start);
+                    if (tail.size() > window - n) tail = tail.first(window - n);
+                    std::memcpy(padded + n, tail.data(), tail.size_bytes());
                 }
             }
             job.status = job.filter.process_frame(frame, window, job.features + t * bins);
@@ -82,6 +93,31 @@ class SpeakerInput {
         }
     }
 
+    esp_err_t fill(nomi_worker_t *worker, std::span<const int16_t> pcm, int exponent,
+                   float *features, std::span<int16_t> output, int kept,
+                   std::span<const int16_t> prefix) {
+        int frames = output.size() / bins;
+        // Process every partly populated frame and at most one wholly
+        // zero-padded frame. This filter uses no state across frames.
+        int count = kept + (prefix.size() + pcm.size() + step - 1) / step + 1;
+        if (count > frames) count = frames;
+        float *start = features + kept * bins;
+        int rows = count - kept;
+        Frames a{first, pcm, 0, rows / 2, start, prefix};
+        Frames b{second, pcm, rows / 2, rows, start, prefix};
+        if (nomi_worker_pair(worker, extract, &a, &b)) return ESP_FAIL;
+        if (a.status != ESP_OK) return a.status;
+        if (b.status != ESP_OK) return b.status;
+        for (int t = count; t < frames; ++t) {
+            std::memcpy(features + t * bins, features + (count - 1) * bins, bins * sizeof(float));
+        }
+
+        float scale = DL_RESCALE(exponent);
+        Columns lo{features, output.data(), frames, scale};
+        Columns hi{features + bins / 2, output.data() + bins / 2, frames, scale};
+        return nomi_worker_pair(worker, normalize, &lo, &hi) ? ESP_FAIL : ESP_OK;
+    }
+
 public:
     SpeakerInput() = default;
     SpeakerInput(const SpeakerInput &) = delete;
@@ -98,25 +134,61 @@ public:
         int frames = output.size() / bins;
         size_t length = (frames - 1) * step + window;
         if (pcm.size() > length) pcm = pcm.subspan((pcm.size() - length) / 2, length);
+        return fill(worker, pcm, exponent, scratch.data(), output, 0, {});
+    }
+};
 
-        // Process every partly populated frame and at most one wholly
-        // zero-padded frame. This filter uses no state across frames.
-        int count = (pcm.size() + step - 1) / step + 1;
-        if (count > frames) count = frames;
-        float *features = scratch.data();
-        Frames a{first, pcm, 0, count / 2, features};
-        Frames b{second, pcm, count / 2, count, features};
-        if (nomi_worker_pair(worker, extract, &a, &b)) return ESP_FAIL;
-        if (a.status != ESP_OK) return a.status;
-        if (b.status != ESP_OK) return b.status;
-        for (int t = count; t < frames; ++t) {
-            std::memcpy(features + t * bins, features + (count - 1) * bins, bins * sizeof(float));
+// Rolling 3 s or 6 s windows of consecutive mono 16 kHz PCM16. Keep the
+// frontend and exactly one float per output element alive between calls.
+// The feature cache must be exclusive and disjoint from the inference arena.
+class SpeakerStream {
+    static constexpr size_t step = SpeakerInput::step, bins = SpeakerInput::bins;
+    // A 400-sample filter with a 160-sample shift leaves two incomplete
+    // frames at the end of a window. Recompute both with the new samples.
+    static constexpr size_t tail = (SpeakerInput::window - 1) / step;
+    SpeakerInput &frontend;
+    std::span<float> cache;
+    int16_t last[tail * step];
+    bool ready = false;
+
+public:
+    SpeakerStream(SpeakerInput &input, std::span<float> features) : frontend(input), cache(features) {}
+    SpeakerStream(const SpeakerStream &) = delete;
+    SpeakerStream &operator=(const SpeakerStream &) = delete;
+    void reset() { ready = false; }
+
+    // Start with 48,000 or 96,000 samples. Then supply only new samples,
+    // in multiples of 160, up to a full window. Validation errors leave
+    // state untouched. Restart with a full window after a gap or failed job.
+    esp_err_t push(nomi_worker_t *worker, std::span<const int16_t> pcm, int exponent,
+                   std::span<int16_t> output) {
+        if (!worker || pcm.empty() || pcm.size() % step || exponent < -30 || exponent > 30 ||
+            (output.size() != 300 * bins && output.size() != 600 * bins) ||
+            cache.size() != output.size()) return ESP_ERR_INVALID_ARG;
+        const size_t frames = output.size() / bins;
+        const size_t advance = pcm.size() / step;
+        if (advance > frames) return ESP_ERR_INVALID_SIZE;
+        if (!ready && advance < frames) return ESP_ERR_INVALID_STATE;
+
+        ready = false;
+        const size_t old = frames - advance;
+        const size_t kept = old > tail ? old - tail : 0;
+        if (kept) {
+            std::memmove(cache.data(), cache.data() + advance * bins, kept * bins * sizeof(float));
         }
-
-        float scale = DL_RESCALE(exponent);
-        Columns lo{features, output.data(), frames, scale};
-        Columns hi{features + bins / 2, output.data() + bins / 2, frames, scale};
-        return nomi_worker_pair(worker, normalize, &lo, &hi) ? ESP_FAIL : ESP_OK;
+        auto prefix = std::span<const int16_t>(last).last((old - kept) * step);
+        // Normalization depends on every frame, including both padded
+        // frames. Recompute it in frame order for the entire window.
+        auto status = frontend.fill(worker, pcm, exponent, cache.data(), output, kept, prefix);
+        if (status != ESP_OK) return status;
+        if (pcm.size() < tail * step) {
+            std::memmove(last, last + pcm.size(), sizeof(last) - pcm.size_bytes());
+        } else {
+            pcm = pcm.last(tail * step);
+        }
+        std::memcpy(last + tail * step - pcm.size(), pcm.data(), pcm.size_bytes());
+        ready = true;
+        return ESP_OK;
     }
 };
 

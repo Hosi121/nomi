@@ -1,4 +1,5 @@
 #include "nomi_speaker.hpp"
+#include "pipeline.hpp"
 #include "dl_audio_wav.hpp"
 #include "digest.h"
 #include "esp_heap_caps.h"
@@ -9,7 +10,7 @@
 #include <memory>
 
 static bool measure(const uint8_t *pack, size_t bytes, const uint8_t *wav, uint32_t length,
-                    size_t input_bytes, int input_exponent, int output_exponent) {
+                    size_t input_bytes, int input_exponent, int output_exponent, SpeakerVerification *reference) {
     nomi_i8_info_t info;
     uint32_t width, offset, count;
     int32_t output_exp;
@@ -61,6 +62,8 @@ static bool measure(const uint8_t *pack, size_t bytes, const uint8_t *wav, uint3
         hash_bytes(arena.get() + offset, count, hash);
         printf("pipeline nomi %u %u %u %s\n", trial, (unsigned)(ready - start), (unsigned)(end - start), hash);
     }
+    if (reference && !measure_windows(*reference, frontend, worker.get(), pack, bytes, arena.get(), info,
+                                      offset, wav, length, {features, elements})) return false;
     uint32_t jobs, stack;
     nomi_worker_stats(worker.get(), &jobs, &stack);
     printf("worker %u %u\n", (unsigned)jobs, (unsigned)stack);
@@ -68,7 +71,7 @@ static bool measure(const uint8_t *pack, size_t bytes, const uint8_t *wav, uint3
 }
 
 bool run_pipeline(const esp_partition_t *part, size_t offset, const uint8_t *wav, uint32_t length,
-                  size_t input_bytes, int input_exponent, int output_exponent) {
+                  size_t input_bytes, int input_exponent, int output_exponent, SpeakerVerification *reference) {
     uint32_t bytes;
     const void *pack;
     esp_partition_mmap_handle_t handle;
@@ -76,7 +79,7 @@ bool run_pipeline(const esp_partition_t *part, size_t offset, const uint8_t *wav
         !bytes || bytes > part->size - offset - 16 ||
         esp_partition_mmap(part, offset + 16, bytes, ESP_PARTITION_MMAP_DATA, &pack, &handle) != ESP_OK) return false;
     bool ok = measure(static_cast<const uint8_t *>(pack), bytes, wav, length, input_bytes,
-                      input_exponent, output_exponent);
+                      input_exponent, output_exponent, reference);
     esp_partition_munmap(handle);
     return ok;
 }

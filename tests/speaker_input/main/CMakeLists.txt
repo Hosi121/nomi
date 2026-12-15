@@ -1,6 +1,6 @@
 set(speaker "$ENV{NOMI_SPEAKER_ROOT}")
 if("$ENV{NOMI_SPEAKER_PIPELINE}" STREQUAL "ON")
-    set(pipeline_src "pipeline.cpp")
+    set(pipeline_src "pipeline.cpp" "stream.cpp")
     set(pipeline_dep esp-idf)
 endif()
 idf_component_register(SRCS "input.cpp" "${speaker}/speaker_verification.cpp" ${pipeline_src}

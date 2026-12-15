@@ -7,8 +7,20 @@
 #include <cstring>
 
 #ifdef NOMI_SPEAKER_PIPELINE
-bool run_pipeline(const esp_partition_t *part, size_t offset, const uint8_t *wav, uint32_t length,
-                  size_t input_bytes, int input_exponent, int output_exponent);
+#include "pipeline.hpp"
+
+// Keep private access to the upstream model in this translation unit.
+bool reference_window(SpeakerVerification &sv, std::span<const int16_t> pcm,
+                      std::span<const int16_t> features, uint8_t *embedding) {
+    vTaskDelay(1);
+    if (!sv.preprocess(pcm.data(), pcm.size())) return false;
+    const auto *input = sv.model->get_inputs().begin()->second;
+    if (std::memcmp(input->data, features.data(), features.size_bytes())) return false;
+    sv.model->run(dl::RUNTIME_MODE_MULTI_CORE);
+    const auto *output = sv.model->get_outputs().begin()->second;
+    std::memcpy(embedding, output->data, 512);
+    return true;
+}
 #endif
 
 // Dump the exact tensor consumed by the ESP-DL example. Neither conversion
@@ -20,13 +32,14 @@ extern "C" void app_main() {
         uint32_t seconds, wav_bytes, model_bytes;
     } req;
     if (!part || esp_partition_read(part, 0, &req, sizeof(req)) != ESP_OK ||
-        (memcmp(req.tag, "WAV1", 4) && memcmp(req.tag, "WAV2", 4)) || (req.seconds != 3 && req.seconds != 6) ||
+        (memcmp(req.tag, "WAV1", 4) && memcmp(req.tag, "WAV2", 4) && memcmp(req.tag, "WAV3", 4)) ||
+        (req.seconds != 3 && req.seconds != 6) ||
         req.wav_bytes < 44 || req.wav_bytes > part->size - sizeof(req)) {
         ESP_LOGE("nomi", "invalid audio request");
         return;
     }
 #ifndef NOMI_SPEAKER_PIPELINE
-    if (req.tag[3] == '2') {
+    if (req.tag[3] != '1') {
         ESP_LOGE("nomi", "invalid audio request, build with NOMI_SPEAKER_PIPELINE=ON");
         return;
     }
@@ -76,7 +89,7 @@ extern "C" void app_main() {
     hash_bytes(output->data, count, hash);
     printf("embedding %s\n", hash);
 #ifdef NOMI_SPEAKER_PIPELINE
-    if (req.tag[3] == '2') {
+    if (req.tag[3] != '1') {
         const auto *wav = static_cast<const uint8_t *>(data);
         for (unsigned trial = 0; trial < 4; ++trial) {
             vTaskDelay(1);
@@ -89,7 +102,8 @@ extern "C" void app_main() {
             printf("pipeline espdl %u %u %u %s\n", trial, (unsigned)(ready - start), (unsigned)(end - start), hash);
         }
         const size_t offset = sizeof(req) + ((req.wav_bytes + 15) & ~15u);
-        if (!run_pipeline(part, offset, wav, req.wav_bytes, size, input->exponent, output->exponent)) {
+        if (!run_pipeline(part, offset, wav, req.wav_bytes, size, input->exponent, output->exponent,
+                          req.tag[3] == '3' ? &sv : nullptr)) {
             ESP_LOGE("nomi", "invalid audio request, pack or execution failed");
             return;
         }

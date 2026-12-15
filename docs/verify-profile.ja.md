@@ -208,6 +208,31 @@ python3 tools/prepare_profile_audio.py "$espdl" "$b/pipeline/merged-binary.bin" 
 
 アプリからは [nomi_speaker.hpp](../esp-idf/include/nomi_speaker.hpp) の `nomi::SpeakerInput::prepare` に、16 kHz モノラルの PCM16、パックの入力指数、互いに重ならない作業領域と出力を渡す。`CONFIG_NOMI_DUAL_CORE=y` と `REQUIRES esp-idf esp-dl` が必要。`SpeakerInput` は同時に処理する音声ごとに用意する。[計測用の実装](../tests/speaker_input/main/pipeline.cpp) は推論開始まで空いているアリーナの一部を作業領域に使い、同じワーカーで推論する。
 
+### 連続音声の重なった区間を再利用する
+
+3 秒窓なら 6 秒以上、6 秒窓なら 9 秒以上の WAV を用意する。公式例の `audio_a.wav` と `audio_b.wav` はどちらの窓でも使える。
+
+```sh
+python3 tools/prepare_profile_audio.py "$espdl" "$b/pipeline/merged-binary.bin" \
+  "$wav" "$dir/windows" --seconds "$seconds" --compare-pack "$pack" --stream
+```
+
+`audio.json` の `windows` に、10・100・1,000 ms 刻みで各 4 窓の PCM、特徴量、埋め込みの SHA-256 と時間が残る。ESP-DL で各窓を個別に計算し、全窓を処理する Nomi と再利用する Nomi の両方で特徴量と 512 バイトの埋め込みを照合する。計測範囲はデコード済み PCM の受け取りから埋め込みまで。初回は全窓が必要なので、追加後 3 窓の中央値と分けて表示する。連続処理するなら合計時間を入力間隔と比較する。`--recheck` で窓の位置と記録を再検査できる。
+
+アプリでは `SpeakerInput` と専用の FP32 領域を `SpeakerStream` より長く保持する。この領域は 3 秒なら 24,000 要素（96,000 B）、6 秒なら 48,000 要素（192,000 B）で、推論アリーナと共有できない。下の例では `features` がその領域、`input` がパックの INT16 入力領域。出力は次の推論までに読み取る。
+
+```cpp
+nomi::SpeakerStream stream(frontend, features);
+auto infer = [&](std::span<const int16_t> samples) -> esp_err_t {
+    ESP_RETURN_ON_ERROR(stream.push(worker, samples, info.input_exponent, input),
+                        "speaker", "PCM preprocessing failed");
+    return nomi_i8_run_dual(worker, pack, bytes, arena, info.arena_bytes, nullptr)
+               ? ESP_FAIL : ESP_OK;
+};
+```
+
+初回は 48,000 または 96,000 サンプルを渡す。その後は、新たに届いた 160 の倍数のサンプルだけを 1 窓分まで渡す。例のマクロには `esp_check.h` を使う。音声が途切れたときや処理が失敗したときは `stream.reset()` し、全窓から再開する。末尾でゼロを補った 2 フレームは毎回計算し直し、全フレームを元の順に加算して平均を引く。
+
 ## 単一の演算にすべての入力値を通す
 
 話者照合の分散計算では、最終的な 512 バイトが一致していても、途中の二乗が 1 だけずれることがある。たとえば `8194 × 8194 / 65536` は最後に一度だけ丸めれば 1025 だが、積を先に FP32 にすると 1024 に丸められる。次のコマンドでこの層だけを取り出し、符号付き INT16 の 65,536 値すべてを検査できる。

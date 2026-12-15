@@ -41,7 +41,12 @@ from inference_profile import (
     trace,
     validate,
 )
-from prepare_profile_audio import check_saved, parse_capture, parse_pipeline
+from prepare_profile_audio import (
+    check_saved,
+    parse_capture,
+    parse_pipeline,
+    parse_windows,
+)
 from profile_pack import convolution_digest, lookup_digest
 from profile_report import export_html, model_summary
 from verify_espdl_catalog import CATALOG
@@ -479,6 +484,38 @@ class ProfileTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 parse_pipeline(bad, pack, features, embedding)
+
+    def test_speaker_windows_pin_pcm_and_check_cold_and_later_frames(self):
+        pcm = bytes(range(251)) * 766
+        rows = ["window cache 96000 656"]
+        for hop in (160, 1600, 16000):
+            for step in range(4):
+                start = hop * step * 2
+                checksum = sha(pcm[start:start + 96000])
+                rows.append(f"window espdl {hop} {step} 20 40 10 30 {checksum} {sha(b'f')} {sha(b'e')}")
+        text = "\n".join(rows)
+        result = parse_windows(text, pcm, 3)
+        self.assertEqual(len(result["samples"]), 12)
+        self.assertEqual(result["samples"][0]["trial"], 0)
+        self.assertEqual(result["samples"][-1]["stream"]["inference_us"], 20)
+        self.assertEqual(result["samples"][-1]["full"]["total_us"], 40)
+        for bad in (
+            text.replace("96000 656", "192000 656"),
+            text.replace("96000 656", "96000 0"),
+            text.replace("espdl 1600 1", "espdl 1600 0"),
+            text.replace(rows[-1], rows[1]),
+            text.replace(rows[2], ""),
+            text + "\n" + rows[1],
+            text.replace(sha(b"f"), sha(b"changed"), 1),
+            text.replace(sha(b"e"), sha(b"changed"), 1),
+            text.replace("20 40 10 30", "20 20 10 30"),
+            text.replace("20 40 10 30", "20 40 10 9"),
+            text.replace(checksum, sha(b"other PCM")),
+        ):
+            with self.assertRaises(ValueError):
+                parse_windows(bad, pcm, 3)
+        with self.assertRaises(ValueError):
+            parse_windows(text, pcm[:191999], 3)
 
     def test_speaker_output_pin_matches_the_input_hash_not_the_filename(self):
         row = json.loads((CATALOG.parent / "speaker_profiles.json").read_text())[0]

@@ -81,6 +81,42 @@ def parse_pipeline(text, pack_hash, input_hash, output_hash):
     return result
 
 
+def parse_windows(text, pcm, seconds):
+    """Check the samples and trial order for both Nomi paths against ESP-DL."""
+    rows = [line for line in text.splitlines() if line.startswith("window ")]
+    require(len(rows) == 13, "missing or duplicated window records")
+    header = re.fullmatch(r"window cache (\d+) (\d+)", rows[0])
+    require(header and int(header[1]) == seconds * 32000 and int(header[2]) >= 640, "invalid stream cache")
+    samples = []
+    results = {}
+    for hop in (160, 1600, 16000):
+        for trial in range(4):
+            row = rows[len(samples) + 1]
+            match = re.fullmatch(
+                rf"window espdl {hop} {trial} (\d+) (\d+) (\d+) (\d+) "
+                r"([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64})", row
+            )
+            require(match, f"invalid window for hop {hop}, trial {trial}")
+            start = trial * hop * 2
+            window = pcm[start:start + seconds * 32000]
+            require(len(window) == seconds * 32000 and sha(window) == match[5], "wrong PCM window")
+            hashes = match[6], match[7]
+            require(results.setdefault(match[5], hashes) == hashes, "inconsistent features or embedding")
+            data = {
+                "hop_samples": hop,
+                "trial": trial,
+                "pcm_sha256": match[5],
+                "input_sha256": match[6],
+                "output_sha256": match[7],
+            }
+            for name, idx in (("full", 1), ("stream", 3)):
+                prep, total = int(match[idx]), int(match[idx + 1])
+                require(total > prep > 0, f"invalid {name} window timestamps")
+                data[name] = {"preprocess_us": prep, "inference_us": total - prep, "total_us": total}
+            samples.append(data)
+    return {"cache_bytes": int(header[1]), "state_bytes": int(header[2]), "samples": samples}
+
+
 def capture(args, image, model, data, pack, pack_offset, log):
     args.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="nomi-audio-") as tmp:
@@ -90,7 +126,8 @@ def capture(args, image, model, data, pack, pack_offset, log):
             f.seek(MODEL + (0 if args.seconds == 3 else 8 * 1024**2))
             f.write(model)
             f.seek(PROFILE)
-            f.write(struct.pack("<4sIII", b"WAV2" if pack else b"WAV1", args.seconds, len(data), len(model)))
+            tag = b"WAV3" if getattr(args, "stream", False) else b"WAV2" if pack else b"WAV1"
+            f.write(struct.pack("<4sIII", tag, args.seconds, len(data), len(model)))
             f.write(data)
             if pack:
                 f.seek(PROFILE + pack_offset)
@@ -120,8 +157,13 @@ def prepare(args):
             "expected mono 16 kHz PCM16 WAV",
         )
         count = wav.getnframes()
-        require(count and len(wav.readframes(count)) == count * 2, "empty or incomplete WAV")
+        pcm = wav.readframes(count)
+        require(count and len(pcm) == count * 2, "empty or incomplete WAV")
     seconds = args.seconds
+    stream = getattr(args, "stream", False)
+    if stream:
+        require(getattr(args, "compare_pack", None), "--stream requires --compare-pack")
+        require(count >= (seconds + 3) * 16000, f"--stream requires at least {seconds + 3} seconds")
     model = (args.espdl / "models/speaker_verification/models/p4" / f"sv_tdnn_tiny_{seconds}s.espdl").read_bytes()
     pins = [row for row in json.loads(SPEAKER.read_text()) if row["seconds"] == seconds]
     require(pins and {p["model_sha256"] for p in pins} == {sha(model)}, "expected pinned P4 speaker model")
@@ -163,6 +205,10 @@ def prepare(args):
         info["emulator_sha256"] = emulator_hash
     elif any(s.startswith(("pipeline ", "pack ", "features ", "worker ")) for s in text.splitlines()):
         raise ValueError("this audio log needs --compare-pack")
+    if stream:
+        info["windows"] = parse_windows(text, pcm, seconds)
+    else:
+        require(not re.search(r"(?m)^window ", text), "this audio log needs --stream")
     dst = args.output / "input.i16"
     if recheck:
         check_saved(args.output, buf, info)
@@ -174,6 +220,15 @@ def prepare(args):
             rows = info["pipeline"][engine]
             timings = [median(r[k] for r in rows) / 1000 for k in ("preprocess_us", "inference_us", "total_us")]
             print(f"{engine} 2c | prep {timings[0]:.3f} ms | model {timings[1]:.3f} ms | WAV to embedding {timings[2]:.3f} ms")
+    if stream:
+        windows = info["windows"]
+        print(f"additional stream storage {windows['cache_bytes']} B features + {windows['state_bytes']} B state")
+        for hop in (160, 1600, 16000):
+            rows = [s for s in windows["samples"] if s["hop_samples"] == hop]
+            full, reused = [median(r[k]["total_us"] for r in rows[1:]) / 1000 for k in ("full", "stream")]
+            cold = rows[0]["stream"]["total_us"] / 1000
+            print(f"PCM to embedding | hop {hop // 16} ms | first {cold:.3f} ms | "
+                  f"next 3 windows, median {full:.3f} -> {reused:.3f} ms ({full / reused:.3f}x)")
     print(f"{dst} ({len(buf)} B) | ESP-DL preprocessing median {median(times) / 1000:.3f} ms | embedding {output}")
 
 
@@ -188,10 +243,14 @@ def main():
     parser.add_argument(
         "--compare-pack", type=Path, help="also compare a resident .q8 pack with NOMI_SPEAKER_PIPELINE=ON"
     )
+    parser.add_argument("--stream", action="store_true", help="check rolling PCM windows with --compare-pack")
     parser.add_argument("--esp-emu", default="esp-emu")
-    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--timeout", type=int, help="ESP-EMU timeout in seconds (300, or 1800 with --stream)")
+    args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 1800 if args.stream else 300
     try:
-        prepare(parser.parse_args())
+        prepare(args)
     except (*ERRORS, EOFError, wave.Error) as exc:
         parser.error(error_message(exc) or "incomplete WAV")
 
