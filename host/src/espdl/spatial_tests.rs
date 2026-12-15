@@ -234,6 +234,10 @@ fn linear_resize_accepts_the_exported_half_pixel_modes_without_antialiasing() {
 fn narrow_pointwise_masks_keep_their_output_width_and_single_scores_stay_compact() {
     use nomi::qgraph::Op;
     for (ic, oc, w, aligned) in [
+        (64, 1, 1, false),
+        (128, 1, 1, false),
+        (127, 1, 1, true),
+        (128, 1, 16, true),
         (240, 2, 16, true),
         (256, 1, 17, true),
         (256, 2, 1, false),

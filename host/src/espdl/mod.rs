@@ -573,6 +573,10 @@ impl Compiler<'_> {
                     && ic.is_multiple_of(16)
                     && ic <= nomi::qgraph::PATCH_CAPACITY
                     && out <= 2;
+                // A single output dot has contiguous weights. Both PIE
+                // backends reduce it directly in a 40-bit accumulator.
+                let scalar_dot =
+                    out == 1 && [kh, kw] == [1, 1] && hwc[..2] == [1, 1] && ic.is_multiple_of(16);
                 // Direct P4 strips rotate the input at each pixel. Limit the
                 // padded weights to row widths and tails the kernel accepts.
                 let uneven = self.rounding == Rounding::HalfEven
@@ -583,6 +587,7 @@ impl Compiler<'_> {
                         || [kh, kw, ic] == [7, 7, 3]);
                 let aligned = !subpixel
                     && groups == 1
+                    && !scalar_dot
                     && (vector_head
                         || narrow_head
                         || short_tail

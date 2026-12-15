@@ -1406,12 +1406,17 @@ impl Op {
                     }
                     let ig = ic / groups;
                     let taps = kh * kw * ig;
-                    let input_limit =
-                        if [h, w, kh, kw] == [1; 4] && [py, px] == [0, 0] && groups == 1 {
-                            spill.or_else(|| backend.input_tile_limit(x))
-                        } else {
-                            None
-                        };
+                    // Only complete weight vectors use the 20-bit QACC.
+                    // A scalar score already has a wide dot accumulator.
+                    let input_limit = if (direct || oc >= 16)
+                        && [h, w, kh, kw] == [1; 4]
+                        && [py, px] == [0, 0]
+                        && groups == 1
+                    {
+                        spill.or_else(|| backend.input_tile_limit(x))
+                    } else {
+                        None
+                    };
                     let range_cache = RangeCache::new();
                     let energy_cache = core::cell::OnceCell::new();
                     let partial = oc % 16 == 8
