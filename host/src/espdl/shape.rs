@@ -106,6 +106,27 @@ pub(super) fn infer(g: &Graph<'_>) -> Result<HashMap<String, Vec<usize>>> {
             };
             let mut y = x.clone();
             match n.op.as_str() {
+                "StreamingCache" => {
+                    ensure!(
+                        n.ins.len() == 1
+                            && n.outs.len() == 1
+                            && matches!(x.as_slice(), [1, _, _])
+                            && axis(n.int("frame_axis")?, 3)? == 1,
+                        "expected NWC temporal cache"
+                    );
+                    let a = &g.vals[name];
+                    let b = &g.vals[&n.outs[0]];
+                    ensure!(
+                        matches!(a.dtype, 3 | 5) && a.dtype == b.dtype && a.exp == b.exp,
+                        "temporal cache changes quantization"
+                    );
+                    let history: usize = n
+                        .int("window_size")?
+                        .checked_sub(1)
+                        .context("cache window")?
+                        .try_into()?;
+                    y[1] = x[1].checked_add(history).context("temporal cache extent")?;
+                }
                 "Conv" | "DilatedConv" | "MaxPool" | "AveragePool" => {
                     ensure!(
                         x[0] == 1

@@ -1045,12 +1045,21 @@ fn compile_graph(
         last: *ends.get(&g.input).context("unused input")?,
         len: tensor_bytes(&g.input)?,
     }];
+    let mut stateful = false;
     for (i, s) in steps.iter().enumerate() {
+        // The previous invocation's suffix is read before the current
+        // output is written. No other tensor may reuse it between runs.
+        let persistent = s.n.op == "StreamingCache";
+        stateful |= persistent;
         for v in s.outputs() {
             names.push(v.clone());
             life.push(Lifetime {
-                first: i,
-                last: *ends.get(v).unwrap_or(&i),
+                first: if persistent { 0 } else { i },
+                last: if persistent {
+                    steps.len()
+                } else {
+                    *ends.get(v).unwrap_or(&i)
+                },
                 len: tensor_bytes(v)?,
             });
         }
@@ -1365,6 +1374,7 @@ fn compile_graph(
         c.weights.len().try_into()?,
         2 | u32::from(chip == "p4")
             | if typed { nomi::qgraph::TYPED_IO } else { 0 }
+            | if stateful { nomi::qgraph::STATEFUL } else { 0 }
             | if stream {
                 nomi::qgraph::STREAM_INPUT
             } else {

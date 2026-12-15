@@ -878,6 +878,28 @@ mod tests {
     }
 
     #[test]
+    fn temporal_cache_checks_both_spans_before_moving_bytes() {
+        use crate::qgraph::wide::WideOp;
+        for (src, dst) in [
+            (span(0, 0), span(4, 4)),
+            (span(0, 4), span(5, 3)),
+            (span(0, 2), span(1, 5)),
+            (span(5, 3), span(4, 4)),
+            (span(8, 1), span(0, 4)),
+            (span(1, 2), span(5, 4)),
+        ] {
+            let mut arena = [1, 2, 3, 4, 5, 6, 7, 8];
+            let before = arena;
+            assert!(
+                Op::Wide(WideOp::StreamingCache { src, dst })
+                    .execute(&[], Rounding::HalfEven, &mut arena)
+                    .is_err()
+            );
+            assert_eq!(arena, before);
+        }
+    }
+
+    #[test]
     fn three_frame_average_matches_every_signed_byte_sum() {
         let sums = -384i32..=381;
         let c = sums.clone().count();

@@ -43,7 +43,7 @@ impl Compiler<'_> {
         let y = &n.outs[0];
         let a16 = self.g.vals[x].dtype == 5;
         let b16 = self.g.vals[y].dtype == 5;
-        if !a16 && !b16 && n.op != "DilatedConv" {
+        if !a16 && !b16 && !matches!(n.op.as_str(), "DilatedConv" | "StreamingCache") {
             return Ok(None);
         }
         if matches!(
@@ -71,6 +71,7 @@ impl Compiler<'_> {
             _ => [1, elems(shape)? / channels, channels],
         };
         let op = match n.op.as_str() {
+            "StreamingCache" => WideOp::StreamingCache { src, dst },
             "RequantizeLinear" => WideOp::Requant {
                 src,
                 dst,

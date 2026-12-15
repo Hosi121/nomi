@@ -280,3 +280,99 @@ fn interior_slice_and_short_prefix_keep_the_causal_padding() {
         );
     }
 }
+
+fn cache(input: &str, output: &str, window: i64) -> Node {
+    node(
+        "StreamingCache",
+        &[input],
+        output,
+        &[
+            ("frame_axis", Attr::Int(1)),
+            ("window_size", Attr::Int(window)),
+        ],
+    )
+}
+
+#[test]
+fn temporal_caches_survive_arena_reuse_and_reset_independently() {
+    for mode in [PlanMode::Full, PlanMode::Small] {
+        for frames in [1, 3, 5] {
+            for width in [1, 2] {
+                let mut g = graph(
+                    &[1, frames, 2],
+                    vec![cache("x", "a", 4), cache("a", "b", 3)],
+                    &["b"],
+                );
+                if width == 2 {
+                    for v in g.vals.values_mut() {
+                        v.dtype = 5;
+                    }
+                    for n in &mut g.nodes {
+                        n.attrs
+                            .insert("quant_type".into(), Attr::Text("S16".into()));
+                    }
+                }
+                g.nodes[1].attrs.insert("frame_axis".into(), Attr::Int(-2));
+                let mut blob = compile_graph(g, "s3", mode, None).unwrap();
+                let model = Model::load(&blob).unwrap();
+                assert!(model.is_stateful());
+                assert!(!model.streams_input());
+                assert_eq!(model.input_bytes() as usize, frames * 2 * width);
+                let output = model.output(0).unwrap().0;
+                let mut arenas = [
+                    vec![81; model.arena_bytes()],
+                    vec![-94; model.arena_bytes()],
+                ];
+                assert!(model.reset_state(&mut arenas[0][1..]).is_err());
+                let mut histories = [vec![0; 6 * width], vec![0; 6 * width]];
+                let mut prefixes = [vec![0; 4 * width], vec![0; 4 * width]];
+                for t in 0..10 {
+                    for (j, arena) in arenas.iter_mut().enumerate() {
+                        let x: Vec<i8> = (0..frames * 2 * width)
+                            .map(|i| (t * 31 + i + j * 41) as i8)
+                            .collect();
+                        model.input_mut(arena).unwrap().copy_from_slice(&x);
+                        if t == 0 || (j == 1 && t == 6) {
+                            model.reset_state(arena).unwrap();
+                            histories[j].fill(0);
+                            prefixes[j].fill(0);
+                            assert_eq!(model.input_mut(arena).unwrap(), x);
+                        }
+                        let a = [histories[j].as_slice(), x.as_slice()].concat();
+                        let b = [prefixes[j].as_slice(), a.as_slice()].concat();
+                        model.run(arena).unwrap();
+                        assert_eq!(output.read(arena).unwrap(), b);
+                        histories[j].copy_from_slice(&a[x.len()..]);
+                        prefixes[j].copy_from_slice(&b[a.len()..]);
+                    }
+                }
+                // The wire marker prevents stateful graphs being timed as
+                // independent inferences by an old or mismatched reader.
+                blob[36] &= !(nomi::qgraph::STATEFUL as u8);
+                assert!(Model::load(&blob).unwrap().run(&mut arenas[0]).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn temporal_cache_rejects_incompatible_layouts_and_quantization() {
+    for (key, bad) in [
+        ("window_size", 0),
+        ("window_size", -1),
+        ("window_size", i64::MAX),
+        ("frame_axis", 0),
+        ("frame_axis", 2),
+    ] {
+        let mut g = graph(&[1, 3, 16], vec![cache("x", "y", 4)], &["y"]);
+        g.nodes[0].attrs.insert(key.into(), Attr::Int(bad));
+        assert!(compile_graph(g, "s3", PlanMode::Full, None).is_err());
+    }
+    for dims in [vec![2, 3, 4], vec![1, 1, 3, 4], vec![1, 3, 16]] {
+        let mut g = graph(&dims, vec![cache("x", "y", 3)], &["y"]);
+        if dims == [1, 3, 16] {
+            g.vals.get_mut("y").unwrap().exp = 1;
+        }
+        assert!(compile_graph(g, "p4", PlanMode::Full, None).is_err());
+    }
+}

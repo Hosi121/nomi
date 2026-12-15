@@ -258,6 +258,12 @@ pub enum WideOp {
         kernel: [u32; 2],
         relu: bool,
     },
+    /// A frame-axis cache works on bytes for both INT8 and INT16. The
+    /// output lives for the entire plan, including between invocations.
+    StreamingCache {
+        src: Span,
+        dst: Span,
+    },
 }
 
 #[inline]
@@ -393,6 +399,19 @@ impl WideOp {
     ) -> Result<(), Error> {
         let arena = bytemuck::cast_slice_mut::<i8, u8>(arena);
         match self {
+            Self::StreamingCache { src, dst } => {
+                let (sources, out) = separate(arena, dst)?;
+                let input = sources.get(src)?;
+                if input.is_empty() || input.len() > out.len() {
+                    return Err(Error::Length);
+                }
+                // The last history bytes of [old history, previous input]
+                // are exactly the prefix for the next invocation, even
+                // when a chunk is smaller than the history window.
+                let history = out.len() - input.len();
+                out.copy_within(input.len().., 0);
+                out[history..].copy_from_slice(input);
+            }
             Self::Requant {
                 src,
                 dst,

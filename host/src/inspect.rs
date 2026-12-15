@@ -17,6 +17,10 @@ pub fn isolate(path: &str, input: &str, index: usize, directory: &str) -> Result
     use std::{fs, path::Path};
     let bytes = fs::read(path)?;
     let model = qgraph::Model::load(&bytes).map_err(error)?;
+    ensure!(
+        !model.is_stateful(),
+        "isolating a temporal operator requires its history"
+    );
     let source = fs::read(input)?;
     ensure!(source.len() == model.input_bytes() as usize, "input extent");
     let mut arena = vec![0i8; model.arena_bytes()];
@@ -131,7 +135,7 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
                 "exponent": exponent,
             }));
         }
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "format": "nomi-quant-v1",
             "file_bytes": file_bytes,
             "rounding": format!("{:?}", m.rounding()),
@@ -142,6 +146,9 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
             "outputs": outputs,
             "ops": ops,
         });
+        if m.is_stateful() {
+            report["stateful"] = true.into();
+        }
         serde_json::to_writer(std::io::stdout().lock(), &report)?;
         return Ok(());
     }
@@ -203,6 +210,9 @@ pub fn run(path: &str, option: Option<&str>) -> Result<()> {
         }
         if m.streams_input() {
             println!("input_mode=stream");
+        }
+        if m.is_stateful() {
+            println!("stateful=true");
         }
         operations(m.operations(), option.is_some())
     } else {

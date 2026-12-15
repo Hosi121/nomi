@@ -302,6 +302,36 @@ pub unsafe extern "C" fn nomi_i8_info(
     0
 }
 
+/// # Safety
+/// The model mapping must remain readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_is_stateful(ptr: *const u8, len: usize) -> i32 {
+    match unsafe { quantized(ptr, len) } {
+        Ok(m) => i32::from(m.is_stateful()),
+        Err(e) => e,
+    }
+}
+
+/// # Safety
+/// As for nomi_i8_run: initialized, exclusive arena bytes disjoint from the pack.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nomi_i8_reset_state(
+    ptr: *const u8,
+    len: usize,
+    arena: *mut i8,
+    arena_bytes: usize,
+) -> i32 {
+    if arena.is_null() || arena_bytes > isize::MAX as usize {
+        return -1;
+    }
+    let m = match unsafe { quantized(ptr, len) } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let arena = unsafe { slice::from_raw_parts_mut(arena, arena_bytes) };
+    m.reset_state(arena).map_or_else(status, |()| 0)
+}
+
 /// Returns the storage width of the resident or streamed input (-1) or a graph output.
 ///
 /// # Safety

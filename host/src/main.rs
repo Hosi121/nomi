@@ -218,7 +218,9 @@ fn main() -> Result<()> {
         }
         [cmd, path, text] if cmd == "tokenize" => tokenizer::tokenize(path, Some(text))?,
         [cmd, path] if cmd == "tokenize-jsonl" => tokenizer::tokenize(path, None)?,
-        [cmd, path, input, dst, rest @ ..] if matches!(cmd.as_str(), "run-i8" | "run-quant") => {
+        [cmd, path, input, dst, rest @ ..]
+            if matches!(cmd.as_str(), "run-i8" | "run-quant" | "run-quant-sequence") =>
+        {
             ensure!(
                 rest.is_empty() || matches!(rest, [opt] if opt == "--emit-ops"),
                 "expected --emit-ops"
@@ -227,61 +229,75 @@ fn main() -> Result<()> {
             let model = nomi::qgraph::Model::load(&bytes).map_err(|e| anyhow!("load: {e:?}"))?;
             let mut arena = vec![0; model.arena_bytes()];
             let data = fs::read(input)?;
-            ensure!(model.input_bytes() as usize == data.len(), "input extent");
-            if rest.is_empty() && !model.streams_input() {
-                model
-                    .input_mut(&mut arena)
-                    .map_err(|e| anyhow!("input: {e:?}"))?
-                    .copy_from_slice(bytemuck::cast_slice(&data));
-            }
-            let start = Instant::now();
-            let read = |offset: usize, dst: &mut [i8]| {
-                dst.copy_from_slice(bytemuck::cast_slice(&data[offset..][..dst.len()]));
-                Ok(())
-            };
-            let result = if !rest.is_empty() {
-                use std::io::{self, Write};
-                // Binary stdout contains the concatenated operator destinations
-                // in inspect --json order. Never retain an arena view.
-                let mut sink = io::BufWriter::new(io::stdout().lock());
-                let mut writes = Ok(());
-                let result = model.run_observed(
-                    &mut arena,
-                    read,
-                    |output| {
-                        if writes.is_ok() {
-                            writes = sink.write_all(bytemuck::cast_slice(output));
-                        }
-                        Ok(())
+            let chunk = model.input_bytes() as usize;
+            let sequence = cmd == "run-quant-sequence";
+            ensure!(
+                chunk != 0
+                    && !data.is_empty()
+                    && if sequence {
+                        data.len().is_multiple_of(chunk)
+                    } else {
+                        chunk == data.len()
                     },
-                    &nomi::qgraph::Portable,
-                    &nomi::qgraph::Serial,
-                );
-                writes?;
-                sink.flush()?;
-                result
-            } else if model.streams_input() {
-                model.run_from_reader(&mut arena, read)
-            } else {
-                model.run(&mut arena)
-            };
-            result.map_err(|e| anyhow!("run: {e:?}"))?;
-            eprintln!(
-                "host quantized inference {:.2?}, {} bytes arena",
-                start.elapsed(),
-                arena.len()
+                "input extent"
             );
             let mut output = vec![];
-            for i in 0..model.output_count() {
-                let (s, _) = model.output(i).map_err(|e| anyhow!("{e:?}"))?;
-                for &x in s.read(&arena).map_err(|e| anyhow!("{e:?}"))? {
-                    output.push(x as u8);
+            let mut elapsed = std::time::Duration::ZERO;
+            for data in data.chunks_exact(chunk) {
+                if rest.is_empty() && !model.streams_input() {
+                    model
+                        .input_mut(&mut arena)
+                        .map_err(|e| anyhow!("input: {e:?}"))?
+                        .copy_from_slice(bytemuck::cast_slice(data));
+                }
+                let start = Instant::now();
+                let read = |offset: usize, dst: &mut [i8]| {
+                    dst.copy_from_slice(bytemuck::cast_slice(&data[offset..][..dst.len()]));
+                    Ok(())
+                };
+                let result = if !rest.is_empty() {
+                    use std::io::{self, Write};
+                    // Binary stdout contains the concatenated operator destinations
+                    // in inspect --json order. Never retain an arena view.
+                    let mut sink = io::BufWriter::new(io::stdout().lock());
+                    let mut writes = Ok(());
+                    let result = model.run_observed(
+                        &mut arena,
+                        read,
+                        |output| {
+                            if writes.is_ok() {
+                                writes = sink.write_all(bytemuck::cast_slice(output));
+                            }
+                            Ok(())
+                        },
+                        &nomi::qgraph::Portable,
+                        &nomi::qgraph::Serial,
+                    );
+                    writes?;
+                    sink.flush()?;
+                    result
+                } else if model.streams_input() {
+                    model.run_from_reader(&mut arena, read)
+                } else {
+                    model.run(&mut arena)
+                };
+                result.map_err(|e| anyhow!("run: {e:?}"))?;
+                elapsed += start.elapsed();
+                for i in 0..model.output_count() {
+                    let (s, _) = model.output(i).map_err(|e| anyhow!("{e:?}"))?;
+                    output.extend_from_slice(bytemuck::cast_slice::<_, u8>(
+                        s.read(&arena).map_err(|e| anyhow!("{e:?}"))?,
+                    ));
                 }
             }
+            eprintln!(
+                "host quantized inference {elapsed:.2?}, {} bytes arena",
+                arena.len()
+            );
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host inspect MODEL [--ops|--json|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small|-stream] s3|p4 MODEL.espdl MODEL.q8 | run-quant MODEL.q8 INPUT.bin OUTPUT.bin [--emit-ops] | isolate-quant MODEL.q8 INPUT.bin OP NEW_DIR | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] [--logits-out NEW_FILE | --prompt-lookup N] [--eos-id ID] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] [--prompt-lookup N] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host inspect MODEL [--ops|--json|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small|-stream] s3|p4 MODEL.espdl MODEL.q8 | run-quant[-sequence] MODEL.q8 INPUT.bin OUTPUT.bin [--emit-ops] | isolate-quant MODEL.q8 INPUT.bin OP NEW_DIR | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] [--logits-out NEW_FILE | --prompt-lookup N] [--eos-id ID] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] [--prompt-lookup N] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())

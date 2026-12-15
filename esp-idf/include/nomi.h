@@ -42,6 +42,11 @@ typedef struct {
     uint32_t outputs;
 } nomi_i8_info_t;
 int32_t nomi_i8_info(const uint8_t *model, size_t bytes, nomi_i8_info_t *info);
+// 1 if runs retain history, 0 for independent inputs, negative on error.
+// Give each sequence a separate zeroed arena and replace only its input
+// between calls. Reset on a gap or run failure before processing new data.
+int32_t nomi_i8_is_stateful(const uint8_t *model, size_t bytes);
+int32_t nomi_i8_reset_state(const uint8_t *model, size_t bytes, int8_t *arena, size_t arena_bytes);
 // Pass -1 for the input or a zero-based output index. Width is 1 (INT8) or 2 (INT16).
 int32_t nomi_quant_element_bytes(const uint8_t *model, size_t bytes, int32_t index, uint32_t *width);
 int32_t nomi_i8_output(const uint8_t *model, size_t bytes, uint32_t index,

@@ -43,6 +43,8 @@ pub const MAGIC: &[u8; 8] = b"NOMIQ801";
 pub const STREAM_INPUT: u32 = 4;
 /// External tensor descriptors encode their element width in the upper 16 bits.
 pub const TYPED_IO: u32 = 8;
+/// The arena contains persistent temporal history. Old readers reject this bit.
+pub const STATEFUL: u32 = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
@@ -958,6 +960,7 @@ impl Op {
                 | W::PackedConv { dst, .. }
                 | W::PackedConv3x3 { dst, .. }
                 | W::PackedConvW8 { dst, .. }
+                | W::StreamingCache { dst, .. }
                 | W::Binary { dst, .. }
                 | W::Average { dst, .. },
             ) => dst,
@@ -2218,7 +2221,7 @@ impl<'a> Model<'a> {
                     .ok_or(Error::SizeOverflow)?..,
             )
             .ok_or(Error::Length)?;
-        let rounding = match prefix[7] & !(2 | STREAM_INPUT | TYPED_IO) {
+        let rounding = match prefix[7] & !(2 | STREAM_INPUT | TYPED_IO | STATEFUL) {
             0 => Rounding::HalfUp,
             1 => Rounding::HalfEven,
             _ => return Err(Error::InvalidModel),
@@ -2307,6 +2310,29 @@ impl<'a> Model<'a> {
     }
     pub fn streams_input(&self) -> bool {
         self.words[7] & STREAM_INPUT != 0
+    }
+    /// Each successful run advances the history in the supplied arena.
+    /// Keep one arena per sequence. Start with zeroed storage or reset it.
+    pub fn is_stateful(&self) -> bool {
+        self.words[7] & STATEFUL != 0
+    }
+    /// Start a new sequence without clearing unrelated scratch or the input.
+    /// Reset after a failed run, which may have advanced only some caches.
+    pub fn reset_state(&self, arena: &mut [i8]) -> Result<(), Error> {
+        if !self.is_stateful() {
+            return Ok(());
+        }
+        let arena = arena
+            .get_mut(..self.arena_bytes())
+            .ok_or(Error::ScratchTooSmall {
+                required: self.arena_bytes(),
+            })?;
+        for op in self.operations() {
+            if let Op::Wide(wide::WideOp::StreamingCache { dst, .. }) = op? {
+                arena.get_mut(dst.range()?).ok_or(Error::Length)?.fill(0);
+            }
+        }
+        Ok(())
     }
 
     pub fn output_count(&self) -> usize {
@@ -2427,6 +2453,9 @@ impl<'a> Model<'a> {
             })?;
         for op in self.operations() {
             let op = op?;
+            if matches!(op, Op::Wide(wide::WideOp::StreamingCache { .. })) && !self.is_stateful() {
+                return Err(Error::InvalidModel);
+            }
             if let Op::ReadInput { dst, offset } = &op {
                 if !streamed
                     || offset
