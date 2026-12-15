@@ -428,6 +428,19 @@ pub struct PointwiseLayer<'a> {
     pub lut: Option<Lookup<'a>>,
 }
 
+/// A contiguous band of depthwise output pixels with one shared tap pitch.
+/// Each tap is one vector for every complete group of sixteen channels.
+pub struct DepthwiseLine<'a> {
+    pub input: &'a [i8],
+    pub weights: &'a [i8],
+    pub bias: &'a [i32],
+    pub shifts: &'a [i8],
+    pub rounding: Rounding,
+    pub relu: bool,
+    pub taps: usize,
+    pub pitch: usize,
+}
+
 /// Optional 16-output NHWC multiply-accumulate implementation. The weights
 /// contain one 16-element row per input. Return false without changing sums
 /// to select the portable implementation.
@@ -676,6 +689,10 @@ pub trait BlockKernel {
     /// Offer a complete layer with right shifts and INT32
     /// headroom validated. Decline before writing any output.
     fn pointwise_layer(&self, _layer: &PointwiseLayer<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
+    /// Offer all complete channel blocks of a temporal depthwise layer.
+    fn depthwise_line(&self, _layer: &DepthwiseLine<'_>, _out: &mut [i8]) -> bool {
         false
     }
     /// Offer a whole depthwise band with right shifts and INT32 headroom
@@ -1169,6 +1186,36 @@ impl Op {
                     // Offer all channel blocks at once. This avoids repeatedly
                     // setting up the same strip for small spatial maps.
                     let record_width = 16 + usize::from(has_limits);
+                    // A vertical line (including columns of a dilated time
+                    // filter) and a single-row horizontal line both advance by
+                    // one pixel per output. There are no clipped windows.
+                    if groups != 1
+                        && pad == [0, 0]
+                        && stride == [1, 1]
+                        && (kw == 1 || h == 1)
+                        && (2..=7).contains(&taps)
+                        && oc.is_multiple_of(16)
+                        && lut.is_none_or(Lookup::is_relu)
+                    {
+                        let pitch = if kw == 1 { w * ic } else { ic };
+                        let start = first_row * row_bytes;
+                        let band = &x[start..][..out.len() + (taps - 1) * pitch];
+                        if backend.depthwise_line(
+                            &DepthwiseLine {
+                                input: band,
+                                weights,
+                                bias,
+                                shifts,
+                                rounding,
+                                relu: lut.is_some(),
+                                taps,
+                                pitch,
+                            },
+                            out,
+                        ) {
+                            return Ok(());
+                        }
+                    }
                     if groups != 1
                         && kernel == [3, 3]
                         && oc >= 32

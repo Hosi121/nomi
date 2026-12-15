@@ -1555,6 +1555,92 @@ impl BlockKernel for Pie {
         true
     }
 
+    #[inline(never)]
+    fn depthwise_line(&self, layer: &nomi::qgraph::DepthwiseLine<'_>, out: &mut [i8]) -> bool {
+        let c = layer.shifts.len();
+        let pitch = layer.pitch;
+        let taps = layer.taps;
+        if !(2..=7).contains(&taps)
+            || c == 0
+            || pitch < c
+            || out.is_empty()
+            || (c
+                | pitch
+                | layer.weights.as_ptr() as usize
+                | layer.input.as_ptr() as usize
+                | out.as_ptr() as usize)
+                & 15
+                != 0
+            || !out.len().is_multiple_of(c)
+            || layer.bias.len() != c
+            || c.checked_mul(taps) != Some(layer.weights.len())
+            || (taps - 1)
+                .checked_mul(pitch)
+                .and_then(|v| out.len().checked_add(v))
+                != Some(layer.input.len())
+        {
+            return false;
+        }
+        let blocks = layer
+            .bias
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(layer.shifts.as_chunks::<16>().0);
+        #[cfg(target_arch = "xtensa")]
+        if layer.rounding != nomi::quant::Rounding::HalfUp
+            || !blocks.clone().all(|(b, s)| {
+                let shift = s[0];
+                (0..=19).contains(&shift)
+                    && *s == [shift; 16]
+                    && b.iter().all(|v| {
+                        v.checked_add((1 << shift) / 2)
+                            .is_some_and(|v| v.unsigned_abs() <= 524287 - taps as u32 * 16384)
+                    })
+            })
+        {
+            return false;
+        }
+        #[cfg(target_arch = "riscv32")]
+        if layer.rounding != nomi::quant::Rounding::HalfEven
+            || !layer.shifts.iter().all(|v| (0..=31).contains(v))
+            || !layer
+                .bias
+                .iter()
+                .all(|v| v.unsigned_abs() <= i32::MAX as u32 - taps as u32 * 16384)
+        {
+            return false;
+        }
+        // nomi_depth_rows16 advances after each non-final tap. The
+        // final load stays put; the next window is one pixel to the right.
+        let mut params = Projection {
+            rows: 1,
+            tiles: taps as u32,
+            channels: pitch as u32,
+            input_step: (c as u32).wrapping_sub(((taps - 1) * pitch) as u32),
+            output_gap: (c - 16) as u32,
+            column: if layer.relu { Projection::RELU } else { 0 },
+            ..Projection::default()
+        };
+        let pixels = out.len() / c;
+        for (i, (b, s)) in blocks.enumerate() {
+            params.set_scales(b, s);
+            let base = i * 16;
+            // The final vector ends at (pixels-1)*c + (taps-1)*pitch
+            // + base + 16, bounded by the checked input length above.
+            unsafe {
+                nomi_depth_rows16(
+                    &params,
+                    layer.input[base..].as_ptr(),
+                    layer.weights[base * taps..].as_ptr(),
+                    out[base..].as_mut_ptr(),
+                    pixels,
+                );
+            }
+        }
+        true
+    }
+
     fn depthwise_3x3(&self, layer: &nomi::qgraph::Depthwise3x3<'_>, out: &mut [i8]) -> bool {
         depth::run(layer, out)
     }

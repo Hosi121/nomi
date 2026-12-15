@@ -400,6 +400,62 @@ impl Cases {
         }
     }
 
+    fn temporal_depthwise(&mut self, even: bool) {
+        for taps in 2usize..=7 {
+            for (case, (frames, columns, channels)) in
+                [(1usize, 1, 16usize), (37, 3, 48), (17, 1, 32), (5, 2, 32)]
+                    .into_iter()
+                    .enumerate()
+            {
+                // A horizontal 1D kernel and interleaved vertical time lanes.
+                // Include one pixel, split work, unaligned input and a block
+                // without uniform shifts or S3 accumulator headroom.
+                let (h, w, kh, kw) = if columns == 1 {
+                    (1, frames + taps - 1, 1, taps)
+                } else {
+                    (frames + taps - 1, columns, taps, 1)
+                };
+                let src = self.region(h * w * channels, usize::from(case == 2));
+                let dst = self.region(frames * columns * channels, 0);
+                let weights = self.constant(
+                    &(0..channels * taps)
+                        .map(|i| (i * 51 + i / 13) as u8)
+                        .collect::<Vec<_>>(),
+                );
+                let bias = self.constant(
+                    &(0..channels as i32)
+                        .flat_map(|i| {
+                            let v = if case == 3 && i == 0 {
+                                490_000
+                            } else {
+                                i * 371 - 8277
+                            };
+                            v.to_le_bytes()
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let shifts = self.constant(
+                    &(0..channels)
+                        .map(|i| 6 + (if even || case == 3 { i } else { i / 16 } % 5) as u8)
+                        .collect::<Vec<_>>(),
+                );
+                self.push(Op::Conv {
+                    src,
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    hwc: [h as u32, w as u32, channels as u32],
+                    kernel: [kh as u32, kw as u32],
+                    stride: [1, 1],
+                    pad: [0, 0],
+                    groups: channels as u32,
+                    lut: (taps % 2 == case % 2).then_some(Lookup::RELU),
+                });
+            }
+        }
+    }
+
     fn depthwise(&mut self, even: bool) {
         // The same 3x3 weights are clipped on up to four sides. Cover one
         // window, short vertical runs, uneven core splits and many blocks.
@@ -624,6 +680,7 @@ fn cases(even: bool) -> Cases {
     cases.joined();
     cases.windows(even);
     cases.depthwise(even);
+    cases.temporal_depthwise(even);
     cases.projections();
     cases.projection_strips(even);
     if even {
