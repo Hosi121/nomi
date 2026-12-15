@@ -247,3 +247,108 @@ fn private_channel_padding_preserves_fanout_and_crosses_the_last_filter_block() 
         }
     }
 }
+
+#[test]
+fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
+    use nomi::qgraph::{Op, wide::WideOp};
+    const H: usize = 3;
+    const W: usize = 5;
+    for (channels, nchw, split, expose) in [
+        (58, false, true, false),
+        (116, true, true, false),
+        (23, false, false, false),
+        (18, true, true, true),
+    ] {
+        let mut nodes = vec![node("Relu", &["x"], "b", &[])];
+        let trans = |x: &str, y: &str, order: &[i64]| {
+            node(
+                "Transpose",
+                &[x],
+                y,
+                &[("perm", Attr::Ints(order.to_vec()))],
+            )
+        };
+        let cat = |x, y, z, axis| node("Concat", &[x, y], z, &[("axis", Attr::Int(axis))]);
+        if nchw {
+            nodes.push(trans("x", "l", &[0, 3, 1, 2]));
+            nodes.push(trans("b", "r", &[0, 3, 1, 2]));
+            nodes.push(cat("l", "r", "n", 1));
+        } else {
+            nodes.push(cat("x", "b", "c", 3));
+            nodes.push(trans("c", "n", &[0, 3, 1, 2]));
+        }
+        nodes.extend([
+            node("Reshape", &["n", "shape5"], "a", &[]),
+            trans("a", "z", &[0, 2, 1, 3, 4]),
+            node("Reshape", &["z", "shape4"], "m", &[]),
+        ]);
+        let mut outs = vec!["y"];
+        if split {
+            let mut cut = node("Split", &["m", "sizes"], "u", &[("axis", Attr::Int(1))]);
+            cut.outs.push("v".into());
+            nodes.extend([
+                cut,
+                node("RequantizeLinear", &["u"], "q", &[]),
+                trans("q", "l0", &[0, 2, 3, 1]),
+                trans("v", "r0", &[0, 2, 3, 1]),
+                cat("l0", "r0", "y", 3),
+            ]);
+            outs.push("u");
+        } else {
+            nodes.push(trans("m", "y", &[0, 2, 3, 1]));
+        }
+        if expose {
+            outs.push("a");
+        }
+        let bytes = |dims: &[usize]| {
+            dims.iter()
+                .flat_map(|&v| (v as i64).to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let a = bytes(&[1, 2, channels, H, W]);
+        let b = bytes(&[1, 2 * channels, H, W]);
+        let sizes = bytes(&[channels, channels]);
+        let compile = |mode| {
+            let mut g = graph(&[1, H, W, channels], nodes.clone(), &outs);
+            if split {
+                g.vals.insert("v".into(), g.vals["u"].clone());
+            }
+            for (name, data) in [("shape5", &a), ("shape4", &b), ("sizes", &sizes)] {
+                g.constants.insert(
+                    name.into(),
+                    Tensor {
+                        dtype: 7,
+                        dims: vec![data.len() / 8],
+                        raw: data,
+                        exp: vec![0],
+                    },
+                );
+            }
+            compile_graph(g, "p4", mode, None).unwrap()
+        };
+        let fast = compile(PlanMode::Full);
+        let ordinary = compile(PlanMode::Small);
+        let fast = Model::load(&fast).unwrap();
+        let count = fast
+            .operations()
+            .filter(|v| matches!(v, Ok(Op::Wide(WideOp::Interleave { .. }))))
+            .count();
+        assert_eq!(
+            count,
+            if expose {
+                0
+            } else if split {
+                2
+            } else {
+                1
+            }
+        );
+        let x: Vec<i8> = (0..H * W * channels).map(|i| (i * 79 + 53) as i8).collect();
+        let got = run(&fast, &x);
+        assert_eq!(got, run(&Model::load(&ordinary).unwrap(), &x));
+        assert_eq!(
+            got[0],
+            x.iter().flat_map(|&v| [v, v.max(0)]).collect::<Vec<_>>()
+        );
+    }
+}

@@ -22,6 +22,7 @@ fn compatible(g: &Graph<'_>, shapes: &Shapes, n: &Node) -> bool {
         return false;
     }
     match n.op.as_str() {
+        "Interleave" => can_widen(shapes[x][3]) || !can_widen(shapes[y][3]),
         "Conv" => {
             let ic = shapes[x][3];
             let oc = shapes[y][3];
@@ -66,11 +67,16 @@ pub(super) fn align(g: &mut Graph<'_>, shapes: &mut Shapes) -> Result<()> {
     if selected.is_empty() {
         return Ok(());
     }
+    let inputs = |n: &Node| if n.op == "Interleave" { 2 } else { 1 };
     loop {
         let count = selected.len();
         for (n, &ok) in g.nodes.iter().zip(&candidates) {
-            if ok && (selected.contains(&n.ins[0]) || selected.contains(&n.outs[0])) {
-                for v in [&n.ins[0], &n.outs[0]] {
+            if ok {
+                let names = n.ins[..inputs(n)].iter().chain(&n.outs);
+                if !names.clone().any(|v| selected.contains(v)) {
+                    continue;
+                }
+                for v in names {
                     if can_widen(shapes[v][3]) {
                         selected.insert(v.clone());
                     }
@@ -103,7 +109,12 @@ pub(super) fn align(g: &mut Graph<'_>, shapes: &mut Shapes) -> Result<()> {
     }
     let mut ready = HashSet::new();
     for (mut n, ok) in std::mem::take(&mut g.nodes).into_iter().zip(candidates) {
-        if !ok || (!wide.contains_key(&n.ins[0]) && !wide.contains_key(&n.outs[0])) {
+        if !ok
+            || !n.ins[..inputs(&n)]
+                .iter()
+                .chain(&n.outs)
+                .any(|v| wide.contains_key(v))
+        {
             g.nodes.push(n);
             continue;
         }
@@ -121,11 +132,14 @@ pub(super) fn align(g: &mut Graph<'_>, shapes: &mut Shapes) -> Result<()> {
             });
             n.op = "LaneConv".into();
         }
-        if let Some(w) = wide.get(x) {
-            if ready.insert(x.clone()) {
-                g.nodes.push(copy(x, w));
+        let count = inputs(&n);
+        for x in &mut n.ins[..count] {
+            if let Some(w) = wide.get(x) {
+                if ready.insert(x.clone()) {
+                    g.nodes.push(copy(x, w));
+                }
+                *x = w.clone();
             }
-            n.ins[0] = w.clone();
         }
         if let Some(w) = wide.get(&y) {
             n.outs[0] = w.clone();

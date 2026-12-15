@@ -8,6 +8,7 @@ mod normalize;
 mod output_split;
 mod reader;
 mod shape;
+mod shuffle;
 #[cfg(test)]
 mod spatial_tests;
 mod temporal;
@@ -367,6 +368,7 @@ impl Compiler<'_> {
         }
         match n.op.as_str() {
             "ChannelCopy" => self.copy_channels(n, &mut ops)?,
+            "Interleave" => ops.push(self.interleave(n)?),
             "Conv" | "LaneConv" | "Gemm" | "SubpixelConv2x" => {
                 let subpixel = n.op == "SubpixelConv2x";
                 ensure!(matches!(n.ins.len(), 2 | 3));
@@ -1053,6 +1055,7 @@ fn compile_graph(
     }
     insert_zeros::fuse(&mut g, &shapes)?;
     if !small {
+        shuffle::fold(&mut g, &mut shapes)?;
         channels::align(&mut g, &mut shapes)?;
     }
     let (joined, skip) = joined_inputs(&g, &shapes)?;
