@@ -595,6 +595,19 @@ pub trait BlockKernel {
     ) -> bool {
         false
     }
+    /// As for `normalize_row`, using floor(value + 0.5) at the final store.
+    #[cfg(feature = "espdl-transformer")]
+    fn normalize_row_half_up(
+        &self,
+        _row: &[i8],
+        _gain: &[u8],
+        _bias: &[u8],
+        _out: &mut [i8],
+        _wide: bool,
+        _params: [f32; 4],
+    ) -> bool {
+        false
+    }
     /// Rotate a split INT8 row using signed INT16 cosines and sines.
     /// Round both products together to nearest even, then saturate.
     #[cfg(feature = "espdl-transformer")]

@@ -131,16 +131,16 @@ impl TransformerOp {
                             let norm = (1.
                                 / super::sqrtf(var * (input_scale * input_scale) + epsilon))
                                 * input_scale;
-                            if round == Rounding::HalfEven
-                                && kernel.normalize_row(
-                                    row,
-                                    a,
-                                    b,
-                                    y,
-                                    wide,
-                                    [mean, norm, gain_scale, bias_scale],
-                                )
-                            {
+                            let params = [mean, norm, gain_scale, bias_scale];
+                            let done = match round {
+                                Rounding::HalfEven => {
+                                    kernel.normalize_row(row, a, b, y, wide, params)
+                                }
+                                Rounding::HalfUp => {
+                                    kernel.normalize_row_half_up(row, a, b, y, wide, params)
+                                }
+                            };
+                            if done {
                                 continue;
                             }
                             if wide {

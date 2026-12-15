@@ -127,6 +127,48 @@ impl Cases {
         }
     }
 
+    fn layer_norm(&mut self) {
+        use nomi::qgraph::transformer::TransformerOp;
+        for wide in [false, true] {
+            let bytes = 1 + usize::from(wide);
+            for (n, skew) in [(3, 1), (64, 0), (128, 0), (504, 0), (512, 0)] {
+                let pitch = n * bytes;
+                let src = self.region(pitch * 4, skew);
+                // Extreme squares, constant rows, both signs and exact
+                // half-unit ties in the bias. Test the 40-bit limit too.
+                for (j, v) in self.data(src)[..2 * pitch]
+                    .chunks_exact_mut(bytes)
+                    .enumerate()
+                {
+                    let value = if j < n || j % 2 == 0 {
+                        i16::MIN
+                    } else {
+                        i16::MAX
+                    };
+                    v.copy_from_slice(&value.to_le_bytes()[2 - bytes..]);
+                }
+                let gains: Vec<u8> = (0..pitch).map(|j| (j * 131 + 127) as u8).collect();
+                let biases: Vec<u8> = (0..pitch).map(|j| (j * 27 + 1) as u8).collect();
+                let gain = self.constant(&gains);
+                let bias = self.constant(&biases);
+                for (epsilon, gain_scale) in [(1e-5, 2.), (0., 1.), (1., 0.5)] {
+                    let dst = self.region(pitch * 4, skew);
+                    self.push(Op::Transformer(TransformerOp::LayerNorm {
+                        src,
+                        dst,
+                        gain,
+                        bias,
+                        wide,
+                        input_scale: 0.125,
+                        gain_scale,
+                        bias_scale: 0.5,
+                        epsilon,
+                    }));
+                }
+            }
+        }
+    }
+
     fn bilinear(&mut self) {
         use nomi::qgraph::tensor::TensorOp;
         for (h, w, c, oh, ow, skew) in [
@@ -796,6 +838,7 @@ fn cases(even: bool) -> Cases {
     cases.interleaves();
     cases.bilinear();
     cases.dense_vectors(even);
+    cases.layer_norm();
     cases
 }
 

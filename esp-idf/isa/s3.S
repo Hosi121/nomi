@@ -779,6 +779,88 @@ nomi_strip16:
     .p2align 4
 .Lnomi_row_ones:
     .fill 16, 1, 1
+.Lnomi_half_ones:
+    .fill 8, 2, 1
+
+// ACCX holds every prefix of the signed sum and then of the sum of
+// squares. The caller restricts halfword rows to fewer than 512 samples.
+.macro nomi_row_moments name, dtype, ones
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    entry sp, 16
+    movi a5, \ones
+    ee.vld.128.ip q1, a5, 0
+    mov a5, a2
+    movi a6, 0
+    ee.zero.accx
+    loopnez a3, 1f
+    ee.vld.128.ip q0, a5, 16
+    ee.vmulas.\dtype\().accx q0, q1
+1:  ee.srs.accx a7, a6, 0
+    s32i a7, a4, 0
+    ee.zero.accx
+    loopnez a3, 2f
+    ee.vld.128.ip q0, a2, 16
+    ee.vmulas.\dtype\().accx q0, q0
+2:  rur.accx_0 a2
+    rur.accx_1 a3
+    sext a3, a3, 7
+    retw
+    .size \name, .-\name
+.endm
+nomi_row_moments nomi_moments_s8, s8, .Lnomi_row_ones
+nomi_row_moments nomi_moments_s16, s16, .Lnomi_half_ones
+
+// Keep each FP32 multiplication and addition separate, including the
+// half-unit before floor. No conversion can exceed signed 32-bit range.
+.macro nomi_normalize name, bytes, bound, load, store
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    entry sp, 16
+    lsi f0, a6, 0
+    lsi f1, a6, 4
+    lsi f2, a6, 8
+    lsi f3, a6, 12
+    movi a8, 1
+    float.s f4, a8, 1
+    loopnez a7, 1f
+    \load a8, a2, 0
+    \load a9, a3, 0
+    \load a10, a4, 0
+    .if \bytes == 1
+        sext a8, a8, 7
+        sext a9, a9, 7
+        sext a10, a10, 7
+    .endif
+    float.s f5, a8, 0
+    float.s f6, a9, 0
+    float.s f7, a10, 0
+    sub.s f5, f5, f0
+    mul.s f6, f6, f2
+    mul.s f7, f7, f3
+    mul.s f5, f5, f1
+    addi a2, a2, \bytes
+    mul.s f5, f5, f6
+    addi a3, a3, \bytes
+    add.s f5, f5, f7
+    addi a4, a4, \bytes
+    add.s f5, f5, f4
+    floor.s a8, f5, 0
+    clamps a8, a8, \bound
+    \store a8, a5, 0
+    addi a5, a5, \bytes
+1:  retw
+    .size \name, .-\name
+.endm
+nomi_normalize nomi_norm_s8, 1, 7, l8ui, s8i
+nomi_normalize nomi_norm_s16, 2, 15, l16si, s16i
+
     .section .text.nomi_checked_strip16, "ax", @progbits
     .align 4
     .global nomi_checked_strip16

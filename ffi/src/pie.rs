@@ -214,14 +214,13 @@ unsafe extern "C" {
     fn nomi_dot_s16(x: *const u8, w: *const u8, tiles: usize) -> i64;
     #[cfg(target_arch = "riscv32")]
     fn nomi_dot_s16_s8(x: *const u8, w: *const u8, tiles: usize) -> i64;
-    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    #[cfg(feature = "espdl-transformer")]
     fn nomi_moments_s8(x: *const i8, tiles: usize, sum: *mut i32) -> i64;
-    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    #[cfg(feature = "espdl-transformer")]
     fn nomi_moments_s16(x: *const i8, tiles: usize, sum: *mut i32) -> i64;
     #[cfg(all(
-        target_arch = "riscv32",
         feature = "espdl-transformer",
-        feature = "esp32p4-fp"
+        any(target_arch = "xtensa", feature = "esp32p4-fp")
     ))]
     fn nomi_norm_s8(
         x: *const i8,
@@ -232,9 +231,8 @@ unsafe extern "C" {
         blocks: usize,
     );
     #[cfg(all(
-        target_arch = "riscv32",
         feature = "espdl-transformer",
-        feature = "esp32p4-fp"
+        any(target_arch = "xtensa", feature = "esp32p4-fp")
     ))]
     fn nomi_norm_s16(
         x: *const i8,
@@ -1285,13 +1283,13 @@ impl BlockKernel for Pie {
         true
     }
 
-    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    #[cfg(feature = "espdl-transformer")]
     fn row_moments(&self, row: &[i8], wide: bool) -> Option<(i32, i64)> {
         if row.is_empty() || (row.as_ptr() as usize | row.len()) & 15 != 0 {
             return None;
         }
         // Each square is at most 2^30 (INT16) or 2^14 (INT8). Use the
-        // 40-bit XACC only when the entire nonnegative sum fits.
+        // 40-bit accumulator only when the entire nonnegative sum fits.
         let kernel = match wide {
             true if row.len() / 2 < 512 => nomi_moments_s16,
             false if row.len() <= 65535 => nomi_moments_s8,
@@ -1301,6 +1299,53 @@ impl BlockKernel for Pie {
         // Two passes over the same aligned, complete vectors.
         let squares = unsafe { kernel(row.as_ptr(), row.len() / 16, &mut sum) };
         Some((sum, squares))
+    }
+
+    #[cfg(all(target_arch = "xtensa", feature = "espdl-transformer"))]
+    fn normalize_row_half_up(
+        &self,
+        row: &[i8],
+        gain: &[u8],
+        bias: &[u8],
+        out: &mut [i8],
+        wide: bool,
+        params: [f32; 4],
+    ) -> bool {
+        let [mean, norm, scale, offset] = params.map(f32::abs);
+        let peak = if wide { 32768.0 } else { 128.0 };
+        // Bound every lane before FLOOR.S. A spare magnitude bit covers
+        // the final half-unit and FP32 rounding. Nonfinite inputs fall back.
+        let bound = ((peak + mean) * norm) * (peak * scale) + peak * offset;
+        if row.is_empty()
+            || gain.len() != row.len()
+            || bias.len() != row.len()
+            || out.len() != row.len()
+            || !bound.is_finite()
+            || bound > (1 << 30) as f32
+            || (wide
+                && (row.len()
+                    | row.as_ptr() as usize
+                    | gain.as_ptr() as usize
+                    | bias.as_ptr() as usize
+                    | out.as_ptr() as usize)
+                    & 1
+                    != 0)
+        {
+            return false;
+        }
+        let normalize = if wide { nomi_norm_s16 } else { nomi_norm_s8 };
+        // One signed byte or aligned halfword in each buffer per iteration.
+        unsafe {
+            normalize(
+                row.as_ptr(),
+                gain.as_ptr(),
+                bias.as_ptr(),
+                out.as_mut_ptr(),
+                &params,
+                row.len() >> usize::from(wide),
+            );
+        }
+        true
     }
 
     #[cfg(all(
