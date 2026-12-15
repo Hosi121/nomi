@@ -83,7 +83,7 @@ def prepare_onnx(row, data, path):
     onnx.save(graph, path)
 
 
-def export(spec, row, data, chip, destination):
+def export(spec, row, data, chip, destination, *, static_choice=False):
     import numpy as np
     import torch
     from esp_ppq.api import espdl_quantize_onnx
@@ -103,6 +103,15 @@ def export(spec, row, data, chip, destination):
     with tempfile.TemporaryDirectory(prefix="nomi-ppq-") as tmp:
         source = Path(tmp) / "input.onnx"
         target = Path(tmp) / "model.espdl"
+        extra = {}
+        if static_choice:
+            import onnx
+            from espdl_choice import float_audit, static_if
+
+            original = data
+            data = static_if(onnx.load_model_from_string(original)).SerializeToString()
+            extra["static_onnx_sha256"] = hashlib.sha256(data).hexdigest()
+            extra["fp32"] = float_audit(original, data, samples)
         prepare_onnx(row, data, source)
         espdl_quantize_onnx(
             onnx_import_file=str(source),
@@ -117,10 +126,17 @@ def export(spec, row, data, chip, destination):
             export_config=False,
         )
         model = target.read_bytes()
+        if static_choice:
+            from espdl_choice import select_codes
+            from espdl_compat import rewrite
+
+            extra.update(transform="static-choice", intermediate_sha256=hashlib.sha256(model).hexdigest())
+            model, extra["changes"] = rewrite(model, select_codes)
     graph = Model.GetRootAs(model, 16).Graph()
     if graph.InputLength() != 1 or graph.OutputLength() != row["outputs"]:
         raise ValueError("quantization changed the number of inputs or outputs")
     record = {
+        **extra,
         "chip": chip,
         "file": row["file"],
         "source_sha256": row["sha256"],
@@ -139,6 +155,7 @@ def main():
     parser.add_argument("chip", choices=["s3", "p4"])
     parser.add_argument("source", type=Path, help="Named source file in tests/fixtures/espdl_holdout.json")
     parser.add_argument("destination", type=Path, help="New .espdl file")
+    parser.add_argument("--static-choice", action="store_true", help="Lower a scalar sigmoid If and run both branches")
     args = parser.parse_args()
     spec = json.loads(SPEC.read_text())
     row, data = read_source(args.source, spec)
@@ -148,7 +165,7 @@ def main():
         parser.error(f"expected {spec['quantizer']}")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["OMP_NUM_THREADS"] = "1"
-    export(spec, row, data, args.chip, args.destination)
+    export(spec, row, data, args.chip, args.destination, static_choice=args.static_choice)
 
 
 if __name__ == "__main__":
