@@ -1311,6 +1311,7 @@ fn compile_graph(
         joined,
     };
     let mut ops = vec![];
+    let mut extended = false;
     let mut i = 0;
     while i < scheduled.len() {
         if skip_views.contains(&i) {
@@ -1356,6 +1357,15 @@ fn compile_graph(
             i += 2;
         } else {
             for op in lowered {
+                extended |= matches!(
+                    op,
+                    Op::Tensor(_)
+                        | Op::Transformer(_)
+                        | Op::Attention(_)
+                        | Op::Detector(_)
+                        | Op::BlockedAttention(_)
+                        | Op::BlockedKeyValueAttention(_)
+                );
                 ops.extend(postcard::to_allocvec(&op)?);
             }
             i += 1;
@@ -1419,6 +1429,11 @@ fn compile_graph(
         ops.len(),
         c.weights.len()
     );
+    if extended {
+        eprintln!(
+            "Target firmware requires CONFIG_NOMI_ESPDL_TRANSFORMER=y (Rust feature espdl-transformer)"
+        );
+    }
     if let Some((path, report)) = report {
         std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }

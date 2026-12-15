@@ -6,6 +6,10 @@
 
 ## 共通ファームを作る
 
+`tests/catalog` の新規構成では両チップで `CONFIG_NOMI_ESPDL_TRANSFORMER=y` を有効にする。
+この設定には注意機構に加え、画像の双線形補間などのテンソル演算も含む。
+既存の `sdkconfig` とアプリ用コンポーネントでは、変換時にこの設定を要求された場合に有効にして再ビルドする。
+
 リポジトリ直下から Bash で実行する。Python 3.10 以降、ESP-IDF 5.5.2、ESP-EMU 1.5.0、Rust を使用。S3 には Espressif の Rust ツールチェーン `esp` と rust-src、P4 には `riscv32imafc-unknown-none-elf` を用意する。対象チップを変えるときはこの節からやり直す。
 
 ```sh

@@ -28,10 +28,12 @@ config NOMI_DUAL_CORE
         Runs independent INT8 output bands, FP32 planes and mapped language-model
         projections on both cores. Reuse the worker across inference calls.
 config NOMI_ESPDL_TRANSFORMER
-    bool "Include quantized transformer detector kernels"
+    bool "Include extended quantized tensor and transformer kernels"
     default n
     help
-        Enables the attention, proposal and decoder operations used by LTDETRv2 packs.
+        Enables tensor operations such as bilinear resize, as well as
+        attention, proposals and detector decoders. The host compiler
+        reports when a pack needs this option.
 config NOMI_VIDEO
     bool "Include FP32 video convolution and pooling kernels"
     default n
