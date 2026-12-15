@@ -36,7 +36,7 @@ impl RowWork {
 
 /// A synchronous executor must finish every output band before returning.
 /// Each job receives its first absolute work row and a disjoint mutable slice.
-/// A work row can be one pixel when a convolution splits across columns.
+/// A work row can represent one pixel or one block of single-pixel filters.
 pub trait RowExecutor<K> {
     fn run<F>(&self, kernel: &K, output: &mut [i8], work: RowWork, job: F) -> Result<(), Error>
     where
@@ -79,6 +79,57 @@ mod tests {
                 let remote = s.spawn(|| job(k, row, tail));
                 job(k, 0, head).and(remote.join().unwrap())
             })
+        }
+    }
+
+    #[test]
+    fn single_pixel_filters_split_only_at_complete_packed_records() {
+        for (channels, outputs, limits) in [(32, 32, false), (17, 48, false), (1536, 80, true)] {
+            let record = 16 + usize::from(limits);
+            let bias_words = outputs / 16 * record;
+            let weights = channels * outputs;
+            let mut words = vec![0u32; bias_words + (weights + outputs).div_ceil(4)];
+            for (i, value) in words[..bias_words].iter_mut().enumerate() {
+                *value = if i % record == 16 {
+                    u32::MAX
+                } else {
+                    (i as i32 * 983 - 27013) as u32
+                };
+            }
+            let data: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
+            let start = bias_words * 4;
+            for (j, v) in data[start..start + weights].iter_mut().enumerate() {
+                *v = ((j * 37) ^ (j / 31)) as u8;
+            }
+            for (j, v) in data[start + weights..].iter_mut().enumerate() {
+                *v = (9 + j % 8) as u8;
+            }
+            let op = Op::Conv {
+                src: span(0, channels),
+                dst: span(channels, outputs),
+                weights: span(start, weights),
+                bias: span(0, start),
+                shifts: span(start + weights, outputs),
+                hwc: [1, 1, channels as u32],
+                kernel: [1; 2],
+                stride: [1; 2],
+                pad: [0; 2],
+                groups: 1,
+                lut: None,
+            };
+            for round in [Rounding::HalfEven, Rounding::HalfUp] {
+                if limits && round == Rounding::HalfEven {
+                    continue;
+                }
+                let mut input: Vec<_> = (0..channels + outputs + 16)
+                    .map(|i| (i * 29) as i8)
+                    .collect();
+                let mut expected = input.clone();
+                op.execute(data, round, &mut expected).unwrap();
+                op.execute_with(data, round, &mut input, &Portable, &Threads)
+                    .unwrap();
+                assert_eq!(input, expected);
+            }
         }
     }
 

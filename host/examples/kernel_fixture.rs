@@ -76,6 +76,47 @@ impl Cases {
         }
     }
 
+    fn dense_vectors(&mut self, even: bool) {
+        // Exercise both sides of the dispatch threshold, an odd number
+        // of filter groups and S3 bias records with optional energy limits.
+        for (ic, oc, extended, skew) in [
+            (128, 128, false, 0),
+            (1024, 64, false, 0),
+            (1536, 80, !even, 0),
+            (1536, 64, false, 1),
+        ] {
+            let src = self.region(ic, skew);
+            let dst = self.region(oc, 0);
+            let weights = self.constant(
+                &(0..ic * oc)
+                    .map(|i| ((i * 37) ^ (i / 31)) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            let mut records = Vec::new();
+            for i in 0..oc {
+                records.extend_from_slice(&(i as i32 * 983 - 27013).to_le_bytes());
+                if extended && i % 16 == 15 {
+                    records.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+            let bias = self.constant(&records);
+            let shifts = self.constant(&(0..oc).map(|i| (10 + i % 8) as u8).collect::<Vec<_>>());
+            self.push(Op::Conv {
+                src,
+                dst,
+                weights,
+                bias,
+                shifts,
+                hwc: [1, 1, ic as u32],
+                kernel: [1; 2],
+                stride: [1; 2],
+                pad: [0; 2],
+                groups: 1,
+                lut: None,
+            });
+        }
+    }
+
     fn bilinear(&mut self) {
         use nomi::qgraph::tensor::TensorOp;
         for (h, w, c, oh, ow, skew) in [
@@ -744,6 +785,7 @@ fn cases(even: bool) -> Cases {
     }
     cases.interleaves();
     cases.bilinear();
+    cases.dense_vectors(even);
     cases
 }
 

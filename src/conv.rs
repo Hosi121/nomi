@@ -82,6 +82,15 @@ impl Conv2d {
         self
     }
 
+    /// A contiguous set of filters from an already validated dense 1x1.
+    pub(crate) fn filter_window(mut self, filters: usize) -> Self {
+        debug_assert!(self.is_pointwise() && self.groups == 1);
+        debug_assert!(filters > 0 && filters <= self.output.channels);
+        self.output.channels = filters;
+        self.weight_len = self.input.channels * filters;
+        self
+    }
+
     fn is_pointwise(self) -> bool {
         self.kernel == [1, 1] && self.stride == [1, 1] && self.padding == [0, 0]
     }
