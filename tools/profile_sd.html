@@ -107,6 +107,12 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
   </dl>
 </article>
 <section id="setup" hidden>工程の時間を記録するには、ファームウェアを <code>NOMI_MODEL_IO_PROFILE=ON</code> でビルドして再計測してください。</section>
+<section id="imageReuse" hidden>
+  <h3>同じ画像を繰り返し使う場合</h3>
+  <p id="imageNote"></p>
+  <div id="imageCosts" class="scroll" tabindex="0" role="region" aria-label="画像処理と再利用の計測"></div>
+  <p class="note" id="payback"></p>
+</section>
 <section id="queries" hidden>
   <h3>同じ画像への応答時間 <span class="muted">1 件ずつ入力</span></h3>
   <div id="responses" class="scroll" tabindex="0" role="region" aria-label="保持用メモリと応答時間"></div>
@@ -295,7 +301,7 @@ function display(p) {
     button.setAttribute("aria-pressed", String(button.value === String(p.cores)));
   }
   show("median", time(now.median_us));
-  show("medianNote", now.boots.length + " 回の起動から集計");
+  show("medianNote", (p.image ? "保存済み画像からの応答、" : "") + now.boots.length + " 回の起動から集計");
   if (before) {
     const diff = now.median_us - before.median_us;
     show("delta", signed(diff, time));
@@ -311,6 +317,20 @@ function display(p) {
   show("ioNote", io === null ? "記録なし" : "代表回で " + time(io));
   show("heap", digits(Math.max(...now.boots.map(r => r.peak_rust_heap)) / 1048576, 2, " MiB"));
   show("heapNote", "全起動を対象に集計");
+  byId("imageReuse").hidden = !p.image;
+  if (p.image) {
+    const {rows, cache_bytes, prompts, first_us, payback} = p.image;
+    show("imageNote", "画像、" + format(prompts) + " 件の指示、応答の一致を確認しました。保存量は " +
+      format(cache_bytes) + " B です。上の集計と下の工程別表示は保存済み画像からの応答です。");
+    const names = ["RGB から応答", "画像を処理して保存", "保存済み画像から応答"];
+    table("imageCosts", ["処理", "起動数", "中央値 ms", "最大ヒープ B", "モデル読込の中央値 B"],
+      rows.map((r, i) => ({
+        values: [names[i], format(r.boots), ms(r.median_us), format(r.peak_bytes), format(r.model_read)],
+      })));
+    const result = payback ? format(payback) + " 回目から合計時間が短くなります。" : "保存による合計時間の短縮は見込めません。";
+    show("payback", "各中央値を使った試算です。保存と最初の応答の合計は " + time(first_us) +
+      "。同じ処理時間で繰り返すと、" + result);
+  }
   byId("queries").hidden = !p.reuse;
   if (p.reuse) {
     table("responses", ["条件", "追加メモリ上限 B", "初回 ms", "2 件目以降 ms/件"],
@@ -326,7 +346,8 @@ function display(p) {
   chart(true);
   counters();
 }
-for (const [title, info] of [["今回", data.current], ["変更前", data.baseline]]) {
+for (const [title, info] of [[data.direct ? "保存済み画像から応答" : "今回", data.current],
+     ["変更前", data.baseline], ["RGB から応答", data.direct], ["画像を処理して保存", data.encoded]]) {
   if (!info) continue;
   const block = make("div");
   block.append(make("h3", title), make("p", checked(info)));

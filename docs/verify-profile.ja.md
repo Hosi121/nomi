@@ -493,6 +493,37 @@ python3 tools/profile_sd.py target/depth-after --baseline target/depth-before \
 - 速度の判定には起動ごとの経過時間の中央値を使う。工程の内訳は、変更前後それぞれで中央値に最も近い1回を選ぶ。`--max-heap-bytes` は比較対象のコア数で計測した変更版の全回を検査する。対象は Rust の生存中の割り当てで、RTOS スタックは含まない。
 - 入力、キャッシュ、ホスト出力、チップ、エミュレータ、SDK 設定、モデルのビルドオプションを揃える。モデルの格納形式を変えた比較だけは `--allow-model-change` でアーカイブの違いを明示する。JSON 単体を指定した場合は集計値を検査できる。ログと出力まで再検証するには記録ディレクトリを指定する。
 
+### 画像の保存にかかる時間と再利用の効果
+
+[FastSAM-s の例](../models/README.md#fastsam-s) で同じ画像、同じ点を使って
+RGB から直接応答、指示なしで保存、保存済み画像から応答の 3 条件を作成する。
+同じファームで計測した記録ディレクトリを渡す。
+
+```sh
+d=target/sam-run
+for name in direct encode replay; do
+  dir="$d/$name"
+  if [ "$name" = direct ]; then dir="$d"; fi
+  python3 tools/bench_model_sd.py sam "$dir" esp32s3 target/models/build-esp32s3 \
+    --cores 2 --rounds 3 --timeout 43200 --capture "target/sam-$name" > "target/sam-$name.json"
+done
+python3 tools/profile_sd.py target/sam-replay \
+  --image-reuse target/sam-direct target/sam-encode "$d/input.bin" \
+  --max-heap-bytes 8388608 --html target/sam-reuse.html
+```
+
+RGB 入力と保存時の実出力から、保存用と再利用用のリクエストを復元して照合する。
+FastSAM では保存したデータと `cache.bin` の完全一致、再利用時のモデル読み込み
+0 バイト、キャッシュ読み込み量も全起動で検査する。EfficientSAM では
+`ESAMRGB1`、`ESAMENC1`、一括処理の `ESAMDEC1` の組み合わせに対応する。
+どちらも同じモデル、チップ、ファーム、SDK 設定、エミュレータ、指示の順序、
+最終出力を要求する。ヒープ上限は 3 条件すべてに適用する。
+
+保存時間と保存後の応答時間は別々の実測値。画面では各中央値から、保存 1 回と
+再利用を合わせた合計時間が毎回の直接処理を下回る最初の回数を試算する。
+1 回は指定した全指示を処理するリクエスト 1 件を指す。別の画像や点の組み合わせでは
+保存量や応答時間が変わる。
+
 ### 同じ画像に続けて指示したときの応答時間
 
 [EfficientSAM の例](../models/README.md#efficientsam-ti-and-s) で、同じ画像と指示から

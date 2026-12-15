@@ -9,6 +9,7 @@ import re
 import statistics
 from pathlib import Path
 
+import image_reuse
 from bench_model_sd import (
     completed,
     fingerprint,
@@ -157,7 +158,9 @@ def query_times(report, cores):
     """Median across boots of the first response and of each boot's mean follow-up."""
     runs = [s["stages"] for s in report["samples"] if s["cores"] == cores]
     return {
-        name: statistics.median(run[name]["elapsed_us"] / run[name]["visits"] for run in runs)
+        name: statistics.median(
+            run[name]["elapsed_us"] / run[name]["visits"] for run in runs
+        )
         for name in ("first_query", "next_query")
     }
 
@@ -201,7 +204,9 @@ def overview(report, cores):
     }
 
 
-def export_html(path, report, baseline, modes, raw, raw_baseline, budgets=None):
+def export_html(
+    path, report, baseline, modes, raw, raw_baseline, budgets=None, session=None
+):
     def identity(source, checked):
         return {
             "checked": checked,
@@ -222,6 +227,10 @@ def export_html(path, report, baseline, modes, raw, raw_baseline, budgets=None):
         "baseline": identity(baseline, raw_baseline) if baseline else None,
         "profiles": [],
     }
+    if session:
+        direct, encoded, count = session
+        data["direct"] = identity(direct, True)
+        data["encoded"] = identity(encoded, True)
     for cores in modes:
         sample = representative(report, cores)[0]
         other = representative(baseline, cores)[0] if baseline else None
@@ -241,6 +250,10 @@ def export_html(path, report, baseline, modes, raw, raw_baseline, budgets=None):
                 {"bytes": size, **query_times(source, cores)}
                 for source, size in zip((baseline, report), budgets, strict=True)
             ]
+        if session:
+            data["profiles"][-1]["image"] = image_reuse.estimate(
+                direct, encoded, report, count, cores
+            )
     text = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     with path.open("x", encoding="utf-8") as stream:
@@ -309,6 +322,40 @@ def display(report, cores, baseline):
     return rows, change
 
 
+def load_session(paths, replay, cores):
+    direct_path, encoded_path, input_path = paths
+    direct = load(direct_path)
+    encoded = load(encoded_path)
+    boot = encoded["samples"][0]
+    output = encoded_path / f"round-{boot['round']}-{boot['cores']}c" / "guest.bin"
+    count = image_reuse.verify(
+        direct, encoded, replay, input_path.read_bytes(), output.read_bytes()
+    )
+    for source in (direct, encoded):
+        if not cores and set(source["cores"]) != set(replay["cores"]):
+            raise ValueError("core sets differ, choose a shared --cores value")
+    return direct, encoded, count
+
+
+def display_session(result):
+    print(
+        f"Same image and {result['prompts']} prompts, saved state {result['cache_bytes']:,} B"
+    )
+    for name, row in zip(
+        ("Direct RGB", "Create cache", "Replay"), result["rows"], strict=True
+    ):
+        print(
+            f"{name:12} {row['median_us'] / 1000:10.3f} ms | "
+            f"{row['boots']} boot{'s' if row['boots'] != 1 else ''} | "
+            f"peak heap {row['peak_bytes']:,} B | median model read {row['model_read']:,} B"
+        )
+    payback = result["payback"]
+    note = f"faster from request {payback}" if payback else "no payback"
+    print(
+        f"Estimated from medians, create plus first replay {result['first_us'] / 1000:.3f} ms, {note}"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -316,8 +363,18 @@ def main():
     )
     parser.add_argument("--baseline", type=Path, help="compare matching requests")
     parser.add_argument(
-        "--prompt-inputs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+        "--prompt-inputs",
+        nargs=2,
+        type=Path,
+        metavar=("BEFORE", "AFTER"),
         help="verify two original ESAMSEQ1 input.bin files and compare reuse budgets",
+    )
+    parser.add_argument(
+        "--image-reuse",
+        nargs=3,
+        type=Path,
+        metavar=("DIRECT", "ENCODER", "RGB_INPUT"),
+        help="verify saved-image replay against raw RGB and encoder captures plus the original input.bin",
     )
     parser.add_argument("--cores", type=int, choices=(1, 2))
     parser.add_argument(
@@ -350,6 +407,13 @@ def main():
         parser.error("--allow-model-change needs --baseline")
     if args.prompt_inputs and not args.baseline:
         parser.error("--prompt-inputs needs --baseline")
+    if args.image_reuse:
+        if args.baseline:
+            parser.error(
+                "--image-reuse uses direct, encoder and replay captures together"
+            )
+        if not all(p.is_dir() for p in [args.report, *args.image_reuse[:2]]):
+            parser.error("--image-reuse needs three raw capture directories")
     limit = args.max_regression_pct
     if limit is not None and (
         not args.baseline or not math.isfinite(limit) or limit < 0
@@ -360,10 +424,17 @@ def main():
     try:
         report = load(args.report)
         baseline = load(args.baseline) if args.baseline else None
+        session = (
+            load_session(args.image_reuse, report, args.cores)
+            if args.image_reuse
+            else None
+        )
         modes = {s["cores"] for s in report["samples"]}
         budgets = None
         if baseline:
-            budgets = compare_inputs(baseline, report, args.allow_model_change, args.prompt_inputs)
+            budgets = compare_inputs(
+                baseline, report, args.allow_model_change, args.prompt_inputs
+            )
             if not args.cores and modes != {s["cores"] for s in baseline["samples"]}:
                 raise ValueError("core sets differ, choose a shared --cores value")
         rows = []
@@ -371,6 +442,11 @@ def main():
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if session:
+                direct, encoded, count = session
+                display_session(
+                    image_reuse.estimate(direct, encoded, report, count, mode)
+                )
             if budgets:
                 print("Matched prompts and model, median of per-boot response times")
                 for source, size in zip((baseline, report), budgets, strict=True):
@@ -380,8 +456,12 @@ def main():
                         f"mean follow-up {times['next_query'] / 1000:.3f} ms"
                     )
             rows.extend(phases)
+            sources = (report, *session[:2]) if session else (report,)
             peak = max(
-                s["peak_rust_heap"] for s in report["samples"] if s["cores"] == mode
+                s["peak_rust_heap"]
+                for src in sources
+                for s in src["samples"]
+                if s["cores"] == mode
             )
             print(f"Maximum live Rust heap across boots {peak:,} B")
             if args.max_heap_bytes is not None and peak > args.max_heap_bytes:
@@ -408,6 +488,7 @@ def main():
                 args.report.is_dir(),
                 bool(args.baseline and args.baseline.is_dir()),
                 budgets,
+                session,
             )
         if failures:
             raise ValueError(", ".join(failures))
