@@ -10,11 +10,15 @@ use nomi::{
 };
 use nomi_model_io::{Error, ModelIo};
 
+mod cache;
 mod disk;
 mod mask;
 mod splits;
 mod stem;
 mod strips;
+
+pub use cache::MaskCache;
+pub use mask::Predictor;
 
 const CONV: u32 = 1;
 const ADD: u32 = 2;
@@ -76,28 +80,52 @@ impl Tensor {
 
 struct Input {
     side: usize,
-    points: Vec<[u32; 2]>,
     rgb_at: u64,
 }
 
-fn input(io: &mut impl ModelIo) -> Result<Input, Error> {
+enum Request {
+    Encode(Input),
+    Image(Input, Vec<[u32; 2]>),
+    Cached {
+        side: usize,
+        key: u32,
+        points: Vec<[u32; 2]>,
+    },
+}
+
+fn input(io: &mut impl ModelIo) -> Result<Request, Error> {
+    if !cfg!(target_endian = "little") {
+        return Err(Error::Format);
+    }
     let mut head = [0u8; 12];
     io.read(1, 0, &mut head)?;
     let side = word(&head, 8);
     if !valid_side(side) {
         return Err(Error::Shape);
     }
-    let (start, count) = match &head[..8] {
-        b"SAMRGB01" => (12, 1u32),
+    let rgb_bytes = (3 * side * side) as u64;
+    let (start, count, cache) = match &head[..8] {
+        b"SAMENC01" => {
+            if io.len(1)? != 12 + rgb_bytes {
+                return Err(Error::Format);
+            }
+            return Ok(Request::Encode(Input { side, rgb_at: 12 }));
+        }
+        b"SAMDEC01" => {
+            let mut raw = [0u8; 8];
+            io.read(1, 12, &mut raw)?;
+            (20, word(&raw, 0) as u32, Some(word(&raw, 4) as u32))
+        }
+        b"SAMRGB01" => (12, 1u32, None),
         b"SAMRGB02" => {
             let mut raw = [0u8; 4];
             io.read(1, 12, &mut raw)?;
-            (16, u32::from_le_bytes(raw))
+            (16, u32::from_le_bytes(raw), None)
         }
         _ => return Err(Error::Format),
     };
     let rgb_at = start + u64::from(count) * 8;
-    if count == 0 || io.len(1)? != rgb_at + (3 * side * side) as u64 {
+    if count == 0 || io.len(1)? != rgb_at + if cache.is_none() { rgb_bytes } else { 0 } {
         return Err(Error::Format);
     }
     let mut points = filled(count as usize, [0u32; 2])?;
@@ -105,10 +133,9 @@ fn input(io: &mut impl ModelIo) -> Result<Input, Error> {
     if points.iter().flatten().any(|&x| x as usize >= side) {
         return Err(Error::Format);
     }
-    Ok(Input {
-        side,
-        points,
-        rgb_at,
+    Ok(match cache {
+        Some(key) => Request::Cached { side, key, points },
+        None => Request::Image(Input { side, rgb_at }, points),
     })
 }
 
@@ -398,25 +425,60 @@ fn graph(io: &mut impl ModelIo) -> Result<Graph, Error> {
 
 pub use disk::inspect_storage;
 
-/// Runs the image network once. Writes one row-major binary mask per point,
-/// in input order, at the network input resolution.
+/// Run a point request against RGB or a saved predictor, or encode an image
+/// for later prompts. Mask records contain one byte per pixel in input order.
 pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
-    io.phase(c"model_plan");
-    let mut graph = graph(io)?;
     io.phase(c"image");
-    let request = input(io)?;
-    // In the source FPN a three-branch concatenation keeps at least 48 bytes
-    // per input pixel live. Skip the resident attempt when it cannot fit.
-    if request.side * request.side * 48 <= io.external_ram_bytes() {
-        match resident(io, &mut graph, &request) {
-            Err(Error::Memory) => {}
-            completed => return completed,
+    match input(io)? {
+        Request::Image(image, points) => {
+            Predictor::encode(io, image.side, image.rgb_at)?.predict_many(io, &points, 0)
+        }
+        Request::Encode(image) => {
+            let predictor = Predictor::encode(io, image.side, image.rgb_at)?;
+            io.phase(c"pack_masks");
+            predictor.pack_masks()?.save(io)?;
+            Ok(())
+        }
+        Request::Cached { side, key, points } => {
+            let predictor = MaskCache::load(io, key)?;
+            if predictor.side() != side {
+                return Err(Error::Format);
+            }
+            predictor.predict_many(io, &points, 0)
         }
     }
-    disk::run(io, graph.ops, request, graph.outputs, graph.native)
 }
 
-fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result<(), Error> {
+impl Predictor {
+    /// Encode a square RGB888 image in input file 1, starting at `rgb_at`.
+    /// The checkpoint in file 0 is needed only during this call. The returned
+    /// predictor owns the mask prototypes and the selected proposal weights.
+    pub fn encode(io: &mut impl ModelIo, side: usize, rgb_at: u64) -> Result<Self, Error> {
+        if !valid_side(side) {
+            return Err(Error::Shape);
+        }
+        let end = rgb_at
+            .checked_add((3 * side * side) as u64)
+            .ok_or(Error::Shape)?;
+        if end > io.len(1)? {
+            return Err(Error::Format);
+        }
+        let request = Input { side, rgb_at };
+        io.phase(c"model_plan");
+        let mut graph = graph(io)?;
+        // In the source FPN a three-branch concatenation keeps at least 48 bytes
+        // per input pixel live. Skip the resident attempt when it cannot fit.
+        if side * side * 48 <= io.external_ram_bytes() {
+            match resident(io, &mut graph, &request) {
+                Err(Error::Memory) => {}
+                completed => return completed,
+            }
+        }
+        disk::run(io, graph.ops, request, graph.outputs, graph.native)
+    }
+}
+
+fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result<Predictor, Error> {
     let Graph {
         ops: plan,
         outputs,
@@ -425,6 +487,7 @@ fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result
     } = graph;
     let operations = plan.len();
     let side = request.side;
+    io.phase(c"image");
     let mut bank = Vec::new();
     bank.try_reserve_exact(operations + 1)
         .map_err(|_| Error::Memory)?;
@@ -497,8 +560,9 @@ fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result
         bank.push(Some(value));
         index += 1;
     }
-    let proto = tensor(&bank, outputs[0])?;
-    mask::write(io, &bank, &outputs[1..], proto, side, &request.points)
+    drop(weights);
+    io.phase(c"proposals");
+    Predictor::from_heads(bank, outputs, side)
 }
 
 fn joined_conv(ops: &[Record], id: usize, private: bool) -> Option<Record> {

@@ -155,11 +155,7 @@ mod tests {
             rgb: (0..3 * 8 * 8).map(|x| x as u8).collect(),
             offsets: Vec::new(),
         };
-        let input = Input {
-            side: 8,
-            points: Vec::new(),
-            rgb_at: 0,
-        };
+        let input = Input { side: 8, rgb_at: 0 };
         let mut source = RgbRows::new();
         for rows in [0..5, 3..7, 4..6, 6..8] {
             let mut data = filled(rows.len() * 8 * 3, 0.).unwrap();

@@ -1,7 +1,7 @@
 //! Plan scratch offsets by last use and stream high-resolution graph activations in row bands.
 use super::{
     ADD, CAT, CONV, Error, HALF, HEADER, Image, ModelIo, NEAREST, POOL, Record, SHUFFLE,
-    TENSOR_LIMIT, Tensor, Vec, WeightReader, filled, mask, operands, strips::Bank,
+    TENSOR_LIMIT, Tensor, Vec, WeightReader, filled, operands, strips::Bank,
 };
 use core::{cmp::Reverse, ops::Range};
 use nomi::conv::Conv2d;
@@ -438,7 +438,7 @@ pub(super) fn run(
     input: super::Input,
     mut outputs: [u32; 10],
     native: bool,
-) -> Result<(), Error> {
+) -> Result<super::Predictor, Error> {
     let side = input.side;
     let start = (HEADER + plan.len() * size_of::<Record>()) as u64;
     super::splits::fold(&mut plan, &mut outputs)?;
@@ -511,14 +511,8 @@ pub(super) fn run(
     for id in outputs {
         heads[id as usize] = Some(read_tensor(io, maps[id as usize].disk)?);
     }
-    mask::write(
-        io,
-        &heads,
-        &outputs[1..],
-        super::tensor(&heads, outputs[0])?,
-        side,
-        &input.points,
-    )
+    io.phase(c"proposals");
+    super::Predictor::from_heads(heads, &outputs, side)
 }
 
 #[cfg(test)]
