@@ -571,6 +571,11 @@ pub trait BlockKernel {
     fn bilinear_i8(&self, rows: &[(&[i8], i8); 4], round: Rounding, out: &mut [i8]) -> bool {
         round == Rounding::HalfEven && self.mix_i8(rows, 6, out)
     }
+    /// Evaluate four Q8 interpolation weights with no intermediate rounding.
+    #[cfg(feature = "espdl-transformer")]
+    fn bilinear_q8(&self, _rows: &[(&[i8], u8); 4], _round: Rounding, _out: &mut [i8]) -> bool {
+        false
+    }
     /// Return the exact sum and sum of squares of a signed INT8 or INT16 row.
     #[cfg(feature = "espdl-transformer")]
     fn row_moments(&self, _row: &[i8], _wide: bool) -> Option<(i32, i64)> {

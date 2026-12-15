@@ -1593,6 +1593,23 @@ mod tests {
                 }
                 true
             }
+            fn bilinear_q8(
+                &self,
+                rows: &[(&[i8], u8); 4],
+                round: Rounding,
+                out: &mut [i8],
+            ) -> bool {
+                assert_eq!(rows.iter().map(|(_, t)| u16::from(*t)).sum::<u16>(), 256);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let sum: i32 = rows
+                        .iter()
+                        .map(|(x, t)| i32::from(x[j]) * i32::from(*t))
+                        .sum();
+                    *dst = round.to_i8(sum as f32 / 256.);
+                }
+                true
+            }
         }
         let check = |op: Op, bank: &[u8], bytes, round| {
             let backend = Mixer(AtomicUsize::new(0));
@@ -1640,6 +1657,20 @@ mod tests {
                 assert_eq!(calls, h * w);
             }
         }
+        let (src, dst) = (3 * 5 * 16, 24 * 40 * 16);
+        let op = Op::Tensor(TensorOp::Bilinear {
+            src: span(0, src),
+            dst: span(src, dst),
+            hwc: [3, 5, 16],
+            output: [24, 40],
+        });
+        // With one clamped axis, Q6 remains exact. Every interior product
+        // has an odd numerator in Q8 and must never be truncated to Q6.
+        assert_eq!(
+            check(op.clone(), &[], src + dst, Rounding::HalfEven),
+            24 * 40
+        );
+        assert_eq!(check(op, &[], src + dst, Rounding::HalfUp), 16 * 32);
     }
 
     #[cfg(feature = "espdl-transformer")]

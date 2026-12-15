@@ -269,6 +269,18 @@ impl TensorOp {
                                 if kernel.bilinear_i8(&rows, round, pixel) {
                                     continue;
                                 }
+                            } else if c.is_multiple_of(16)
+                                && taps.iter().all(|&t| t & 63 == 0 && (0..16384).contains(&t))
+                            {
+                                let rows = [0, 1, 2, 3].map(|k| {
+                                    (
+                                        bytemuck::cast_slice(&x[offsets[k]..][..c]),
+                                        (taps[k] >> 6) as u8,
+                                    )
+                                });
+                                if kernel.bilinear_q8(&rows, round, pixel) {
+                                    continue;
+                                }
                             }
                             for (j, o) in pixel.iter_mut().enumerate() {
                                 let sum: i32 = (0..4)

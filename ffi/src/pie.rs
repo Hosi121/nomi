@@ -87,6 +87,8 @@ unsafe extern "C" {
     fn nomi_mul_i16(left: *const u8, right: *const u8, out: *mut u8, blocks: usize, shift: u32);
     #[cfg(all(target_arch = "xtensa", feature = "espdl-transformer"))]
     fn nomi_bilinear_q6(out: *mut i8, blocks: usize, taps: u32, inputs: *const *const i8);
+    #[cfg(feature = "espdl-transformer")]
+    fn nomi_bilinear_q8(out: *mut i8, blocks: usize, taps: u32, inputs: *const *const i8);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_mix_one(out: *mut i8, blocks: usize, taps: u32, shift: u32, x: *const i8);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
@@ -1204,6 +1206,42 @@ impl BlockKernel for Pie {
         // 20-bit accumulator. All operands cover the same aligned blocks.
         unsafe {
             nomi_bilinear_q6(out.as_mut_ptr(), out.len() / 16, taps, inputs.as_ptr());
+        }
+        true
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    fn bilinear_q8(
+        &self,
+        rows: &[(&[i8], u8); 4],
+        round: nomi::quant::Rounding,
+        out: &mut [i8],
+    ) -> bool {
+        if (round == nomi::quant::Rounding::HalfUp) != cfg!(target_arch = "xtensa")
+            || out.is_empty()
+            || (out.len() | out.as_ptr().addr()) & 15 != 0
+            || rows
+                .iter()
+                .any(|(x, _)| x.len() != out.len() || x.as_ptr().addr() & 15 != 0)
+        {
+            return false;
+        }
+        // One unsigned coefficient may exceed 127. Use two signed products
+        // on the final row: x * (t - 127) + x * 127. Both use the same load.
+        let mut rows = *rows;
+        if let Some(i) = rows[..3].iter().position(|&(_, t)| t > 127) {
+            rows.swap(i, 3);
+        }
+        if rows[3].1 == 255 || rows[..3].iter().any(|&(_, t)| t > 127) {
+            return false;
+        }
+        rows[3].1 = rows[3].1.wrapping_sub(127);
+        let taps = u32::from_le_bytes(rows.map(|(_, t)| t));
+        let inputs = rows.map(|(x, _)| x.as_ptr());
+        // All vectors are complete. Five signed byte products plus a
+        // rounding increment fit even the S3's 20-bit accumulator.
+        unsafe {
+            nomi_bilinear_q8(out.as_mut_ptr(), out.len() / 16, taps, inputs.as_ptr());
         }
         true
     }
