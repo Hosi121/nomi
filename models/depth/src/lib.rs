@@ -19,6 +19,11 @@ use resize::{Axis, bilinear, cubic_axis, resize_depth};
 
 const EMBED: usize = 384;
 const PATCH: usize = 14;
+// A patch is a non-overlapping [channel, y, x] dot product. Store its
+// elements as channels during resize to project all patches in one pass.
+// A fused pointwise multiply-add would change the original spatial sums.
+const PACK_SIDE: usize = if conv::POINTWISE_FMA { 1 } else { PATCH };
+const PATCH_KERNEL: usize = PATCH / PACK_SIDE;
 // Bound resident encoder features and DPT skip maps independently of aspect ratio.
 const MAX_AXIS_PATCHES: usize = 37;
 
@@ -220,7 +225,7 @@ impl<I: ModelIo> Model<'_, I> {
     }
 
     fn embeddings(&mut self, image: Map) -> Result<Map> {
-        let patches = self.conv(&image, EMBED, PATCH, PATCH, 0, true)?;
+        let patches = self.conv(&image, EMBED, PATCH_KERNEL, PATCH_KERNEL, 0, true)?;
         drop(image);
         let (h, w) = (patches.image.height, patches.image.width);
         let n = attention::stride(self.io, h * w + 1);
@@ -354,8 +359,8 @@ impl<I: ModelIo> Model<'_, I> {
     }
 
     fn depth(&mut self, input: Map) -> Result<Map> {
-        let h = input.image.height / PATCH;
-        let w = input.image.width / PATCH;
+        let h = input.image.height / PATCH_KERNEL;
+        let w = input.image.width / PATCH_KERNEL;
         // Budget for four simultaneous 64-channel maps at four pixels per
         // patch axis, plus working bands, streamed weights and small tables.
         let resident_estimate = h * w * 64 * 4 * 4 * 4 * 4 + w * 52 * 1024 + 512 * 1024;
@@ -468,7 +473,8 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
     let pitch = sw * 3;
     let mut rgb = zeros(2 * pitch)?;
     let mut cached = [usize::MAX; 2];
-    let mut x = Map::new(3, nh, nw)?;
+    let (rows, cols) = (nh / PACK_SIDE, nw / PACK_SIDE);
+    let mut x = Map::new(3 * PACK_SIDE * PACK_SIDE, rows, cols)?;
     let columns = resize::axes(nw, |j| Axis::new(sw, nw, j, false))?;
     let mean = [0.485, 0.456, 0.406];
     let std = [0.229, 0.224, 0.225];
@@ -488,6 +494,9 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
         let top = &rgb[ay.lo % 2 * pitch..][..pitch];
         let bottom = &rgb[ay.hi % 2 * pitch..][..pitch];
         for (j, ax) in columns.iter().enumerate() {
+            let patch = y / PACK_SIDE * cols + j / PACK_SIDE;
+            let tap = (y % PACK_SIDE) * PACK_SIDE + j % PACK_SIDE;
+            let first = tap * (rows * cols) + patch;
             for c in 0..3 {
                 let sample = |row: &[u8]| {
                     ax.mix(
@@ -496,7 +505,7 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
                     )
                 };
                 let v = ay.mix(sample(top), sample(bottom));
-                x.data[(c * nh + y) * nw + j] = (v - mean[c]) / std[c];
+                x.data[c * nh * nw + first] = (v - mean[c]) / std[c];
             }
         }
     }
@@ -542,6 +551,56 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
 
 #[cfg(test)]
 struct TestIo(usize);
+
+#[test]
+fn resized_rgb_patches_match_rectangular_spatial_convolution() {
+    struct Rgb(Vec<u8>);
+    impl ModelIo for Rgb {
+        fn len(&mut self, file: u32) -> Result<u64> {
+            assert_eq!(file, 1);
+            Ok(self.0.len() as u64)
+        }
+        fn read(&mut self, file: u32, offset: u64, out: &mut [u8]) -> Result<()> {
+            assert_eq!(file, 1);
+            out.copy_from_slice(&self.0[offset as usize..][..out.len()]);
+            Ok(())
+        }
+        fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+            Err(Error::Io)
+        }
+    }
+
+    let (w, h) = (3 * PATCH, 2 * PATCH);
+    let mut bytes = b"NDRGB001".to_vec();
+    for n in [w, h, w, h] {
+        bytes.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    let mut chw = Map::new(3, h, w).unwrap();
+    for i in 0..w * h {
+        for c in 0..3 {
+            let byte = ((i * 37 + c * 83) % 251) as u8;
+            bytes.push(byte);
+            chw.data[c * w * h + i] =
+                (f32::from(byte) / 255. - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
+        }
+    }
+    let (packed, sh, sw) = input(&mut Rgb(bytes)).unwrap();
+    assert_eq!((sh, sw, packed.data.len()), (h, w, chw.data.len()));
+    let bias = [0.125, -0.9, 0.04, -0.75];
+    let weights: Vec<_> = (0..bias.len() * 3 * PATCH * PATCH)
+        .map(|i| (i * 41 % 311) as f32 / 91. - 1.5)
+        .collect();
+    let project = |x: Map, k| {
+        let shape = conv::Conv2d::new(x.image, bias.len(), [k; 2], [k; 2], [0; 2], 1).unwrap();
+        let mut out = [0.; 4 * 2 * 3];
+        conv::Layer::fp32(shape, &weights, &bias, false)
+            .unwrap()
+            .run(&x.data, &mut out)
+            .unwrap();
+        out.map(f32::to_bits)
+    };
+    assert_eq!(project(chw, PATCH), project(packed, PATCH_KERNEL));
+}
 
 #[cfg(test)]
 impl ModelIo for TestIo {
