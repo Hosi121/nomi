@@ -536,6 +536,19 @@ pub trait BlockKernel {
     fn max_assign(&self, _out: &mut [i8], _input: &[i8]) -> bool {
         false
     }
+    /// Compute a row of complete square max-pool windows at horizontal stride
+    /// two. Input ends at the last live channel of the last tap. Pitch is in
+    /// bytes. Decline before writing to use the clipped reference loop.
+    fn max_pool_strip(
+        &self,
+        _input: &[i8],
+        _out: &mut [i8],
+        _pitch: usize,
+        _channels: usize,
+        _kernel: usize,
+    ) -> bool {
+        false
+    }
     /// One signed INT16 pointwise channel, including its final requantization.
     /// The destination ends after the last sample. Decline before writing.
     fn pointwise16(&self, _channel: &wide::Pointwise16<'_>, _out: &mut [u8]) -> bool {
@@ -2034,15 +2047,43 @@ impl Op {
                         }
                         return Ok(());
                     }
-                    for (i, cell) in out.chunks_exact_mut(c).enumerate() {
-                        let top = (first + i / ow) * sy;
-                        let left = i % ow * sx;
-                        cell.fill(i8::MIN);
-                        for iy in top.saturating_sub(py)..(top + kh).saturating_sub(py).min(h) {
-                            for ix in left.saturating_sub(px)..(left + kw).saturating_sub(px).min(w)
-                            {
-                                merge(cell, &x[(iy * w + ix) * c..][..c]);
+                    let start = px.div_ceil(sx).min(ow);
+                    let end = if sx == 2 && kh == kw && matches!(kh, 2 | 3) && w >= kw {
+                        ((w - kw + px) / sx + 1).min(ow)
+                    } else {
+                        0
+                    };
+                    for (dy, row) in out.chunks_exact_mut(ow * c).enumerate() {
+                        let top = (first + dy) * sy;
+                        let y0 = top.saturating_sub(py);
+                        let y1 = (top + kh).saturating_sub(py).min(h);
+                        let mut col = 0;
+                        while col < ow {
+                            if col == start && start < end && y1 == y0 + kh {
+                                let from = y0 * w + start * sx - px;
+                                let to = (y1 - 1) * w + (end - 1) * sx - px + kw;
+                                if backend.max_pool_strip(
+                                    &x[from * c..to * c],
+                                    &mut row[start * c..end * c],
+                                    w * c,
+                                    c,
+                                    kh,
+                                ) {
+                                    col = end;
+                                    continue;
+                                }
                             }
+                            let left = col * sx;
+                            let cell = &mut row[col * c..][..c];
+                            cell.fill(i8::MIN);
+                            for iy in y0..y1 {
+                                for ix in
+                                    left.saturating_sub(px)..(left + kw).saturating_sub(px).min(w)
+                                {
+                                    merge(cell, &x[(iy * w + ix) * c..][..c]);
+                                }
+                            }
+                            col += 1;
                         }
                     }
                     Ok(())

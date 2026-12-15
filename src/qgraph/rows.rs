@@ -957,6 +957,79 @@ mod tests {
     }
 
     #[test]
+    fn pool_strips_exclude_border_taps_and_end_on_the_last_live_lane() {
+        use crate::qgraph::BlockKernel;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Strips(AtomicUsize);
+        impl BlockKernel for Strips {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn max_pool_strip(
+                &self,
+                input: &[i8],
+                out: &mut [i8],
+                pitch: usize,
+                c: usize,
+                k: usize,
+            ) -> bool {
+                assert!(matches!(k, 2 | 3));
+                assert_eq!(input.len(), (k - 1) * pitch + 2 * out.len() + (k - 2) * c);
+                self.0.fetch_add(out.len(), Ordering::Relaxed);
+                for (col, dst) in out.chunks_exact_mut(c).enumerate() {
+                    for (j, d) in dst.iter_mut().enumerate() {
+                        *d = i8::MIN;
+                        for y in 0..k {
+                            for x in 0..k {
+                                *d = (*d).max(input[y * pitch + (2 * col + x) * c + j]);
+                            }
+                        }
+                    }
+                }
+                true
+            }
+        }
+        for (w, c, k, py, px, sy) in [
+            (1, 8, 3, 1, 2, 2),
+            (3, 16, 3, 1, 1, 2),
+            (9, 24, 3, 1, 1, 2),
+            (11, 32, 3, 2, 4, 1),
+            (8, 8, 2, 0, 0, 2),
+            (9, 16, 2, 3, 1, 3),
+        ] {
+            let h = 9;
+            let n = h * w * c;
+            let ow = (w + 2 * px - k) / 2 + 1;
+            let oh = (h + 2 * py - k) / sy + 1;
+            let op = Op::Pool {
+                src: span(0, n),
+                dst: span(n, oh * ow * c),
+                hwc: [h, w, c].map(|v| v as u32),
+                kernel: [k as u32; 2],
+                stride: [sy as u32, 2],
+                pad: [py as u32, px as u32],
+            };
+            let mut a: Vec<_> = (0..n + oh * ow * c + 16)
+                .map(|i| (i * 31 + i / 13) as i8)
+                .collect();
+            let mut expected = a.clone();
+            op.execute_with(&[], Rounding::HalfUp, &mut expected, &Portable, &Serial)
+                .unwrap();
+            let backend = Strips(AtomicUsize::new(0));
+            op.execute_with(&[], Rounding::HalfUp, &mut a, &backend, &Threads)
+                .unwrap();
+            assert_eq!(a, expected);
+            let rows = (0..oh)
+                .filter(|&y| y * sy >= py && y * sy + k <= h + py)
+                .count();
+            let cols = (0..ow)
+                .filter(|&x| x * 2 >= px && x * 2 + k <= w + px)
+                .count();
+            assert_eq!(backend.0.load(Ordering::Relaxed), rows * cols * c);
+        }
+    }
+
+    #[test]
     fn row_maxima_cover_padded_corners_and_partial_channels() {
         for (w, c, k, py, px, sy, sx) in [
             (9, 16, 2, 0, 0, 1, 1),

@@ -1038,6 +1038,12 @@ nomi_join16:
 nomi_binary nomi_add_i8, ee.vadds.s8
 nomi_binary nomi_max_i8, ee.vmax.s8
 
+#include "max_pool.inc"
+nomi_pool ee, nomi_pool2_16, 2, 16, a2, a3, a4, a5, a6, a7, a8, a9, a10
+nomi_pool ee, nomi_pool2_8,  2,  8, a2, a3, a4, a5, a6, a7, a8, a9, a10
+nomi_pool ee, nomi_pool3_16, 3, 16, a2, a3, a4, a5, a6, a7, a8, a9, a10
+nomi_pool ee, nomi_pool3_8,  3,  8, a2, a3, a4, a5, a6, a7, a8, a9, a10
+
 // Start with one maximum per byte lane. Four pairwise reductions
 // leave the maximum signed score in the first byte.
     .section .text.nomi_softmax_peak, "ax", @progbits

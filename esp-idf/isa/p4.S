@@ -935,6 +935,12 @@ nomi_binary nomi_add_i16_shifted, esp.vadd.s16, 1
 nomi_binary nomi_sub_i16_shifted, esp.vsub.s16, 1
 nomi_binary nomi_max_i8, esp.vmax.s8
 
+#include "max_pool.inc"
+nomi_pool esp, nomi_pool2_16, 2, 16, a0, a1, a2, a3, a4, a5, t3, a7, t4
+nomi_pool esp, nomi_pool2_8,  2,  8, a0, a1, a2, a3, a4, a5, t3, a7, t4
+nomi_pool esp, nomi_pool3_16, 3, 16, a0, a1, a2, a3, a4, a5, t3, a7, t4
+nomi_pool esp, nomi_pool3_8,  3,  8, a0, a1, a2, a3, a4, a5, t3, a7, t4
+
     .section .text.nomi_softmax_peak, "ax", @progbits
     .p2align 2
     .global nomi_softmax_peak

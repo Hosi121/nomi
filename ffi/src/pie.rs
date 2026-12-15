@@ -122,6 +122,10 @@ unsafe extern "C" {
     fn nomi_shift_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
     fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
+    fn nomi_pool2_16(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
+    fn nomi_pool2_8(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
+    fn nomi_pool3_16(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
+    fn nomi_pool3_8(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
     fn nomi_softmax_peak(x: *const i8, blocks: usize) -> i32;
     fn nomi_softmax_sum(x: *const i8, table: *const f32, width: usize, peak: i32) -> u32;
     fn nomi_softmax_write(
@@ -852,6 +856,52 @@ impl BlockKernel for Pie {
                 input.as_ptr(),
                 out.as_mut_ptr(),
                 out.len() / 16,
+            );
+        }
+        true
+    }
+
+    fn max_pool_strip(
+        &self,
+        input: &[i8],
+        out: &mut [i8],
+        pitch: usize,
+        channels: usize,
+        kernel: usize,
+    ) -> bool {
+        let alignment = input.as_ptr() as usize | out.as_ptr() as usize | pitch | channels;
+        if !matches!(kernel, 2 | 3)
+            || alignment & 7 != 0
+            || channels == 0
+            || out.is_empty()
+            || !out.len().is_multiple_of(channels)
+        {
+            return false;
+        }
+        // Consecutive output pixels advance by two input pixels. A 3x3
+        // window reads one further pixel at the end of each row.
+        let width = out
+            .len()
+            .saturating_mul(2)
+            .saturating_add((kernel - 2) * channels);
+        if width > pitch || pitch.saturating_mul(kernel - 1).saturating_add(width) != input.len() {
+            return false;
+        }
+        let run = match (kernel, alignment & 15 == 0) {
+            (2, true) => nomi_pool2_16,
+            (2, false) => nomi_pool2_8,
+            (_, true) => nomi_pool3_16,
+            (_, false) => nomi_pool3_8,
+        };
+        // Each read is inside the checked window. Every channel iteration
+        // writes one aligned vector or half-vector in this output row.
+        unsafe {
+            run(
+                input.as_ptr(),
+                out.as_mut_ptr(),
+                pitch,
+                channels,
+                out.len() / channels,
             );
         }
         true
