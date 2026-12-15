@@ -1298,6 +1298,9 @@ fn compile_graph(
             input_view = None;
         }
     }
+    if !small && g.nodes.iter().any(|n| n.op == "LaneConv") {
+        placement = arena::plan_vectors(&life)?;
+    }
     let (peak, mut spans) = placement;
     for (i, &owner) in owners.iter().enumerate() {
         if i != owner {

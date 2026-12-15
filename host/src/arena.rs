@@ -75,6 +75,25 @@ pub fn plan(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
     })
 }
 
+/// Place complete vectors on a 16-byte boundary. The padding belongs to
+/// the placement only. Recorded tensor lengths and hashes use live bytes.
+pub fn plan_vectors(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
+    let mut rounded = values.to_vec();
+    for v in &mut rounded {
+        v.len = v
+            .len
+            .checked_next_multiple_of(16)
+            .context("vector placement overflow")?;
+    }
+    let (_, mut spans) = plan(&rounded)?;
+    let mut peak = 0;
+    for (span, v) in spans.iter_mut().zip(values) {
+        span.len = v.len;
+        peak = peak.max(span.start + span.len);
+    }
+    Ok((peak, spans))
+}
+
 /// Large, long-lived reservations can fragment an input-streamed layout.
 pub fn plan_stream(values: &[Lifetime]) -> Result<(u32, Vec<Span>)> {
     let best = plan(values)?;
@@ -126,6 +145,31 @@ pub fn report(unit: &str, capacity: u32, bindings: &[Binding<'_>]) -> serde_json
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vector_placement_only_rounds_reserved_gaps() {
+        let values = [3, 24, 64, 137].map(|len| Lifetime {
+            first: 0,
+            last: 2,
+            len,
+        });
+        let (peak, spans) = plan_vectors(&values).unwrap();
+        for (i, s) in spans.iter().enumerate() {
+            assert_eq!(s.start % 16, 0);
+            assert_eq!(s.len, values[i].len);
+            for t in &spans[..i] {
+                assert!(s.start + s.len <= t.start || t.start + t.len <= s.start);
+            }
+        }
+        assert_eq!(Some(peak), spans.iter().map(|s| s.start + s.len).max());
+        assert!(
+            plan_vectors(&[Lifetime {
+                first: 0,
+                last: 1,
+                len: u32::MAX
+            }])
+            .is_err()
+        );
+    }
     #[test]
     fn long_lived_small_value_does_not_fragment_large_slots() {
         let vals = [
