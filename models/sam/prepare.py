@@ -163,6 +163,18 @@ class Graph:
 
 
 @torch.inference_mode()
+def reference_masks(net, rgb):
+    """All proposals in the same priority order as a single point request."""
+    pred, (_, _, proto) = net(torch.from_numpy(rgb).permute(2, 0, 1)[None] / 255.0)
+    detections = ops.non_max_suppression(pred, 0.25, 0.7, nc=1)[0]
+    if not len(detections):
+        return []
+    return ops.process_mask(
+        proto[0], detections[:, 6:], detections[:, :4], rgb.shape[:2], upsample=True
+    )
+
+
+@torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -211,15 +223,7 @@ def main():
         for point in points:
             file.write(struct.pack("<2I", *point))
         file.write(rgb.tobytes())
-    pred, (_, _, proto) = net(torch.from_numpy(rgb).permute(2, 0, 1)[None] / 255.0)
-    detections = ops.non_max_suppression(pred, 0.25, 0.7, nc=1)[0]
-    masks = (
-        ops.process_mask(
-            proto[0], detections[:, 6:], detections[:, :4], rgb.shape[:2], upsample=True
-        )
-        if len(detections)
-        else []
-    )
+    masks = reference_masks(net, rgb)
     empty = np.zeros((args.side, args.side), np.uint8)
     with (args.output / "reference.bin").open("wb") as file:
         for x, y in points:
@@ -245,7 +249,7 @@ def main():
         Graph(native).pack(
             net.fuse(verbose=False), args.side, args.output / "model.bin"
         )
-    print(f"side={args.side} proposals_after_nms={len(detections)}")
+    print(f"side={args.side} proposals_after_nms={len(masks)}")
 
 
 if __name__ == "__main__":

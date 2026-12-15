@@ -27,6 +27,44 @@ cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- s
 cmp "$d/reference.bin" "$d/output.bin"
 ```
 
+For later clicks on the same image, `nomi_sam::Predictor::encode(io, side, rgb_at)`
+reads the square RGB888 image from file 1 and retains its prototypes and
+post-NMS proposals. Pass new points to `predict` or `predict_many`. Neither call
+reads the model. If the points are known together, the single RGB request
+above avoids the cost of saving the image.
+
+For reuse after restart, `predictor.pack_masks()` builds a `MaskCache`. It
+stores one bit per pixel inside each cropped proposal and omits proposals
+that no click could select. Size varies with the scene. Packing needs extra
+working memory and may return `Error::Memory`. The original predictor remains
+usable. `MaskCache::save` writes file 2 and returns a checksum. Keep the saved
+file and checksum with the source image and checkpoint. `MaskCache::load`
+reads the saved file through `nomi_model_io::CACHE_FILE`.
+
+To test the SD workflow with the same two points, run the following after
+the RGB example. `verify` compares the complete response for **every possible
+point** against PyTorch. The encoder takes no points. To try new coordinates,
+repeat the `decode` and replay commands. The final `cmp` applies to the original
+pair of points.
+
+```sh
+enc="$d/encode"
+replay="$d/replay"
+mkdir -p "$enc" "$replay"
+cp "$d/model.bin" "$enc/"
+cp "$d/model.bin" "$replay/"
+python3 models/sam/cache.py encode "$d/input.bin" "$enc/input.bin"
+cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- sam "$enc"
+cp "$enc/output.bin" "$replay/cache.bin"
+python3 models/sam/cache.py verify "$replay/cache.bin" "$d/input.bin" "$src/FastSAM-s.pt"
+python3 models/sam/cache.py decode "$replay/cache.bin" "$replay/input.bin" --point 120 340 --point 320 220
+cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- sam "$replay"
+cmp "$d/output.bin" "$replay/output.bin"
+```
+
+The SD benchmark expects `model.bin` in every fixture. The mask replay
+reads only `input.bin` and `cache.bin`. See the [image reuse comparison](../docs/verify-profile.ja.md#画像の保存にかかる時間と再利用の効果).
+
 ## EfficientSAM-Ti and S
 
 Use Git, PyTorch, NumPy and OpenCV. Each point or box query returns three masks and FP32 quality scores. Encoder sides range from 64 to 1024 in steps of 16. Reuse the embedding for the same image and checkpoint with `models/promptsam/cache.py encode` and `decode`.
