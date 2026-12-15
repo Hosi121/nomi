@@ -1,4 +1,5 @@
 //! Compile plaintext S3/P4 symmetric INT8 ESP-DL graphs to nomi execution plans.
+mod bands;
 mod channels;
 mod detector;
 mod dilation;
@@ -1023,6 +1024,7 @@ pub enum PlanMode {
     Full,
     Small,
     Stream,
+    Budget(u32),
 }
 
 pub fn compile(
@@ -1326,7 +1328,7 @@ fn compile_graph(
     if !small && g.nodes.iter().any(|n| n.op == "LaneConv") {
         placement = arena::plan_vectors(&life)?;
     }
-    let (peak, mut spans) = placement;
+    let (mut peak, mut spans) = placement;
     for (i, &owner) in owners.iter().enumerate() {
         if i != owner {
             spans[i] = spans[owner];
@@ -1339,7 +1341,7 @@ fn compile_graph(
             }
         }
     }
-    let report = report_path.map(|path| {
+    let mut report = report_path.map(|path| {
         let rows: Vec<_> = names
             .iter()
             .zip(&life)
@@ -1371,6 +1373,20 @@ fn compile_graph(
         joined,
     };
     let mut ops = vec![];
+    // Small never changes an already fitting plan to save space at
+    // the expense of recomputation. Leave room for runtime allocations.
+    let limit = match mode {
+        PlanMode::Budget(n) => Some(n),
+        PlanMode::Small => Some(if chip == "s3" { 15 << 19 } else { 63 << 19 }),
+        _ => None,
+    };
+    let try_bands = limit.is_some_and(|n| peak > n)
+        && !stateful
+        && splits.is_empty()
+        && tiled.is_empty()
+        && skip_views.is_empty()
+        && c.joined.is_empty();
+    let mut groups = vec![];
     let mut extended = false;
     let mut i = 0;
     while i < scheduled.len() {
@@ -1382,6 +1398,9 @@ fn compile_graph(
         let lowered = c
             .lower(n, f.as_ref())
             .with_context(|| format!("{} ({})", n.name, n.op))?;
+        if try_bands {
+            groups.push(lowered.clone());
+        }
         if splits.contains(&i) {
             let [producer] = lowered.as_slice() else {
                 bail!("expected one split producer")
@@ -1430,6 +1449,26 @@ fn compile_graph(
             }
             i += 1;
         }
+    }
+    if try_bands
+        && let Some(plan) = bands::plan(
+            &c,
+            &scheduled,
+            groups,
+            limit.unwrap(),
+            report_path.is_some(),
+        )?
+    {
+        peak = plan.peak;
+        ops = plan.ops;
+        c.spans.extend(plan.spans);
+        report = report_path.zip(plan.report);
+    }
+    if let PlanMode::Budget(n) = mode {
+        ensure!(
+            peak <= n,
+            "no supported band plan fits {n} bytes (ordinary plan uses {peak})"
+        );
     }
     let mut outs = c.g.outputs.clone();
     let det = ["box0", "score0", "box1", "score1", "box2", "score2"];

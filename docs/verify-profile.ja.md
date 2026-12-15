@@ -61,6 +61,27 @@ P4 の一部の INT16 畳み込みと全結合は `Wide.PackedConv`、パディ�
 | `reference-ranges.csv` | `--reference-ops` 指定時に、順序の対応が取れた出力を境界にして集計した区間ごとの時間差 |
 | `trace-1c.json`、`trace-2c.json` | Perfetto または `esp-profile wall` で見る演算順と時間の内訳。両コアの作業が合流した 1 本の時系列 |
 
+### 作業領域に上限を設ける
+
+特徴マップが PSRAM に収まらない場合は、まず `--plan small` を試す。
+通常の省メモリ配置が S3 で 7.5 MiB、P4 で 31.5 MiB を超えると、変換器は大きな中間テンソルを行方向に分けて計算できるか調べる。
+この上限は比較用の目安で、分割できなければ元の省メモリ配置を返す。
+上限をバイト単位で指定し、超過するパックの生成を止めるには次のコマンドを使う。
+
+```sh
+target/release/nomi-host compile-espdl-budget "$chip" "$model" "$b/bounded.q8" \
+  7864320 --arena-report "$b/bounded.arena.json"
+python3 tools/verify_arena.py "$b/bounded.arena.json"
+python3 "$v" run "$chip" "$b/bounded.q8" "$nomi" "$b/bounded-run" \
+  --packed --plan small --cores 2 --cooperative --check-ops --timeout 43200
+```
+
+上限は入出力を含む推論用の作業領域だけに適用する。計測器や他のタスクのメモリ、PSRAM の空き領域の断片化も考慮する。
+対象はバッチ 1 の状態を持たない NHWC INT8 グラフの一部。
+畳み込みと拡大に必要な隣接行を読み、同じ行を必要とする複数の経路はひとつの区間にまとめる。
+外部に返す出力はすべて保持する。中間結果を使い回せない区間では演算数とパックのサイズが増える。
+入力サイズ、丸め、重みは維持する。探索は有限で、上限超過のエラーは他の配置でも実行不能であることを意味しない。
+
 ### 長時間の推論とタスクウォッチドッグ
 
 Nomi 単独で長いグラフを検証する場合、更新した catalog ファームウェアで次を実行できる。

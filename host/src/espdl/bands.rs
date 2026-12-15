@@ -1,0 +1,587 @@
+//! Keep small feature maps and rebuild only the required rows of large
+//! intermediates. Every multiply, activation and rounding boundary remains
+//! an ordinary operation in the packed graph. No target-side cache or I/O.
+
+use super::{Compiler, Node};
+use crate::arena::{self, Lifetime};
+use anyhow::{Context, Result, ensure};
+use nomi::graph::Span;
+use nomi::qgraph::{Op, tensor::TensorOp};
+use std::collections::HashMap;
+
+// Half-open row coordinates in the original tensor, even on a cropped buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rows {
+    lo: u32,
+    hi: u32,
+}
+
+impl Rows {
+    fn len(self) -> u32 {
+        self.hi - self.lo
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    Whole,
+    Same(u32),
+    Pool(u32),
+    Enlarge(u32),
+}
+
+impl Axis {
+    // Interior convolutions consume the halo with zero vertical padding.
+    // At either image edge keep symmetric padding and discard excess rows.
+    fn window(self, y: Rows, height: u32) -> (Rows, Rows) {
+        match self {
+            Self::Same(radius) => {
+                let x = Rows {
+                    lo: y.lo.saturating_sub(radius),
+                    hi: y.hi.saturating_add(radius).min(height),
+                };
+                if y.lo - x.lo == radius && x.hi - y.hi == radius {
+                    (x, y)
+                } else {
+                    (x, x)
+                }
+            }
+            Self::Pool(k) => (
+                Rows {
+                    lo: y.lo * k,
+                    hi: y.hi * k,
+                },
+                y,
+            ),
+            Self::Enlarge(k) => {
+                // Each half-pixel phase sees at most one additional input
+                // row on either side. A power of two preserves FP32 phases.
+                let x = Rows {
+                    lo: (y.lo / k).saturating_sub(1),
+                    hi: (y.hi.div_ceil(k) + 1).min(height / k),
+                };
+                (
+                    x,
+                    Rows {
+                        lo: x.lo * k,
+                        hi: x.hi * k,
+                    },
+                )
+            }
+            Self::Whole => unreachable!("materialized barrier"),
+        }
+    }
+}
+
+// Only activation spans are relinked. Parameters stay in the original bank.
+fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
+    match op {
+        Op::Conv { src, dst, .. }
+        | Op::AlignedConv { src, dst, .. }
+        | Op::Pool { src, dst, .. }
+        | Op::Copy { src, dst, .. }
+        | Op::PadCopy { src, dst, .. }
+        | Op::Lut { src, dst, .. }
+        | Op::Tensor(TensorOp::Bilinear { src, dst, .. }) => Some((vec![src], dst)),
+        Op::Add { left, right, dst } => Some((vec![left, right], dst)),
+        Op::Fill { dst, .. } => Some((vec![], dst)),
+        _ => None,
+    }
+}
+
+struct Map {
+    name: String,
+    height: u32,
+    pitch: u32,
+    ops: Vec<Op>,
+    // Indices in field order, including every source of a concatenation.
+    inputs: Vec<usize>,
+    axis: Axis,
+}
+
+// Concat lowers to one copy per source. Only cut the dense pixel dimension
+// when each copy reads all source channels and stays in one output pixel.
+fn channel_copy(op: &Op, height: u32) -> bool {
+    let Op::Copy {
+        src,
+        dst,
+        dims: [1, 1, 1, pixels, channels],
+        read: [0, 0, 0, input, 1],
+        write: [0, 0, 0, output, 1],
+        from: 0,
+        to,
+    } = op
+    else {
+        return false;
+    };
+    channels == input
+        && pixels.is_multiple_of(height)
+        && pixels.checked_mul(*input) == Some(src.len)
+        && pixels.checked_mul(*output) == Some(dst.len)
+        && to.checked_add(*channels).is_some_and(|end| end <= *output)
+}
+
+impl Map {
+    fn len(&self) -> u32 {
+        self.height * self.pitch
+    }
+
+    fn axis(&self, maps: &[Self]) -> Axis {
+        let h = self.height;
+        let inputs_have = |height| self.inputs.iter().all(|&v| maps[v].height == height);
+        let same = inputs_have(h);
+        match self.ops.as_slice() {
+            [
+                Op::Conv {
+                    hwc,
+                    stride,
+                    kernel,
+                    pad,
+                    ..
+                }
+                | Op::AlignedConv {
+                    hwc,
+                    stride,
+                    kernel,
+                    pad,
+                    ..
+                },
+            ] if same
+                && hwc[0] == h
+                && stride[0] == 1
+                && kernel[0] % 2 == 1
+                && kernel[0] / 2 == pad[0] =>
+            {
+                Axis::Same(pad[0])
+            }
+            [Op::Add { .. } | Op::Lut { .. }] if same => Axis::Same(0),
+            [
+                Op::Pool {
+                    hwc,
+                    stride,
+                    kernel,
+                    pad,
+                    ..
+                },
+            ] if inputs_have(hwc[0])
+                && pad[0] == 0
+                && kernel[0] == stride[0]
+                && h.checked_mul(kernel[0]) == Some(hwc[0]) =>
+            {
+                Axis::Pool(kernel[0])
+            }
+            [Op::Tensor(TensorOp::Bilinear { hwc, output, .. })]
+                if inputs_have(hwc[0])
+                    && h == output[0]
+                    && h <= 1 << 23
+                    && h.is_multiple_of(hwc[0])
+                    && (h / hwc[0]).is_power_of_two() =>
+            {
+                Axis::Enlarge(h / hwc[0])
+            }
+            _ if same && self.ops.iter().all(|op| channel_copy(op, h)) => Axis::Same(0),
+            _ => Axis::Whole,
+        }
+    }
+
+    fn crop(&self, local: &mut Op, rows: Rows, out: Rows) {
+        match local {
+            Op::Conv { hwc, pad, .. } | Op::AlignedConv { hwc, pad, .. } => {
+                hwc[0] = rows.len();
+                if rows != out {
+                    pad[0] = 0;
+                }
+            }
+            Op::Pool { hwc, .. } => hwc[0] = rows.len(),
+            Op::Tensor(TensorOp::Bilinear { hwc, output, .. }) => {
+                hwc[0] = rows.len();
+                output[0] = out.len();
+            }
+            Op::Copy { dims, .. } => dims[3] = dims[3] / self.height * rows.len(),
+            _ => {}
+        }
+    }
+}
+
+struct Graph {
+    maps: Vec<Map>,
+    outputs: Vec<usize>,
+}
+
+pub(super) struct Plan {
+    pub(super) peak: u32,
+    pub(super) ops: Vec<u8>,
+    pub(super) spans: HashMap<String, Span>,
+    pub(super) report: Option<serde_json::Value>,
+}
+
+pub(super) fn plan(
+    c: &Compiler<'_>,
+    schedule: &[(Node, Option<Node>)],
+    groups: Vec<Vec<Op>>,
+    limit: u32,
+    with_report: bool,
+) -> Result<Option<Plan>> {
+    let Some(graph) = Graph::new(c, schedule, groups) else {
+        return Ok(None);
+    };
+    let sliced = graph.sliced(limit);
+    if !sliced.contains(&true) {
+        return Ok(None);
+    }
+    // Prefer fewer bands, limiting both halo work and plan growth.
+    for rows in [64, 48, 32, 24, 20, 16, 12, 8, 4, 2, 1] {
+        let Some((program, buffers)) = graph.schedule(&sliced, rows)? else {
+            break;
+        };
+        let (peak, layout) = arena::plan_vectors(&program.lives)?;
+        if peak > limit {
+            continue;
+        }
+        let mut spans = HashMap::new();
+        for index in std::iter::once(0).chain(graph.outputs.iter().copied()) {
+            spans.insert(
+                graph.maps[index].name.clone(),
+                layout[buffers[index].context("missing input or output")?.id],
+            );
+        }
+        let report = with_report.then(|| {
+            let bindings: Vec<_> = layout
+                .iter()
+                .enumerate()
+                .map(|(id, &span)| arena::Binding {
+                    name: &program.names[id],
+                    owner: id,
+                    offset: 0,
+                    span,
+                    life: program.lives[id],
+                })
+                .collect();
+            arena::report("i8", peak, &bindings)
+        });
+        eprintln!(
+            "rebuilding {rows}-row bands in {} operations",
+            program.calls.len()
+        );
+        return Ok(Some(Plan {
+            peak,
+            spans,
+            ops: program.encode(&layout)?,
+            report,
+        }));
+    }
+    Ok(None)
+}
+
+// The address of a view is resolved only after scheduling every consumer.
+#[derive(Clone, Copy)]
+struct View {
+    id: usize,
+    offset: u32,
+    len: u32,
+}
+
+impl View {
+    fn span(self, layout: &[Span]) -> Span {
+        let slot = layout[self.id];
+        debug_assert!(self.offset + self.len <= slot.len);
+        Span {
+            start: slot.start + self.offset,
+            len: self.len,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Buffer {
+    id: usize,
+    rows: Rows,
+}
+
+impl Buffer {
+    fn view(self, rows: Rows, pitch: u32) -> View {
+        debug_assert!(self.rows.lo <= rows.lo && rows.hi <= self.rows.hi);
+        View {
+            id: self.id,
+            offset: (rows.lo - self.rows.lo) * pitch,
+            len: rows.len() * pitch,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Program {
+    names: Vec<String>,
+    lives: Vec<Lifetime>,
+    calls: Vec<(Op, Vec<View>)>,
+}
+
+impl Program {
+    fn reserve(&mut self, map: &Map, rows: Rows) -> Buffer {
+        let id = self.lives.len();
+        self.names.push(if rows.len() == map.height {
+            map.name.clone()
+        } else {
+            format!("{}[{}..{}]", map.name, rows.lo, rows.hi)
+        });
+        self.lives.push(Lifetime {
+            first: usize::MAX,
+            last: 0,
+            len: rows.len() * map.pitch,
+        });
+        Buffer { id, rows }
+    }
+
+    fn emit(&mut self, op: Op, mut inputs: Vec<View>, output: View) {
+        inputs.push(output);
+        let step = self.calls.len();
+        for view in &inputs {
+            let life = &mut self.lives[view.id];
+            life.first = life.first.min(step);
+            life.last = step;
+        }
+        self.calls.push((op, inputs));
+    }
+
+    fn encode(self, layout: &[Span]) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for (mut op, views) in self.calls {
+            let (reads, dst) = fields(&mut op).context("unsupported band operation")?;
+            ensure!(reads.len() + 1 == views.len(), "band arity");
+            for (span, view) in reads.into_iter().chain([dst]).zip(views) {
+                *span = view.span(layout);
+            }
+            bytes.extend(postcard::to_allocvec(&op)?);
+        }
+        Ok(bytes)
+    }
+}
+
+impl Graph {
+    fn new(
+        c: &Compiler<'_>,
+        schedule: &[(Node, Option<Node>)],
+        groups: Vec<Vec<Op>>,
+    ) -> Option<Self> {
+        let mut ids = HashMap::new();
+        let mut maps = Vec::new();
+        let make = |name: &str| {
+            let &[1, h, width, channels] = c.shapes.get(name)?.as_slice() else {
+                return None;
+            };
+            let height = u32::try_from(h).ok().filter(|&h| h > 0)?;
+            let pitch = u32::try_from(width.checked_mul(channels)?).ok()?;
+            if pitch == 0
+                || height.checked_mul(pitch)? != c.spans.get(name)?.len
+                || c.g.vals.get(name)?.dtype != 3
+            {
+                return None;
+            }
+            Some(Map {
+                name: name.to_owned(),
+                height,
+                pitch,
+                ops: vec![],
+                inputs: vec![],
+                axis: Axis::Whole,
+            })
+        };
+        maps.push(make(&c.g.input)?);
+        ids.insert(c.g.input.as_str(), 0);
+        if schedule.len() != groups.len() {
+            return None;
+        }
+        for ((n, fused), mut ops) in schedule.iter().zip(groups) {
+            let [name] = fused.as_ref().unwrap_or(n).outs.as_slice() else {
+                return None;
+            };
+            let mut map = make(name)?;
+            if ops.is_empty() {
+                return None;
+            }
+            for op in &mut ops {
+                let (sources, dst) = fields(op)?;
+                if *dst != c.spans[name] {
+                    return None;
+                }
+                for src in sources {
+                    // Resolve within this operation, since unrelated values
+                    // can occupy the same address at different times.
+                    let id = n.ins.iter().find_map(|x| {
+                        let id = *ids.get(x.as_str())?;
+                        (*src == c.spans[x]).then_some(id)
+                    })?;
+                    map.inputs.push(id);
+                }
+            }
+            map.ops = ops;
+            map.axis = map.axis(&maps);
+            ids.insert(name.as_str(), maps.len());
+            maps.push(map);
+        }
+        let outputs =
+            c.g.outputs
+                .iter()
+                .map(|name| ids.get(name.as_str()).copied())
+                .collect::<Option<_>>()?;
+        Some(Self { maps, outputs })
+    }
+
+    // Shared maps are useful checkpoints when their inputs are small.
+    // A wide sibling that is still needed on both branches can instead
+    // be shared within each band by merging the two requests below.
+    fn sliced(&self, limit: u32) -> Vec<bool> {
+        let mut uses = vec![0; self.maps.len()];
+        let mut fixed = vec![false; self.maps.len()];
+        for map in &self.maps {
+            for &index in &map.inputs {
+                uses[index] += 1;
+                fixed[index] |= map.axis == Axis::Whole;
+            }
+        }
+        for &v in &self.outputs {
+            fixed[v] = true;
+        }
+        self.maps
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let checkpoint = v.len() <= limit / 4
+                    && (matches!(v.axis, Axis::Pool(_))
+                        || (uses[i] > 1
+                            && v.inputs.iter().all(|&j| self.maps[j].len() <= limit / 2)));
+                !fixed[i] && v.axis != Axis::Whole && !checkpoint && v.len() > limit / 8
+            })
+            .collect()
+    }
+
+    fn schedule(
+        &self,
+        sliced: &[bool],
+        rows: u32,
+    ) -> Result<Option<(Program, Vec<Option<Buffer>>)>> {
+        let mut program = Program::default();
+        let mut buffers = vec![None; self.maps.len()];
+        for (root, map) in self.maps.iter().enumerate() {
+            if sliced[root] {
+                continue;
+            }
+            let all = Rows {
+                lo: 0,
+                hi: map.height,
+            };
+            let output = program.reserve(map, all);
+            if root == 0 {
+                program.lives[output.id].first = 0;
+            } else if !map.inputs.iter().any(|&i| sliced[i]) {
+                self.emit(&mut program, &buffers, root, output, None)?;
+            } else {
+                for lo in (0..map.height).step_by(rows as usize) {
+                    let wanted = Rows {
+                        lo,
+                        hi: lo.saturating_add(rows).min(map.height),
+                    };
+                    self.band(&mut program, &mut buffers, sliced, root, output, wanted)?;
+                    // Avoid growing a pathological schedule without bound.
+                    if program.calls.len() > 4096 {
+                        return Ok(None);
+                    }
+                }
+            }
+            buffers[root] = Some(output);
+        }
+        for &index in &self.outputs {
+            let id = buffers[index].context("missing band output")?.id;
+            program.lives[id].last = program.calls.len();
+        }
+        Ok(Some((program, buffers)))
+    }
+
+    fn band(
+        &self,
+        program: &mut Program,
+        buffers: &mut [Option<Buffer>],
+        sliced: &[bool],
+        root: usize,
+        output: Buffer,
+        wanted: Rows,
+    ) -> Result<()> {
+        // Backwards propagation unions the halo of every path to a given
+        // producer. Then emit in topological order, once per producer.
+        let mut needed = vec![None; root + 1];
+        needed[root] = Some(wanted);
+        for i in (0..=root).rev() {
+            let Some(request) = needed[i] else { continue };
+            let m = &self.maps[i];
+            let (x, _) = m.axis.window(request, m.height);
+            for &v in &m.inputs {
+                if sliced[v] {
+                    needed[v] = Some(needed[v].map_or(x, |y| x.union(y)));
+                }
+            }
+        }
+        for (i, request) in needed.into_iter().enumerate() {
+            let Some(request) = request else { continue };
+            let map = &self.maps[i];
+            let (x, y) = map.axis.window(request, map.height);
+            let direct = i == root && y == wanted;
+            let dest = if direct {
+                output
+            } else {
+                program.reserve(map, y)
+            };
+            self.emit(program, buffers, i, dest, Some((x, y)))?;
+            if i == root && !direct {
+                let blank = Span { start: 0, len: 0 };
+                program.emit(
+                    Op::PadCopy {
+                        src: blank,
+                        dst: blank,
+                        prefix: 0,
+                    },
+                    vec![dest.view(wanted, map.pitch)],
+                    output.view(wanted, map.pitch),
+                );
+            }
+            buffers[i] = Some(dest);
+        }
+        Ok(())
+    }
+
+    fn emit(
+        &self,
+        program: &mut Program,
+        buffers: &[Option<Buffer>],
+        index: usize,
+        dest: Buffer,
+        window: Option<(Rows, Rows)>,
+    ) -> Result<()> {
+        let map = &self.maps[index];
+        let mut sources = map.inputs.iter();
+        for original in &map.ops {
+            let mut op = original.clone();
+            let mut inputs = Vec::new();
+            for _ in fields(&mut op).context("band fields")?.0 {
+                let &v = sources.next().context("band input")?;
+                let buf = buffers[v].context("band buffer")?;
+                let x = window.map_or(buf.rows, |p| p.0);
+                inputs.push(buf.view(x, self.maps[v].pitch));
+            }
+            let y = if let Some((x, y)) = window {
+                map.crop(&mut op, x, y);
+                y
+            } else {
+                dest.rows
+            };
+            program.emit(op, inputs, dest.view(y, map.pitch));
+        }
+        Ok(())
+    }
+}

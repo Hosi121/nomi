@@ -158,21 +158,26 @@ fn main() -> Result<()> {
         [cmd, chip, src, dst, options @ ..]
             if matches!(
                 cmd.as_str(),
-                "compile-espdl" | "compile-espdl-small" | "compile-espdl-stream"
+                "compile-espdl"
+                    | "compile-espdl-small"
+                    | "compile-espdl-stream"
+                    | "compile-espdl-budget"
             ) =>
         {
+            let (mode, options) = match cmd.as_str() {
+                "compile-espdl-small" => (espdl::PlanMode::Small, options),
+                "compile-espdl-stream" => (espdl::PlanMode::Stream, options),
+                "compile-espdl-budget" => {
+                    let (amount, extra) = options
+                        .split_first()
+                        .context("expected activation budget in bytes")?;
+                    (espdl::PlanMode::Budget(amount.parse()?), extra)
+                }
+                _ => (espdl::PlanMode::Full, options),
+            };
             fs::write(
                 dst,
-                espdl::compile(
-                    &fs::read(src)?,
-                    chip,
-                    match cmd.as_str() {
-                        "compile-espdl-small" => espdl::PlanMode::Small,
-                        "compile-espdl-stream" => espdl::PlanMode::Stream,
-                        _ => espdl::PlanMode::Full,
-                    },
-                    report_path(options, src, dst)?,
-                )?,
+                espdl::compile(&fs::read(src)?, chip, mode, report_path(options, src, dst)?)?,
             )?;
         }
         [cmd, src, dst] if cmd == "pack-v0" => stream::pack_v0(src.as_ref(), dst.as_ref(), None)?,
@@ -297,7 +302,7 @@ fn main() -> Result<()> {
             fs::write(dst, output)?;
         }
         _ => bail!(
-            "usage: nomi-host inspect MODEL [--ops|--json|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small|-stream] s3|p4 MODEL.espdl MODEL.q8 | run-quant[-sequence] MODEL.q8 INPUT.bin OUTPUT.bin [--emit-ops] | isolate-quant MODEL.q8 INPUT.bin OP NEW_DIR | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] [--logits-out NEW_FILE | --prompt-lookup N] [--eos-id ID] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] [--prompt-lookup N] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
+            "usage: nomi-host inspect MODEL [--ops|--json|CONTEXT] | [--kv f32|bf16] compile MODEL.onnx MODEL.nomi | compile-stream MODEL.onnx MODEL.nomi | compile-stream-budget MODEL.onnx MODEL.nomi ARENA_BYTES | compile-small MODEL.onnx MODEL.nomi | compile-budget MODEL.onnx MODEL.nomi ARENA_BYTES [--arena-report FILE] | run MODEL.nomi INPUT.f32 OUTPUT.f32 | detect MODEL.nomi WIDTH HEIGHT IMAGE.rgb | generate MODEL.bin TOKENIZER.bin PROMPT TOKENS | logits MODEL.bin TOKEN_IDS_CSV OUTPUT.f32 | compile-espdl[-small|-stream] s3|p4 MODEL.espdl MODEL.q8 [--arena-report FILE] | compile-espdl-budget s3|p4 MODEL.espdl MODEL.q8 ARENA_BYTES [--arena-report FILE] | run-quant[-sequence] MODEL.q8 INPUT.bin OUTPUT.bin [--emit-ops] | isolate-quant MODEL.q8 INPUT.bin OP NEW_DIR | pack-v0 INPUT.bin MODEL.lm [f32|w4|w8] | pack-llm HF_DIR MODEL.lm [w4|w8] | pack-llm-parts HF_DIR NEW_DIR PART_MIB [w4|w8] | stream-score MODEL.lm TOKENS.u32 WINDOW START END | stream-logits MODEL.lm TOKEN_IDS_CSV OUTPUT.f32 | stream-generate MODEL.lm TOKEN_IDS_CSV COUNT [PREFILL_BATCH] [--logits-out NEW_FILE | --prompt-lookup N] [--eos-id ID] | stream-text MODEL.lm TOKENIZER.tok PROMPT COUNT [PREFILL_BATCH] [--prompt-lookup N] | pack-tokenizer HF_DIR TOKENIZER.tok | tokenize TOKENIZER.tok TEXT | tokenize-jsonl TOKENIZER.tok"
         ),
     }
     Ok(())

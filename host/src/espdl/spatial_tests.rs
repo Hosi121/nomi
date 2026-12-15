@@ -3,6 +3,162 @@ use super::test_graph::{graph, node, run};
 use super::{PlanMode, compile_graph};
 use nomi::qgraph::Model;
 
+#[test]
+fn row_bands_decline_unsupported_scales_and_non_channel_joins() {
+    let sizes: Vec<_> = [1i64, 4, 96, 32]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let resize = node(
+        "Resize",
+        &["x", "", "", "sizes"],
+        "t",
+        &[
+            ("mode", Attr::Text("linear".into())),
+            (
+                "coordinate_transformation_mode",
+                Attr::Text("half_pixel".into()),
+            ),
+        ],
+    );
+    let stack = node("Concat", &["x", "x", "x"], "t", &[("axis", Attr::Int(1))]);
+    for op in [resize, stack] {
+        let make = || {
+            let mut g = graph(
+                &[1, 32, 32, 4],
+                vec![op.clone(), node("Relu", &["t"], "y", &[])],
+                &["y"],
+            );
+            g.constants.insert(
+                "sizes".into(),
+                Tensor {
+                    dtype: 7,
+                    dims: vec![4],
+                    exp: vec![0],
+                    raw: &sizes,
+                },
+            );
+            g
+        };
+        let ordinary = compile_graph(make(), "s3", PlanMode::Small, None).unwrap();
+        assert!(Model::load(&ordinary).unwrap().arena_bytes() > 20_000);
+        let err = compile_graph(make(), "s3", PlanMode::Budget(20_000), None).unwrap_err();
+        assert!(err.to_string().contains("no supported band plan"));
+    }
+}
+
+#[test]
+fn row_bands_preserve_residuals_resize_phases_and_multiple_outputs() {
+    use nomi::qgraph::Op;
+    let conv = |x, w, y| {
+        node(
+            "Conv",
+            &[x, w],
+            y,
+            &[
+                ("group", Attr::Int(1)),
+                ("activation", Attr::Text("Linear".into())),
+                ("kernel_shape", Attr::Ints(vec![3, 3])),
+                ("strides", Attr::Ints(vec![1, 1])),
+                ("pads", Attr::Ints(vec![1; 4])),
+            ],
+        )
+    };
+    let weights: Vec<_> = (0..9 * 8 * 8)
+        .map(|i| ((i * 7 + i / 9) % 11 - 5) as u8)
+        .collect();
+    let input: Vec<_> = (0..98 * 10 * 8).map(|i| (i * 83 + i / 7) as i8).collect();
+    let sizes: Vec<_> = [1i64, 8, 98, 10]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let make = || {
+        let mut g = graph(
+            &[1, 98, 10, 8],
+            vec![
+                conv("x", "w", "a"),
+                node("Add", &["x", "a"], "sum", &[]),
+                node(
+                    "MaxPool",
+                    &["sum"],
+                    "low",
+                    &[
+                        ("kernel_shape", Attr::Ints(vec![2, 2])),
+                        ("strides", Attr::Ints(vec![2, 2])),
+                    ],
+                ),
+                node(
+                    "Resize",
+                    &["low", "", "", "sizes"],
+                    "up",
+                    &[
+                        ("mode", Attr::Text("linear".into())),
+                        (
+                            "coordinate_transformation_mode",
+                            Attr::Text("half_pixel".into()),
+                        ),
+                    ],
+                ),
+                node(
+                    "Concat",
+                    &["up", "a", "sum"],
+                    "cat",
+                    &[("axis", Attr::Int(3))],
+                ),
+                conv("cat", "v", "y"),
+            ],
+            &["low", "y"],
+        );
+        for (key, ic, oc) in [("w", 8, 8), ("v", 24, 1)] {
+            g.constants.insert(
+                key.into(),
+                Tensor {
+                    dtype: 3,
+                    dims: vec![3, 3, ic, oc],
+                    exp: vec![-6],
+                    raw: &weights[..9 * ic * oc],
+                },
+            );
+        }
+        g.constants.insert(
+            "sizes".into(),
+            Tensor {
+                dtype: 7,
+                dims: vec![4],
+                exp: vec![0],
+                raw: &sizes,
+            },
+        );
+        g
+    };
+    for chip in ["s3", "p4"] {
+        let baseline = compile_graph(make(), chip, PlanMode::Small, None).unwrap();
+        let normal = Model::load(&baseline).unwrap();
+        let size = normal.arena_bytes() as u32;
+        assert_eq!(
+            compile_graph(make(), chip, PlanMode::Budget(size), None).unwrap(),
+            baseline
+        );
+        let expected = run(&normal, &input);
+        assert!(expected.iter().all(|v| v.windows(2).any(|p| p[0] != p[1])));
+        for limit in [17_000, 22_000] {
+            assert!(limit < size);
+            let bytes = compile_graph(make(), chip, PlanMode::Budget(limit), None).unwrap();
+            let model = Model::load(&bytes).unwrap();
+            assert!(model.arena_bytes() <= limit as usize);
+            assert!(model.operations().any(|op| matches!(
+                op.unwrap(),
+                Op::Conv { pad: [0, 1], .. } | Op::AlignedConv { pad: [0, 1], .. }
+            )));
+            assert_eq!(run(&model, &input), expected);
+        }
+        let mut exported = make();
+        exported.outputs.push("cat".into());
+        assert!(compile_graph(exported, chip, PlanMode::Budget(17_000), None).is_err());
+        assert!(compile_graph(make(), chip, PlanMode::Budget(1), None).is_err());
+    }
+}
+
 fn dilated<'a>(h: usize, w: usize, dy: i64, dx: i64, weights: &'a [u8]) -> Graph<'a> {
     let op = node(
         "Conv",
