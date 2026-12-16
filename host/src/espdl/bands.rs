@@ -354,6 +354,9 @@ fn macs(op: &Op, bytes: u32) -> u128 {
             .map(u128::from)
             .into_iter()
             .product(),
+        Op::JoinedPointwise { channels, .. } => {
+            u128::from(bytes) * channels.iter().copied().map(u128::from).sum::<u128>()
+        }
         _ => 0,
     }
 }
@@ -375,93 +378,155 @@ pub(super) fn plan(
     let Some(graph) = Graph::new(c, schedule, groups) else {
         return Ok(None);
     };
-    let sliced = graph.sliced(limit);
-    if !sliced.contains(&true) {
+    let Some(Choice {
+        program,
+        buffers,
+        peak,
+        layout,
+        cache,
+    }) = graph.choose(limit)?
+    else {
         return Ok(None);
-    }
-    // Prefer fewer bands, limiting both halo work and plan growth.
-    for rows in [64, 48, 32, 24, 20, 16, 12, 8, 4, 2, 1] {
-        let Some((mut program, mut buffers)) = graph.schedule(&sliced, rows, None)? else {
-            break;
-        };
-        let (mut peak, mut layout) = arena::plan_vectors(&program.lives)?;
-        if peak > limit {
-            continue;
-        }
-        // Keep the ordinary solution as a fallback. A checkpoint must
-        // reduce work in the emitted graph and pass actual arena placement.
-        if let Some(map) = graph.repeated_conv(&sliced) {
-            let target = &graph.maps[map];
-            let mut best = program.macs();
-            let mut previous = 0;
-            let mut saved = 0;
-            for parts in [8, 7, 6, 4, 2] {
-                let count = ((limit / 16 * parts) / target.pitch).min(target.height);
-                if count == 0 || count == previous {
-                    continue;
-                }
-                previous = count;
-                let cache = Checkpoint {
-                    map,
-                    rows: Rows {
-                        lo: target.height - count,
-                        hi: target.height,
-                    },
-                };
-                let Some((trial, slots)) = graph.schedule(&sliced, rows, Some(cache))? else {
-                    continue;
-                };
-                let work = trial.macs();
-                if work >= best {
-                    continue;
-                }
-                let (bytes, spans) = arena::plan_vectors(&trial.lives)?;
-                if bytes <= limit {
-                    (program, buffers, peak, layout, best, saved) =
-                        (trial, slots, bytes, spans, work, count);
-                }
-            }
-            if saved != 0 {
-                eprintln!(
-                    "retaining {saved}/{} rows of {}",
-                    target.height, target.name
-                );
-            }
-        }
-        let mut spans = HashMap::new();
-        for index in std::iter::once(0).chain(graph.outputs.iter().copied()) {
-            spans.insert(
-                graph.maps[index].name.clone(),
-                layout[buffers[index].context("missing input or output")?.id],
-            );
-        }
-        let report = with_report.then(|| {
-            let bindings: Vec<_> = layout
-                .iter()
-                .enumerate()
-                .map(|(id, &span)| arena::Binding {
-                    name: &program.names[id],
-                    owner: id,
-                    offset: 0,
-                    span,
-                    life: program.lives[id],
-                })
-                .collect();
-            arena::report("i8", peak, &bindings)
-        });
+    };
+    if let Some(cache) = cache {
+        let target = &graph.maps[cache.map];
         eprintln!(
-            "rebuilding bands in {} operations, {} convolution MACs including padding",
-            program.calls.len(),
-            program.macs()
+            "retaining {}/{} rows of {}",
+            cache.rows.len(),
+            target.height,
+            target.name
         );
-        return Ok(Some(Plan {
-            peak,
-            spans,
-            ops: program.encode(&layout)?,
-            report,
-        }));
     }
-    Ok(None)
+    let mut spans = HashMap::new();
+    for index in std::iter::once(0).chain(graph.outputs.iter().copied()) {
+        spans.insert(
+            graph.maps[index].name.clone(),
+            layout[buffers[index].context("missing input or output")?.id],
+        );
+    }
+    let report = with_report.then(|| {
+        let bindings: Vec<_> = layout
+            .iter()
+            .enumerate()
+            .map(|(id, &span)| arena::Binding {
+                name: &program.names[id],
+                owner: id,
+                offset: 0,
+                span,
+                life: program.lives[id],
+            })
+            .collect();
+        arena::report("i8", peak, &bindings)
+    });
+    eprintln!(
+        "rebuilding bands in {} operations, {} convolution MACs including padding",
+        program.calls.len(),
+        program.macs()
+    );
+    Ok(Some(Plan {
+        peak,
+        spans,
+        ops: program.encode(&layout)?,
+        report,
+    }))
+}
+
+struct Choice {
+    program: Program,
+    buffers: Vec<Option<Buffer>>,
+    peak: u32,
+    layout: Vec<Span>,
+    cache: Option<Checkpoint>,
+}
+
+impl Graph {
+    // Slicing all large maps can replay an expensive shared prefix. Raise
+    // the threshold in steps, letting smaller maps stay resident when the
+    // actual layout permits. Only the host evaluates the alternatives.
+    fn choose(&self, limit: u32) -> Result<Option<Choice>> {
+        let mut best: Option<Choice> = None;
+        let mut sliced = self.sliced(limit);
+        for part in [1, 2, 3, 4, 6] {
+            if part > 1 {
+                let threshold = limit / 8 * part;
+                let mut changed = false;
+                for (split, map) in sliced.iter_mut().zip(&self.maps) {
+                    if *split && map.len() <= threshold {
+                        *split = false;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    continue;
+                }
+            }
+            if !sliced.contains(&true) {
+                break;
+            }
+            if let Some(choice) = self.fit(&sliced, limit)?
+                && best
+                    .as_ref()
+                    .is_none_or(|old| choice.program.work() < old.program.work())
+            {
+                best = Some(choice);
+            }
+        }
+        Ok(best)
+    }
+
+    fn fit(&self, sliced: &[bool], limit: u32) -> Result<Option<Choice>> {
+        // Prefer fewer bands, limiting both halo work and plan growth.
+        for rows in [64, 48, 32, 24, 20, 16, 12, 8, 4, 2, 1] {
+            let Some((program, buffers)) = self.schedule(sliced, rows, None)? else {
+                break;
+            };
+            let Some((peak, layout)) = program.place(limit)? else {
+                continue;
+            };
+            let mut choice = Choice {
+                program,
+                buffers,
+                peak,
+                layout,
+                cache: None,
+            };
+            // A checkpoint must reduce work and pass actual arena placement.
+            if let Some(map) = self.repeated_conv(sliced) {
+                let target = &self.maps[map];
+                let mut previous = 0;
+                for parts in [8, 7, 6, 4, 2] {
+                    let count = ((limit / 16 * parts) / target.pitch).min(target.height);
+                    if count == 0 || count == previous {
+                        continue;
+                    }
+                    previous = count;
+                    let cache = Some(Checkpoint {
+                        map,
+                        rows: Rows {
+                            lo: target.height - count,
+                            hi: target.height,
+                        },
+                    });
+                    let Some((trial, slots)) = self.schedule(sliced, rows, cache)? else {
+                        continue;
+                    };
+                    if trial.work() < choice.program.work()
+                        && let Some((peak, layout)) = trial.place(limit)?
+                    {
+                        choice = Choice {
+                            program: trial,
+                            buffers: slots,
+                            peak,
+                            layout,
+                            cache,
+                        };
+                    }
+                }
+            }
+            return Ok(Some(choice));
+        }
+        Ok(None)
+    }
 }
 
 // The address of a view is resolved only after scheduling every consumer.
@@ -513,6 +578,29 @@ impl Program {
             .iter()
             .map(|(op, views)| macs(op, views.last().unwrap().len))
             .sum()
+    }
+
+    fn work(&self) -> (u128, usize) {
+        (self.macs(), self.calls.len())
+    }
+
+    fn place(&self, limit: u32) -> Result<Option<(u32, Vec<Span>)>> {
+        // Reject impossible candidates in linear time before trying the
+        // placement orders. A consumer and its inputs overlap at that step.
+        let mut delta = vec![0i64; self.calls.len() + 2];
+        for life in &self.lives {
+            delta[life.first] += i64::from(life.len);
+            delta[life.last + 1] -= i64::from(life.len);
+        }
+        let mut live = 0;
+        for change in delta {
+            live += change;
+            if live > i64::from(limit) {
+                return Ok(None);
+            }
+        }
+        let result = arena::plan_vectors(&self.lives)?;
+        Ok((result.0 <= limit).then_some(result))
     }
 
     fn reserve(&mut self, map: &Map, rows: Rows) -> Buffer {

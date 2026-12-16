@@ -48,6 +48,69 @@ fn row_bands_decline_unsupported_scales_and_non_channel_joins() {
 }
 
 #[test]
+fn budget_keeps_a_narrow_intermediate_instead_of_replaying_its_convolution() {
+    use nomi::qgraph::Op;
+    let weights: Vec<_> = (0..9 * 32 * 4).map(|i| (i * 29 + i / 3) as u8).collect();
+    let input: Vec<_> = (0..32 * 16 * 4).map(|i| (i * 41 + i / 7) as i8).collect();
+    let conv = |x, w, y| {
+        node(
+            "Conv",
+            &[x, w],
+            y,
+            &[
+                ("group", Attr::Int(1)),
+                ("activation", Attr::Text("Linear".into())),
+                ("kernel_shape", Attr::Ints(vec![3; 2])),
+                ("strides", Attr::Ints(vec![1; 2])),
+                ("pads", Attr::Ints(vec![1; 4])),
+            ],
+        )
+    };
+    let mut g = graph(
+        &[1, 32, 16, 4],
+        vec![
+            conv("x", "w0", "wide"),
+            conv("wide", "w1", "thin"),
+            conv("thin", "w2", "y"),
+        ],
+        &["y"],
+    );
+    for (name, ic, oc) in [("w0", 4, 32), ("w1", 32, 4), ("w2", 4, 4)] {
+        g.constants.insert(
+            name.into(),
+            Tensor {
+                dtype: 3,
+                dims: vec![3, 3, ic, oc],
+                exp: vec![-9],
+                raw: &weights[..9 * ic * oc],
+            },
+        );
+    }
+    for chip in ["s3", "p4"] {
+        let full = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+        let budget = compile_graph(g.clone(), chip, PlanMode::Budget(9216), None).unwrap();
+        let limited = Model::load(&budget).unwrap();
+        assert!(limited.arena_bytes() <= 9216);
+        // The 16 KiB expansion must be split. The final filter should
+        // read the complete 2 KiB reduction once, including its borders.
+        assert!(matches!(
+            limited.operations().last().unwrap().unwrap(),
+            Op::AlignedConv {
+                hwc: [32, 16, 4],
+                ..
+            } | Op::Conv {
+                hwc: [32, 16, 4],
+                ..
+            }
+        ));
+        assert_eq!(
+            run(&limited, &input),
+            run(&Model::load(&full).unwrap(), &input)
+        );
+    }
+}
+
+#[test]
 fn row_bands_preserve_residuals_resize_phases_and_multiple_outputs() {
     use nomi::qgraph::Op;
     let conv = |x, w, y| {
