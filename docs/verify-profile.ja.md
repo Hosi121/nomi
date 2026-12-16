@@ -99,6 +99,26 @@ target/release/nomi-host inspect "$b/bounded.q8" --json > "$b/bounded.graph.json
 python3 tools/verify_arena.py "$b/bounded.arena.json" --graph "$b/bounded.graph.json" --max-arena-bytes 7864320
 ```
 
+### 同じメモリ上限で複数モデルを調べる
+
+シミュレータで時間を測る前に、カタログの固定入力で出力と配置を検査できる。
+次の例では各モデルの `full` と `small` のうち小さい方を基準に、90%、75%、50% の上限を試す。2 行目の例では P4 の OCR にバイト単位の上限を指定する。
+
+```sh
+python3 tools/verify_budgets.py "$espdl" --csv "$b/budgets.csv"
+python3 tools/verify_budgets.py "$espdl" --chip p4 --filter pp_ocr --bytes 4194304 8388608 --csv "$b/ocr.csv"
+```
+
+`--percent 80 60` で基準に対する比率を変更できる。端数はバイト単位で切り捨てる。
+`--bytes` だけを指定すると固定上限だけを試す。両方を指定すると両系列を記録する。
+出力先は未使用のパスを選ぶ。入力モデルのハッシュ、配置、固定入力に対する出力の長さと SHA-256 を確認し、同一パックの推論は 1 回にまとめる。
+出力が異なる場合や変換器が異常終了した場合は CSV を作成しない。
+
+* `verified` はホスト上で検証を通った配置、`no-plan` は現在の探索で上限内の配置を見つけられなかった条件を示す。
+* `arena_bytes` と `live_bytes` の差は、同時に必要な領域を超えて確保したバイト数。パック自体の容量は `pack_bytes` に別記する。
+* `conv_macs` と `full_conv_macs` の差で、分割による畳み込みの再計算量を調べられる。画像外のパディングや SIMD の余分なレーンは数えない。
+* 速度とゲストでの一致は、候補行の `limit_bytes` を上の `--max-arena-bytes` に渡して確かめる。
+
 ### 長時間の推論とタスクウォッチドッグ
 
 Nomi 単独で長いグラフを検証する場合、更新した catalog ファームウェアで次を実行できる。
