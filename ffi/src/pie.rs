@@ -152,6 +152,8 @@ unsafe extern "C" {
     fn nomi_rgb_strip16_split(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_8in_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_16in_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
+    fn nomi_8in_2x2_strip16(param: &Projection, strip: &SmallStrip, w: *const i8);
+    fn nomi_16in_2x2_strip8(param: &Projection, strip: &SmallStrip, w: *const i8);
     fn nomi_dense16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     fn nomi_join16(param: &Projection, inputs: *mut Segment, weights: *const i8, out: *mut i8);
     fn nomi_prefix16(param: &Projection, x: *const i8, w: *const i8, partial: *mut u32);
@@ -2577,6 +2579,8 @@ impl Projection {
                 [3, 3, 3] => nomi_rgb_strip16_split,
                 [3, 3, 8] => nomi_8in_strip16,
                 [3, 3, 16] => nomi_16in_strip8,
+                [2, 2, 8] => nomi_8in_2x2_strip16,
+                [2, 2, 16] => nomi_16in_2x2_strip8,
                 [kh, kw, ic]
                     if matches!(lanes, 1 | 3 | 16)
                         && self.column <= Projection::RELU

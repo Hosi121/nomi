@@ -1424,8 +1424,8 @@ nomi_unaligned_strip:
     retw
     .size nomi_unaligned_strip, .-nomi_unaligned_strip
 
-// Direct 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
-.macro nomi_small_strip name, ic, oc
+// Direct 2x2 and 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
+.macro nomi_small_strip name, ic, oc, side
     .section .text.\name, "ax", @progbits
     .p2align 2
     .global \name
@@ -1440,10 +1440,10 @@ nomi_unaligned_strip:
     mov a12, a14
     mov a4, a15
     l32i a8, a3, 4
-    movi a13, 3
+    movi a13, \side
 3:  mov a9, a12
     .if \ic == 16
-        movi a7, 3
+        movi a7, \side
         nomi_dense_row a7, a9
     .else
         ee.ld.128.usar.ip q4, a9, 16
@@ -1452,15 +1452,20 @@ nomi_unaligned_strip:
         ee.vld.128.ip q1, a4, 16
         ee.vld.128.ip q2, a4, 16
         nomi_mac14
-        ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
-        ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 15
-        ee.src.q q0, q5, q5
-        .irp lane,0,2,4
-            ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
-            ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
-        .endr
-        ee.vsmulas.s8.qacc q1, q0, 6
-        ee.vsmulas.s8.qacc q2, q0, 7
+        .if \side == 2
+            ee.vsmulas.s8.qacc q1, q0, 14
+            ee.vsmulas.s8.qacc q2, q0, 15
+        .else
+            ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, 14
+            ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, 15
+            ee.src.q q0, q5, q5
+            .irp lane,0,2,4
+                ee.vsmulas.s8.qacc.ld.incp q1, a4, q1, q0, \lane
+                ee.vsmulas.s8.qacc.ld.incp q2, a4, q2, q0, (\lane+1)
+            .endr
+            ee.vsmulas.s8.qacc q1, q0, 6
+            ee.vsmulas.s8.qacc q2, q0, 7
+        .endif
     .endif
     add a12, a12, a8
     addi a13, a13, -1
@@ -1493,8 +1498,10 @@ nomi_unaligned_strip:
     retw
     .size \name, .-\name
 .endm
-nomi_small_strip nomi_8in_strip16, 8, 16
-nomi_small_strip nomi_16in_strip8, 16, 8
+nomi_small_strip nomi_8in_strip16, 8, 16, 3
+nomi_small_strip nomi_16in_strip8, 16, 8, 3
+nomi_small_strip nomi_8in_2x2_strip16, 8, 16, 2
+nomi_small_strip nomi_16in_2x2_strip8, 16, 8, 2
 
 // The Q8 variant adds 127 times its last sample to recover the one
 // coefficient that can exceed a signed byte. Round only the final sum.

@@ -1175,7 +1175,7 @@ impl Op {
                 let direct = aligned
                     && ic.is_multiple_of(16)
                     && (kernel != [1, 1] || (h == 1 && w == 1 && ic > 144))
-                    && !(kernel == [3, 3] && ic == 16 && oc == 8);
+                    && !(matches!(kernel, [2, 2] | [3, 3]) && ic == 16 && oc == 8);
                 let taps = spec.weight_elements() / oc;
                 let padded = taps
                     .checked_next_multiple_of(16)

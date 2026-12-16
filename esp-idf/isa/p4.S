@@ -1872,8 +1872,8 @@ nomi_rne_begin nomi_unaligned_strip
     j 1b
 10: nomi_rne_end nomi_unaligned_strip
 
-// Direct 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
-.macro nomi_small_strip name, ic, oc
+// Direct 2x2 and 3x3 strips for 8 inputs and 16 outputs, or 16 inputs and 8 outputs.
+.macro nomi_small_strip name, ic, oc, side
     .section .text.\name, "ax", @progbits
     .p2align 2
     .global \name
@@ -1890,10 +1890,10 @@ nomi_rne_begin nomi_unaligned_strip
     mv a6, t3
     mv a2, t6
     lw t2, 4(a1)
-    li a7, 3
+    li a7, \side
 3:  mv a4, a6
     .if \ic == 16
-        li a5, 3
+        li a5, \side
         nomi_dense_row a5, a4
     .else
         esp.ld.128.usar.ip q4, a4, 16
@@ -1902,15 +1902,20 @@ nomi_rne_begin nomi_unaligned_strip
         esp.vld.128.ip q1, a2, 16
         esp.vld.128.ip q2, a2, 16
         nomi_mac14
-        esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
-        esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 15
-        esp.src.q q0, q5, q5
-        .irp lane,0,2,4
-            esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
-            esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
-        .endr
-        esp.vsmulas.s8.qacc q1, q0, 6
-        esp.vsmulas.s8.qacc q2, q0, 7
+        .if \side == 2
+            esp.vsmulas.s8.qacc q1, q0, 14
+            esp.vsmulas.s8.qacc q2, q0, 15
+        .else
+            esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, 14
+            esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, 15
+            esp.src.q q0, q5, q5
+            .irp lane,0,2,4
+                esp.vsmulas.s8.qacc.ld.incp q1, a2, q1, q0, \lane
+                esp.vsmulas.s8.qacc.ld.incp q2, a2, q2, q0, (\lane+1)
+            .endr
+            esp.vsmulas.s8.qacc q1, q0, 6
+            esp.vsmulas.s8.qacc q2, q0, 7
+        .endif
     .endif
     add a6, a6, t2
     addi a7, a7, -1
@@ -1930,8 +1935,10 @@ nomi_rne_begin nomi_unaligned_strip
     ret
     .size \name, .-\name
 .endm
-nomi_small_strip nomi_8in_strip16, 8, 16
-nomi_small_strip nomi_16in_strip8, 16, 8
+nomi_small_strip nomi_8in_strip16, 8, 16, 3
+nomi_small_strip nomi_16in_strip8, 16, 8, 3
+nomi_small_strip nomi_8in_2x2_strip16, 8, 16, 2
+nomi_small_strip nomi_16in_2x2_strip8, 16, 8, 2
 
 // Interleave two byte planes. Each output row is 2*pairs bytes. The Rust
 // caller checks that the optional eight pairs fit one aligned input vector.
