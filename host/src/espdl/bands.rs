@@ -247,13 +247,20 @@ impl Map {
         input.height.checked_mul(2) == Some(self.height)
             && ops.len() == self.height as usize
             && ops.iter().enumerate().all(|(i, op)| {
-                let Op::Conv {
+                let (Op::Conv {
                     src: read,
                     dst: write,
                     hwc: [1, ..],
                     kernel: [1, 1],
                     ..
-                } = op
+                }
+                | Op::AlignedConv {
+                    src: read,
+                    dst: write,
+                    hwc: [1, ..],
+                    kernel: [1, 1],
+                    ..
+                }) = op
                 else {
                     return false;
                 };

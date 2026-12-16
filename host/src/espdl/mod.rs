@@ -401,7 +401,11 @@ impl Compiler<'_> {
                     usize::try_from(n.int("group")?)?
                 };
                 let out = *self.shapes[y].last().context("missing filters")?;
-                let input_exp = self.exp(x)?;
+                let input_exp = if subpixel {
+                    n.int("grid_exponent")?.try_into()?
+                } else {
+                    self.exp(x)?
+                };
                 let output_exp = self.exp(&n.outs[0])?;
                 let w = &self.g.constants[&n.ins[1]];
                 let physical = (ic, out);
@@ -456,7 +460,7 @@ impl Compiler<'_> {
                     w.raw.to_vec()
                 };
                 let tail = out % 16;
-                if tail != 0 && groups == 1 {
+                if tail != 0 && groups == 1 && !subpixel {
                     let base = (out - tail) * taps;
                     for j in 0..tail {
                         for ky in 0..kh {
@@ -1341,8 +1345,22 @@ fn compile_layout<'a>(
             input_view = None;
         }
     }
-    if fast && g.nodes.iter().any(|n| n.op == "LaneConv") {
-        placement = arena::plan_vectors(&life)?;
+    // Small tensors can move an entire chain of producers and consumers
+    // off PIE boundaries. Keep full-frame hot paths aligned even when
+    // no channel-padding pass was needed. Keep explicit limits binding.
+    if fast && placement.1.iter().any(|s| s.start % 16 != 0) {
+        let mut vectors = arena::plan_vectors(&life)?;
+        let lanes = g.nodes.iter().any(|n| n.op == "LaneConv");
+        let fits = matches!(mode, PlanMode::Budget(n) if vectors.0 <= n);
+        if lanes || fits || !small {
+            if let Some(view) = input_view {
+                vectors.1[view] = Span {
+                    start: vectors.1[0].start,
+                    len: placement.1[view].len,
+                };
+            }
+            placement = vectors;
+        }
     }
     let ordinary = placement.0;
     if let Some(original) = unshared

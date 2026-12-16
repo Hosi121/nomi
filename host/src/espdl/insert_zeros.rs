@@ -28,10 +28,7 @@ pub(super) fn fuse(g: &mut Graph<'_>, shapes: &HashMap<String, Vec<usize>>) -> R
     for n in &g.nodes {
         if n.op == "InsertZeros" && shapes[&n.ins[0]].len() == 4 {
             let (stride, padding) = geometry(n, 4)?;
-            if stride == [2, 2]
-                && padding == [0, 0]
-                && g.vals[&n.ins[0]].exp == g.vals[&n.outs[0]].exp
-            {
+            if stride == [2, 2] && padding == [0, 0] {
                 grids.insert(n.outs[0].clone(), n.ins[0].clone());
             }
         }
@@ -52,8 +49,19 @@ pub(super) fn fuse(g: &mut Graph<'_>, shapes: &HashMap<String, Vec<usize>>) -> R
             && uses[&conv.ins[0]] == 1
             && super::geometry(conv)? == ([2, 2], [1, 1], [1, 1])
             && conv.int("group")? == 1
-            && shapes[&conv.outs[0]][3].is_multiple_of(16)
+            && (shapes[&conv.outs[0]][3].is_multiple_of(16)
+                || (shapes[&conv.outs[0]][3] == 1
+                    && shapes[source][3].is_multiple_of(16)
+                    && shapes[source][3] <= nomi::qgraph::PATCH_CAPACITY))
         {
+            // InsertZeros copies the integer codes verbatim even if the
+            // exporter assigns the grid a different exponent. Preserve the
+            // scale used by this convolution without changing other readers.
+            let exp = g.vals[&conv.ins[0]].exp;
+            conv.attrs.insert(
+                "grid_exponent".into(),
+                super::reader::Attr::Int(i64::from(exp)),
+            );
             folded.insert(std::mem::replace(&mut conv.ins[0], source.clone()));
             conv.op = "SubpixelConv2x".into();
         }
@@ -68,6 +76,20 @@ pub(super) fn fuse(g: &mut Graph<'_>, shapes: &HashMap<String, Vec<usize>>) -> R
 /// Its output channels then land directly at consecutive NHWC output pixels.
 pub(super) fn phase_weights(packed: &[u8], channels: usize) -> Vec<u8> {
     let tap_bytes = channels * 16;
+    if packed.len() == 4 * channels {
+        // Each input pixel produces two adjacent scores per row. Keep
+        // both filter phases in the first two lanes of a PIE vector.
+        let mut banks = vec![0; 2 * tap_bytes];
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let tap = (1 - dy) * 2 + (1 - dx);
+                for c in 0..channels {
+                    banks[dy * tap_bytes + c * 16 + dx] = packed[tap * channels + c];
+                }
+            }
+        }
+        return banks;
+    }
     let mut banks = Vec::with_capacity(packed.len());
     for dy in 0..2 {
         for dx in 0..2 {
@@ -100,6 +122,21 @@ pub(super) fn project_rows(
     let rows = height.checked_mul(2).context("expanded height")?;
     (0..rows)
         .map(|y| {
+            if shifts.len == 2 {
+                return Ok(Op::AlignedConv {
+                    src: row(src, y / 2, height)?,
+                    dst: row(dst, y, rows)?,
+                    weights: row(weights, y % 2, 2)?,
+                    bias,
+                    shifts,
+                    hwc: [1, width, channels],
+                    kernel: [1, 1],
+                    stride: [1, 1],
+                    pad: [0, 0],
+                    groups: 1,
+                    lut,
+                });
+            }
             Ok(Op::Conv {
                 src: row(src, y / 2, height)?,
                 dst: row(dst, y, rows)?,
@@ -182,8 +219,14 @@ mod tests {
 
     #[test]
     fn private_grid_projections_match_observable_dense_grid() {
+        for (ic, oc, exp) in [(3, 32, -3), (16, 16, -2), (16, 1, -3), (32, 1, -5)] {
+            check_grid(ic, oc, exp);
+        }
+    }
+
+    fn check_grid(ic: usize, oc: usize, input_exp: i32) {
         use crate::espdl::reader::Tensor;
-        let (h, w, ic, oc) = (3, 5, 3, 32);
+        let (h, w) = (3, 5);
         let weights: Vec<u8> = (0..4 * ic * oc)
             .map(|i| (((i * 17 + i / 7) % 19) as i8 - 9) as u8)
             .collect();
@@ -193,6 +236,7 @@ mod tests {
         let exps: Vec<i32> = (0..oc).map(|i| -3 - (i % 3) as i32).collect();
         let make_graph = |export_grid| {
             let mut g = graph(&[1, h, w, ic], &[2], &[0]);
+            g.vals.get_mut("x").unwrap().exp = input_exp;
             let conv = Node {
                 name: "upsample".into(),
                 op: "Conv".into(),
@@ -250,11 +294,14 @@ mod tests {
             assert_eq!(run(&fused, &input)[0], run(&dense, &input)[0]);
             let model = nomi::qgraph::Model::load(&fused).unwrap();
             assert_eq!(model.operations().count(), 2 * h);
-            assert!(
-                model
-                    .operations()
-                    .all(|op| matches!(op, Ok(Op::Conv { kernel: [1, 1], .. })))
-            );
+            assert!(model.operations().all(|op| match op.unwrap() {
+                Op::Conv { kernel: [1, 1], .. } => oc >= 16,
+                Op::AlignedConv { kernel: [1, 1], .. } => oc == 1,
+                _ => false,
+            }));
+            if oc != 32 {
+                continue;
+            }
 
             // A pooled consumer needs exactly two adjacent phases per
             // source row. The complete 1,920-byte grid cannot fit.
