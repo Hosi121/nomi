@@ -55,6 +55,7 @@ enum Axis {
     },
     Enlarge(u32),
     Repeat(u32),
+    Subpixel,
 }
 
 impl Axis {
@@ -140,6 +141,7 @@ impl Axis {
                     },
                 )
             }
+            Self::Subpixel => Self::Repeat(2).window(y, height),
             Self::Repeat(k) => {
                 let x = Rows {
                     lo: y.lo / k,
@@ -237,6 +239,30 @@ fn channel_copy(op: &Op, height: u32) -> bool {
 impl Map {
     fn len(&self) -> u32 {
         self.height * self.pitch
+    }
+
+    // insert_zeros::project_rows emits one 1x1 operation per output
+    // row. Consecutive pairs read the same input with different filters.
+    fn subpixel_rows(&self, ops: &[Op], input: &Map, src: Span, dst: Span) -> bool {
+        input.height.checked_mul(2) == Some(self.height)
+            && ops.len() == self.height as usize
+            && ops.iter().enumerate().all(|(i, op)| {
+                let Op::Conv {
+                    src: read,
+                    dst: write,
+                    hwc: [1, ..],
+                    kernel: [1, 1],
+                    ..
+                } = op
+                else {
+                    return false;
+                };
+                let y = i as u32;
+                read.len == input.pitch
+                    && read.start == src.start + (y / 2) * input.pitch
+                    && write.len == self.pitch
+                    && write.start == dst.start + y * self.pitch
+            })
     }
 
     fn axis(&self, maps: &[Self]) -> Axis {
@@ -920,6 +946,19 @@ impl Graph {
                 if ops.is_empty() {
                     return None;
                 }
+                if n.op == "SubpixelConv2x" {
+                    let src = n.ins.first()?;
+                    let id = *ids.get(src.as_str())?;
+                    if !map.subpixel_rows(&ops, &maps[id], c.spans[src], c.spans[name]) {
+                        return None;
+                    }
+                    map.ops = ops;
+                    map.inputs.push(id);
+                    map.axis = Axis::Subpixel;
+                    ids.insert(name.as_str(), maps.len());
+                    maps.push(map);
+                    continue;
+                }
                 for op in &mut ops {
                     let (sources, dst) = fields(op)?;
                     if *dst != c.spans[name] {
@@ -1266,6 +1305,24 @@ impl Graph {
         window: Option<(Rows, Rows)>,
     ) -> Result<()> {
         let map = &self.maps[index];
+        if map.axis == Axis::Subpixel {
+            let id = map.inputs[0];
+            let input = buffers[id].context("subpixel input")?;
+            let rows = window.map_or(dest.rows, |w| w.1);
+            ensure!(
+                input.rows.lo <= rows.lo / 2 && rows.hi.div_ceil(2) <= input.rows.hi,
+                "missing subpixel rows"
+            );
+            let row = |lo| Rows { lo, hi: lo + 1 };
+            for y in rows.lo..rows.hi {
+                program.emit(
+                    map.ops[y as usize].clone(),
+                    vec![input.view(row(y / 2), self.maps[id].pitch)],
+                    dest.view(row(y), map.pitch),
+                );
+            }
+            return Ok(());
+        }
         let mut sources = map.inputs.iter();
         for original in &map.ops {
             let mut op = original.clone();

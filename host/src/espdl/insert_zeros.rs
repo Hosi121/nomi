@@ -255,6 +255,33 @@ mod tests {
                     .operations()
                     .all(|op| matches!(op, Ok(Op::Conv { kernel: [1, 1], .. })))
             );
+
+            // A pooled consumer needs exactly two adjacent phases per
+            // source row. The complete 1,920-byte grid cannot fit.
+            let mut pooled = make_graph(false);
+            pooled.nodes.push(crate::espdl::test_graph::node(
+                "MaxPool",
+                &["y"],
+                "pooled",
+                &[
+                    ("kernel_shape", Attr::Ints(vec![2; 2])),
+                    ("strides", Attr::Ints(vec![2; 2])),
+                    ("pads", Attr::Ints(vec![0; 4])),
+                ],
+            ));
+            pooled.outputs = vec!["pooled".into()];
+            pooled.vals.insert(
+                "pooled".into(),
+                Value {
+                    dims: vec![1, h, w, oc],
+                    exp: -3,
+                    dtype: 3,
+                },
+            );
+            let full = compile_graph(pooled.clone(), chip, PlanMode::Full, None).unwrap();
+            let budget = compile_graph(pooled, chip, PlanMode::Budget(1248), None).unwrap();
+            assert!(nomi::qgraph::Model::load(&budget).unwrap().arena_bytes() <= 1248);
+            assert_eq!(run(&budget, &input), run(&full, &input));
         }
     }
 
