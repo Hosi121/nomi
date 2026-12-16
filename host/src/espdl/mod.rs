@@ -141,6 +141,7 @@ fn joined_inputs(
     }
     let mut joined = HashMap::new();
     let mut skip = HashSet::new();
+    let mut projections = HashMap::new();
     for conv in g
         .nodes
         .iter()
@@ -151,7 +152,6 @@ fn joined_inputs(
             continue;
         };
         if cat.op != "Concat"
-            || uses[x] != 1
             || !(2..=4).contains(&cat.ins.len())
             || shapes[x].len() != 4
             || axis(cat.int("axis")?, 4)? != 3
@@ -160,6 +160,15 @@ fn joined_inputs(
         {
             continue;
         }
+        *projections.entry(x).or_insert(0) += 1;
+    }
+    for (x, count) in projections {
+        // Shared concatenations can be elided only if every reader can
+        // consume the original inputs. Exported tensors count as readers.
+        if uses[x] != count {
+            continue;
+        }
+        let cat = producers[x];
         let mut parts = vec![];
         let mut upsample = 0;
         for (i, name) in cat.ins.iter().enumerate() {
@@ -183,6 +192,9 @@ fn joined_inputs(
             } else {
                 parts.push(name.clone());
             }
+        }
+        if count != 1 && upsample == 0 {
+            continue;
         }
         skip.insert(x.clone());
         joined.insert(x.clone(), Joined { parts, upsample });

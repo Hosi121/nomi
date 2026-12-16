@@ -4,6 +4,114 @@ use super::{PlanMode, compile_graph};
 use nomi::qgraph::Model;
 
 #[test]
+fn nearest_concat_can_feed_multiple_private_projections_with_a_channel_tail() {
+    use nomi::qgraph::Op;
+    let sizes: Vec<u8> = [1i64, 16, 6, 10]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let input: Vec<_> = (0..6 * 10 * 16).map(|i| (i * 13 + i / 21) as i8).collect();
+    let weights: Vec<u8> = (0..2 * 32 * 65)
+        .map(|i| ((i * 7 + i / 5) % 15 - 7) as u8)
+        .collect();
+    let conv = |w, y| {
+        node(
+            "Conv",
+            &["cat", w],
+            y,
+            &[
+                ("group", Attr::Int(1)),
+                ("activation", Attr::Text("Linear".into())),
+                ("kernel_shape", Attr::Ints(vec![1; 2])),
+                ("strides", Attr::Ints(vec![1; 2])),
+                ("pads", Attr::Ints(vec![0; 4])),
+            ],
+        )
+    };
+    for parts in [["up", "x"], ["x", "up"]] {
+        let mut g = graph(
+            &[1, 6, 10, 16],
+            vec![
+                node(
+                    "MaxPool",
+                    &["x"],
+                    "low",
+                    &[
+                        ("kernel_shape", Attr::Ints(vec![2, 2])),
+                        ("strides", Attr::Ints(vec![2, 2])),
+                    ],
+                ),
+                node(
+                    "Resize",
+                    &["low", "", "", "sizes"],
+                    "up",
+                    &[
+                        ("mode", Attr::Text("nearest".into())),
+                        ("nearest_mode", Attr::Text("floor".into())),
+                        (
+                            "coordinate_transformation_mode",
+                            Attr::Text("asymmetric".into()),
+                        ),
+                    ],
+                ),
+                node("Concat", &parts, "cat", &[("axis", Attr::Int(3))]),
+                conv("w", "a"),
+                conv("v", "b"),
+            ],
+            &["a", "b"],
+        );
+        g.constants.insert(
+            "sizes".into(),
+            Tensor {
+                dtype: 7,
+                dims: vec![4],
+                exp: vec![0],
+                raw: &sizes,
+            },
+        );
+        for (name, raw) in ["w", "v"].into_iter().zip(weights.chunks_exact(32 * 65)) {
+            g.constants.insert(
+                name.into(),
+                Tensor {
+                    dtype: 3,
+                    dims: vec![1, 1, 32, 65],
+                    exp: vec![-6],
+                    raw,
+                },
+            );
+        }
+        let mut exported = g.clone();
+        exported.outputs.push("cat".into());
+        for chip in ["s3", "p4"] {
+            let full = compile_graph(exported.clone(), chip, PlanMode::Full, None).unwrap();
+            let full = Model::load(&full).unwrap();
+            assert!(
+                full.operations()
+                    .all(|op| !matches!(op.unwrap(), Op::JoinedPointwise { .. }))
+            );
+            let joined = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+            let joined = Model::load(&joined).unwrap();
+            assert_eq!(
+                joined
+                    .operations()
+                    .filter(|op| matches!(
+                        op,
+                        Ok(Op::JoinedPointwise {
+                            upsample: 1 | 2,
+                            ..
+                        })
+                    ))
+                    .count(),
+                2
+            );
+            let expected = run(&full, &input);
+            assert_ne!(expected[0], expected[1]);
+            assert_eq!(run(&joined, &input), expected[..2]);
+        }
+    }
+}
+
+#[test]
 fn row_bands_keep_mixed_byte_pitches_and_fixed_padding_on_odd_images() {
     use nomi::qgraph::{Op, wide::WideOp};
     let weights: Vec<_> = (0..9 * 8 * 16)

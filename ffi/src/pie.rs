@@ -2260,7 +2260,13 @@ impl BlockKernel for Pie {
         prefix.tiles = segments[low].tiles;
         let mut fine = prefix;
         fine.input_step = channels[high] as u32;
-        fine.output_gap = (oc - 16) as u32;
+        // An odd channel count moves the vector start from pixel to pixel.
+        // Keep the PIE stores aligned even for e.g. a 65-channel detection head.
+        #[repr(align(16))]
+        struct Pair([i8; 32]);
+        let mut pair = Pair([0; 32]);
+        let direct = oc.is_multiple_of(16) && out.as_ptr() as usize & 15 == 0;
+        fine.output_gap = if direct { (oc - 16) as u32 } else { 0 };
         fine.tiles = segments[high].tiles;
         let (left, right) = block.channels.weights.split_at(channels[0] * 16);
         let filters = [left, right];
@@ -2280,16 +2286,21 @@ impl BlockKernel for Pie {
             for pixel in [top, top + width] {
                 let input = &sources[high][pixel * channels[high]..];
                 let cells = &mut out[pixel * oc + block.base..][..oc + 16];
-                fine.output_end = cells.as_ptr_range().end;
+                let dest = if direct { &mut *cells } else { &mut pair.0[..] };
+                fine.output_end = dest.as_ptr_range().end;
                 unsafe {
                     nomi_point_strip16(
                         &fine,
                         input.as_ptr(),
                         filters[high].as_ptr(),
-                        cells.as_mut_ptr(),
+                        dest.as_mut_ptr(),
                         2,
                     )
                 };
+                if !direct {
+                    cells[..16].copy_from_slice(&pair.0[..16]);
+                    cells[oc..].copy_from_slice(&pair.0[16..]);
+                }
                 if let Some(table) = block.channels.lut.filter(|_| fine.needs_software_lut()) {
                     for cell in cells.chunks_mut(oc) {
                         for v in &mut cell[..16] {
@@ -2548,12 +2559,11 @@ fn joined_segments(
     let oc = block.output_channels;
     if !(2..=4).contains(&parts)
         || oc == 0
-        || !oc.is_multiple_of(16)
         || !out.len().is_multiple_of(oc)
         || block.base.checked_add(16).is_none_or(|end| end > oc)
-        || (out.get(block.base..)?.as_ptr() as usize | block.channels.weights.as_ptr() as usize)
-            & 15
-            != 0
+        || block.channels.weights.as_ptr() as usize & 15 != 0
+        || !block.base.is_multiple_of(16)
+        || (low.is_none() && (!oc.is_multiple_of(16) || out.as_ptr() as usize & 15 != 0))
         || block.input_channels.len() != parts
     {
         return None;
