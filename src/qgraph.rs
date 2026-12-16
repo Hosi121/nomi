@@ -501,6 +501,16 @@ pub trait BlockKernel {
     fn add(&self, _left: &[i8], _right: &[i8], _out: &mut [i8]) -> bool {
         false
     }
+    /// Add one row of signed, saturating biases to its destination. Return
+    /// the byte range updated in place. Wide rows contain LE halfwords.
+    fn add_bias_in_place(
+        &self,
+        _row: &mut [i8],
+        _bias: &[i8],
+        _wide: bool,
+    ) -> Option<core::ops::Range<usize>> {
+        None
+    }
     /// Saturating signed little-endian halfword addition or subtraction.
     /// Return the number of complete bytes consumed from all three slices.
     fn add_sub16(&self, _left: &[u8], _right: &[u8], _out: &mut [u8], _subtract: bool) -> usize {
@@ -990,6 +1000,47 @@ fn average_channels(
             }
         }
     }
+}
+
+fn bias_in_place<K: BlockKernel>(
+    out: &mut [i8],
+    bias: &[i8],
+    wide: bool,
+    backend: &K,
+    executor: &impl RowExecutor<K>,
+) -> Result<(), Error> {
+    let width = bias.len();
+    if width == 0 || (wide && !width.is_multiple_of(2)) || !out.len().is_multiple_of(width) {
+        return Err(Error::Length);
+    }
+    let scalar = |row: &mut [i8], bias: &[i8]| {
+        if wide {
+            for (x, y) in row.chunks_exact_mut(2).zip(bias.chunks_exact(2)) {
+                let left = i16::from_le_bytes([x[0] as u8, x[1] as u8]);
+                let right = i16::from_le_bytes([y[0] as u8, y[1] as u8]);
+                x.copy_from_slice(as_i8(&left.saturating_add(right).to_le_bytes()));
+            }
+        } else {
+            for (x, &y) in row.iter_mut().zip(bias) {
+                *x = x.saturating_add(y);
+            }
+        }
+    };
+    executor.run(backend, out, RowWork::new(width, 1), |backend, _, out| {
+        for row in out.chunks_exact_mut(width) {
+            let Some(done) = backend.add_bias_in_place(row, bias, wide) else {
+                scalar(row, bias);
+                continue;
+            };
+            if done.start > done.end || done.end > width || wide && (done.start | done.end) & 1 != 0
+            {
+                return Err(Error::Length);
+            }
+            scalar(&mut row[..done.start], &bias[..done.start]);
+            scalar(&mut row[done.end..], &bias[done.end..]);
+        }
+        Ok(())
+    })
 }
 
 impl Op {
@@ -2090,6 +2141,15 @@ impl Op {
                 })?;
             }
             AddConstant { src, dst, values } => {
+                if src == dst {
+                    return bias_in_place(
+                        arena.get_mut(dst.range()?).ok_or(Error::Length)?,
+                        as_i8(values.read(data)?),
+                        false,
+                        backend,
+                        executor,
+                    );
+                }
                 let (inputs, out) = separate(arena, dst)?;
                 let x = inputs.get(src)?;
                 let values = as_i8(values.read(data)?);

@@ -579,6 +579,47 @@ impl BlockKernel for Pie {
         }
         true
     }
+    fn add_bias_in_place(
+        &self,
+        row: &mut [i8],
+        bias: &[i8],
+        wide: bool,
+    ) -> Option<core::ops::Range<usize>> {
+        if row.len() != bias.len() || row.len() < 16 {
+            return None;
+        }
+        let (x, y) = (row.as_mut_ptr(), bias.as_ptr());
+        // Both PIE loops consume the entire left vector before its store.
+        // Only the right operand needs a second load for a shifted row.
+        #[cfg(target_arch = "xtensa")]
+        {
+            if wide || (x as usize | y as usize) & 15 != 0 {
+                return None;
+            }
+            let blocks = row.len() / 16;
+            unsafe { nomi_add_i8(x, y, x, blocks) };
+            Some(0..blocks * 16)
+        }
+        #[cfg(target_arch = "riscv32")]
+        {
+            let (start, blocks, shifted) =
+                binary::interior(x as usize, y as usize, x as usize, row.len())?;
+            if wide && start % 2 != 0 {
+                return None;
+            }
+            unsafe {
+                let x = x.add(start);
+                let y = y.add(start);
+                match (wide, shifted) {
+                    (false, false) => nomi_add_i8(x, y, x, blocks),
+                    (false, true) => nomi_add_i8_shifted(x, y, x, blocks),
+                    (true, false) => nomi_add_i16(x.cast(), y.cast(), x.cast(), blocks),
+                    (true, true) => nomi_add_i16_shifted(x.cast(), y.cast(), x.cast(), blocks),
+                }
+            }
+            Some(start..start + blocks * 16)
+        }
+    }
     fn add(&self, a: &[i8], b: &[i8], out: &mut [i8]) -> bool {
         if a.len() != out.len() || b.len() != out.len() || out.len() < 16 {
             return false;

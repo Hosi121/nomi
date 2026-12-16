@@ -33,6 +33,33 @@ def plan():
 
 
 class ArenaTests(unittest.TestCase):
+    def test_private_bias_matches_graph_and_rejects_overlapping_readers(self):
+        arena = {
+            "unit": "i8", "capacity": 48, "peak_live": 48,
+            "bindings": [row(0, 0, 16, 16, 0, 0), row(1, 16, 32, 32, 0, 2), row(1, 16, 32, 0, 1, 2)],
+            "bias_updates": [{"src": 1, "dst": 2, "last_read": 1}],
+        }
+        scores = {"start": 16, "len": 32}
+        bias = {"start": 4, "len": 8}
+        graph = {"ops": [
+            {"Conv": {"dst": scores}},
+            {"AddConstant": {"src": scores, "dst": scores, "values": bias}},
+        ]}
+        self.assertEqual(verify(arena, graph)["arena"], 48)
+        graph["ops"][1] = {"Wide": {"Binary": {
+            "kind": "Add", "right": {"Constant": bias}, "left": scores, "dst": scores,
+        }}}
+        self.assertEqual(verify(arena, graph)["arena"], 48)
+        with self.assertRaisesRegex(ValueError, "differ from the encoded graph"):
+            verify({**arena, "bias_updates": []}, graph)
+        bias["len"] = 3
+        with self.assertRaisesRegex(ValueError, "bias period"):
+            verify(arena, graph)
+        bias["len"] = 8
+        arena["bindings"].append(row(1, 16, 32, 0, 0, 1))
+        with self.assertRaisesRegex(ValueError, "overwrite live view"):
+            verify(arena, graph)
+
     def bands(self):
         # The output starts one row before the input. At step one its tail
         # replaces the first input row, which was consumed at step zero.

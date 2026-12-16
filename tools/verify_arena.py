@@ -38,8 +38,9 @@ class Binding:
         return self.first <= step <= self.last
 
 
-def check_aliases(rows, report):
-    for kind in ("donations", "shuffles"):
+def check_aliases(rows, report, graph):
+    updates = []
+    for kind in ("donations", "shuffles", "bias_updates"):
         records = report.get(kind, [])
         check(isinstance(records, list), f"invalid {kind}")
         for i, record in enumerate(records):
@@ -63,6 +64,12 @@ def check_aliases(rows, report):
                     and start + length <= root.start + root.reserved,
                     f"{label}: scratch outside the unused tail of {root}",
                 )
+            elif kind == "bias_updates":
+                check(
+                    a.owner == src and a.first + 1 == step and not a.offset and not b.offset and a.length > 0,
+                    f"{label}: expected a private projection on the previous step",
+                )
+                updates.append({"start": a.start, "len": a.length})
             else:
                 (idx,) = fields(record, ("scratch",), label)
                 check(idx < len(rows), f"{label}: invalid shuffle scratch index")
@@ -78,6 +85,26 @@ def check_aliases(rows, report):
             for other in rows:
                 if other.index not in (src, dst, b.owner) and other.owner == b.owner and other.live(step):
                     raise ValueError(f"{label}: would overwrite live view {other}")
+    if graph is not None and report["unit"] == "i8":
+        encoded = []
+        previous = None
+        for i, op in enumerate(graph["ops"]):
+            wide = "Wide" in op
+            inner = op.get("Wide", op)
+            bias = inner.get("Binary" if wide else "AddConstant")
+            if bias and bias.get("left" if wide else "src") == bias.get("dst"):
+                dst = bias["dst"]
+                if wide:
+                    check(bias.get("kind") == "Add", f"op {i}: unsupported in-place binary")
+                    values = bias["right"].get("Constant")
+                else:
+                    values = bias["values"]
+                _, size = fields(values, ("start", "len"), f"op {i}")
+                check(size > 0 and not dst["len"] % size and not (wide and size % 2), f"op {i}: bias period")
+                check(previous == dst, f"op {i}: bias does not update the preceding output")
+                encoded.append(dst)
+            previous = next(iter(inner.values())).get("dst")
+        check(encoded == updates, "in-place bias updates differ from the encoded graph")
 
 
 def operands(op, step):
@@ -232,7 +259,7 @@ def verify(report, graph=None):
         if size > high:
             high, at, largest = size, b.first, live.copy()
     check(peak == high, f"peak_live claims {peak * width} B, found {high * width} B at op {at}")
-    check_aliases(rows, report)
+    check_aliases(rows, report, graph)
     if "bands" in report:
         check_bands(rows, report["bands"], graph)
     return {

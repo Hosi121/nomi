@@ -649,6 +649,62 @@ mod tests {
     }
 
     #[test]
+    fn bias_updates_saturate_owned_rows_and_keep_partial_overlap_invalid() {
+        use crate::qgraph::wide::{Binary, Operand, WideOp};
+        for wide in [false, true] {
+            for length in [1, 7, 16, 33, 6906] {
+                let width = length * if wide { 2 } else { 1 };
+                let n = width * 5;
+                let bank: Vec<_> = (0..width).map(|i| (i * 71 + 97) as u8).collect();
+                let arena: Vec<_> = (0..2 * n + 3).map(|i| (i * 93 + 29) as i8).collect();
+                let op = |start| {
+                    let src = span(1, n);
+                    let dst = span(start, n);
+                    let values = span(0, width);
+                    if wide {
+                        Op::Wide(WideOp::Binary {
+                            left: src,
+                            dst,
+                            right: Operand::Constant(values),
+                            kind: Binary::Add,
+                            factor: 1.0,
+                        })
+                    } else {
+                        Op::AddConstant { src, dst, values }
+                    }
+                };
+                let mut actual = arena.clone();
+                let mut reference = arena.clone();
+                op(n + 1)
+                    .execute_with(
+                        &bank,
+                        Rounding::HalfEven,
+                        &mut reference,
+                        &Portable,
+                        &Threads,
+                    )
+                    .unwrap();
+                op(1)
+                    .execute_with(&bank, Rounding::HalfEven, &mut actual, &Portable, &Threads)
+                    .unwrap();
+                assert_eq!(actual[0], arena[0]);
+                assert_eq!(actual[1..1 + n], reference[1 + n..1 + 2 * n]);
+                assert_eq!(actual[1 + n..], arena[1 + n..]);
+                assert!(
+                    op(2)
+                        .execute(&bank, Rounding::HalfEven, &mut actual)
+                        .is_err()
+                );
+                assert!(
+                    op(1)
+                        .execute(&bank[..width - 1], Rounding::HalfEven, &mut actual)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn int16_windows_match_scalar_at_padded_edges_and_across_temporal_splits() {
         use crate::qgraph::{
             BlockKernel,

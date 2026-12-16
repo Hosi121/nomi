@@ -247,7 +247,16 @@ fn frame_projection_and_per_channel_bias_reuse_one_band() {
         for chip in ["s3", "p4"] {
             let full = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
             let full = Model::load(&full).unwrap();
-            let cap = (frames * oc * width * 3 / 2) as u32;
+            // An observable projection forbids updating the scores in place.
+            let mut exported = g.clone();
+            exported.outputs.push("project".into());
+            let reference = compile_graph(exported, chip, PlanMode::Full, None).unwrap();
+            let reference = Model::load(&reference).unwrap();
+            assert!(full.arena_bytes() < reference.arena_bytes());
+            assert_eq!(run(&full, &input)[0], run(&reference, &input)[0]);
+            // Below one input plus one output, even an in-place bias is
+            // insufficient. The planner can reuse rows as it consumes them.
+            let cap = (frames * oc * width * 9 / 8) as u32;
             assert!(full.arena_bytes() > cap as usize);
             let packed = compile_graph(g.clone(), chip, PlanMode::Budget(cap), None).unwrap();
             let limited = Model::load(&packed).unwrap();

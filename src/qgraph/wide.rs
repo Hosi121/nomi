@@ -407,6 +407,24 @@ impl WideOp {
         backend: &K,
         executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
+        if let Self::Binary {
+            left,
+            right: Operand::Constant(bias),
+            kind: Binary::Add,
+            dst,
+            factor,
+        } = self
+            && left == dst
+            && factor.is_finite()
+        {
+            return super::bias_in_place(
+                arena.get_mut(dst.range()?).ok_or(Error::Length)?,
+                super::as_i8(bias.read(data)?),
+                true,
+                backend,
+                executor,
+            );
+        }
         let arena = bytemuck::cast_slice_mut::<i8, u8>(arena);
         match self {
             Self::Interleave {

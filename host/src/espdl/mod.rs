@@ -1234,6 +1234,50 @@ fn compile_layout<'a>(
             skip_views.insert(i);
         }
     }
+    // A projection followed by a separate, channel-wise bias must still
+    // round and saturate before the addition. If the intermediate dies
+    // here, update its storage rather than keeping two full score arrays.
+    let mut bias_updates = Vec::new();
+    for (i, pair) in steps.windows(2).enumerate() {
+        let at = i + 1;
+        let add = &pair[1];
+        let ([source], [input, constant], [output]) =
+            (pair[0].outputs(), add.n.ins.as_slice(), add.outputs())
+        else {
+            continue;
+        };
+        if pair[0].n.op != "Gemm"
+            || add.n.op != "Add"
+            || add.fused.is_some()
+            || source != input
+            || shapes[source] != shapes[output]
+            || !g.constants.get(constant).is_some_and(|b| {
+                b.dims.as_slice() == &shapes[source][shapes[source].len() - 1..]
+                    && b.dtype == g.vals[source].dtype
+                    && b.dtype == g.vals[output].dtype
+            })
+        {
+            continue;
+        }
+        let (src, dst) = (ids[source.as_str()], ids[output.as_str()]);
+        if owners[src] != src || life[src].last != at || life[src].len != life[dst].len {
+            continue;
+        }
+        let mut shared = life.clone();
+        shared[src].last = shared[dst].last;
+        shared[dst].len = 0;
+        let layout = arena::plan(&shared)?;
+        if layout.0 < placement.0 {
+            for owner in &mut owners {
+                if *owner == dst {
+                    *owner = src;
+                }
+            }
+            life = shared;
+            placement = layout;
+            bias_updates.push((src, dst, at));
+        }
+    }
     let mut candidates = Vec::new();
     if small {
         for (i, pair) in steps.windows(2).enumerate() {
@@ -1406,12 +1450,16 @@ fn compile_layout<'a>(
     let ordinary = placement.0;
     if let Some(original) = unshared
         && matches!(mode, PlanMode::Budget(n) if ordinary > n)
-        && !(tiled.is_empty() && skip_views.is_empty() && splits.is_empty())
+        && !(tiled.is_empty()
+            && skip_views.is_empty()
+            && splits.is_empty()
+            && bias_updates.is_empty())
     {
         life = original;
         placement = arena::plan(&life)?;
         tiled.clear();
         splits.clear();
+        bias_updates.clear();
         skip_views.clear();
         input_view = None;
         owners = (0..life.len()).collect();
@@ -1443,7 +1491,13 @@ fn compile_layout<'a>(
                 life,
             })
             .collect();
-        (path, arena::report("i8", peak, &rows))
+        let mut layout = arena::report("i8", peak, &rows);
+        if !bias_updates.is_empty() {
+            layout["bias_updates"] = bias_updates.iter().map(|&(src, dst, last_read)| {
+                serde_json::json!({"src": src, "dst": dst, "last_read": last_read})
+            }).collect();
+        }
+        (path, layout)
     });
     let mut c = Compiler {
         g,
