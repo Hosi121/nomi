@@ -47,7 +47,7 @@ fn window(y: u32, n: u32, height: u32, kernel: u32, stride: u32, pad: u32) -> Re
     })
 }
 
-fn sub(span: Span, at: u32, len: u32) -> Result<Span> {
+pub(super) fn sub(span: Span, at: u32, len: u32) -> Result<Span> {
     ensure!(
         at <= span.len && len <= span.len - at,
         "strip outside reservation"

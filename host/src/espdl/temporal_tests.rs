@@ -3,6 +3,90 @@ use super::test_graph::{graph, node, run};
 use super::{PlanMode, compile_graph, shape};
 use nomi::qgraph::Model;
 
+#[test]
+fn mask_projection_and_layer_norm_tile_across_views_without_repeating_rows() {
+    use nomi::qgraph::Op;
+    let mut g = graph(
+        &[1, 43, 16],
+        vec![
+            node("Mul", &["x", "mask"], "masked", &[]),
+            node("Reshape", &["masked", "flat"], "frames", &[]),
+            node(
+                "Gemm",
+                &["frames", "w"],
+                "project",
+                &[("activation", Attr::Text("Linear".into()))],
+            ),
+            node("Reshape", &["project", "batch"], "sequence", &[]),
+            node(
+                "LayerNormalization",
+                &["sequence", "gain", "bias"],
+                "norm",
+                &[("axis", Attr::Int(-1)), ("epsilon", Attr::Float(1e-5))],
+            ),
+        ],
+        &["norm", "x"],
+    );
+    let flat: Vec<_> = [43i64, 16].into_iter().flat_map(i64::to_le_bytes).collect();
+    let batch: Vec<_> = [1i64, 43, 16]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let weights: Vec<_> = (0..256).map(|i| ((i * 7 + i / 5) % 17 - 8) as u8).collect();
+    let mask: Vec<_> = (0..43).map(|i| [64, 0, 17, 192, 128][i % 5]).collect();
+    for (name, dims, dtype, exponent, raw) in [
+        ("flat", vec![2], 7, 0, flat.as_slice()),
+        ("batch", vec![3], 7, 0, batch.as_slice()),
+        ("w", vec![1, 1, 16, 16], 3, -5, weights.as_slice()),
+        ("mask", vec![43, 1], 3, -6, mask.as_slice()),
+        ("gain", vec![16], 3, 0, &[13; 16]),
+        ("bias", vec![16], 3, 0, &[1; 16]),
+    ] {
+        g.constants.insert(
+            name.into(),
+            Tensor {
+                dims,
+                dtype,
+                exp: vec![exponent],
+                raw,
+            },
+        );
+    }
+    let input: Vec<_> = (0..43 * 16).map(|i| (i * 19 + i / 11) as i8).collect();
+    let widths = |model: &Model<'_>| {
+        model
+            .operations()
+            .filter_map(|op| match op.unwrap() {
+                Op::Conv { hwc, .. } => Some(hwc[1]),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for chip in ["s3", "p4"] {
+        let bytes = compile_graph(
+            g.clone(),
+            chip,
+            PlanMode::Budget(2 * 43 * 16 + 2 * 9 * 16),
+            None,
+        )
+        .unwrap();
+        let tiled = Model::load(&bytes).unwrap();
+        assert_eq!(widths(&tiled), [9, 9, 9, 9, 7]);
+        let actual = run(&tiled, &input);
+        assert_ne!(actual[0], input);
+        assert_eq!(actual[1], input);
+        for visible in ["masked", "frames", "project", "sequence"] {
+            let mut exported = g.clone();
+            exported.outputs.push(visible.into());
+            let bytes = compile_graph(exported, chip, PlanMode::Full, None).unwrap();
+            let full = Model::load(&bytes).unwrap();
+            assert_eq!(widths(&full), [43]);
+            assert!(tiled.arena_bytes() < full.arena_bytes());
+            assert_eq!(run(&full, &input)[0], actual[0]);
+        }
+    }
+}
+
 fn pool() -> Node {
     node(
         "AveragePool",

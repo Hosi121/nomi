@@ -5,6 +5,7 @@ mod detector;
 mod dilation;
 mod energy;
 mod exp;
+mod frames;
 mod insert_zeros;
 mod normalize;
 mod output_split;
@@ -1294,6 +1295,26 @@ fn compile_layout<'a>(
             bias_updates.push((src, dst, at));
         }
     }
+    // Row masks, projections and last-axis normalization never mix frames.
+    // Share a pair of temporary bands before trying the convolution tiler.
+    let mut sequences = HashMap::new();
+    let active: Vec<_> = (0..steps.len())
+        .filter(|i| !skip_views.contains(i))
+        .collect();
+    for window in active.windows(3).filter(|w| steps[w[0]].n.op == "Mul") {
+        let at = window[0];
+        let mut candidate = life.clone();
+        if let Some(sequence) =
+            frames::Sequence::plan(window, &steps, &g, &shapes, &ids, &owners, &mut candidate)
+        {
+            let layout = arena::plan_vectors(&candidate)?;
+            if layout.0 < placement.0 {
+                sequences.insert(at, sequence);
+                life = candidate;
+                placement = layout;
+            }
+        }
+    }
     let mut candidates = Vec::new();
     if small {
         for (i, pair) in steps.windows(2).enumerate() {
@@ -1468,6 +1489,7 @@ fn compile_layout<'a>(
         && matches!(mode, PlanMode::Budget(n) if ordinary > n)
         && !(tiled.is_empty()
             && skip_views.is_empty()
+            && sequences.is_empty()
             && splits.is_empty()
             && bias_updates.is_empty())
     {
@@ -1476,6 +1498,7 @@ fn compile_layout<'a>(
         tiled.clear();
         splits.clear();
         bias_updates.clear();
+        sequences.clear();
         skip_views.clear();
         input_view = None;
         owners = (0..life.len()).collect();
@@ -1542,6 +1565,7 @@ fn compile_layout<'a>(
         && !stateful
         && splits.is_empty()
         && tiled.is_empty()
+        && sequences.is_empty()
         && skip_views.is_empty();
     let mut groups = vec![];
     let mut extended = false;
@@ -1558,7 +1582,11 @@ fn compile_layout<'a>(
         if try_bands {
             groups.push(lowered.clone());
         }
-        if splits.contains(&i) {
+        if let Some(sequence) = sequences.get(&i) {
+            sequence.emit(&mut c, &scheduled, lowered, &mut ops)?;
+            extended = true;
+            i = sequence.end + 1;
+        } else if splits.contains(&i) {
             let [producer] = lowered.as_slice() else {
                 bail!("expected one split producer")
             };
