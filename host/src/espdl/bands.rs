@@ -50,6 +50,7 @@ enum Axis {
         pad: u32,
     },
     Enlarge(u32),
+    Repeat(u32),
 }
 
 impl Axis {
@@ -119,6 +120,19 @@ impl Axis {
                     },
                 )
             }
+            Self::Repeat(k) => {
+                let x = Rows {
+                    lo: y.lo / k,
+                    hi: y.hi.div_ceil(k),
+                };
+                (
+                    x,
+                    Rows {
+                        lo: x.lo * k,
+                        hi: x.hi * k,
+                    },
+                )
+            }
             Self::Whole => unreachable!("materialized barrier"),
         }
     }
@@ -145,6 +159,9 @@ fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
             Some((sources.iter_mut().take_while(|s| s.len != 0).collect(), dst))
         }
         Op::Add { left, right, dst }
+        | Op::MatMul {
+            left, right, dst, ..
+        }
         | Op::Wide(WideOp::Interleave {
             left, right, dst, ..
         })
@@ -243,6 +260,29 @@ impl Map {
                 | Op::JoinedPointwise { upsample: 0, .. }
                 | Op::Wide(WideOp::Interleave { .. }),
             ] if same => Axis::Same,
+            // A constant table repeats from index zero at the start of
+            // each cropped call. Only cut on a complete period.
+            [Op::PRelu { alpha: values, .. } | Op::AddConstant { values, .. }]
+                if same && values.len != 0 && self.pitch.is_multiple_of(values.len) =>
+            {
+                Axis::Same
+            }
+            [Op::Softmax { width, .. }]
+                if same && *width != 0 && self.pitch.is_multiple_of(*width) =>
+            {
+                Axis::Same
+            }
+            [Op::Mul { left, right, .. }] if same && left.len == right.len => Axis::Same,
+            [Op::Upsample2x { hwc, .. }]
+                if inputs_have(hwc[0]) && hwc[0].checked_mul(2) == Some(h) =>
+            {
+                Axis::Repeat(2)
+            }
+            [Op::UpsampleNearest { hwc, factor, .. }]
+                if inputs_have(hwc[0]) && hwc[0].checked_mul(u32::from(*factor)) == Some(h) =>
+            {
+                Axis::Repeat(u32::from(*factor))
+            }
             [
                 Op::Fill { .. },
                 Op::Copy {
@@ -306,6 +346,7 @@ impl Map {
                 output[0] = out.len();
             }
             Op::JoinedPointwise { spatial, .. } => spatial[0] = rows.len(),
+            Op::Upsample2x { hwc, .. } | Op::UpsampleNearest { hwc, .. } => hwc[0] = rows.len(),
             Op::Copy { dims, to, .. } => {
                 if let Axis::Pad { top, .. } = self.axis {
                     dims[2] = rows.len();
@@ -533,8 +574,16 @@ impl Graph {
             let Some((program, buffers)) = self.schedule(sliced, rows, None, false)? else {
                 break;
             };
-            let Some((peak, layout)) = program.place(limit)? else {
-                continue;
+            let mut sections = None;
+            let (peak, layout) = if let Some(layout) = program.place(limit)? {
+                layout
+            } else {
+                let parts = Sections::new(&program);
+                let Some(layout) = parts.place(&program, limit) else {
+                    continue;
+                };
+                sections = Some(parts);
+                layout
             };
             let mut choice = Choice {
                 program,
@@ -542,7 +591,7 @@ impl Graph {
                 peak,
                 layout,
                 cache: None,
-                sections: None,
+                sections,
             };
             // A checkpoint must reduce work and pass actual arena placement.
             if let Some(map) = self.repeated_conv(sliced) {

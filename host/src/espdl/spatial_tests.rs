@@ -4,6 +4,92 @@ use super::{PlanMode, compile_graph};
 use nomi::qgraph::Model;
 
 #[test]
+fn row_bands_keep_prelu_period_and_relink_both_matmul_operands() {
+    use nomi::qgraph::Op;
+    let slopes: Vec<_> = (1..=64).collect();
+    let weights: Vec<_> = (0..64 * 16).map(|i| (i * 23 + i / 5) as u8).collect();
+    let mut g = graph(
+        &[1, 32, 16, 16],
+        vec![
+            node(
+                "Concat",
+                &["x", "x", "x", "x"],
+                "wide",
+                &[("axis", Attr::Int(3))],
+            ),
+            node("PRelu", &["wide", "alpha"], "activated", &[]),
+            node(
+                "Conv",
+                &["activated", "w"],
+                "thin",
+                &[
+                    ("group", Attr::Int(1)),
+                    ("activation", Attr::Text("Linear".into())),
+                    ("kernel_shape", Attr::Ints(vec![1; 2])),
+                    ("strides", Attr::Ints(vec![1; 2])),
+                    ("pads", Attr::Ints(vec![0; 4])),
+                ],
+            ),
+            node(
+                "MatMul",
+                &["thin", "thin"],
+                "y",
+                &[
+                    ("activation", Attr::Text("Linear".into())),
+                    ("input1_layout", Attr::Text("native_kn".into())),
+                ],
+            ),
+        ],
+        &["y"],
+    );
+    g.constants.insert(
+        "alpha".into(),
+        Tensor {
+            dtype: 3,
+            dims: vec![64],
+            exp: vec![-6],
+            raw: &slopes,
+        },
+    );
+    g.constants.insert(
+        "w".into(),
+        Tensor {
+            dtype: 3,
+            dims: vec![1, 1, 64, 16],
+            exp: vec![-10],
+            raw: &weights,
+        },
+    );
+    g.vals.get_mut("y").unwrap().exp = 7;
+    let input: Vec<_> = (0..32 * 16 * 16).map(|i| (i * 37 + i / 37) as i8).collect();
+    for chip in ["s3", "p4"] {
+        let full = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+        let limited = compile_graph(g.clone(), chip, PlanMode::Budget(20_480), None).unwrap();
+        let model = Model::load(&limited).unwrap();
+        assert!(model.arena_bytes() <= 20_480);
+        assert!(
+            model
+                .operations()
+                .filter(|op| matches!(op, Ok(Op::PRelu { .. })))
+                .count()
+                > 1
+        );
+        assert!(matches!(
+            model.operations().last().unwrap().unwrap(),
+            Op::MatMul {
+                m: 16,
+                k: 16,
+                n: 16,
+                ..
+            }
+        ));
+        let expected = run(&Model::load(&full).unwrap(), &input);
+        assert!(expected[0].windows(2).any(|p| p[0] != p[1]));
+        assert_eq!(run(&model, &input), expected);
+    }
+}
+
+#[test]
 fn row_bands_decline_unsupported_scales_and_non_channel_joins() {
     let sizes: Vec<_> = [1i64, 4, 96, 32]
         .into_iter()

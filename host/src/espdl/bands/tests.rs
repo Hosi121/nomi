@@ -92,6 +92,25 @@ fn one_read_of_a_complete_input_prevents_early_reuse() {
 }
 
 #[test]
+fn nearest_neighbors_keep_the_global_phase_even_for_partial_repeats() {
+    for k in 1..=5 {
+        let height = 9 * k;
+        for lo in 0..height {
+            for hi in lo + 1..=height {
+                let (input, output) = Axis::Repeat(k).window(Rows { lo, hi }, height);
+                assert_eq!(input.lo, lo / k);
+                assert_eq!(input.hi - 1, (hi - 1) / k);
+                assert!(output.lo <= lo && hi <= output.hi && output.hi <= height);
+                assert_eq!(input.len() * k, output.len());
+                for y in lo..hi {
+                    assert_eq!(input.lo + (y - output.lo) / k, y / k);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn every_window_preserves_stride_phase_and_taps_at_both_edges() {
     for input in 1..=17 {
         for kernel in 1..=7 {
