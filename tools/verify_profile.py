@@ -18,6 +18,8 @@ from pathlib import Path
 from statistics import geometric_mean, median
 
 from inference_profile import (
+    BUDGET_PLANS,
+    STREAM_PLANS,
     check_engine,
     check_matches,
     check_uart,
@@ -141,17 +143,30 @@ def inspect_pack(host, pack):
     return meta
 
 
+def is_no_plan(exc, plan, limit):
+    """Only a deliberate, request-specific no-fit is a recoverable result."""
+    return bool(
+        limit and plan in BUDGET_PLANS and exc.returncode == 1
+        and len(exc.cmd) > 1 and exc.cmd[1] == f"compile-espdl-{plan}"
+        and re.fullmatch(
+            rf"Error: no supported band plan fits {limit} bytes \(ordinary plan uses \d+\)\s*",
+            exc.stderr or "",
+        )
+    )
+
+
 def compile_pack(host, model, chip, plan, work, *, arena_limit=None):
     command = "compile-espdl" if plan == "full" else f"compile-espdl-{plan}"
     pack = work / "model.q8"
     layout = work / "arena.json"
     options = []
-    if plan == "budget":
+    if plan in BUDGET_PLANS:
         require(type(arena_limit) is int and 0 < arena_limit < 2**32, "budget needs --max-arena-bytes in 1..2^32-1")
         options.append(str(arena_limit))
     execute(host, command, chip, model, pack, *options, "--arena-report", layout)
     meta = inspect_pack(host, pack)
-    if plan == "budget":
+    require(meta["streams_input"] is (plan in STREAM_PLANS), "pack input mode differs from --plan")
+    if plan in BUDGET_PLANS:
         require(meta["arena_bytes"] <= arena_limit, "compiler exceeded the requested arena budget")
     placement = json.loads(layout.read_text())
     placement_info(placement, meta)
@@ -219,7 +234,7 @@ def check_full_host(args, work, meta, src, output):
 def prepare(args, work):
     host_digest = sha(args.host.read_bytes())
     if getattr(args, "packed", False):
-        require(args.plan != "budget", "budget requires the original .espdl model")
+        require(args.plan not in BUDGET_PLANS, "budget requires the original .espdl model")
         require(not args.reference_image, "--packed requires a Nomi pack, omit --reference-image")
         # Snapshot once so inspection, host replay and target execution all
         # consume the same bytes even if a build replaces the source file.
@@ -228,7 +243,7 @@ def prepare(args, work):
         source_digest = sha(pack.read_bytes())
         meta = inspect_pack(args.host, pack)
         require(meta["rounding"] == ("HalfUp" if args.chip == "s3" else "HalfEven"), "pack rounding differs from chip")
-        require(meta["streams_input"] is (args.plan == "stream"), "pack input mode differs from --plan")
+        require(meta["streams_input"] is (args.plan in STREAM_PLANS), "pack input mode differs from --plan")
         placement = None
     else:
         source_digest = sha(args.model.read_bytes())
@@ -272,7 +287,7 @@ def prepare(args, work):
     output = dst.read_bytes()
     full = None
     if not isolated and placement is not None and (
-        args.plan == "budget" or (args.plan == "small" and getattr(args, "cooperative", False))
+        args.plan in BUDGET_PLANS or (args.plan == "small" and getattr(args, "cooperative", False))
     ):
         full = check_full_host(args, work, meta, src, output)
     require(sha(args.host.read_bytes()) == host_digest, "host binary changed during conversion or replay")
@@ -312,7 +327,7 @@ def prepare(args, work):
     elif placement is not None:
         report["placement"] = placement
     report["checks"] = verify_host(args, report, output)
-    if args.plan == "budget":
+    if args.plan in BUDGET_PLANS:
         report["compile_arena_bytes"] = args.max_arena_bytes
     if full:
         report["checks"].append("full host")
@@ -641,7 +656,7 @@ def reuse(args, directory, row, *, real_pin=None):
         "isolated" not in r
         and args.check_ops == ("op_sha256" in r)
         and getattr(args, "cooperative", False) == ("cooperative_us" in r["nomi"]["target"])
-        and (args.plan != "budget" or r["compile_arena_bytes"] == args.max_arena_bytes)
+        and (args.plan not in BUDGET_PLANS or r["compile_arena_bytes"] == args.max_arena_bytes)
         and getattr(args, "reference_ops", False) == ("modules" in r.get("espdl", {}))
         and bool(args.reference_image) == ("espdl" in r),
         "cannot reuse different verification settings",
@@ -799,7 +814,7 @@ def catalog(args):
         f"n={args.rounds} per mode | {args.output}/summary.csv"
     )
     for core, values in ratios.items():
-        mode = "clean incl. input" if args.plan == "stream" else "clean"
+        mode = "clean incl. input" if args.plan in STREAM_PLANS else "clean"
         print(
             f"{core}c paired {mode} medians only: {sum(v > 1 for v in values)}/{len(values)} faster, "
             f"geometric mean ESP-DL/Nomi {geometric_mean(values):.3f}x"
@@ -823,9 +838,9 @@ def main():
     batch.set_defaults(input=None, expected=None, pattern="fixed", op=None)
     tune = commands.add_parser("tune", help="measure distinct plans on fixed input, validate and export the winner")
     tune.set_defaults(pattern="fixed", expected=None, op=None, check_ops=True, reference_ops=False)
-    plans = ["full", "small", "stream", "budget"]
+    plans = ["full", "small", "stream", *BUDGET_PLANS]
     tune.add_argument(
-        "--plans", nargs="+", choices=plans, help="catalog plans or full small by default. budget uses --max-arena-bytes",
+        "--plans", nargs="+", choices=plans, help="catalog plans or full small by default. budget and stream-budget use --max-arena-bytes",
     )
     tune.add_argument("--holdout", nargs="+", default=[], type=Path, help="other raw tensors to test the fixed choice")
     previous = tune.add_mutually_exclusive_group()

@@ -9,8 +9,14 @@ import tempfile
 from pathlib import Path
 from statistics import median
 
-from inference_profile import convolution_macs, describe, require
+from inference_profile import (
+    STREAM_PLANS,
+    convolution_macs,
+    describe,
+    require,
+)
 from int8_inputs import pattern_bytes
+from verify_arena import input_reads
 from verify_profile import (
     CATALOG,
     ERRORS,
@@ -18,6 +24,7 @@ from verify_profile import (
     compile_pack,
     error_message,
     execute,
+    is_no_plan,
     sha,
 )
 
@@ -38,21 +45,11 @@ def measure(host, model, chip, row, plan, replayed, limit=None, *, interface=Non
                 host, model, chip, plan, folder, arena_limit=limit
             )
         except subprocess.CalledProcessError as exc:
-            # Only a deliberate no-fit result is a data point. Compiler failures,
-            # invalid layouts and bad output hashes must fail the entire check.
-            if (
-                limit
-                and exc.returncode == 1
-                and exc.cmd[1] == "compile-espdl-budget"
-                and re.fullmatch(
-                    rf"Error: no supported band plan fits {limit} bytes \(ordinary plan uses \d+\)\s*",
-                    exc.stderr or "",
-                )
-            ):
+            if is_no_plan(exc, plan, limit):
                 return None
             raise
         require(not meta.get("stateful"), "stateful pack requires profile_sequence")
-        require(meta["streams_input"] is (plan == "stream"), "wrong input mode")
+        require(meta["streams_input"] is (plan in STREAM_PLANS), "wrong input mode")
         require(
             meta["rounding"] == {"p4": "HalfEven", "s3": "HalfUp"}[chip],
             "wrong rounding mode",
@@ -71,6 +68,7 @@ def measure(host, model, chip, row, plan, replayed, limit=None, *, interface=Non
                     interface.setdefault(field, meta[field]) == meta[field],
                     f"{field} changed for {plan}",
                 )
+        reads = input_reads(meta)
         digest = sha(pack.read_bytes())
         if digest not in replayed:
             x, y = folder / "input.bin", folder / "output.bin"
@@ -89,6 +87,8 @@ def measure(host, model, chip, row, plan, replayed, limit=None, *, interface=Non
             "live_bytes": report["peak_live"],
             "pack_bytes": meta["file_bytes"],
             "ops": len(meta["ops"]),
+            "input_reads": len(reads) or 1,
+            "input_read_bytes": sum(reads) if reads else meta["input_bytes"],
             "conv_macs": macs,
             "pack_sha256": digest,
             "output_sha256": row["output_sha256"],
@@ -144,7 +144,7 @@ def pressure(n, interface):
     return "layout"
 
 
-def sweep(host, root, row, percentages, limits, host_sha, baseline, check_stream):
+def sweep(host, root, row, percentages, limits, host_sha, baseline, stream_plan):
     model = root / row["path"]
     chip = model.parent.name
     require(
@@ -160,7 +160,9 @@ def sweep(host, root, row, percentages, limits, host_sha, baseline, check_stream
         )
 
     full, small = check("full"), check("small")
-    stream = check("stream") if check_stream and "stream" in row["host_plans"] else None
+    stream = None
+    if stream_plan == "stream" and "stream" in row["host_plans"]:
+        stream = check("stream")
     anchor, compiler = baseline.get(
         row["path"], (min(full["arena_bytes"], small["arena_bytes"]), host_sha)
     )
@@ -184,8 +186,11 @@ def sweep(host, root, row, percentages, limits, host_sha, baseline, check_stream
     for label, n in cases:
         require(n > 0, "budget rounded down to zero bytes")
         info = check("budget", n)
-        stream_status = "unsupported" if check_stream else "not-requested"
-        if stream:
+        stream_status = "unsupported" if stream_plan else "not-requested"
+        if stream_plan == "stream-budget":
+            stream = check(stream_plan, n)
+            stream_status = "verified" if stream else "no-plan"
+        elif stream:
             stream_status = "verified" if stream["arena_bytes"] <= n else "over-limit"
         yield {
             **base,
@@ -194,6 +199,7 @@ def sweep(host, root, row, percentages, limits, host_sha, baseline, check_stream
             "status": "verified" if info else "no-plan",
             "pressure": "" if info else pressure(n, interface),
             **(info if info else dict.fromkeys(full, "")),
+            "stream_plan": stream_plan or "",
             "stream_status": stream_status,
             **{f"stream_{key}": stream[key] if stream else "" for key in full},
         }
@@ -266,7 +272,7 @@ def run(args):
         if args.stream:
             streamed = [r for r in group if r["stream_status"] == "verified"]
             extra = sum(r["status"] == "no-plan" for r in streamed)
-            line += f", {len(streamed)} stream verified ({extra} additional)"
+            line += f", {len(streamed)} {args.stream} verified ({extra} additional)"
         print(line)
 
 
@@ -281,10 +287,19 @@ def main():
         "--filter", default="", help="substring of the pinned model path"
     )
     parser.add_argument("--csv", required=True, type=Path)
-    parser.add_argument(
+    stream = parser.add_mutually_exclusive_group()
+    stream.add_argument(
         "--stream",
-        action="store_true",
+        action="store_const",
+        const="stream",
         help="also check supported row-streamed inputs separately",
+    )
+    stream.add_argument(
+        "--stream-budget",
+        dest="stream",
+        action="store_const",
+        const="stream-budget",
+        help="also plan input reads and intermediate bands under each byte limit",
     )
     parser.add_argument(
         "--baseline", type=Path, help="use the reference sizes in an earlier sweep CSV"

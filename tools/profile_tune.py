@@ -1,11 +1,12 @@
 """Measure each distinct pack once per input, then export one fixed choice."""
 
 import json
+import subprocess
 import tempfile
 from argparse import Namespace
 from pathlib import Path
 
-from inference_profile import choose, require
+from inference_profile import BUDGET_PLANS, choose, require
 from int8_inputs import pattern_bytes
 from profile_matrix import real_inputs
 from verify_profile import (
@@ -16,6 +17,7 @@ from verify_profile import (
     compile_pack,
     export_selection,
     interrupted_pair,
+    is_no_plan,
     reuse,
     sha,
 )
@@ -27,9 +29,9 @@ def plans_for(args, model):
     require(plans and len(set(plans)) == len(plans), "expected distinct plans")
     available = set(supported)
     if "small" in available:
-        available.add("budget")
+        available.update(BUDGET_PLANS)
     require(not model or set(plans) <= available, "unsupported plan for this catalog model")
-    if "budget" in plans:
+    if set(plans).intersection(BUDGET_PLANS):
         require(args.max_arena_bytes, "budget needs --max-arena-bytes")
     require(
         not args.reuse_full or (model and "full" in plans), "--reuse-full needs a pinned model and full plan"
@@ -52,7 +54,14 @@ def compile_candidates(args, plans):
                 continue
             work = Path(tmp) / plan
             work.mkdir()
-            pack, meta, _ = compile_pack(args.host, args.model, args.chip, plan, work, arena_limit=limit)
+            try:
+                pack, meta, _ = compile_pack(args.host, args.model, args.chip, plan, work, arena_limit=limit)
+            except subprocess.CalledProcessError as exc:
+                if not is_no_plan(exc, plan, limit):
+                    raise
+                skipped.append({"plan": plan, "reason": "no-plan", "compile_arena_bytes": limit})
+                print(f"no {plan} placement within {limit} B", flush=True)
+                continue
             digest = sha(pack.read_bytes())
             if meta["arena_bytes"] > psram or meta["file_bytes"] + 16 > PROFILE - MODEL:
                 why = "arena exceeds PSRAM" if meta["arena_bytes"] > psram else "pack exceeds model partition"

@@ -9,8 +9,11 @@ from pathlib import Path
 from statistics import geometric_mean, median
 
 from profile_int8 import trace_events
+from verify_arena import input_reads
 from verify_arena import verify as verify_arena
 
+BUDGET_PLANS = ("budget", "stream-budget")
+STREAM_PLANS = ("stream", "stream-budget")
 WATCHDOG = "task_wdt: Task watchdog got triggered"
 GUEST_ERROR = re.compile(r"^(?:\x1b\[[0-9;]*m)*E \(\d+\) (.+)", re.MULTILINE)
 
@@ -436,8 +439,8 @@ def validate(report):
         if "lookup_sha256" in scope:
             lookup_identity(report)
     require(
-        report["plan"] in ("full", "small", "stream", "budget")
-        and meta["streams_input"] is (report["plan"] == "stream" and not isolated),
+        report["plan"] in ("full", "small", "stream", *BUDGET_PLANS)
+        and meta["streams_input"] is (report["plan"] in STREAM_PLANS and not isolated),
         "plan/input mode mismatch",
     )
     require(
@@ -453,12 +456,14 @@ def validate(report):
         and meta["input_bytes"] % meta["input_element_bytes"] == 0,
         "invalid arena or input size",
     )
-    if report["plan"] == "budget":
+    if report["plan"] in BUDGET_PLANS:
         limit = report.get("compile_arena_bytes")
         require(
             integer(limit, 1) and meta["arena_bytes"] <= limit < 2**32 and (isolated or "full_host" in report),
             "missing or violated compiled arena limit or full host check",
         )
+        if report["plan"] == "stream-budget" and not isolated:
+            require("bands" in report.get("placement", {}), "missing streamed band placement")
     else:
         require("compile_arena_bytes" not in report, "unexpected compiler limit")
     require(
@@ -500,7 +505,7 @@ def validate(report):
     if "full_host" in report:
         full = report["full_host"]
         require(
-            not isolated and report["plan"] in ("budget", "small") and isinstance(full, dict)
+            not isolated and report["plan"] in ("small", *BUDGET_PLANS) and isinstance(full, dict)
             and digest(full.get("pack_sha256")) and full.get("output_sha256") == report["output_sha256"]
             and integer(full.get("arena_bytes"), 1) and integer(full.get("ops"), 1),
             "invalid full host comparison",
@@ -1255,6 +1260,12 @@ def summary(report, top):
         print("ESP-DL LT-DETRv2 private operators: -ffp-contract=off")
     if "op_sha256" in report:
         print(f"verified all {len(meta['ops'])} destinations against host in a separate replay per core mode")
+    if meta["streams_input"]:
+        reads = input_reads(meta)
+        print(
+            f"{len(reads)} input reads | {sum(reads):,} B requested for {meta['input_bytes']:,} B"
+            f" ({sum(reads) / meta['input_bytes']:.2f}x)"
+        )
     print(
         f"arena {meta['arena_bytes']:,} B | pack {meta['file_bytes']:,} B | {len(meta['ops'])} ops | "
         f"n={report['rounds']} after 1 warmup, clean median [min..max]"

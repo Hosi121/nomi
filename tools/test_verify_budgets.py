@@ -54,13 +54,25 @@ class BudgetTests(unittest.TestCase):
 
     @staticmethod
     def make_pack(host, model, chip, plan, folder, *, arena_limit=None):
-        if arena_limit is not None and arena_limit < 50:
+        minimum = 30 if plan == "stream-budget" else 50
+        if arena_limit is not None and arena_limit < minimum:
             raise subprocess.CalledProcessError(
                 1,
-                [host, "compile-espdl-budget"],
+                [host, f"compile-espdl-{plan}"],
                 stderr=f"Error: no supported band plan fits {arena_limit} bytes (ordinary plan uses 101)\n",
             )
-        size = 50 if arena_limit else {"full": 151, "small": 101, "stream": 35}[plan]
+        size = (
+            minimum if arena_limit else {"full": 151, "small": 101, "stream": 35}[plan]
+        )
+        streamed = plan in ("stream", "stream-budget")
+        reads = (
+            [
+                {"ReadInput": {"dst": {"start": 0, "len": 5}, "offset": offset}}
+                for offset in (0, 3)
+            ]
+            if streamed
+            else []
+        )
         pack = folder / "test.q8"
         pack.write_bytes(bytes(size))
         return (
@@ -68,12 +80,15 @@ class BudgetTests(unittest.TestCase):
             {
                 "input_element_bytes": 1,
                 "input_bytes": 8,
-                "streams_input": plan == "stream",
+                "streams_input": streamed,
                 "rounding": "HalfEven",
                 "outputs": [{"bytes": 3, "element_bytes": 1, "exponent": -5}],
                 "arena_bytes": size,
                 "file_bytes": size,
-                "ops": [{"JoinedPointwise": {"channels": [4, 6], "dst": {"len": 8}}}],
+                "ops": [
+                    *reads,
+                    {"JoinedPointwise": {"channels": [4, 6], "dst": {"len": 8}}},
+                ],
             },
             {"peak_live": size - 1},
         )
@@ -108,7 +123,7 @@ class BudgetTests(unittest.TestCase):
             budgets.run(self.args)
 
     def enable_stream(self):
-        self.args.stream = True
+        self.args.stream = "stream"
         self.row["host_plans"].append("stream")
         budgets.CATALOG.write_text(
             json.dumps({"revision": "rev", "models": [self.row]})
@@ -137,7 +152,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(self.compile.call_count, 6)
 
     def test_unavailable_stream_and_input_pressure(self):
-        self.args.stream = True
+        self.args.stream = "stream"
         self.args.limits = [8, 7]
         budgets.run(self.args)
         with self.args.csv.open() as f:
@@ -153,6 +168,23 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(budgets.pressure(6, io), "largest-output-exceeds-limit")
         self.assertEqual(budgets.pressure(7, io), "largest-output-equals-limit")
         self.assertEqual(budgets.pressure(8, io), "layout")
+
+    def test_stream_budget_works_without_a_pair_and_counts_repeated_reads(self):
+        self.args.stream = "stream-budget"
+        self.args.limits = [55, 30, 29]
+        budgets.run(self.args)
+        with self.args.csv.open() as f:
+            a, b, c = csv.DictReader(f)
+        self.assertEqual(a["stream_plan"], "stream-budget")
+        self.assertEqual(a["input_read_bytes"], "8")
+        self.assertEqual(a["stream_input_read_bytes"], "10")
+        self.assertEqual(a["stream_input_reads"], "2")
+        self.assertEqual(b["status"], "no-plan")
+        self.assertEqual(b["stream_status"], "verified")
+        self.assertEqual(c["stream_status"], "no-plan")
+        self.assertEqual(c["stream_input_read_bytes"], "")
+        self.assertEqual(c["stream_output_sha256"], "")
+        self.assertEqual(self.execute.call_count, 4)
 
     def test_interface_drift_aborts_before_host_replay(self):
         self.enable_stream()

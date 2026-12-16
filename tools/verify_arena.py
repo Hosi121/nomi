@@ -107,6 +107,23 @@ def check_aliases(rows, report, graph):
         check(encoded == updates, "in-place bias updates differ from the encoded graph")
 
 
+def input_reads(graph):
+    """Return the actual traffic, including repeated reads of the same halo."""
+    result = []
+    for step, op in enumerate(graph["ops"]):
+        if "ReadInput" not in op:
+            continue
+        label = f"op {step}"
+        read = op["ReadInput"]
+        offset, = fields(read, ("offset",), label)
+        start, size = fields(read.get("dst"), ("start", "len"), label)
+        check(size > 0 and offset + size <= graph["input_bytes"], f"{label}: input read out of bounds")
+        check(start + size <= graph["arena_bytes"], f"{label}: input destination out of bounds")
+        result.append(size)
+    check(graph.get("streams_input", False) is bool(result), "input mode disagrees with ReadInput")
+    return result
+
+
 def operands(op, step):
     """Decode activation spans only. Kernels and tables live in the parameter bank."""
     label = f"op {step}"
@@ -135,13 +152,15 @@ def operands(op, step):
         else:
             inputs.append(right)
     else:
-        check(name == "Fill", f"{label}: unrecognized band operands")
+        check(name in ("Fill", "ReadInput"), f"{label}: unrecognized band operands")
         inputs = []
     return [*inputs, attrs["dst"]]
 
 
 def check_bands(rows, bands, graph):
     check(isinstance(bands, dict), "invalid bands")
+    streamed = bands.get("streams_input", False)
+    check(type(streamed) is bool, "invalid band input flag")
     buffers, views = bands.get("buffers"), bands.get("views")
     check(isinstance(buffers, list) and buffers and isinstance(views, list) and views, "missing band data")
     next_row, groups, outputs = 0, [], []
@@ -158,7 +177,7 @@ def check_bands(rows, bands, graph):
                 part.index == part.owner and part.start == pos and part.reserved == part.length > 0,
                 f"{label}: noncontiguous section {part}",
             )
-            check(i or part.first == 0, f"{label}: input starts late")
+            check(streamed or i or part.first == 0, f"{label}: input starts late")
             check(part.last < len(views) or output, f"{label}: section outlives graph")
             check(not output or part.last == len(views), f"{label}: output released early")
             pos += part.length
@@ -171,17 +190,20 @@ def check_bands(rows, bands, graph):
     if graph is not None:
         check(isinstance(graph, dict) and isinstance(graph.get("ops"), list), "invalid band graph")
         check(len(views) == len(graph["ops"]), "band operator count mismatch")
-        check(buffers[0]["length"] == graph.get("input_bytes"), "band input size mismatch")
+        check(graph.get("streams_input", False) is streamed, "band input mode mismatch")
+        input_reads(graph)
+        check(streamed or buffers[0]["length"] == graph.get("input_bytes"), "band input size mismatch")
         out = graph.get("outputs")
         check(
             isinstance(out, list) and all(isinstance(o, dict) and type(o.get("bytes")) is int for o in out)
             and sorted(outputs) == sorted(o["bytes"] for o in out),
             "band output sizes mismatch",
         )
-    # The input is loaded before the first instruction. Track actual
-    # destination spans independently of the compiler's claimed lifetimes.
+    # Only resident inputs are initialized before the first instruction.
+    # Track actual writes independently of the claimed lifetimes.
     written = [[] for _ in buffers]
-    written[0].append((buffers[0]["start"], buffers[0]["start"] + buffers[0]["length"]))
+    if not streamed:
+        written[0].append((buffers[0]["start"], buffers[0]["start"] + buffers[0]["length"]))
     for step, ids in enumerate(views):
         label = f"op {step}"
         check(
@@ -205,7 +227,7 @@ def check_bands(rows, bands, graph):
             if index < len(ids) - 1:
                 check(any(a <= lo and hi <= b for a, b in written[i]), f"{label}: read before write in buffer {i}")
             else:
-                check(i != 0 and i not in ids[:-1], f"{label}: aliased destination")
+                check((streamed or i != 0) and i not in ids[:-1], f"{label}: aliased destination")
                 merged = []
                 for start, end in sorted([*written[i], (lo, hi)]):
                     if merged and start <= merged[-1][1]:

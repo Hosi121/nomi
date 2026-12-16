@@ -97,6 +97,42 @@ class ArenaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unwritten output"):
             verify(arena, graph)
 
+    def test_streamed_buffer_zero_must_be_written_before_use(self):
+        def read(offset):
+            return {"ReadInput": {"offset": offset, "dst": {"start": 16, "len": 16}}}
+
+        arena = {
+            "unit": "i8", "capacity": 32, "peak_live": 32,
+            "bindings": [row(0, 0, 16, 16, 1, 2), row(1, 16, 16, 16, 0, 1)],
+            "bands": {
+                "streams_input": True,
+                "buffers": [
+                    {"start": 0, "length": 16, "count": 1, "output": True},
+                    {"start": 16, "length": 16, "count": 1, "output": False},
+                ],
+                "views": [[1], [1, 0]],
+            },
+        }
+        graph = {
+            "input_bytes": 160, "arena_bytes": 32, "streams_input": True, "outputs": [{"bytes": 16}],
+            "ops": [read(144), {"PadCopy": {"src": {"start": 16, "len": 16}, "dst": {"start": 0, "len": 16}}}],
+        }
+        self.assertEqual(verify(arena, graph)["peak"], 32)
+        with self.assertRaisesRegex(ValueError, "mode mismatch"):
+            verify(arena, {**graph, "streams_input": False})
+        graph["ops"][0] = read(145)
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            verify(arena, graph)
+        graph["ops"][0] = read(144)
+        graph["ops"][0]["ReadInput"]["dst"]["start"] = 17
+        with self.assertRaisesRegex(ValueError, "destination out of bounds"):
+            verify(arena, graph)
+        graph["ops"][0] = read(144)
+        arena["bands"]["views"][1][0] = 0
+        graph["ops"][1]["PadCopy"]["src"]["start"] = 0
+        with self.assertRaisesRegex(ValueError, "read before write"):
+            verify(arena, graph)
+
     def test_wide_binary_checks_tensor_lifetime_and_ignores_constant_bank(self):
         arena, graph = self.bands()
         copy = graph["ops"][1]["PadCopy"]

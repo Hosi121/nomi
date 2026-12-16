@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from argparse import Namespace
@@ -11,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from int8_inputs import pattern_bytes
-from profile_tune import plans_for, tune
+from profile_tune import compile_candidates, plans_for, tune
 from run_profile_matrix import run_one, summarize_selections
 from test_verify_profile import fixture
 from verify_profile import sha
@@ -268,6 +269,34 @@ class TuningTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "selected pack changed"):
                 summarize_selections(tasks, root / "bad.csv")
             self.assertFalse((root / "bad.csv").exists())
+
+    def test_missing_resident_plan_allows_explicit_stream_budget_candidate(self):
+        self.args.plans = ["budget", "stream-budget"]
+        supported = {"host_plans": ["full", "small"]}
+        with self.assertRaisesRegex(ValueError, "max-arena-bytes"):
+            plans_for(self.args, supported)
+        self.args.max_arena_bytes = 408
+        plans = plans_for(self.args, supported)
+        self.assertEqual(plans, self.args.plans)
+        no_fit = subprocess.CalledProcessError(
+            1, ["host", "compile-espdl-budget"],
+            stderr="Error: no supported band plan fits 408 bytes (ordinary plan uses 512)\n",
+        )
+
+        def compile_one(host, model, chip, plan, work, *, arena_limit):
+            self.assertEqual(arena_limit, 408)
+            if plan == "budget":
+                raise no_fit
+            return self.compile(host, model, chip, "stream", work)
+
+        with redirect_stdout(io.StringIO()), patch("profile_tune.compile_pack", compile_one):
+            candidates, aliases, skipped = compile_candidates(self.args, plans)
+            self.assertEqual([plan for plan, _ in candidates.values()], ["stream-budget"])
+            self.assertFalse(aliases)
+            self.assertEqual(skipped, [{"plan": "budget", "reason": "no-plan", "compile_arena_bytes": 408}])
+            no_fit.cmd[1] = "compile-espdl-stream-budget"
+            with self.assertRaises(subprocess.CalledProcessError):
+                compile_candidates(self.args, plans)
 
     def test_invalid_plans_or_holdouts_do_not_start_the_emulator(self):
         with self.assertRaisesRegex(ValueError, "unsupported plan"):
