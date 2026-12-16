@@ -13,18 +13,40 @@ fn perm(n: &Node, order: &[i64]) -> bool {
     n.op == "Transpose" && n.ints("perm").ok() == Some(order)
 }
 
-struct Pattern {
+struct Pattern<'a> {
     count: usize,
     nchw: bool,
-    step: usize,
+    // Each output starts at this pair of channels in the two inputs.
+    parts: Vec<(&'a str, usize)>,
 }
 
-fn pattern(
+// Shape inference has already checked unit strides and clamped both ends.
+// A channel slice can be emitted directly only when it keeps whole pairs.
+fn sliced_part<'a>(
+    g: &Graph<'_>,
+    shapes: &Shapes,
+    n: &'a Node,
+    src: &str,
+) -> Option<(&'a str, usize)> {
+    if n.op != "Slice" || n.ins.first()? != src || n.outs.len() != 1 {
+        return None;
+    }
+    let starts = g.constants.get(n.ins.get(1)?)?.ints().ok()?;
+    let axes = super::shape::slice_axes(g, n, starts.len()).ok()?;
+    if starts.len() != 1 || axes.len() != 1 || super::axis(axes[0], 4).ok()? != 1 {
+        return None;
+    }
+    let y = &n.outs[0];
+    let offset = super::shape::slice_bound(starts[0], shapes[src][1]);
+    (offset.is_multiple_of(2) && shapes[y][1].is_multiple_of(2)).then_some((y, offset / 2))
+}
+
+fn pattern<'a>(
     g: &Graph<'_>,
     shapes: &Shapes,
     uses: &HashMap<String, usize>,
-    nodes: &[Node],
-) -> Option<Pattern> {
+    nodes: &'a [Node],
+) -> Option<Pattern<'a>> {
     let cat = &nodes[0];
     if cat.op != "Concat" || cat.ins.len() != 2 {
         return None;
@@ -51,15 +73,6 @@ fn pattern(
         return None;
     }
     let mut count = k + 3;
-    let split = nodes.get(count).is_some_and(|n| {
-        n.op == "Split"
-            && n.ins[0] == c.outs[0]
-            && n.int("axis").ok() == Some(1)
-            && n.outs.len() == 2
-            && channels.is_multiple_of(2)
-            && n.outs.iter().all(|v| shapes[v] == [1, channels, h, w])
-    });
-    count += usize::from(split);
     let steps = &nodes[..count];
     if !steps.windows(2).all(|pair| {
         let p = &pair[0].outs;
@@ -76,11 +89,34 @@ fn pattern(
     {
         return None;
     }
-    Some(Pattern {
-        count,
-        nchw,
-        step: channels / 2,
-    })
+    let src = &c.outs[0];
+    let byte = |v: &str| g.vals.get(v).is_some_and(|t| t.dtype == 3 && t.exp == exp);
+    let parts = if let Some(n) = nodes.get(count)
+        && uses.get(src) == Some(&1)
+        && n.op == "Split"
+        && n.ins[0] == *src
+        && n.int("axis").ok() == Some(1)
+        && n.outs.len() == 2
+        && channels.is_multiple_of(2)
+        && n.outs
+            .iter()
+            .all(|v| shapes[v] == [1, channels, h, w] && byte(v))
+    {
+        count += 1;
+        vec![(n.outs[0].as_str(), 0), (n.outs[1].as_str(), channels / 2)]
+    } else if let [left, right, ..] = &nodes[count..]
+        && uses.get(src) == Some(&2)
+        && let Some(a) = sliced_part(g, shapes, left, src)
+        && let Some(b) = sliced_part(g, shapes, right, src)
+        && byte(a.0)
+        && byte(b.0)
+    {
+        count += 2;
+        vec![a, b]
+    } else {
+        vec![(src.as_str(), 0)]
+    };
+    Some(Pattern { count, nchw, parts })
 }
 
 fn transpose(src: &str, dst: &str, perm: [i64; 4]) -> Node {
@@ -129,14 +165,14 @@ pub(super) fn fold(g: &mut Graph<'_>, shapes: &mut Shapes) -> Result<()> {
             }
         }
         i += p.count;
-        for (part, y) in nodes[i - 1].outs.iter().enumerate() {
+        for (y, start) in p.parts {
             let tmp = temporary(g, shapes, y)?;
             g.nodes.push(Node {
                 name: tmp.clone(),
                 op: "Interleave".into(),
                 ins: ins.clone(),
                 outs: vec![tmp.clone()],
-                attrs: HashMap::from([("start".into(), Attr::Int((part * p.step).try_into()?))]),
+                attrs: HashMap::from([("start".into(), Attr::Int(start.try_into()?))]),
             });
             g.nodes.push(transpose(&tmp, y, NCHW));
         }

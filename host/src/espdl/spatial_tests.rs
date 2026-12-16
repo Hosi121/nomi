@@ -689,12 +689,21 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
     use nomi::qgraph::{Op, wide::WideOp};
     const H: usize = 3;
     const W: usize = 5;
-    for (channels, nchw, split, expose) in [
-        (58, false, true, false),
-        (116, true, true, false),
-        (23, false, false, false),
-        (18, true, true, true),
+    enum Cut {
+        None,
+        Split,
+        Slices,
+    }
+    for (channels, nchw, cut, expose) in [
+        (58, false, Cut::Split, false),
+        (116, true, Cut::Split, false),
+        (23, false, Cut::None, false),
+        (18, true, Cut::Split, true),
+        (24, true, Cut::Slices, false),
+        (23, true, Cut::Slices, false),
+        (48, false, Cut::Slices, false),
     ] {
+        let split = !matches!(cut, Cut::None);
         let mut nodes = vec![node("Relu", &["x"], "b", &[])];
         let trans = |x: &str, y: &str, order: &[i64]| {
             node(
@@ -720,10 +729,16 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
         ]);
         let mut outs = vec!["y"];
         if split {
-            let mut cut = node("Split", &["m", "sizes"], "u", &[("axis", Attr::Int(1))]);
-            cut.outs.push("v".into());
+            if matches!(cut, Cut::Slices) {
+                // Reversed export order, negative index and an open upper bound.
+                nodes.push(node("Slice", &["m", "half", "end", "axis"], "v", &[]));
+                nodes.push(node("Slice", &["m", "begin", "half", "axis"], "u", &[]));
+            } else {
+                let mut n = node("Split", &["m", "sizes"], "u", &[("axis", Attr::Int(1))]);
+                n.outs.push("v".into());
+                nodes.push(n);
+            }
             nodes.extend([
-                cut,
                 node("RequantizeLinear", &["u", "scale", "zero"], "q", &[]),
                 trans("q", "l0", &[0, 2, 3, 1]),
                 trans("v", "r0", &[0, 2, 3, 1]),
@@ -744,6 +759,10 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
         let a = bytes(&[1, 2, channels, H, W]);
         let b = bytes(&[1, 2 * channels, H, W]);
         let sizes = bytes(&[channels, channels]);
+        let begin = 0i64.to_le_bytes();
+        let half = (-(channels as i64)).to_le_bytes();
+        let end = i64::MAX.to_le_bytes();
+        let axis = (-3i64).to_le_bytes();
         let compile = |mode| {
             let mut g = graph(&[1, H, W, channels], nodes.clone(), &outs);
             if split {
@@ -767,7 +786,15 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
                     },
                 );
             }
-            for (name, data) in [("shape5", &a), ("shape4", &b), ("sizes", &sizes)] {
+            for (name, data) in [
+                ("shape5", a.as_slice()),
+                ("shape4", &b),
+                ("sizes", &sizes),
+                ("begin", &begin),
+                ("half", &half),
+                ("axis", &axis),
+                ("end", &end),
+            ] {
                 g.constants.insert(
                     name.into(),
                     Tensor {
@@ -791,7 +818,7 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
             count,
             if expose {
                 0
-            } else if split {
+            } else if split && channels.is_multiple_of(2) {
                 2
             } else {
                 1
