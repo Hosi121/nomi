@@ -1,4 +1,95 @@
-use super::{Axis, Rows};
+use super::{Axis, Lifetime, Op, Program, Rows, Sections, Span, View};
+
+fn strip_copy(halo: u32) -> Program {
+    let mut program = Program {
+        names: vec!["image".into(), "result".into()],
+        lives: vec![
+            Lifetime {
+                first: 0,
+                last: 3,
+                len: 64,
+            },
+            Lifetime {
+                first: 0,
+                last: 4,
+                len: 64,
+            },
+        ],
+        calls: Vec::new(),
+    };
+    let blank = Span { start: 0, len: 0 };
+    for offset in (0u32..64).step_by(16) {
+        let start = offset.saturating_sub(halo);
+        program.emit(
+            Op::PadCopy {
+                src: blank,
+                dst: blank,
+                prefix: 0,
+            },
+            vec![View {
+                id: 0,
+                offset: start,
+                len: offset + 16 - start,
+            }],
+            View {
+                id: 1,
+                offset,
+                len: 16,
+            },
+        );
+    }
+    program.lives[1].last = program.calls.len();
+    program
+}
+
+#[test]
+fn reuse_consumed_rows_but_never_the_current_row_or_a_future_halo() {
+    for (halo, bytes) in [(0, 80), (1, 96), (16, 96), (17, 112), (48, 128)] {
+        let program = strip_copy(halo);
+        let sections = Sections::new(&program);
+        assert!(sections.place(&program, bytes - 1).is_none());
+        let (peak, layout) = sections.place(&program, bytes).unwrap();
+        assert_eq!(peak, bytes);
+        assert!(layout.iter().all(|b| b.start % 16 == 0));
+
+        let mut arena = vec![0u8; bytes as usize];
+        let input = layout[0].start as usize;
+        for i in 0..64 {
+            arena[input + i] = i as u8;
+        }
+        for (_, views) in &program.calls {
+            let src = views[0].span(&layout);
+            let dst = views[1].span(&layout);
+            assert!(src.start + src.len <= dst.start || dst.start + dst.len <= src.start);
+            for i in 0..src.len {
+                assert_eq!(arena[(src.start + i) as usize], (views[0].offset + i) as u8);
+            }
+            for i in 0..dst.len {
+                arena[(dst.start + i) as usize] = !(views[1].offset + i) as u8;
+            }
+        }
+        for i in 0..64 {
+            assert_eq!(arena[layout[1].start as usize + i], !(i as u8));
+        }
+    }
+}
+
+#[test]
+fn one_read_of_a_complete_input_prevents_early_reuse() {
+    let mut program = strip_copy(0);
+    program.calls[3].1[0] = View {
+        id: 0,
+        offset: 0,
+        len: 64,
+    };
+    let sections = Sections::new(&program);
+    assert!(sections.place(&program, 127).is_none());
+    let (peak, layout) = sections.place(&program, 128).unwrap();
+    let report = sections.report(&program, &layout, peak);
+    assert_eq!(report["peak_live"], 128);
+    assert_eq!(report["bands"]["buffers"][0]["count"], 1);
+    assert_eq!(report["bands"]["buffers"][1]["count"], 4);
+}
 
 #[test]
 fn every_window_preserves_stride_phase_and_taps_at_both_edges() {

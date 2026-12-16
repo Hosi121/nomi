@@ -9,6 +9,9 @@ use nomi::graph::Span;
 use nomi::qgraph::{Op, tensor::TensorOp, wide::WideOp};
 use std::collections::HashMap;
 
+mod sections;
+use sections::Sections;
+
 #[cfg(test)]
 mod tests;
 
@@ -384,6 +387,7 @@ pub(super) fn plan(
         peak,
         layout,
         cache,
+        sections,
     }) = graph.choose(limit)?
     else {
         return Ok(None);
@@ -405,6 +409,9 @@ pub(super) fn plan(
         );
     }
     let report = with_report.then(|| {
+        if let Some(sections) = sections {
+            return sections.report(&program, &layout, peak);
+        }
         let bindings: Vec<_> = layout
             .iter()
             .enumerate()
@@ -437,6 +444,7 @@ struct Choice {
     peak: u32,
     layout: Vec<Span>,
     cache: Option<Checkpoint>,
+    sections: Option<Sections>,
 }
 
 impl Graph {
@@ -445,7 +453,8 @@ impl Graph {
     // actual layout permits. Only the host evaluates the alternatives.
     fn choose(&self, limit: u32) -> Result<Option<Choice>> {
         let mut best: Option<Choice> = None;
-        let mut sliced = self.sliced(limit);
+        let mut sliced = self.sliced(limit, 8);
+        let shared = self.repeated_conv(&sliced);
         for part in [1, 2, 3, 4, 6] {
             if part > 1 {
                 let threshold = limit / 8 * part;
@@ -471,13 +480,57 @@ impl Graph {
                 best = Some(choice);
             }
         }
+        if let Some(map) = shared
+            && self.maps[map].len() < limit
+        {
+            self.keep_shared(limit, map, &mut best)?;
+        }
         Ok(best)
+    }
+
+    // Producing an expensive shared map once may leave very little space
+    // for its neighbors. Slice more of them, defer upsampling and allow
+    // other tensors to occupy rows that are not live yet or have died.
+    fn keep_shared(&self, limit: u32, map: usize, best: &mut Option<Choice>) -> Result<()> {
+        let mut previous = Vec::new();
+        for divisor in [8, 16, 24, 32, 64] {
+            let mut sliced = self.sliced(limit, divisor);
+            sliced[map] = false;
+            if sliced == previous {
+                continue;
+            }
+            for rows in [64, 48, 32, 24, 20, 16, 12, 10, 8, 6, 4, 2, 1] {
+                let Some((program, buffers)) = self.schedule(&sliced, rows, None, true)? else {
+                    break;
+                };
+                if best
+                    .as_ref()
+                    .is_some_and(|old| old.program.work() <= program.work())
+                {
+                    continue;
+                }
+                let sections = Sections::new(&program);
+                if let Some((peak, layout)) = sections.place(&program, limit) {
+                    *best = Some(Choice {
+                        program,
+                        buffers,
+                        peak,
+                        layout,
+                        cache: None,
+                        sections: Some(sections),
+                    });
+                    break;
+                }
+            }
+            previous = sliced;
+        }
+        Ok(())
     }
 
     fn fit(&self, sliced: &[bool], limit: u32) -> Result<Option<Choice>> {
         // Prefer fewer bands, limiting both halo work and plan growth.
         for rows in [64, 48, 32, 24, 20, 16, 12, 8, 4, 2, 1] {
-            let Some((program, buffers)) = self.schedule(sliced, rows, None)? else {
+            let Some((program, buffers)) = self.schedule(sliced, rows, None, false)? else {
                 break;
             };
             let Some((peak, layout)) = program.place(limit)? else {
@@ -489,6 +542,7 @@ impl Graph {
                 peak,
                 layout,
                 cache: None,
+                sections: None,
             };
             // A checkpoint must reduce work and pass actual arena placement.
             if let Some(map) = self.repeated_conv(sliced) {
@@ -507,7 +561,7 @@ impl Graph {
                             hi: target.height,
                         },
                     });
-                    let Some((trial, slots)) = self.schedule(sliced, rows, cache)? else {
+                    let Some((trial, slots)) = self.schedule(sliced, rows, cache, true)? else {
                         continue;
                     };
                     if trial.work() < choice.program.work()
@@ -519,6 +573,7 @@ impl Graph {
                             peak,
                             layout,
                             cache,
+                            sections: None,
                         };
                     }
                 }
@@ -584,20 +639,24 @@ impl Program {
         (self.macs(), self.calls.len())
     }
 
-    fn place(&self, limit: u32) -> Result<Option<(u32, Vec<Span>)>> {
-        // Reject impossible candidates in linear time before trying the
-        // placement orders. A consumer and its inputs overlap at that step.
+    // A consumer and its inputs overlap at that step. Rule out impossible
+    // candidates before attempting quadratic placement.
+    fn fits(&self, limit: u32, lives: impl Iterator<Item = Lifetime>) -> bool {
         let mut delta = vec![0i64; self.calls.len() + 2];
-        for life in &self.lives {
+        for life in lives {
             delta[life.first] += i64::from(life.len);
             delta[life.last + 1] -= i64::from(life.len);
         }
         let mut live = 0;
-        for change in delta {
+        delta.into_iter().all(|change| {
             live += change;
-            if live > i64::from(limit) {
-                return Ok(None);
-            }
+            live <= i64::from(limit)
+        })
+    }
+
+    fn place(&self, limit: u32) -> Result<Option<(u32, Vec<Span>)>> {
+        if !self.fits(limit, self.lives.iter().copied()) {
+            return Ok(None);
         }
         let result = arena::plan_vectors(&self.lives)?;
         Ok((result.0 <= limit).then_some(result))
@@ -741,7 +800,7 @@ impl Graph {
     // Shared maps are useful checkpoints when their inputs are small.
     // A wide sibling that is still needed on both branches can instead
     // be shared within each band by merging the two requests below.
-    fn sliced(&self, limit: u32) -> Vec<bool> {
+    fn sliced(&self, limit: u32, divisor: u32) -> Vec<bool> {
         let mut uses = vec![0; self.maps.len()];
         let mut fixed = vec![false; self.maps.len()];
         for map in &self.maps {
@@ -761,7 +820,7 @@ impl Graph {
                     && (matches!(v.ops.as_slice(), [Op::Pool { .. }])
                         || (uses[i] > 1
                             && v.inputs.iter().all(|&j| self.maps[j].len() <= limit / 2)));
-                !fixed[i] && v.axis != Axis::Whole && !checkpoint && v.len() > limit / 8
+                !fixed[i] && v.axis != Axis::Whole && !checkpoint && v.len() > limit / divisor
             })
             .collect()
     }
@@ -842,10 +901,16 @@ impl Graph {
         lo
     }
 
-    fn segments(&self, sliced: &[bool], rows: u32, cache: Option<Checkpoint>) -> Vec<Segment> {
+    fn segments(
+        &self,
+        sliced: &[bool],
+        rows: u32,
+        cache: Option<Checkpoint>,
+        late: bool,
+    ) -> Vec<Segment> {
         let mut out = Vec::new();
         let mut stored = false;
-        let order = if cache.is_some() {
+        let order = if late {
             self.late_order()
         } else {
             (0..self.maps.len()).collect()
@@ -913,6 +978,7 @@ impl Graph {
         sliced: &[bool],
         rows: u32,
         cache: Option<Checkpoint>,
+        late: bool,
     ) -> Result<Option<(Program, Vec<Option<Buffer>>)>> {
         let mut program = Program::default();
         let mut buffers = vec![None; self.maps.len()];
@@ -922,7 +988,7 @@ impl Graph {
             range,
             step,
             reuse,
-        } in self.segments(sliced, rows, cache)
+        } in self.segments(sliced, rows, cache, late)
         {
             if range.lo == range.hi {
                 continue;

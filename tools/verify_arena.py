@@ -80,7 +80,109 @@ def check_aliases(rows, report):
                     raise ValueError(f"{label}: would overwrite live view {other}")
 
 
-def verify(report):
+def operands(op, step):
+    """Decode activation spans only. Kernels and tables live in the parameter bank."""
+    label = f"op {step}"
+    check(isinstance(op, dict) and len(op) == 1, f"{label}: invalid operator")
+    name, attrs = next(iter(op.items()))
+    if name in ("Wide", "Tensor"):
+        return operands(attrs, step)
+    check(isinstance(attrs, dict) and "dst" in attrs, f"{label}: missing destination")
+    if "sources" in attrs:
+        src = attrs["sources"]
+        check(isinstance(src, list) and all(isinstance(s, dict) for s in src), f"{label}: invalid sources")
+        inputs = [s for s in src if s.get("len") != 0]
+    elif "src" in attrs:
+        inputs = [attrs["src"]]
+    elif "left" in attrs and "right" in attrs:
+        inputs = [attrs["left"], attrs["right"]]
+    else:
+        check(name == "Fill", f"{label}: unrecognized band operands")
+        inputs = []
+    return [*inputs, attrs["dst"]]
+
+
+def check_bands(rows, bands, graph):
+    check(isinstance(bands, dict), "invalid bands")
+    buffers, views = bands.get("buffers"), bands.get("views")
+    check(isinstance(buffers, list) and buffers and isinstance(views, list) and views, "missing band data")
+    next_row, groups, outputs = 0, [], []
+    for i, buffer in enumerate(buffers):
+        label = f"buffer {i}"
+        start, length, count = fields(buffer, ("start", "length", "count"), label)
+        output = buffer.get("output")
+        check(type(output) is bool and not start % 16, f"{label}: invalid output flag or alignment")
+        parts = rows[next_row:next_row + count]
+        check(0 < count == len(parts), f"{label}: invalid section count")
+        pos = start
+        for part in parts:
+            check(
+                part.index == part.owner and part.start == pos and part.reserved == part.length > 0,
+                f"{label}: noncontiguous section {part}",
+            )
+            check(i or part.first == 0, f"{label}: input starts late")
+            check(part.last < len(views) or output, f"{label}: section outlives graph")
+            check(not output or part.last == len(views), f"{label}: output released early")
+            pos += part.length
+        check(pos == start + length, f"{label}: incomplete coverage")
+        next_row += count
+        groups.append(parts)
+        if output:
+            outputs.append(length)
+    check(next_row == len(rows) and outputs, "unbound sections or no public outputs")
+    if graph is not None:
+        check(isinstance(graph, dict) and isinstance(graph.get("ops"), list), "invalid band graph")
+        check(len(views) == len(graph["ops"]), "band operator count mismatch")
+        check(buffers[0]["length"] == graph.get("input_bytes"), "band input size mismatch")
+        out = graph.get("outputs")
+        check(
+            isinstance(out, list) and all(isinstance(o, dict) and type(o.get("bytes")) is int for o in out)
+            and sorted(outputs) == sorted(o["bytes"] for o in out),
+            "band output sizes mismatch",
+        )
+    # The input is loaded before the first instruction. Track actual
+    # destination spans independently of the compiler's claimed lifetimes.
+    written = [[] for _ in buffers]
+    written[0].append((buffers[0]["start"], buffers[0]["start"] + buffers[0]["length"]))
+    for step, ids in enumerate(views):
+        label = f"op {step}"
+        check(
+            isinstance(ids, list) and ids and all(type(i) is int and 0 <= i < len(groups) for i in ids),
+            f"{label}: invalid band buffer",
+        )
+        if graph is None:
+            continue
+        spans = operands(graph["ops"][step], step)
+        check(len(ids) == len(spans), f"{label}: band arity mismatch")
+        for index, (i, span) in enumerate(zip(ids, spans)):
+            lo, size = fields(span, ("start", "len"), label)
+            hi, buffer = lo + size, buffers[i]
+            check(
+                buffer["start"] <= lo < hi <= buffer["start"] + buffer["length"],
+                f"{label}: operand outside buffer {i}",
+            )
+            for part in groups[i]:
+                if lo < part.start + part.length and part.start < hi:
+                    check(part.live(step), f"{label}: operand touches dead section {part}")
+            if index < len(ids) - 1:
+                check(any(a <= lo and hi <= b for a, b in written[i]), f"{label}: read before write in buffer {i}")
+            else:
+                check(i != 0 and i not in ids[:-1], f"{label}: aliased destination")
+                merged = []
+                for start, end in sorted([*written[i], (lo, hi)]):
+                    if merged and start <= merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                    else:
+                        merged.append((start, end))
+                written[i] = merged
+    if graph is not None:
+        for i, buffer in enumerate(buffers):
+            if buffer["output"]:
+                start = buffer["start"]
+                check(written[i] == [(start, start + buffer["length"])], f"buffer {i}: unwritten output")
+
+
+def verify(report, graph=None):
     capacity, peak = fields(report, ("capacity", "peak_live"), "arena")
     check(report.get("unit") in ("f32", "i8"), "expected f32 or i8 units")
     width = 4 if report["unit"] == "f32" else 1
@@ -120,6 +222,8 @@ def verify(report):
             high, at, largest = size, b.first, live.copy()
     check(peak == high, f"peak_live claims {peak * width} B, found {high * width} B at op {at}")
     check_aliases(rows, report)
+    if "bands" in report:
+        check_bands(rows, report["bands"], graph)
     return {
         "bindings": len(rows),
         "arena": capacity * width,
@@ -133,16 +237,22 @@ def verify(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--graph", type=Path, help="check band operands against nomi-host inspect --json")
     parser.add_argument("--top", type=int, default=5)
     parser.add_argument("--max-arena-bytes", type=int)
     args = parser.parse_args()
     try:
         check(args.top >= 0, "--top must be nonnegative")
         data = json.loads(args.report.read_text())
+        graph = json.loads(args.graph.read_text()) if args.graph else None
         if isinstance(data, dict) and data.get("format") == "nomi-profile-v2":
             check("placement" in data, "profile contains no arena report")
+            if not args.graph:
+                graph = data.get("graph")
             data = data["placement"]
-        result = verify(data)
+        if args.graph:
+            check(isinstance(data, dict) and "bands" in data, "--graph requires a sectioned band report")
+        result = verify(data, graph)
         print(
             f"{result['bindings']} bindings, {result['arena']} arena bytes, "
             f"{result['peak']} bytes required simultaneously at op {result['at']}"

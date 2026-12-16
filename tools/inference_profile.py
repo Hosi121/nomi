@@ -387,7 +387,7 @@ def check_matches(report, pairs):
 
 
 def placement_info(placement, meta):
-    info = verify_arena(placement)
+    info = verify_arena(placement, meta)
     require(
         placement["unit"] == "i8" and info["arena"] == meta["arena_bytes"],
         "placement disagrees with quantized graph arena",

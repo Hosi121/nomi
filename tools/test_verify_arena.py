@@ -33,6 +33,58 @@ def plan():
 
 
 class ArenaTests(unittest.TestCase):
+    def bands(self):
+        # The output starts one row before the input. At step one its tail
+        # replaces the first input row, which was consumed at step zero.
+        arena = {
+            "unit": "i8", "capacity": 48, "peak_live": 48,
+            "bindings": [
+                row(0, 16, 16, 16, 0, 0), row(1, 32, 16, 16, 0, 1),
+                row(2, 0, 16, 16, 0, 2), row(3, 16, 16, 16, 1, 2),
+            ],
+            "bands": {
+                "buffers": [
+                    {"start": 16, "length": 32, "count": 2, "output": False},
+                    {"start": 0, "length": 32, "count": 2, "output": True},
+                ],
+                "views": [[0, 1], [0, 1]],
+            },
+        }
+        graph = {
+            "input_bytes": 32, "outputs": [{"bytes": 32}],
+            "ops": [
+                {"PadCopy": {"src": {"start": i + 16, "len": 16}, "dst": {"start": i, "len": 16}}}
+                for i in (0, 16)
+            ],
+        }
+        return arena, graph
+
+    def test_encoded_view_cannot_read_recycled_input_or_skip_a_write(self):
+        arena, graph = self.bands()
+        self.assertEqual(verify(arena, graph)["arena"], 48)
+        graph["ops"][1]["PadCopy"]["src"]["start"] = 31
+        with self.assertRaisesRegex(ValueError, "op 1: operand touches dead section"):
+            verify(arena, graph)
+        arena, graph = self.bands()
+        graph["ops"][0]["PadCopy"]["dst"]["len"] = 15
+        with self.assertRaisesRegex(ValueError, "unwritten output"):
+            verify(arena, graph)
+
+    def test_check_band_ids_contiguity_and_output_lifetimes(self):
+        arena, graph = self.bands()
+        arena["bands"]["views"][0][0] = 1
+        graph["ops"][0]["PadCopy"]["src"]["start"] = 0
+        with self.assertRaisesRegex(ValueError, "read before write"):
+            verify(arena, graph)
+        arena, graph = self.bands()
+        arena["bindings"][0]["length"] = 15
+        with self.assertRaisesRegex(ValueError, "noncontiguous"):
+            verify(arena)
+        arena, graph = self.bands()
+        arena["bindings"][3]["last"] = 1
+        with self.assertRaisesRegex(ValueError, "output released early"):
+            verify(arena)
+
     def test_peak_counts_reserved_bytes_once_and_allows_later_reuse(self):
         r = verify(plan())
         self.assertEqual((r["peak"], r["arena"], r["at"]), (64, 72, 2))
