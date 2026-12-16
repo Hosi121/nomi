@@ -668,6 +668,14 @@ struct Choice {
     sections: Option<Sections>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Original,
+    Deferred,
+    Compact,
+    OutputsLast,
+}
+
 impl Graph {
     // Slicing all large maps can replay an expensive shared prefix. Raise
     // the threshold in steps, letting smaller maps stay resident when the
@@ -683,7 +691,49 @@ impl Graph {
         {
             return Ok(Some(plan));
         }
-        self.choose_bands(limit, true)
+        if let Some(plan) = self.choose_bands(limit, true)? {
+            return Ok(Some(plan));
+        }
+        self.keep_branches(limit)
+    }
+
+    // A shared projection feeding several heads can be cheaper to retain
+    // than all the branches needed to rebuild it. Stop replaying the input
+    // at the first strided layer smaller than the original image.
+    fn keep_branches(&self, limit: u32) -> Result<Option<Choice>> {
+        let input = self.maps[0].len();
+        let Some(stem) = self.maps.iter().position(|m| {
+            matches!(m.axis, Axis::Window { stride, .. } if stride > 1) && m.len() < input
+        }) else {
+            return Ok(None);
+        };
+        let mut uses = vec![0; self.maps.len()];
+        for map in &self.maps {
+            for &source in &map.inputs {
+                uses[source] += 1;
+            }
+        }
+        let mut best = None;
+        let mut previous = Vec::new();
+        for divisor in [16, 24] {
+            let mut sliced = self.sliced(limit, divisor, true);
+            let mut retained = false;
+            for (i, m) in self.maps.iter().enumerate() {
+                if sliced[i] && uses[i] >= 3 && m.inputs.len() > 1 && m.len() <= limit / 3 {
+                    sliced[i] = false;
+                    retained = true;
+                }
+            }
+            sliced[stem] = false;
+            if !retained || previous == sliced {
+                continue;
+            }
+            for order in [Order::Compact, Order::OutputsLast] {
+                self.fit_sections(&sliced, limit, order, &mut best)?;
+            }
+            previous = sliced;
+        }
+        Ok(best)
     }
 
     fn choose_bands(&self, limit: u32, cut_padded: bool) -> Result<Option<Choice>> {
@@ -740,30 +790,48 @@ impl Graph {
             if sliced == previous {
                 continue;
             }
-            for rows in [64, 48, 32, 24, 20, 16, 12, 10, 8, 6, 4, 2, 1] {
-                let Some((program, buffers)) = self.schedule(&sliced, rows, None, true)? else {
-                    break;
-                };
-                if best
-                    .as_ref()
-                    .is_some_and(|old| old.program.work() <= program.work())
-                {
-                    continue;
-                }
-                let sections = Sections::new(&program);
-                if let Some((peak, layout)) = sections.place(&program, limit) {
-                    *best = Some(Choice {
-                        program,
-                        buffers,
-                        peak,
-                        layout,
-                        cache: None,
-                        sections: Some(sections),
-                    });
-                    break;
-                }
-            }
+            self.fit_sections(&sliced, limit, Order::Deferred, best)?;
             previous = sliced;
+        }
+        Ok(())
+    }
+
+    fn fit_sections(
+        &self,
+        sliced: &[bool],
+        limit: u32,
+        order: Order,
+        best: &mut Option<Choice>,
+    ) -> Result<()> {
+        for rows in [64, 48, 32, 24, 20, 16, 12, 10, 8, 6, 4, 2, 1] {
+            let Some((program, buffers)) = self.schedule(sliced, rows, None, order)? else {
+                break;
+            };
+            if best
+                .as_ref()
+                .is_some_and(|old| old.program.work() <= program.work())
+            {
+                continue;
+            }
+            let sections = Sections::new(&program);
+            let layout = sections.place(&program, limit).or_else(|| {
+                if order == Order::Deferred {
+                    None
+                } else {
+                    sections.compact(&program, limit)
+                }
+            });
+            if let Some((peak, layout)) = layout {
+                *best = Some(Choice {
+                    program,
+                    buffers,
+                    peak,
+                    layout,
+                    cache: None,
+                    sections: Some(sections),
+                });
+                break;
+            }
         }
         Ok(())
     }
@@ -771,7 +839,8 @@ impl Graph {
     fn fit(&self, sliced: &[bool], limit: u32) -> Result<Option<Choice>> {
         // Prefer fewer bands, limiting both halo work and plan growth.
         for rows in [64, 48, 32, 24, 20, 16, 12, 8, 4, 2, 1] {
-            let Some((program, buffers)) = self.schedule(sliced, rows, None, false)? else {
+            let Some((program, buffers)) = self.schedule(sliced, rows, None, Order::Original)?
+            else {
                 break;
             };
             let mut sections = None;
@@ -810,7 +879,9 @@ impl Graph {
                             hi: target.height,
                         },
                     });
-                    let Some((trial, slots)) = self.schedule(sliced, rows, cache, true)? else {
+                    let Some((trial, slots)) =
+                        self.schedule(sliced, rows, cache, Order::Deferred)?
+                    else {
                         continue;
                     };
                     if trial.work() < choice.program.work()
@@ -1146,11 +1217,17 @@ impl Graph {
 
     // Postpone expanded side outputs until their first reader. Preserve the
     // relative order of operations that move to the same slot.
-    fn late_order(&self) -> Vec<usize> {
+    fn late_order(&self, policy: Order, sliced: &[bool]) -> Vec<usize> {
         let mut at = vec![self.maps.len(); self.maps.len()];
         for (i, map) in self.maps.iter().enumerate().rev() {
+            // Avoid keeping a second layout or a depthwise side branch
+            // alive while a parallel matrix product occupies the arena.
+            let defer = policy != Order::Deferred
+                && ((map.axis == Axis::Whole && matches!(map.ops.as_slice(), [Op::Copy { .. }]))
+                    || matches!(map.ops.as_slice(), [Op::Conv { groups, .. }] if *groups > 1));
             if !matches!(map.axis, Axis::Enlarge(_))
                 && !matches!(map.ops.as_slice(), [Op::Lut { .. }])
+                && !defer
             {
                 at[i] = i;
             }
@@ -1160,6 +1237,19 @@ impl Graph {
         }
         let mut order: Vec<_> = (0..self.maps.len()).collect();
         order.sort_by_key(|&i| at[i]);
+        if policy == Order::OutputsLast {
+            // Only terminal results may move past the rest of the graph.
+            let mut terminal = vec![false; self.maps.len()];
+            for &i in &self.outputs {
+                terminal[i] = self.maps[i].inputs.iter().any(|&v| sliced[v]);
+            }
+            for map in &self.maps {
+                for &v in &map.inputs {
+                    terminal[v] = false;
+                }
+            }
+            order.sort_by_key(|&i| terminal[i]);
+        }
         order
     }
 
@@ -1193,14 +1283,14 @@ impl Graph {
         sliced: &[bool],
         rows: u32,
         cache: Option<Checkpoint>,
-        late: bool,
+        policy: Order,
     ) -> Vec<Segment> {
         let mut out = Vec::new();
         let mut stored = false;
-        let order = if late {
-            self.late_order()
-        } else {
+        let order = if policy == Order::Original {
             (0..self.maps.len()).collect()
+        } else {
+            self.late_order(policy, sliced)
         };
         for root in order {
             if sliced[root] {
@@ -1265,7 +1355,7 @@ impl Graph {
         sliced: &[bool],
         rows: u32,
         cache: Option<Checkpoint>,
-        late: bool,
+        policy: Order,
     ) -> Result<Option<(Program, Vec<Option<Buffer>>)>> {
         let mut program = Program::default();
         let mut buffers = vec![None; self.maps.len()];
@@ -1275,7 +1365,7 @@ impl Graph {
             range,
             step,
             reuse,
-        } in self.segments(sliced, rows, cache, late)
+        } in self.segments(sliced, rows, cache, policy)
         {
             if range.lo == range.hi {
                 continue;

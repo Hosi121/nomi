@@ -1,5 +1,70 @@
 use super::{Axis, Lifetime, Op, Program, Rows, Sections, Span, View};
 
+#[test]
+fn long_lived_feature_keeps_a_contiguous_slot_across_two_peaks() {
+    let mut program = Program::default();
+    for (first, last, lanes) in [(0, 4, 4), (1, 3, 5), (2, 2, 2), (4, 4, 3), (4, 4, 4)] {
+        program.lives.push(Lifetime {
+            first,
+            last,
+            len: lanes * 16,
+        });
+    }
+    let blank = Op::Fill {
+        dst: Span { start: 0, len: 16 },
+        value: 0,
+    };
+    for i in 0..5 {
+        let accesses = program
+            .lives
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.first == i || v.last == i)
+            .map(|(id, v)| View {
+                id,
+                offset: 0,
+                len: v.len,
+            })
+            .collect();
+        program.calls.push((blank.clone(), accesses));
+    }
+    let parts = Sections::new(&program);
+    let limit = 11 * 16;
+    assert!(parts.place(&program, limit).is_none());
+    assert!(parts.compact(&program, limit - 1).is_none());
+    let (peak, spans) = parts.compact(&program, limit).unwrap();
+    assert_eq!(peak, limit);
+    for (i, a) in program.lives.iter().enumerate() {
+        for (j, b) in program.lives.iter().enumerate().take(i) {
+            if a.first <= b.last && b.first <= a.last {
+                assert!(
+                    spans[i].start + a.len <= spans[j].start
+                        || spans[j].start + b.len <= spans[i].start
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_leaf_outputs_can_be_deferred_past_their_siblings() {
+    use super::{Graph, Map, Order};
+    let map = |inputs: &[usize]| Map {
+        name: String::new(),
+        height: 1,
+        pitch: 16,
+        ops: vec![],
+        inputs: inputs.to_vec(),
+        axis: Axis::Same,
+    };
+    let graph = Graph {
+        maps: vec![map(&[]), map(&[0]), map(&[1]), map(&[1]), map(&[2])],
+        outputs: vec![2, 3, 4],
+    };
+    let order = graph.late_order(Order::OutputsLast, &[false, true, false, false, false]);
+    assert_eq!(order, [0, 1, 2, 4, 3]);
+}
+
 fn strip_copy(halo: u32) -> Program {
     let mut program = Program {
         names: vec!["image".into(), "result".into()],

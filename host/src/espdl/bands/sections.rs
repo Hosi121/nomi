@@ -81,6 +81,26 @@ impl Sections {
         self.pack(lives, &order, limit)
     }
 
+    // A tensor's total size can overstate the pressure it puts on a band
+    // when most of its rows die early. Try late starts and byte-time first.
+    pub(super) fn compact(&self, program: &Program, limit: u32) -> Option<(u32, Vec<Span>)> {
+        if !program.fits(limit, self.0.iter().flatten().map(|p| p.life)) {
+            return None;
+        }
+        let lives = &program.lives;
+        let mut order: Vec<_> = (0..lives.len()).collect();
+        order.sort_by_key(|&id| (Reverse(lives[id].len), Reverse(lives[id].first), id));
+        if let Some(layout) = self.pack(lives, &order, limit) {
+            return Some(layout);
+        }
+        order.sort_by_key(|&id| {
+            let v = lives[id];
+            let volume = u64::from(v.len) * (v.last - v.first + 1) as u64;
+            (Reverse(volume), Reverse(v.len), id)
+        });
+        self.pack(lives, &order, limit)
+    }
+
     fn pack(&self, lives: &[Lifetime], order: &[usize], limit: u32) -> Option<(u32, Vec<Span>)> {
         let mut result = vec![Span { start: 0, len: 0 }; lives.len()];
         let mut placed: Vec<Part> = Vec::new();
