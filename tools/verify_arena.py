@@ -95,7 +95,18 @@ def operands(op, step):
     elif "src" in attrs:
         inputs = [attrs["src"]]
     elif "left" in attrs and "right" in attrs:
-        inputs = [attrs["left"], attrs["right"]]
+        right = attrs["right"]
+        inputs = [attrs["left"]]
+        if name == "Binary":
+            check(isinstance(right, dict) and len(right) == 1, f"{label}: invalid binary operand")
+            kind, value = next(iter(right.items()))
+            check(kind in ("Tensor", "Constant"), f"{label}: unknown binary operand")
+            _, length = fields(value, ("start", "len"), label)
+            check(length > 0, f"{label}: empty binary operand")
+            if kind == "Tensor":
+                inputs.append(value)
+        else:
+            inputs.append(right)
     else:
         check(name == "Fill", f"{label}: unrecognized band operands")
         inputs = []

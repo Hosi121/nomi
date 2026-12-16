@@ -6,7 +6,11 @@ use super::{Compiler, Node};
 use crate::arena::{self, Lifetime};
 use anyhow::{Context, Result, ensure};
 use nomi::graph::Span;
-use nomi::qgraph::{Op, tensor::TensorOp, wide::WideOp};
+use nomi::qgraph::{
+    Op,
+    tensor::TensorOp,
+    wide::{Operand, WideOp},
+};
 use std::collections::HashMap;
 
 mod sections;
@@ -183,6 +187,12 @@ fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
             | WideOp::PackedConv { src, dst, .. }
             | WideOp::PackedConv3x3 { src, dst, .. }
             | WideOp::PackedConvW8 { src, dst, .. }
+            | WideOp::Binary {
+                left: src,
+                right: Operand::Constant(_),
+                dst,
+                ..
+            }
             | WideOp::Average { src, dst, .. },
         )
         | Op::Tensor(TensorOp::Bilinear { src, dst, .. }) => Some((vec![src], dst)),
@@ -195,6 +205,12 @@ fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
         }
         | Op::Wide(WideOp::Interleave {
             left, right, dst, ..
+        })
+        | Op::Wide(WideOp::Binary {
+            left,
+            right: Operand::Tensor(right),
+            dst,
+            ..
         })
         | Op::Mul {
             left, right, dst, ..
@@ -357,11 +373,21 @@ impl Map {
             }
             // A constant table repeats from index zero at the start of
             // each cropped call. Only cut on a complete period.
-            [Op::PRelu { alpha: values, .. } | Op::AddConstant { values, .. }]
-                if same && values.len != 0 && self.pitch.is_multiple_of(values.len) =>
-            {
-                Axis::Same
-            }
+            [
+                Op::PRelu { alpha: values, .. }
+                | Op::AddConstant { values, .. }
+                | Op::Wide(WideOp::Binary {
+                    right: Operand::Constant(values),
+                    ..
+                }),
+            ] if same && values.len != 0 && self.pitch.is_multiple_of(values.len) => Axis::Same,
+            [
+                Op::Wide(WideOp::Binary {
+                    left,
+                    right: Operand::Tensor(right),
+                    ..
+                }),
+            ] if same && left.len == right.len => Axis::Same,
             [Op::Softmax { width, .. }]
                 if same && *width != 0 && self.pitch.is_multiple_of(*width) =>
             {
@@ -908,18 +934,16 @@ impl Graph {
             if bytes == 0 {
                 return None;
             }
-            let (height, pitch) = match c.shapes.get(name)?.as_slice() {
-                &[1, h, width, channels] => {
-                    let height = u32::try_from(h).ok()?;
-                    let pitch =
-                        u32::try_from(width.checked_mul(channels)?.checked_mul(element)?).ok()?;
-                    if height.checked_mul(pitch)? != bytes {
-                        return None;
-                    }
-                    (height, pitch)
-                }
-                _ => (1, bytes),
+            let (rows, columns) = match *c.shapes.get(name)?.as_slice() {
+                [1, h, width, channels] => (h, width.checked_mul(channels)?),
+                [1, frames, channels] => (frames, channels),
+                _ => (1, bytes as usize / element),
             };
+            let height = u32::try_from(rows).ok()?;
+            let pitch = u32::try_from(columns.checked_mul(element)?).ok()?;
+            if height.checked_mul(pitch)? != bytes {
+                return None;
+            }
             Some(Map {
                 name: name.to_owned(),
                 height,
@@ -967,6 +991,24 @@ impl Graph {
                     continue;
                 }
                 for op in &mut ops {
+                    // Gemm applies a pointwise filter independently to each
+                    // frame. Present time as height so the normal row planner
+                    // can reuse the space between a projection and its bias.
+                    if n.op == "Gemm" && c.shapes.get(name)?.len() == 3 {
+                        let hwc = match op {
+                            Op::Conv { hwc, .. }
+                            | Op::AlignedConv { hwc, .. }
+                            | Op::Wide(
+                                WideOp::Conv { hwc, .. }
+                                | WideOp::PackedConv { hwc, .. }
+                                | WideOp::PackedConvW8 { hwc, .. },
+                            ) => hwc,
+                            _ => return None,
+                        };
+                        if hwc[0] == 1 && hwc[1] == map.height {
+                            hwc.swap(0, 1);
+                        }
+                    }
                     let (sources, dst) = fields(op)?;
                     if *dst != c.spans[name] {
                         return None;

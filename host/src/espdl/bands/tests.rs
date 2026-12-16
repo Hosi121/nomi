@@ -178,3 +178,82 @@ fn padded_windows_cover_every_real_row_but_never_read_padding() {
         }
     }
 }
+
+#[test]
+fn frame_projection_and_per_channel_bias_reuse_one_band() {
+    use super::super::{
+        PlanMode, compile_graph,
+        reader::{Attr, Tensor},
+        test_graph::{graph, node, run},
+    };
+    use nomi::qgraph::Model;
+    let (frames, ic, oc) = (29, 16, 66);
+    for (dtype, width, weights_width) in [(3, 1, 1), (5, 2, 2), (5, 2, 1)] {
+        let mut g = graph(
+            &[1, frames, ic],
+            vec![
+                node(
+                    "Gemm",
+                    &["x", "w"],
+                    "project",
+                    &[("activation", Attr::Text("Linear".into()))],
+                ),
+                node("Add", &["project", "bias"], "scores", &[]),
+            ],
+            &["scores"],
+        );
+        if width == 2 {
+            for v in g.vals.values_mut() {
+                v.dtype = dtype;
+            }
+            for n in &mut g.nodes {
+                n.attrs
+                    .insert("quant_type".into(), Attr::Text("S16".into()));
+            }
+        }
+        let weights = (0..ic * oc * weights_width)
+            .map(|i| {
+                if i % weights_width == 0 {
+                    (i % 13) as u8
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>();
+        let bias = (0..oc * width)
+            .map(|i| (i * 5 + 101) as u8)
+            .collect::<Vec<_>>();
+        g.constants.insert(
+            "w".into(),
+            Tensor {
+                dtype: if weights_width == 1 { 3 } else { 5 },
+                raw: &weights,
+                dims: vec![1, 1, ic, oc],
+                exp: vec![-5],
+            },
+        );
+        g.constants.insert(
+            "bias".into(),
+            Tensor {
+                dtype,
+                raw: &bias,
+                dims: vec![oc],
+                exp: vec![0],
+            },
+        );
+        let input: Vec<_> = (0..frames * ic * width)
+            .map(|i| (i * 37 + i / 5) as i8)
+            .collect();
+        for chip in ["s3", "p4"] {
+            let full = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+            let full = Model::load(&full).unwrap();
+            let cap = (frames * oc * width * 3 / 2) as u32;
+            assert!(full.arena_bytes() > cap as usize);
+            let packed = compile_graph(g.clone(), chip, PlanMode::Budget(cap), None).unwrap();
+            let limited = Model::load(&packed).unwrap();
+            assert!(limited.arena_bytes() <= cap as usize);
+            assert!(limited.operations().count() > full.operations().count());
+            assert_eq!(run(&limited, &input), run(&full, &input));
+        }
+    }
+}

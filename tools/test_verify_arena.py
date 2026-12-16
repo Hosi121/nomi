@@ -70,6 +70,23 @@ class ArenaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unwritten output"):
             verify(arena, graph)
 
+    def test_wide_binary_checks_tensor_lifetime_and_ignores_constant_bank(self):
+        arena, graph = self.bands()
+        copy = graph["ops"][1]["PadCopy"]
+        binary = {"left": copy["src"], "right": {"Constant": {"start": 500, "len": 16}}, "dst": copy["dst"]}
+        graph["ops"][1] = {"Wide": {"Binary": binary}}
+        self.assertEqual(verify(arena, graph)["arena"], 48)
+        for right in ({"Unknown": copy["src"]}, {"Tensor": None}, {"Constant": {"start": 0, "len": 0}}):
+            binary["right"] = right
+            with self.assertRaises(ValueError):
+                verify(arena, graph)
+        binary["right"] = {"Tensor": copy["src"]}
+        arena["bands"]["views"][1] = [0, 0, 1]
+        self.assertEqual(verify(arena, graph)["arena"], 48)
+        binary["right"] = {"Tensor": {"start": 16, "len": 16}}
+        with self.assertRaisesRegex(ValueError, "operand touches dead section"):
+            verify(arena, graph)
+
     def test_check_band_ids_contiguity_and_output_lifetimes(self):
         arena, graph = self.bands()
         arena["bands"]["views"][0][0] = 1
