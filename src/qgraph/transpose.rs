@@ -1,8 +1,8 @@
 //! Complete matrix transposes embedded in a five-dimensional copy. Folding
 //! axes removes singleton dimensions and treats shared leading axes as batches.
 
-/// Transpose a complete matrix of contiguous channel vectors. Use the
-/// larger axis for the hardware loop, including the inverse permutation.
+/// Copy complete rows or transpose a matrix of contiguous channel vectors.
+/// Use the larger transpose axis for the hardware loop in either direction.
 /// A backend may decline any strip. The generic copy can then overwrite
 /// every destination from the disjoint input.
 pub(super) fn blocks(
@@ -13,7 +13,29 @@ pub(super) fn blocks(
     write: [usize; 2],
     backend: &impl super::BlockKernel,
 ) -> bool {
-    if a < 2 || b < 2 || width == 0 || !width.is_multiple_of(16) {
+    if a < 2 || b < 2 || width == 0 {
+        return false;
+    }
+    if read[1] == width && write[1] == width {
+        // Spatial padding keeps each row contiguous, even if the input and
+        // output pitches differ. A vector loop must stop before the border.
+        let Some(bytes) = b.checked_mul(width) else {
+            return false;
+        };
+        let fits = |len, stride| bytes <= len && bytes <= stride && a - 1 <= (len - bytes) / stride;
+        if !fits(input.len(), read[0]) || !fits(out.len(), write[0]) {
+            return false;
+        }
+        for i in 0..a {
+            let x = &input[i * read[0]..][..bytes];
+            let y = &mut out[i * write[0]..][..bytes];
+            if !bytes.is_multiple_of(16) || !backend.copy_rows(x, y, bytes / 16, 16, [16, 16]) {
+                y.copy_from_slice(x);
+            }
+        }
+        return true;
+    }
+    if !width.is_multiple_of(16) {
         return false;
     }
     let Some(bytes) = a.checked_mul(b).and_then(|n| n.checked_mul(width)) else {
@@ -123,6 +145,74 @@ pub(super) fn copy(input: &[i8], output: &mut [i8], [batch, rows, cols]: [usize;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pitched_copies_keep_borders_and_check_the_last_row_before_writing() {
+        struct Vectors(core::cell::Cell<usize>);
+        impl super::super::BlockKernel for Vectors {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                unreachable!()
+            }
+            fn copy_rows(
+                &self,
+                x: &[i8],
+                y: &mut [i8],
+                n: usize,
+                width: usize,
+                strides: [usize; 2],
+            ) -> bool {
+                assert_eq!((n * 16, width, strides), (x.len(), 16, [16, 16]));
+                let count = self.0.get();
+                self.0.set(count + 1);
+                if count == 1 {
+                    return false;
+                }
+                y.copy_from_slice(x);
+                true
+            }
+        }
+        let input = core::array::from_fn::<_, { 3 * 128 }, _>(|i| (i * 37) as i8);
+        for width in [1, 3, 8, 16] {
+            let backend = Vectors(core::cell::Cell::new(0));
+            let mut out = [77; 3 * 144 + 2];
+            let shape = [3, 8, width];
+            let read = [128, width];
+            let write = [144, width];
+            let size = 8 * width;
+            assert!(!blocks(
+                &input[..256 + size - 1],
+                &mut out,
+                shape,
+                read,
+                write,
+                &backend
+            ));
+            assert!(!blocks(
+                &input,
+                &mut out[..288 + size - 1],
+                shape,
+                read,
+                write,
+                &backend
+            ));
+            assert!(!blocks(
+                &input,
+                &mut out,
+                [3, usize::MAX, width],
+                read,
+                write,
+                &backend
+            ));
+            assert_eq!(out, [77; 3 * 144 + 2]);
+            assert!(blocks(&input, &mut out[1..], shape, read, write, &backend));
+            assert_eq!(backend.0.get(), if size % 16 == 0 { 3 } else { 0 });
+            let mut expected = [77; 3 * 144 + 2];
+            for i in 0..3 {
+                expected[1 + i * 144..][..size].copy_from_slice(&input[i * 128..][..size]);
+            }
+            assert_eq!(out, expected);
+        }
+    }
+
     #[test]
     fn channel_blocks_use_the_longer_axis_without_touching_padding() {
         struct Rows;
