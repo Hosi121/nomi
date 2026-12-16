@@ -111,6 +111,15 @@ python3 tools/verify_budgets.py "$espdl" --chip p4 --filter pp_ocr --bytes 41943
 
 `--percent 80 60` で基準に対する比率を変更できる。端数はバイト単位で切り捨てる。
 `--bytes` だけを指定すると固定上限だけを試す。両方を指定すると両系列を記録する。
+別の版と比較する場合、`full` や `small` が小さくなると同じ比率でも上限が変わる。
+変更前の CSV と同じ `--percent` を使い、次のように基準を固定する。
+
+```sh
+python3 tools/verify_budgets.py "$espdl" --baseline "$b/budgets.csv" --csv "$b/after.csv"
+```
+
+`anchor_bytes` と `anchor_host_sha256` が上限計算の基準を示す。比較結果を次の基準に渡しても初回の値を引き継ぐ。
+`full_bytes` と `small_bytes` は毎回測り直す。対象モデルが基準にない場合、カタログやモデルのハッシュが異なる場合、基準の変換器が混在する場合は停止する。
 出力先は未使用のパスを選ぶ。入力モデルのハッシュ、配置、固定入力に対する出力の長さと SHA-256 を確認し、同一パックの推論は 1 回にまとめる。
 出力が異なる場合や変換器が異常終了した場合は CSV を作成しない。
 

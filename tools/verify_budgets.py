@@ -78,7 +78,44 @@ def measure(host, model, chip, row, plan, replayed, limit=None):
         }
 
 
-def sweep(host, root, row, percentages, limits):
+def read_baseline(path, revision, models):
+    """Keep the same byte limits when a new full or small plan gets smaller."""
+    selected = {row["path"]: row["model_sha256"] for row in models}
+    result = {}
+    with path.open(newline="") as source:
+        for item in csv.DictReader(source):
+            name = item["model"]
+            if name not in selected:
+                continue
+            require(
+                item["catalog"] == revision
+                and item["chip"] == Path(name).parent.name
+                and item["model_sha256"] == selected[name],
+                f"baseline source changed for {name}",
+            )
+            compiler = item.get("anchor_host_sha256", item["host_sha256"])
+            size = (
+                int(item["anchor_bytes"])
+                if "anchor_bytes" in item
+                else min(int(item["full_bytes"]), int(item["small_bytes"]))
+            )
+            require(
+                0 < size < 2**32 and re.fullmatch("[a-f0-9]{64}", compiler or ""),
+                "invalid baseline",
+            )
+            require(
+                result.setdefault(name, (size, compiler)) == (size, compiler),
+                f"conflicting baseline for {name}",
+            )
+    require(result.keys() == selected.keys(), "missing models in baseline")
+    require(
+        len({compiler for _, compiler in result.values()}) == 1,
+        "mixed baseline compilers",
+    )
+    return result
+
+
+def sweep(host, root, row, percentages, limits, host_sha, baseline):
     model = root / row["path"]
     chip = model.parent.name
     require(
@@ -89,13 +126,17 @@ def sweep(host, root, row, percentages, limits):
     full, small = (
         measure(host, model, chip, row, mode, replayed) for mode in ("full", "small")
     )
-    anchor = min(full["arena_bytes"], small["arena_bytes"])
+    anchor, compiler = baseline.get(
+        row["path"], (min(full["arena_bytes"], small["arena_bytes"]), host_sha)
+    )
     base = {
         "chip": chip,
         "model": row["path"],
         "model_sha256": row["model_sha256"],
         "full_bytes": full["arena_bytes"],
         "small_bytes": small["arena_bytes"],
+        "anchor_bytes": anchor,
+        "anchor_host_sha256": compiler,
         "full_ops": full["ops"],
         "full_conv_macs": full["conv_macs"],
     }
@@ -136,6 +177,10 @@ def run(args):
         "duplicate target",
     )
     require(not args.csv.exists(), f"refusing to overwrite {args.csv}")
+    baseline = {}
+    if args.baseline:
+        require(percentages, "--baseline requires percentage targets")
+        baseline = read_baseline(args.baseline, catalog["revision"], models)
     host_sha = sha(args.host.read_bytes())
     results = []
     for row in models:
@@ -144,7 +189,9 @@ def run(args):
             f"unsupported {row['path']}",
         )
         print(row["path"], flush=True)
-        for item in sweep(args.host, args.upstream, row, percentages, limits):
+        for item in sweep(
+            args.host, args.upstream, row, percentages, limits, host_sha, baseline
+        ):
             results.append(
                 {"catalog": catalog["revision"], "host_sha256": host_sha, **item}
             )
@@ -174,6 +221,9 @@ def main():
         "--filter", default="", help="substring of the pinned model path"
     )
     parser.add_argument("--csv", required=True, type=Path)
+    parser.add_argument(
+        "--baseline", type=Path, help="use the reference sizes in an earlier sweep CSV"
+    )
     parser.add_argument(
         "--percent",
         type=int,

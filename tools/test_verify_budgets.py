@@ -21,6 +21,7 @@ class BudgetTests(unittest.TestCase):
         host = root / "host"
         host.write_bytes(b"compiler")
         self.args = Namespace(
+            baseline=None,
             host=host,
             upstream=root,
             csv=root / "report.csv",
@@ -99,6 +100,37 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(self.execute.call_count, 3)
         with self.assertRaisesRegex(ValueError, "overwrite"):
             budgets.run(self.args)
+
+    def test_compare_against_fixed_reference_sizes(self):
+        self.args.percent = [75]
+        self.args.baseline = self.root / "reference.csv"
+        self.args.baseline.write_text(
+            "catalog,chip,model,model_sha256,host_sha256,full_bytes,small_bytes\n"
+            f"rev,p4,{self.row['path']},{self.row['model_sha256']},{'1' * 64},304,200\n"
+        )
+        budgets.run(self.args)
+        with self.args.csv.open() as f:
+            (result,) = csv.DictReader(f)
+        self.assertEqual(result["limit_bytes"], "150")
+        self.assertEqual(result["small_bytes"], "101")
+        self.assertEqual(result["anchor_bytes"], "200")
+        self.assertEqual(result["anchor_host_sha256"], "1" * 64)
+        self.assertEqual(
+            budgets.read_baseline(self.args.csv, "rev", [self.row]),
+            {self.row["path"]: (200, "1" * 64)},
+        )
+        with self.assertRaisesRegex(ValueError, "source changed"):
+            budgets.read_baseline(self.args.csv, "wrong", [self.row])
+        with self.assertRaisesRegex(ValueError, "missing models"):
+            budgets.read_baseline(
+                self.args.csv, "rev", [{**self.row, "path": "absent"}]
+            )
+        with self.args.baseline.open("a") as f:
+            f.write(
+                f"rev,p4,{self.row['path']},{self.row['model_sha256']},{'1' * 64},304,201\n"
+            )
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            budgets.read_baseline(self.args.baseline, "rev", [self.row])
 
     def test_compiler_errors_never_become_measurements(self):
         message = "Error: no supported band plan fits 50 bytes (ordinary plan uses 101)"
