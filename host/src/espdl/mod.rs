@@ -78,12 +78,30 @@ fn steps<'a>(g: &'a Graph<'_>) -> Vec<Step<'a>> {
                         && (j == i + 1 || f.ins[1..].iter().all(|s| g.constants.contains_key(s)))
                         && !(n.op == "Softmax"
                             && g.vals.get(&n.ins[0]).is_some_and(|x| x.dtype == 5))
-                        && matches!(
+                        && (matches!(
                             (n.op.as_str(), f.op.as_str()),
                             ("Conv" | "SubpixelConv2x", "Swish" | "SigmoidProduct")
                                 | ("LaneConv", "LeakyRelu")
                                 | ("Softmax", "QuantizeLinear")
-                        )
+                        ) || (n.op == "Add"
+                            && n.ins.len() == 2
+                            && g.constants.get(&n.ins[1]).is_some_and(|t| {
+                                t.dtype == 3 && t.raw.len() == 1 && t.dims.iter().all(|&d| d == 1)
+                            })
+                            && [&n.ins[0], v, &f.outs[0]]
+                                .iter()
+                                .all(|&name| g.vals.get(name).is_some_and(|v| v.dtype == 3))
+                            && matches!(
+                                f.op.as_str(),
+                                "Sigmoid"
+                                    | "Swish"
+                                    | "LeakyRelu"
+                                    | "HardSigmoid"
+                                    | "HardSwish"
+                                    | "Gelu"
+                                    | "LUT"
+                                    | "SigmoidProduct"
+                            )))
                 }),
             _ => None,
         };
@@ -234,6 +252,10 @@ impl Compiler<'_> {
         Ok(span)
     }
     fn activation_table(&mut self, n: &Node, relu: bool) -> Result<Span> {
+        let bytes = self.activation_codes(n, relu)?;
+        self.store_table(&bytes)
+    }
+    fn activation_codes(&self, n: &Node, relu: bool) -> Result<[u8; 256]> {
         let t = self
             .g
             .constants
@@ -252,7 +274,7 @@ impl Compiler<'_> {
             let zero = bytes[128];
             bytes[..128].fill(zero);
         }
-        self.store_table(&bytes)
+        Ok(bytes)
     }
 
     fn exp(&self, name: &str) -> Result<i32> {
@@ -319,6 +341,25 @@ impl Compiler<'_> {
     }
 
     fn lower(&mut self, n: &Node, fused: Option<&Node>) -> Result<Vec<Op>> {
+        if n.op == "Add"
+            && let Some(f) = fused
+        {
+            // ESP-DL saturates the integer sum before indexing the LUT,
+            // including when the intermediate carries a new exponent.
+            let (x, b) = (&n.ins[0], &n.ins[1]);
+            ensure!(self.exp(x)? == self.exp(b)?, "mixed Add input scales");
+            let bias = self.g.constants[b].raw[0] as i8;
+            let codes = self.activation_codes(f, false)?;
+            let adjusted: [u8; 256] = std::array::from_fn(|i| {
+                let input = (i as i16 - 128) as i8;
+                codes[(input.saturating_add(bias) as u8 ^ 128) as usize]
+            });
+            return Ok(vec![Op::Lut {
+                src: self.spans[x],
+                dst: self.spans[&f.outs[0]],
+                table: self.store_table(&adjusted)?,
+            }]);
+        }
         if let Some(op) = self.detector_op(n)? {
             ensure!(fused.is_none());
             return Ok(vec![op]);

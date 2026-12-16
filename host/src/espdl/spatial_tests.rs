@@ -1044,3 +1044,52 @@ fn shuffle_writes_both_channel_intervals_without_losing_visible_transposes() {
         );
     }
 }
+
+#[test]
+fn private_scalar_add_uses_saturated_codes_for_the_activation() {
+    let input: Vec<_> = (i8::MIN..=i8::MAX).collect();
+    let table: Vec<_> = input.iter().map(|&x| (x as u8).wrapping_mul(17)).collect();
+    for bias in [-128i8, -23, 0, 7, 127] {
+        let scalar = [bias as u8];
+        let mut g = graph(
+            &[1, 16, 16, 1],
+            vec![
+                node("Add", &["x", "b"], "sum", &[]),
+                node("Sigmoid", &["sum"], "y", &[("lut", Attr::Text("t".into()))]),
+            ],
+            &["y"],
+        );
+        g.vals.get_mut("sum").unwrap().exp = 2;
+        for (name, raw) in [("b", scalar.as_slice()), ("t", &table)] {
+            g.constants.insert(
+                name.into(),
+                Tensor {
+                    dtype: 3,
+                    dims: vec![raw.len()],
+                    exp: vec![0],
+                    raw,
+                },
+            );
+        }
+        let mut exposed = g.clone();
+        exposed.outputs.push("sum".into());
+        for chip in ["p4", "s3"] {
+            let pack = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+            let model = Model::load(&pack).unwrap();
+            let reference = compile_graph(exposed.clone(), chip, PlanMode::Full, None).unwrap();
+            let reference = Model::load(&reference).unwrap();
+            assert_eq!(model.operations().count(), 1);
+            assert_eq!(reference.operations().count(), 2);
+            let actual = run(&model, &input);
+            let expected = run(&reference, &input);
+            assert_eq!(actual[0], expected[0]);
+            for (i, &code) in input.iter().enumerate() {
+                let sum = code.saturating_add(bias);
+                assert_eq!(expected[1][i], sum);
+                assert_eq!(actual[0][i] as u8, table[(i16::from(sum) + 128) as usize]);
+            }
+        }
+        g.constants.get_mut("b").unwrap().exp = vec![1];
+        assert!(compile_graph(g, "p4", PlanMode::Full, None).is_err());
+    }
+}
