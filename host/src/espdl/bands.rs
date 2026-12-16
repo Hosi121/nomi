@@ -1,6 +1,7 @@
 //! Keep small feature maps and rebuild only the required rows of large
 //! intermediates. Every multiply, activation and rounding boundary remains
-//! an ordinary operation in the packed graph. No target-side cache or I/O.
+//! an ordinary operation in the packed graph. An optional reader supplies
+//! only the input rows required by each band.
 
 use super::{Compiler, Node};
 use crate::arena::{self, Lifetime};
@@ -215,7 +216,7 @@ fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
         | Op::Mul {
             left, right, dst, ..
         } => Some((vec![left, right], dst)),
-        Op::Fill { dst, .. } => Some((vec![], dst)),
+        Op::Fill { dst, .. } | Op::ReadInput { dst, .. } => Some((vec![], dst)),
         _ => None,
     }
 }
@@ -481,6 +482,7 @@ impl Map {
 
     fn crop(&self, local: &mut Op, rows: Rows, out: Rows) {
         match local {
+            Op::ReadInput { offset, .. } => *offset = out.lo * self.pitch,
             Op::Conv {
                 hwc, pad, stride, ..
             }
@@ -598,10 +600,29 @@ pub(super) fn plan(
     groups: Vec<Vec<Op>>,
     limit: u32,
     with_report: bool,
+    stream: bool,
 ) -> Result<Option<Plan>> {
-    let Some(graph) = Graph::new(c, schedule, groups) else {
+    let Some(mut graph) = Graph::new(c, schedule, groups) else {
         return Ok(None);
     };
+    if stream {
+        // Treat the external input as a zero-argument producer. The same
+        // backwards pass that unions convolution halos now determines the
+        // byte range to request exactly once per band, even across a fork.
+        if graph.outputs.contains(&0)
+            || graph
+                .maps
+                .iter()
+                .any(|m| m.axis == Axis::Whole && m.inputs.contains(&0))
+        {
+            return Ok(None);
+        }
+        graph.maps[0].axis = Axis::Same;
+        graph.maps[0].ops.push(Op::ReadInput {
+            dst: Span { start: 0, len: 0 },
+            offset: 0,
+        });
+    }
     let Some(Choice {
         program,
         buffers,
@@ -623,14 +644,18 @@ pub(super) fn plan(
         );
     }
     let mut spans = HashMap::new();
-    for index in std::iter::once(0).chain(graph.outputs.iter().copied()) {
+    for index in (!stream)
+        .then_some(0)
+        .into_iter()
+        .chain(graph.outputs.iter().copied())
+    {
         spans.insert(
             graph.maps[index].name.clone(),
             layout[buffers[index].context("missing input or output")?.id],
         );
     }
     let report = with_report.then(|| {
-        if let Some(sections) = sections {
+        if let Some(sections) = sections.or_else(|| stream.then(|| Sections::new(&program))) {
             return sections.report(&program, &layout, peak);
         }
         let bindings: Vec<_> = layout
@@ -744,7 +769,7 @@ impl Graph {
             if part > 1 {
                 let threshold = limit / 8 * part;
                 let mut changed = false;
-                for (split, map) in sliced.iter_mut().zip(&self.maps) {
+                for (split, map) in sliced.iter_mut().zip(&self.maps).skip(1) {
                     if *split && map.len() <= threshold {
                         *split = false;
                         changed = true;
@@ -957,6 +982,12 @@ impl Program {
 
     fn work(&self) -> (u128, usize) {
         (self.macs(), self.calls.len())
+    }
+
+    fn streamed(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|(op, _)| matches!(op, Op::ReadInput { .. }))
     }
 
     // A consumer and its inputs overlap at that step. Rule out impossible
@@ -1178,7 +1209,7 @@ impl Graph {
                     && (matches!(v.ops.as_slice(), [Op::Pool { .. }])
                         || (uses[i] > 1
                             && v.inputs.iter().all(|&j| self.maps[j].len() <= limit / 2)));
-                !fixed[i] && !checkpoint && v.len() > limit / divisor
+                !fixed[i] && (i == 0 || (!checkpoint && v.len() > limit / divisor))
             })
             .collect()
     }
@@ -1380,7 +1411,7 @@ impl Graph {
             } else {
                 buffers[root].unwrap_or_else(|| program.reserve(map, all))
             };
-            if root == 0 {
+            if root == 0 && map.ops.is_empty() {
                 program.lives[output.id].first = 0;
             } else if !map.inputs.iter().any(|&i| sliced[i]) && !sliced[root] {
                 self.emit(&mut program, &buffers, root, output, None)?;

@@ -56,6 +56,8 @@ int32_t nomi_i8_run(const uint8_t *model, size_t bytes, int8_t *arena,
 
 // A streamed input has input_bytes == 0 in nomi_i8_info. Query its logical
 // length here. compile-espdl-stream requests NHWC image bytes once, in order.
+// compile-espdl-stream-budget may seek backwards and reread rows. Keep the
+// same image available to the reader for the entire inference.
 int32_t nomi_i8_input_bytes(const uint8_t *model, size_t bytes, uint32_t *count);
 typedef struct {
     void *user;

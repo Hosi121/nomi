@@ -2678,6 +2678,8 @@ impl<'a> Model<'a> {
         self.run_scheduled(arena, completed, backend, &rows::Serial)
     }
 
+    /// Supply input bytes by offset. Budgeted bands may seek backwards and
+    /// reread overlapping ranges, which must refer to the same input.
     pub fn run_from_reader(
         &self,
         arena: &mut [i8],

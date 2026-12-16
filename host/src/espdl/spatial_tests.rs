@@ -404,6 +404,81 @@ fn row_bands_decline_unsupported_scales_and_non_channel_joins() {
 }
 
 #[test]
+fn streamed_bands_fit_below_the_input_and_merge_shared_halos() {
+    let weights: Vec<_> = (0..9 * 8 * 32).map(|i| (i * 29 + i / 3) as u8).collect();
+    let input: Vec<_> = (0..65 * 16 * 8).map(|i| (i * 41 + i / 7) as i8).collect();
+    let conv = |x, w, y| {
+        node(
+            "Conv",
+            &[x, w],
+            y,
+            &[
+                ("group", Attr::Int(1)),
+                ("activation", Attr::Text("Linear".into())),
+                ("kernel_shape", Attr::Ints(vec![3; 2])),
+                ("strides", Attr::Ints(vec![2; 2])),
+                ("pads", Attr::Ints(vec![1; 4])),
+            ],
+        )
+    };
+    let mut g = graph(
+        &[1, 65, 16, 8],
+        vec![
+            conv("x", "up", "wide"),
+            conv("wide", "down", "a"),
+            conv("x", "up", "other"),
+            conv("other", "down", "b"),
+            node("Add", &["a", "b"], "y", &[]),
+        ],
+        &["y"],
+    );
+    for (name, ic, oc) in [("up", 8, 32), ("down", 32, 8)] {
+        g.constants.insert(
+            name.into(),
+            Tensor {
+                dtype: 3,
+                dims: vec![3, 3, ic, oc],
+                exp: vec![-9],
+                raw: &weights,
+            },
+        );
+    }
+    for chip in ["s3", "p4"] {
+        let full = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+        let expected = run(&Model::load(&full).unwrap(), &input);
+        let limit = 4128;
+        assert!(compile_graph(g.clone(), chip, PlanMode::Budget(limit), None).is_err());
+        assert!(compile_graph(g.clone(), chip, PlanMode::StreamBudget(512), None).is_err());
+        let bytes = compile_graph(g.clone(), chip, PlanMode::StreamBudget(limit), None).unwrap();
+        let m = Model::load(&bytes).unwrap();
+        assert!(m.streams_input());
+        assert_eq!(m.input_bytes() as usize, input.len());
+        assert!(m.arena_bytes() <= limit as usize);
+        let mut arena = vec![87; m.arena_bytes()];
+        assert!(m.run(&mut arena).is_err());
+        let mut reads = Vec::new();
+        m.run_from_reader(&mut arena, |start, dst| {
+            assert_eq!(start % 128, 0);
+            assert_eq!(dst.len() % 128, 0);
+            reads.push(start..start + dst.len());
+            dst.copy_from_slice(&input[reads.last().unwrap().clone()]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(reads.len() > 1);
+        assert_eq!(reads[0].start, 0);
+        assert_eq!(reads.last().unwrap().end, input.len());
+        assert!(
+            reads
+                .windows(2)
+                .any(|p| p[0].start < p[1].start && p[0].end > p[1].start)
+        );
+        assert!(expected[0].windows(2).any(|p| p[0] != p[1]));
+        assert_eq!(m.output(0).unwrap().0.read(&arena).unwrap(), expected[0]);
+    }
+}
+
+#[test]
 fn budget_keeps_a_narrow_intermediate_instead_of_replaying_its_convolution() {
     use nomi::qgraph::Op;
     let weights: Vec<_> = (0..9 * 32 * 4).map(|i| (i * 29 + i / 3) as u8).collect();

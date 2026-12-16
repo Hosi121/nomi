@@ -1096,6 +1096,7 @@ pub enum PlanMode {
     Small,
     Stream,
     Budget(u32),
+    StreamBudget(u32),
 }
 
 pub fn compile(
@@ -1116,7 +1117,7 @@ fn compile_graph(
     // The regular kernels can save much more time than the band work costs.
     // Keep the original graph for a compact-layout retry only on an explicit
     // budget. Cloning the metadata does not copy constant tensor payloads.
-    let retry = matches!(mode, PlanMode::Budget(_)).then(|| g.clone());
+    let retry = matches!(mode, PlanMode::Budget(_) | PlanMode::StreamBudget(_)).then(|| g.clone());
     compile_layout(g, chip, mode, report_path, retry)
 }
 
@@ -1129,6 +1130,7 @@ fn compile_layout<'a>(
 ) -> Result<Vec<u8>> {
     let small = mode != PlanMode::Full;
     let stream = mode == PlanMode::Stream;
+    let stream_bands = matches!(mode, PlanMode::StreamBudget(_));
     let rounding = match chip {
         "s3" => Rounding::HalfUp,
         "p4" => Rounding::HalfEven,
@@ -1215,6 +1217,7 @@ fn compile_layout<'a>(
         last: *ends.get(&g.input).context("unused input")?,
         len: tensor_bytes(&g.input)?,
     }];
+    let input_bytes = life[0].len;
     let mut stateful = false;
     for (i, s) in steps.iter().enumerate() {
         // The previous invocation's suffix is read before the current
@@ -1237,7 +1240,8 @@ fn compile_layout<'a>(
     let mut placement = arena::plan(&life)?;
     // If the usual small rewrites still exceed an explicit limit, the
     // band scheduler needs the original, complete logical tensor sizes.
-    let unshared = matches!(mode, PlanMode::Budget(n) if n < placement.0).then(|| life.clone());
+    let unshared = (stream_bands || matches!(mode, PlanMode::Budget(n) if n < placement.0))
+        .then(|| life.clone());
     let mut splits = output_split::candidates(&g, &shapes, &steps)?;
     let ids: HashMap<_, _> = names
         .iter()
@@ -1501,7 +1505,7 @@ fn compile_layout<'a>(
     }
     let ordinary = placement.0;
     if let Some(original) = unshared
-        && matches!(mode, PlanMode::Budget(n) if ordinary > n)
+        && (stream_bands || matches!(mode, PlanMode::Budget(n) if ordinary > n))
         && !(tiled.is_empty()
             && skip_views.is_empty()
             && sequences.is_empty()
@@ -1572,11 +1576,11 @@ fn compile_layout<'a>(
     // Small never changes an already fitting plan to save space at
     // the expense of recomputation. Leave room for runtime allocations.
     let limit = match mode {
-        PlanMode::Budget(n) => Some(n),
+        PlanMode::Budget(n) | PlanMode::StreamBudget(n) => Some(n),
         PlanMode::Small => Some(if chip == "s3" { 15 << 19 } else { 63 << 19 }),
         _ => None,
     };
-    let try_bands = limit.is_some_and(|n| peak > n)
+    let try_bands = (stream_bands || limit.is_some_and(|n| peak > n))
         && !stateful
         && splits.is_empty()
         && tiled.is_empty()
@@ -1650,6 +1654,7 @@ fn compile_layout<'a>(
             i += 1;
         }
     }
+    let mut streamed = stream;
     if try_bands
         && let Some(plan) = bands::plan(
             &c,
@@ -1657,22 +1662,23 @@ fn compile_layout<'a>(
             groups,
             limit.unwrap(),
             report_path.is_some(),
+            stream_bands,
         )?
     {
         peak = plan.peak;
         ops = plan.ops;
         c.spans.extend(plan.spans);
         report = report_path.zip(plan.report);
+        streamed = stream_bands;
     }
-    if let PlanMode::Budget(n) = mode {
-        if peak > n
-            && let Some(original) = retry
-        {
+    if let PlanMode::Budget(n) | PlanMode::StreamBudget(n) = mode {
+        let fits = peak <= n && streamed == stream_bands;
+        if !fits && let Some(original) = retry {
             drop(c);
             return compile_layout(original, chip, mode, report_path, None);
         }
         ensure!(
-            peak <= n,
+            fits,
             "no supported band plan fits {n} bytes (ordinary plan uses {ordinary})"
         );
     }
@@ -1681,9 +1687,9 @@ fn compile_layout<'a>(
     if outs.len() == 6 && det.iter().all(|s| outs.iter().any(|v| v == s)) {
         outs = det.iter().map(|s| s.to_string()).collect();
     }
-    let input = if stream {
+    let input = if streamed {
         Span {
-            start: elems(&c.shapes[&c.g.input])?.try_into()?,
+            start: input_bytes,
             len: 0,
         }
     } else {
@@ -1711,7 +1717,7 @@ fn compile_layout<'a>(
         2 | u32::from(chip == "p4")
             | if typed { nomi::qgraph::TYPED_IO } else { 0 }
             | if stateful { nomi::qgraph::STATEFUL } else { 0 }
-            | if stream {
+            | if streamed {
                 nomi::qgraph::STREAM_INPUT
             } else {
                 0

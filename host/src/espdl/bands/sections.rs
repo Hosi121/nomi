@@ -13,6 +13,7 @@ pub(super) struct Sections(Vec<Vec<Part>>);
 
 impl Sections {
     pub(super) fn new(program: &Program) -> Self {
+        let streamed = program.streamed();
         let mut uses = vec![Vec::new(); program.lives.len()];
         for (step, (_, views)) in program.calls.iter().enumerate() {
             for v in views {
@@ -40,7 +41,7 @@ impl Sections {
                 };
                 // Input is supplied before op zero. Public outputs remain
                 // available after the last operation, including side heads.
-                if id == 0 {
+                if id == 0 && !streamed {
                     first = 0;
                 }
                 if whole.last == program.calls.len() {
@@ -198,6 +199,9 @@ impl Sections {
             .collect();
         let mut report = arena::report("i8", peak, &bindings);
         report["bands"] = serde_json::json!({"buffers": buffers, "views": views});
+        if program.streamed() {
+            report["bands"]["streams_input"] = true.into();
+        }
         report
     }
 }
