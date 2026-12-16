@@ -1541,6 +1541,44 @@ nomi_rne_begin nomi_mul_i16
 1:  esp.vst.128.ip q2, a2, 16
 nomi_rne_end nomi_mul_i16
 
+// Accumulate sixteen channels of quantized squared deviations. The
+// high byte of each halfword is the signed sample, the low byte zero.
+// QACC holds the second product while the first eight nonnegative
+// rounded squares are extended to words and added to their totals.
+// a0=totals, a1=input, a2=frame bytes, a3=frames, a4=centers, a5=shift.
+nomi_rne_begin nomi_centered_squares
+    esp.vld.128.ip q2, a4, 16
+    esp.vld.128.ip q3, a4, 0
+    esp.zero.q q4
+    esp.zero.q q5
+    esp.zero.q q6
+    esp.zero.q q7
+    esp.lp.setup 0, a3, 1f
+    esp.zero.q q0
+    esp.vld.128.xp q1, a1, a2
+    esp.vzip.8 q0, q1
+    esp.vsub.s16 q0, q0, q2
+    esp.vsub.s16 q1, q1, q3
+    esp.zero.qacc
+    esp.vmulas.s16.qacc q0, q0
+    esp.srcmb.s16.qacc q0, a5, 1
+    esp.zero.qacc
+    esp.vmulas.s16.qacc q1, q1
+    esp.zero.q q1
+    esp.vzip.16 q0, q1
+    esp.vadd.s32 q4, q4, q0
+    esp.vadd.s32 q5, q5, q1
+    esp.srcmb.s16.qacc q0, a5, 1
+    esp.zero.q q1
+    esp.vzip.16 q0, q1
+    esp.vadd.s32 q6, q6, q0
+1:  esp.vadd.s32 q7, q7, q1
+    esp.vst.128.ip q4, a0, 16
+    esp.vst.128.ip q5, a0, 16
+    esp.vst.128.ip q6, a0, 16
+    esp.vst.128.ip q7, a0, 0
+nomi_rne_end nomi_centered_squares
+
 // One broadcast factor or four interpolation coefficients in a2.
 // Multiply each lane independently. Only the final sum is rounded.
 .macro nomi_mix_rows name, count

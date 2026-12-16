@@ -274,6 +274,15 @@ pub enum WideOp {
         start: u32,
         pairs: u32,
     },
+    /// Reduce an INT8 sequence to one INT16 code per channel. An optional
+    /// center and product shift preserve the quantized variance stages.
+    FrameMean {
+        src: Span,
+        dst: Span,
+        widen: u8,
+        square: Option<(Span, u8)>,
+        factor: f32,
+    },
 }
 
 #[inline]
@@ -686,6 +695,91 @@ impl WideOp {
                             left = &left[n..];
                             right = b;
                             out = rest;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            Self::FrameMean {
+                src,
+                dst,
+                widen,
+                square,
+                factor,
+            } => {
+                let (sources, out) = separate(arena, dst)?;
+                let input = super::as_i8(sources.get(src)?);
+                let channels = out.len() / 2;
+                if widen > 8
+                    || !factor.is_finite()
+                    || channels == 0
+                    || !out.len().is_multiple_of(2)
+                    || input.is_empty()
+                    || !input.len().is_multiple_of(channels)
+                {
+                    return Err(Error::InvalidShape);
+                }
+                let squared = if let Some((center, shift)) = square {
+                    let center = sources.get(center)?;
+                    if center.len() != out.len()
+                        || !(1..=31).contains(&shift)
+                        || round != Rounding::HalfEven
+                    {
+                        return Err(Error::InvalidModel);
+                    }
+                    Some((center, shift))
+                } else {
+                    None
+                };
+                let frames = input.len() / channels;
+                let lanes = if channels.is_multiple_of(16) { 16 } else { 1 };
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(lanes * 2, frames),
+                    |backend, first, out| {
+                        for (block, values) in out.chunks_exact_mut(2 * lanes).enumerate() {
+                            let at = (first + block) * lanes;
+                            let rows = &input[at..][..(frames - 1) * channels + lanes];
+                            let mut sums = super::Aligned([0i32; 16]);
+                            let fast = lanes == 16
+                                && if let Some((center, shift)) = squared {
+                                    widen == 8
+                                        && frames <= i32::MAX as usize / 32767
+                                        && backend.sum_centered_squares(
+                                            rows,
+                                            channels,
+                                            &center[2 * at..][..32],
+                                            shift,
+                                            &mut sums.0,
+                                        )
+                                } else {
+                                    frames <= 1 << 24
+                                        && backend.sum_channels(rows, channels, &mut sums.0)
+                                };
+                            for (i, dst) in values.chunks_exact_mut(2).enumerate() {
+                                let sum = if fast {
+                                    i64::from(sums.0[i])
+                                        << if squared.is_none() { widen } else { 0 }
+                                } else {
+                                    let mut sum = 0i64;
+                                    for &code in rows[i..].iter().step_by(channels) {
+                                        let x = i16::from(code) << widen;
+                                        let term = if let Some((center, shift)) = squared {
+                                            let delta =
+                                                i64::from(x.saturating_sub(sample(center, at + i)));
+                                            shifted(delta * delta, shift as i8, round)
+                                        } else {
+                                            x
+                                        };
+                                        sum += i64::from(term);
+                                    }
+                                    sum
+                                };
+                                let v =
+                                    round_f32(crate::quant::accumulator_f32(sum) * factor, round);
+                                dst.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
+                            }
                         }
                         Ok(())
                     },

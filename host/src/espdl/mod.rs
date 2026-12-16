@@ -9,6 +9,7 @@ mod insert_zeros;
 mod normalize;
 mod output_split;
 mod reader;
+mod reduce;
 mod shape;
 mod shuffle;
 #[cfg(test)]
@@ -1133,6 +1134,9 @@ fn compile_layout<'a>(
     normalize::fold_sigmoid_products(&mut g)?;
     if small {
         normalize::schedule_widening(&mut g);
+    }
+    if rounding == Rounding::HalfEven {
+        reduce::fold(&mut g, &shapes);
     }
     insert_zeros::fuse(&mut g, &shapes)?;
     let fast = !small || retry.is_some();

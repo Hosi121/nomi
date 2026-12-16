@@ -94,6 +94,23 @@ impl Compiler<'_> {
                     table: self.store(table.raw, 2)?,
                 }
             }
+            "FrameMean" => {
+                ensure!(!a16 && b16 && shape.len() == 3 && shape[0] == 1);
+                let exponent = i32::try_from(n.int("input_exp")?)?;
+                let factor = (1. / hwc[1] as f32) * 2f32.powi(exponent - self.exp(y)?);
+                let square = if let Some(center) = n.ins.get(1) {
+                    Some((self.spans[center], u8::try_from(n.int("square_shift")?)?))
+                } else {
+                    None
+                };
+                WideOp::FrameMean {
+                    src,
+                    dst,
+                    factor,
+                    widen: n.int("widen")?.try_into()?,
+                    square,
+                }
+            }
             "ReduceMean" | "AveragePool" => {
                 ensure!(a16 && b16);
                 let (k, s) = if n.op == "ReduceMean" {

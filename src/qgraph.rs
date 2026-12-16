@@ -537,6 +537,19 @@ pub trait BlockKernel {
     fn sum_channels(&self, _input: &[i8], _stride: usize, _sums: &mut [i32; 16]) -> bool {
         false
     }
+    /// Sum rounded squared deviations of signed bytes widened by eight
+    /// bits. Subtract the supplied LE halfword centers with saturation,
+    /// square each difference and round to nearest even before summing.
+    fn sum_centered_squares(
+        &self,
+        _input: &[i8],
+        _stride: usize,
+        _centers: &[u8],
+        _shift: u8,
+        _sums: &mut [i32; 16],
+    ) -> bool {
+        false
+    }
     /// Sum eight adjacent signed halfwords across pixels, with stride in bytes.
     /// The slice ends after the final group. No rounding or scaling is applied.
     fn sum_channels16(&self, _input: &[u8], _stride: usize, _sums: &mut [i64; 8]) -> bool {
@@ -1084,7 +1097,8 @@ impl Op {
                 | W::StreamingCache { dst, .. }
                 | W::Interleave { dst, .. }
                 | W::Binary { dst, .. }
-                | W::Average { dst, .. },
+                | W::Average { dst, .. }
+                | W::FrameMean { dst, .. },
             ) => dst,
             #[cfg(feature = "espdl-transformer")]
             Attention(op) | BlockedAttention(op) | BlockedKeyValueAttention(op) => op.dst,

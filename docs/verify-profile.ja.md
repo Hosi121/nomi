@@ -301,20 +301,27 @@ dir="$b/speaker-$sample-${seconds}s"
 python3 tools/prepare_profile_audio.py "$espdl" "$b/wav/merged-binary.bin" \
   "$wav" "$dir" --seconds "$seconds"
 python3 "$v" run p4 "$sv" "$nomi" "$dir/profile" --input "$dir/input.i16" \
-  --reference-image "$ref" --cores 2 --rounds 3 --require-match 12 12
-python3 "$v" show "$dir/profile" --require-match 0 0 --require-match 12 12
+  --reference-image "$ref" --cores 2 --rounds 3 --require-match 8 13
+python3 "$v" show "$dir/profile" --require-match 0 0 --require-match 8 13
 python3 "$v" html "$dir/profile" --output "$dir/profile.html"
 ```
 
 `audio.json` に前処理だけの 3 回の時間、入力と埋め込みの SHA-256 を残す。`input.i16` は 3 秒で 48,000 B、6 秒で 96,000 B。モデルの 512 B の生出力までを比較し、録音、ファイル読み込み、特徴抽出、埋め込みの正規化、話者間の類似度計算を推論時間に含めない。公式の 3 ファイルは [固定のハッシュ](../tests/fixtures/speaker_profiles.json) も検査する。手元の 16 kHz・モノラル・符号付き 16 ビット PCM の WAV を使う場合、`audio.log` に音声の特徴量がそのまま含まれるので、入力と同様に扱う。
 
-この版の話者照合では ESP-DL の 18 番の結合が Nomi の 18・19 番のコピーに分かれる。結合後を比べる指定は `--require-match 19 18`。変換方法を変更したときは、番号と演算の種類を確認し直す。
+P4 の話者照合モデルでは、INT8 の各フレームを必要なときだけ INT16 に広げて集計する。
+Nomi の `Wide.FrameMean` は ESP-DL の 9 番と 10 番の平均、13 番の二乗平均に対応する。
+平均との差を INT16 に飽和させ、二乗した値をフレームごとに偶数丸めしてから合計する。
+幅を広げた系列、中間の差、丸めた二乗は、この先の演算や外部出力が必要とするときだけ保存する。
+この演算を含むパックは対応するファームウェアと組み合わせる。
 
-メモリに制約がある場合は `small` も同じ入力で試す。INT8 を INT16 に変換する枝が並ぶとき、同じ倍率・ゼロ点の非公開の結果を共有する。別の倍率への変換は、先の枝で平均を計算した後まで遅らせる。話者照合ではこの変更で二乗の番号が 11 番に移る。
+両モデルの `full` と `small` では、平均の出力を比べる指定は `--require-match 6 9 --require-match 7 10`、
+二乗平均は `--require-match 8 13`、結合後は `--require-match 14 18`。
+結合は 2 回のコピーに分かれる。変換器の更新後は演算番号と出力の長さを確認する。
+同じ入力で省メモリ配置も試す場合は次のようにする。両方式が同一のパックになる場合もある。
 
 ```sh
 python3 "$v" run p4 "$sv" "$nomi" "$dir/small" --plan small --input "$dir/input.i16" \
-  --reference-image "$ref" --cores 2 --rounds 3 --require-match 11 12
+  --reference-image "$ref" --cores 2 --rounds 3 --require-match 8 13
 python3 "$v" compare "$dir/profile" "$dir/small" --allow-plan-change
 python3 "$v" choose "$dir/profile" "$dir/small" --max-arena-bytes 2000000
 python3 "$v" html "$dir/small" --baseline "$dir/profile" --allow-plan-change --output "$dir/small.html"

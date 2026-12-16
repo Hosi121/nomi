@@ -57,6 +57,15 @@ unsafe extern "C" {
     fn nomi_sum16(sums: *mut u32, input: *const i8, stride: usize, pixels: usize);
     #[cfg(target_arch = "riscv32")]
     fn nomi_sum8_s16(sums: *mut i64, input: *const u8, stride: usize, pixels: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_centered_squares(
+        sums: *mut i32,
+        input: *const i8,
+        stride: usize,
+        frames: usize,
+        centers: *const u8,
+        shift: u32,
+    );
     fn nomi_interleave(
         left: *const u8,
         right: *const u8,
@@ -829,6 +838,48 @@ impl BlockKernel for Pie {
         // The final vector ends at the slice boundary. All possible i16
         // sums on a 32-bit target fit in the eight signed 64-bit QACC lanes.
         unsafe { nomi_sum8_s16(sums.as_mut_ptr(), input.as_ptr(), stride, pixels) };
+        true
+    }
+
+    #[cfg(target_arch = "riscv32")]
+    fn sum_centered_squares(
+        &self,
+        input: &[i8],
+        stride: usize,
+        centers: &[u8],
+        shift: u8,
+        sums: &mut [i32; 16],
+    ) -> bool {
+        if stride == 0
+            || input.len() < 16
+            || !(input.len() - 16).is_multiple_of(stride)
+            || centers.len() != 32
+            || !(1..=31).contains(&shift)
+            || (stride
+                | input.as_ptr() as usize
+                | centers.as_ptr() as usize
+                | sums.as_ptr() as usize)
+                & 15
+                != 0
+        {
+            return false;
+        }
+        let frames = (input.len() - 16) / stride + 1;
+        if frames > i32::MAX as usize / 32767 {
+            return false;
+        }
+        // The final input load ends at the slice boundary. Rounded terms
+        // are saturated to 0..=32767 before entering the word sums.
+        unsafe {
+            nomi_centered_squares(
+                sums.as_mut_ptr(),
+                input.as_ptr(),
+                stride,
+                frames,
+                centers.as_ptr(),
+                u32::from(shift),
+            )
+        };
         true
     }
 
