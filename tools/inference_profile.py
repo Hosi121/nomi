@@ -770,7 +770,16 @@ def describe(record):
 def convolution_macs(op, attrs):
     """Count valid input/filter products, irrespective of storage padding or SIMD width."""
     if op == "JoinedPointwise":
-        return attrs["dst"]["len"] * sum(attrs["channels"])
+        channels = [n for n in attrs["channels"] if n]
+        outputs = attrs["dst"]["len"]
+        upsample = attrs.get("upsample", 0)
+        # Both the portable kernel and PIE compute a shared low-resolution
+        # dot once per 2x2 cell only for this two-source case.
+        if len(channels) == 2 and upsample in (1, 2):
+            require(outputs % 4 == 0, "partial nearest-neighbor cell")
+            low = upsample - 1
+            return outputs * channels[1 - low] + outputs // 4 * channels[low]
+        return outputs * sum(channels)
     convolutions = {"Conv", "AlignedConv", "Wide.Conv", "Wide.PackedConv", "Wide.PackedConvW8", "Wide.PackedConv3x3"}
     if op not in convolutions or "shifts" not in attrs:
         return None

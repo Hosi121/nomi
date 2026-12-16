@@ -1613,6 +1613,11 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(
             convolution_macs("JoinedPointwise", {"channels": [16, 32, 0, 0], "dst": {"len": 128}}), 128 * 48
         )
+        joined = {"channels": [16, 32, 0, 0], "dst": {"len": 4 * 65}}
+        for flag, products in [(1, 16 + 4 * 32), (2, 4 * 16 + 32), (3, 4 * 48)]:
+            self.assertEqual(convolution_macs("JoinedPointwise", dict(joined, upsample=flag)), 65 * products)
+        joined.update(channels=[16, 32, 16, 0], upsample=1)
+        self.assertEqual(convolution_macs("JoinedPointwise", joined), 4 * 65 * 64)
 
     def test_reuse_checks_firmware_input_and_uart_before_copying(self):
         with tempfile.TemporaryDirectory() as tmp:
