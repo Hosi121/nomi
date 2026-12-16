@@ -4,6 +4,68 @@ use super::{PlanMode, compile_graph};
 use nomi::qgraph::Model;
 
 #[test]
+fn row_bands_keep_mixed_byte_pitches_and_fixed_padding_on_odd_images() {
+    use nomi::qgraph::{Op, wide::WideOp};
+    let weights: Vec<_> = (0..9 * 8 * 16)
+        .flat_map(|i| (((i * 11 + i / 5) % 67 - 32) as i16).to_le_bytes())
+        .collect();
+    let input: Vec<_> = (0..33 * 7 * 8).map(|i| (i * 19 + i / 13) as i8).collect();
+    for (stride, budget) in [(1, 5696), (2, 3024)] {
+        let mut g = graph(
+            &[1, 33, 7, 8],
+            vec![
+                node("RequantizeLinear", &["x"], "a", &[]),
+                node(
+                    "Conv",
+                    &["a", "w"],
+                    "b",
+                    &[
+                        ("group", Attr::Int(1)),
+                        ("activation", Attr::Text("Linear".into())),
+                        ("kernel_shape", Attr::Ints(vec![3; 2])),
+                        ("strides", Attr::Ints(vec![stride; 2])),
+                        ("pads", Attr::Ints(vec![1; 4])),
+                    ],
+                ),
+                node("RequantizeLinear", &["b"], "y", &[]),
+            ],
+            &["y"],
+        );
+        for (i, name) in ["a", "b"].into_iter().enumerate() {
+            g.vals.get_mut(name).unwrap().dtype = 5;
+            g.nodes[i]
+                .attrs
+                .insert("quant_type".into(), Attr::Text("S16".into()));
+        }
+        g.constants.insert(
+            "w".into(),
+            Tensor {
+                dtype: 5,
+                dims: vec![3, 3, 8, 16],
+                exp: vec![-8],
+                raw: &weights,
+            },
+        );
+        for chip in ["s3", "p4"] {
+            let full = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+            let limited = compile_graph(g.clone(), chip, PlanMode::Budget(budget), None).unwrap();
+            let model = Model::load(&limited).unwrap();
+            assert!(model.arena_bytes() <= budget as usize);
+            assert!(
+                model
+                    .operations()
+                    .filter(|op| matches!(op, Ok(Op::Wide(WideOp::PackedConv3x3 { .. }))))
+                    .count()
+                    > 1
+            );
+            let expected = run(&Model::load(&full).unwrap(), &input);
+            assert!(expected[0].windows(2).any(|p| p[0] != p[1]));
+            assert_eq!(run(&model, &input), expected);
+        }
+    }
+}
+
+#[test]
 fn row_bands_keep_prelu_period_and_relink_both_matmul_operands() {
     use nomi::qgraph::Op;
     let slopes: Vec<_> = (1..=64).collect();

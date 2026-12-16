@@ -49,6 +49,10 @@ enum Axis {
         stride: u32,
         pad: u32,
     },
+    FixedPad3 {
+        input: u32,
+        stride: u32,
+    },
     Enlarge(u32),
     Repeat(u32),
 }
@@ -105,6 +109,22 @@ impl Axis {
                 let hi = lo + (rows.len() + 2 * pad - kernel) / stride + 1;
                 (rows, Rows { lo, hi })
             }
+            Self::FixedPad3 { input, stride } => {
+                // Packed 3x3 INT16 has an implicit one-pixel border on
+                // every call. Keep one preceding output to consume it.
+                let origin = y.lo.saturating_sub(1);
+                let x = Rows {
+                    lo: origin * stride,
+                    hi: ((y.hi - 1) * stride).saturating_add(2).min(input),
+                };
+                (
+                    x,
+                    Rows {
+                        lo: origin,
+                        hi: origin + x.len().div_ceil(stride),
+                    },
+                )
+            }
             Self::Enlarge(k) => {
                 // Each half-pixel phase sees at most one additional input
                 // row on either side. A power of two preserves FP32 phases.
@@ -154,6 +174,15 @@ fn fields(op: &mut Op) -> Option<(Vec<&mut Span>, &mut Span)> {
         | Op::Copy { src, dst, .. }
         | Op::PadCopy { src, dst, .. }
         | Op::Lut { src, dst, .. }
+        | Op::Wide(
+            WideOp::Requant { src, dst, .. }
+            | WideOp::Lookup { src, dst, .. }
+            | WideOp::Conv { src, dst, .. }
+            | WideOp::PackedConv { src, dst, .. }
+            | WideOp::PackedConv3x3 { src, dst, .. }
+            | WideOp::PackedConvW8 { src, dst, .. }
+            | WideOp::Average { src, dst, .. },
+        )
         | Op::Tensor(TensorOp::Bilinear { src, dst, .. }) => Some((vec![src], dst)),
         Op::JoinedPointwise { sources, dst, .. } => {
             Some((sources.iter_mut().take_while(|s| s.len != 0).collect(), dst))
@@ -236,7 +265,14 @@ impl Map {
                     kernel,
                     pad,
                     ..
-                },
+                }
+                | Op::Wide(WideOp::Conv {
+                    hwc,
+                    stride,
+                    kernel,
+                    pad,
+                    ..
+                }),
             ] if inputs_have(hwc[0]) => {
                 let (input, stride, kernel, pad) = (hwc[0], stride[0], kernel[0], pad[0]);
                 let extent = pad
@@ -258,8 +294,34 @@ impl Map {
                 Op::Add { .. }
                 | Op::Lut { .. }
                 | Op::JoinedPointwise { upsample: 0, .. }
-                | Op::Wide(WideOp::Interleave { .. }),
+                | Op::Wide(
+                    WideOp::Interleave { .. } | WideOp::Lookup { .. } | WideOp::Requant { .. },
+                ),
             ] if same => Axis::Same,
+            [
+                Op::Wide(
+                    WideOp::PackedConv {
+                        hwc,
+                        kernel: [1, _],
+                        ..
+                    }
+                    | WideOp::PackedConvW8 {
+                        hwc,
+                        kernel: [1, _],
+                        ..
+                    },
+                ),
+            ] if same && hwc[0] == h => Axis::Same,
+            [Op::Wide(WideOp::PackedConv3x3 { hwc, stride, .. })]
+                if inputs_have(hwc[0])
+                    && matches!(stride, 1 | 2)
+                    && hwc[0].div_ceil(*stride) == h =>
+            {
+                Axis::FixedPad3 {
+                    input: hwc[0],
+                    stride: *stride,
+                }
+            }
             // A constant table repeats from index zero at the start of
             // each cropped call. Only cut on a complete period.
             [Op::PRelu { alpha: values, .. } | Op::AddConstant { values, .. }]
@@ -335,7 +397,10 @@ impl Map {
             }
             | Op::Pool {
                 hwc, pad, stride, ..
-            } => {
+            }
+            | Op::Wide(WideOp::Conv {
+                hwc, pad, stride, ..
+            }) => {
                 hwc[0] = rows.len();
                 if rows.lo + pad[0] == out.lo * stride[0] {
                     pad[0] = 0;
@@ -346,7 +411,13 @@ impl Map {
                 output[0] = out.len();
             }
             Op::JoinedPointwise { spatial, .. } => spatial[0] = rows.len(),
-            Op::Upsample2x { hwc, .. } | Op::UpsampleNearest { hwc, .. } => hwc[0] = rows.len(),
+            Op::Upsample2x { hwc, .. }
+            | Op::UpsampleNearest { hwc, .. }
+            | Op::Wide(
+                WideOp::PackedConv { hwc, .. }
+                | WideOp::PackedConvW8 { hwc, .. }
+                | WideOp::PackedConv3x3 { hwc, .. },
+            ) => hwc[0] = rows.len(),
             Op::Copy { dims, to, .. } => {
                 if let Axis::Pad { top, .. } = self.axis {
                     dims[2] = rows.len();
@@ -382,7 +453,7 @@ struct Segment {
 }
 
 fn macs(op: &Op, bytes: u32) -> u128 {
-    match op {
+    let (elements, channels, [kh, kw]) = match op {
         Op::Conv {
             hwc,
             kernel,
@@ -394,15 +465,30 @@ fn macs(op: &Op, bytes: u32) -> u128 {
             kernel,
             groups,
             ..
-        } => [bytes, hwc[2] / groups, kernel[0], kernel[1]]
-            .map(u128::from)
-            .into_iter()
-            .product(),
-        Op::JoinedPointwise { channels, .. } => {
-            u128::from(bytes) * channels.iter().copied().map(u128::from).sum::<u128>()
+        } => (bytes, hwc[2] / groups, *kernel),
+        Op::Wide(WideOp::Conv {
+            hwc,
+            kernel,
+            groups,
+            activation8,
+            ..
+        }) => {
+            let elements = if *activation8 { bytes } else { bytes / 2 };
+            (elements, hwc[2] / groups, *kernel)
         }
-        _ => 0,
-    }
+        Op::Wide(
+            WideOp::PackedConv { hwc, kernel, .. } | WideOp::PackedConvW8 { hwc, kernel, .. },
+        ) => (bytes / 2, hwc[2], *kernel),
+        Op::Wide(WideOp::PackedConv3x3 { hwc, .. }) => (bytes / 2, hwc[2], [3, 3]),
+        Op::JoinedPointwise { channels, .. } => {
+            return u128::from(bytes) * channels.iter().copied().map(u128::from).sum::<u128>();
+        }
+        _ => return 0,
+    };
+    [elements, channels, kh, kw]
+        .map(u128::from)
+        .into_iter()
+        .product()
 }
 
 pub(super) struct Plan {
@@ -493,8 +579,22 @@ impl Graph {
     // the threshold in steps, letting smaller maps stay resident when the
     // actual layout permits. Only the host evaluates the alternatives.
     fn choose(&self, limit: u32) -> Result<Option<Choice>> {
+        // Fixed padding makes interior tiles compute extra outputs. Prefer
+        // cutting around these filters whenever the whole rows still fit.
+        if self
+            .maps
+            .iter()
+            .any(|map| matches!(map.axis, Axis::FixedPad3 { .. }))
+            && let Some(plan) = self.choose_bands(limit, false)?
+        {
+            return Ok(Some(plan));
+        }
+        self.choose_bands(limit, true)
+    }
+
+    fn choose_bands(&self, limit: u32, cut_padded: bool) -> Result<Option<Choice>> {
         let mut best: Option<Choice> = None;
-        let mut sliced = self.sliced(limit, 8);
+        let mut sliced = self.sliced(limit, 8, cut_padded);
         let shared = self.repeated_conv(&sliced);
         for part in [1, 2, 3, 4, 6] {
             if part > 1 {
@@ -524,7 +624,7 @@ impl Graph {
         if let Some(map) = shared
             && self.maps[map].len() < limit
         {
-            self.keep_shared(limit, map, &mut best)?;
+            self.keep_shared(limit, map, cut_padded, &mut best)?;
         }
         Ok(best)
     }
@@ -532,10 +632,16 @@ impl Graph {
     // Producing an expensive shared map once may leave very little space
     // for its neighbors. Slice more of them, defer upsampling and allow
     // other tensors to occupy rows that are not live yet or have died.
-    fn keep_shared(&self, limit: u32, map: usize, best: &mut Option<Choice>) -> Result<()> {
+    fn keep_shared(
+        &self,
+        limit: u32,
+        map: usize,
+        cut_padded: bool,
+        best: &mut Option<Choice>,
+    ) -> Result<()> {
         let mut previous = Vec::new();
         for divisor in [8, 16, 24, 32, 64] {
-            let mut sliced = self.sliced(limit, divisor);
+            let mut sliced = self.sliced(limit, divisor, cut_padded);
             sliced[map] = false;
             if sliced == previous {
                 continue;
@@ -761,13 +867,19 @@ impl Graph {
         let mut maps = Vec::new();
         let make = |name: &str| {
             let bytes = c.spans.get(name)?.len;
-            if bytes == 0 || c.g.vals.get(name)?.dtype != 3 {
+            let element = match c.g.vals.get(name)?.dtype {
+                3 => 1,
+                5 => 2,
+                _ => return None,
+            };
+            if bytes == 0 {
                 return None;
             }
             let (height, pitch) = match c.shapes.get(name)?.as_slice() {
                 &[1, h, width, channels] => {
                     let height = u32::try_from(h).ok()?;
-                    let pitch = u32::try_from(width.checked_mul(channels)?).ok()?;
+                    let pitch =
+                        u32::try_from(width.checked_mul(channels)?.checked_mul(element)?).ok()?;
                     if height.checked_mul(pitch)? != bytes {
                         return None;
                     }
@@ -790,7 +902,7 @@ impl Graph {
             return None;
         }
         for ((n, fused), ops) in schedule.iter().zip(groups) {
-            // Each INT8 Split result has one independent copy. Give each
+            // Each Split result has one independent copy. Give each
             // result its own lifetime, just like individual slice nodes.
             let names = &fused.as_ref().unwrap_or(n).outs;
             let results = if names.len() == 1 {
@@ -849,13 +961,16 @@ impl Graph {
     // Shared maps are useful checkpoints when their inputs are small.
     // A wide sibling that is still needed on both branches can instead
     // be shared within each band by merging the two requests below.
-    fn sliced(&self, limit: u32, divisor: u32) -> Vec<bool> {
+    fn sliced(&self, limit: u32, divisor: u32, cut_padded: bool) -> Vec<bool> {
         let mut uses = vec![0; self.maps.len()];
         let mut fixed = vec![false; self.maps.len()];
-        for map in &self.maps {
+        for (i, map) in self.maps.iter().enumerate() {
+            let whole = map.axis == Axis::Whole
+                || (!cut_padded && matches!(map.axis, Axis::FixedPad3 { .. }));
+            fixed[i] |= whole;
             for &index in &map.inputs {
                 uses[index] += 1;
-                fixed[index] |= map.axis == Axis::Whole;
+                fixed[index] |= whole;
             }
         }
         for &v in &self.outputs {
@@ -869,7 +984,7 @@ impl Graph {
                     && (matches!(v.ops.as_slice(), [Op::Pool { .. }])
                         || (uses[i] > 1
                             && v.inputs.iter().all(|&j| self.maps[j].len() <= limit / 2)));
-                !fixed[i] && v.axis != Axis::Whole && !checkpoint && v.len() > limit / divisor
+                !fixed[i] && !checkpoint && v.len() > limit / divisor
             })
             .collect()
     }
