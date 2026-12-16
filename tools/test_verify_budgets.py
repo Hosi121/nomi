@@ -27,6 +27,7 @@ class BudgetTests(unittest.TestCase):
             csv=root / "report.csv",
             chip="p4",
             filter="",
+            stream=False,
             percent=None,
             limits=None,
         )
@@ -59,7 +60,7 @@ class BudgetTests(unittest.TestCase):
                 [host, "compile-espdl-budget"],
                 stderr=f"Error: no supported band plan fits {arena_limit} bytes (ordinary plan uses 101)\n",
             )
-        size = 50 if arena_limit else 101 if plan == "small" else 151
+        size = 50 if arena_limit else {"full": 151, "small": 101, "stream": 35}[plan]
         pack = folder / "test.q8"
         pack.write_bytes(bytes(size))
         return (
@@ -67,6 +68,9 @@ class BudgetTests(unittest.TestCase):
             {
                 "input_element_bytes": 1,
                 "input_bytes": 8,
+                "streams_input": plan == "stream",
+                "rounding": "HalfEven",
+                "outputs": [{"bytes": 3, "element_bytes": 1, "exponent": -5}],
                 "arena_bytes": size,
                 "file_bytes": size,
                 "ops": [{"JoinedPointwise": {"channels": [4, 6], "dst": {"len": 8}}}],
@@ -97,9 +101,85 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(a["pack_sha256"], b["pack_sha256"])
         self.assertEqual(c["output_sha256"], "")
         self.assertEqual(c["arena_bytes"], "")
+        self.assertEqual(c["stream_status"], "not-requested")
+        self.assertEqual(c["stream_arena_bytes"], "")
         self.assertEqual(self.execute.call_count, 3)
         with self.assertRaisesRegex(ValueError, "overwrite"):
             budgets.run(self.args)
+
+    def enable_stream(self):
+        self.args.stream = True
+        self.row["host_plans"].append("stream")
+        budgets.CATALOG.write_text(
+            json.dumps({"revision": "rev", "models": [self.row]})
+        )
+
+    def test_stream_is_a_distinct_option_and_never_replaces_the_resident_run(self):
+        self.enable_stream()
+        self.args.limits = [51, 35, 34]
+        budgets.run(self.args)
+        with self.args.csv.open() as f:
+            a, b, c = csv.DictReader(f)
+        self.assertEqual(
+            [r["stream_status"] for r in (a, b, c)],
+            ["verified", "verified", "over-limit"],
+        )
+        self.assertEqual(
+            [r["status"] for r in (a, b, c)], ["verified", "no-plan", "no-plan"]
+        )
+        self.assertEqual(a["arena_bytes"], "50")
+        self.assertNotEqual(a["pack_sha256"], a["stream_pack_sha256"])
+        self.assertEqual(b["output_sha256"], "")
+        self.assertEqual(b["stream_output_sha256"], self.row["output_sha256"])
+        self.assertEqual(c["stream_arena_bytes"], "35")
+        self.assertEqual(c["pressure"], "layout")
+        self.assertEqual(self.execute.call_count, 4)
+        self.assertEqual(self.compile.call_count, 6)
+
+    def test_unavailable_stream_and_input_pressure(self):
+        self.args.stream = True
+        self.args.limits = [8, 7]
+        budgets.run(self.args)
+        with self.args.csv.open() as f:
+            a, b = csv.DictReader(f)
+        self.assertEqual(a["stream_status"], "unsupported")
+        self.assertEqual(b["stream_pack_sha256"], "")
+        self.assertEqual(a["pressure"], "input-equals-limit")
+        self.assertEqual(b["pressure"], "input-exceeds-limit")
+        self.assertEqual(a["input_bytes"], "8")
+        self.assertEqual(a["largest_output_bytes"], "3")
+        self.assertEqual(self.compile.call_count, 4)
+        io = {"input_bytes": 1, "outputs": [{"bytes": 7}, {"bytes": 5}]}
+        self.assertEqual(budgets.pressure(6, io), "largest-output-exceeds-limit")
+        self.assertEqual(budgets.pressure(7, io), "largest-output-equals-limit")
+        self.assertEqual(budgets.pressure(8, io), "layout")
+
+    def test_interface_drift_aborts_before_host_replay(self):
+        self.enable_stream()
+
+        def compile_with_drift(*args, **kwargs):
+            pack, meta, report = self.make_pack(*args, **kwargs)
+            if args[3] == mode:
+                meta.update(drift)
+            return pack, meta, report
+
+        self.compile.side_effect = compile_with_drift
+        for mode, drift, message in [
+            ("stream", {"streams_input": False}, "input mode"),
+            ("budget", {"input_bytes": 16}, "input_bytes"),
+            (
+                "small",
+                {"outputs": [{"bytes": 3, "element_bytes": 1, "exponent": -4}]},
+                "outputs",
+            ),
+            ("full", {"rounding": "HalfUp"}, "rounding"),
+            ("full", {"stateful": True}, "stateful"),
+            ("stream", {"outputs": [{"bytes": 2}]}, "catalog"),
+        ]:
+            with self.subTest(mode=mode, drift=drift):
+                with self.assertRaisesRegex(ValueError, message):
+                    budgets.run(self.args)
+                self.assertFalse(self.args.csv.exists())
 
     def test_compare_against_fixed_reference_sizes(self):
         self.args.percent = [75]

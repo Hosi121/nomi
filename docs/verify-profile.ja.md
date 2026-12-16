@@ -116,6 +116,7 @@ python3 tools/verify_budgets.py "$espdl" --chip p4 --filter pp_ocr --bytes 41943
 
 ```sh
 python3 tools/verify_budgets.py "$espdl" --baseline "$b/budgets.csv" --csv "$b/after.csv"
+python3 tools/verify_budgets.py "$espdl" --baseline "$b/budgets.csv" --stream --csv "$b/rows.csv"
 ```
 
 `anchor_bytes` と `anchor_host_sha256` が上限計算の基準を示す。比較結果を次の基準に渡しても初回の値を引き継ぐ。
@@ -124,8 +125,10 @@ python3 tools/verify_budgets.py "$espdl" --baseline "$b/budgets.csv" --csv "$b/a
 出力が異なる場合や変換器が異常終了した場合は CSV を作成しない。
 
 * `verified` はホスト上で検証を通った配置、`no-plan` は現在の探索で上限内の配置を見つけられなかった条件を示す。
+* `pressure` は `no-plan` の調査用。入力または最大の単一出力が上限を超えると `-exceeds-limit`、同じなら `-equals-limit`、どちらも小さければ `layout` と記す。複数の出力は領域を共有できるため、論理出力の合計を必要容量の下限には使わない。
+* `--stream` は行単位で入力を読めるカタログのモデルを追加で調べる。通常入力の `status` はそのまま残す。`stream_status` は上限内を `verified`、超過を `over-limit`、未対応を `unsupported`、オプション省略時を `not-requested` とする。超過しても検証済みの容量とハッシュを `stream_*` に記録する。`additional` は行入力だけが上限内に収まった件数。
 * `arena_bytes` と `live_bytes` の差は、同時に必要な領域を超えて確保したバイト数。パック自体の容量は `pack_bytes` に別記する。
-* `conv_macs` と `full_conv_macs` の差で、分割による畳み込みの再計算量を調べられる。画像外のパディングや SIMD の余分なレーンは数えない。
+* `conv_macs` と `full_conv_macs` の差で、分割による畳み込みの再計算量を調べられる。画像外のパディングや SIMD の余分なレーンは数えない。端末への集計は通常入力で上限内に収まり、`full_conv_macs` が正の全件について、増減率の中央値と最大値を示す。
 * 速度とゲストでの一致は、候補行の `limit_bytes` を上の `--max-arena-bytes` に渡して確かめる。
 
 ### 長時間の推論とタスクウォッチドッグ
