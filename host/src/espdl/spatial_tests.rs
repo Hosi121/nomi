@@ -4,6 +4,106 @@ use super::{PlanMode, compile_graph};
 use nomi::qgraph::Model;
 
 #[test]
+fn transposed_matrix_panels_preserve_each_head_and_observable_views() {
+    use nomi::qgraph::Op;
+    let sizes = |dims: &[i64]| {
+        dims.iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let split = sizes(&[1, 2, 128, 8, 16]);
+    let flat = sizes(&[1, 2, 128, 128]);
+    let transpose = |x, y| {
+        node(
+            "Transpose",
+            &[x],
+            y,
+            &[("perm", Attr::Ints(vec![0, 1, 3, 2]))],
+        )
+    };
+    let matmul = |x, b, y, layout: &str| {
+        node(
+            "MatMul",
+            &[x, b],
+            y,
+            &[
+                ("activation", Attr::Text("Linear".into())),
+                ("input1_layout", Attr::Text(layout.into())),
+            ],
+        )
+    };
+    let mut g = graph(
+        &[1, 2, 16, 128],
+        vec![
+            transpose("x", "q"),
+            matmul("q", "x", "scores", "native_kn"),
+            transpose("scores", "t"),
+            node("Reshape", &["t", "s"], "split", &[]),
+            node(
+                "Transpose",
+                &["split"],
+                "packed",
+                &[("perm", Attr::Ints(vec![0, 1, -2, -3, -1]))],
+            ),
+            node("Reshape", &["packed", "f"], "w", &[]),
+            matmul("x", "w", "y", "packed"),
+        ],
+        &["y"],
+    );
+    for (name, raw) in [("s", &split), ("f", &flat)] {
+        g.constants.insert(
+            name.into(),
+            Tensor {
+                dtype: 7,
+                dims: vec![raw.len() / 8],
+                exp: vec![0],
+                raw,
+            },
+        );
+    }
+    for v in g.vals.values_mut() {
+        v.exp = -6;
+    }
+    let input: Vec<_> = (0..4096)
+        .map(|i| ((i * 13 + i / 3 + i / 17) % 39 - 19) as i8)
+        .collect();
+    for chip in ["s3", "p4"] {
+        let has_panel = |model: &Model<'_>| {
+            model.operations().any(|op| {
+                matches!(
+                    op,
+                    Ok(Op::Copy {
+                        dims: [1, _, 8, 128, 16],
+                        read: [_, _, _, 1, 128],
+                        ..
+                    })
+                )
+            })
+        };
+        let bytes = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+        let full = Model::load(&bytes).unwrap();
+        assert!(has_panel(&full));
+        let result = run(&full, &input);
+        assert_ne!(result[0][..2048], result[0][2048..]);
+        let bytes = compile_graph(g.clone(), chip, PlanMode::Budget(48 * 1024), None).unwrap();
+        let tiled = Model::load(&bytes).unwrap();
+        assert!(has_panel(&tiled));
+        assert!(tiled.arena_bytes() < full.arena_bytes());
+        assert_eq!(run(&tiled, &input), result);
+        for name in ["t", "split", "packed"] {
+            let mut exported = g.clone();
+            exported.outputs.push(name.into());
+            let bytes = compile_graph(exported, chip, PlanMode::Full, None).unwrap();
+            let explicit = Model::load(&bytes).unwrap();
+            assert!(!has_panel(&explicit));
+            assert_eq!(run(&explicit, &input)[0], result[0]);
+        }
+    }
+    g.vals.get_mut("split").unwrap().exp -= 1;
+    assert!(compile_graph(g, "p4", PlanMode::Full, None).is_err());
+}
+
+#[test]
 fn nearest_concat_can_feed_multiple_private_projections_with_a_channel_tail() {
     use nomi::qgraph::Op;
     let sizes: Vec<u8> = [1i64, 16, 6, 10]

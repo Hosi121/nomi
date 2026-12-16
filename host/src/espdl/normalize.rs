@@ -3,6 +3,69 @@ use super::reader::{Attr, Graph, Node};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 
+/// Compose a matrix transpose with the exporter's 16-column packing.
+/// The two reshapes do not change byte order. Each group of 16 rows of
+/// the original input can be transposed straight into a complete panel.
+pub(super) fn pack_transposes(
+    g: &mut Graph<'_>,
+    shapes: &HashMap<String, Vec<usize>>,
+) -> Result<()> {
+    let perm = |n: &Node| {
+        let axes = n.ints("perm")?;
+        axes.iter()
+            .map(|&i| super::axis(i, axes.len()))
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut uses = HashMap::new();
+    for input in g.nodes.iter().flat_map(|n| &n.ins).chain(&g.outputs) {
+        *uses.entry(input.as_str()).or_insert(0) += 1;
+    }
+    let mut folds = vec![];
+    for (i, chain) in g.nodes.windows(4).enumerate() {
+        let [first, split, pack, last] = chain else {
+            unreachable!()
+        };
+        if first.op != "Transpose"
+            || split.op != "Reshape"
+            || pack.op != "Transpose"
+            || last.op != "Reshape"
+            || perm(first)? != [0, 1, 3, 2]
+            || perm(pack)? != [0, 1, 3, 2, 4]
+            || !chain.windows(2).all(|p| {
+                p[0].outs.len() == 1
+                    && p[0].outs[0] == p[1].ins[0]
+                    && uses[p[0].outs[0].as_str()] == 1
+            })
+        {
+            continue;
+        }
+        let x = &first.ins[0];
+        let &[1, heads, rows, cols] = shapes[x].as_slice() else {
+            continue;
+        };
+        if rows.is_multiple_of(16)
+            && cols.is_multiple_of(4)
+            && shapes[&split.outs[0]] == [1, heads, cols, rows / 16, 16]
+            && shapes[&last.outs[0]] == [1, heads, cols, rows]
+            && g.vals[x].dtype == 3
+            && chain.iter().all(|n| {
+                let output = &g.vals[&n.outs[0]];
+                output.dtype == 3 && output.exp == g.vals[x].exp
+            })
+        {
+            folds.push(i);
+        }
+    }
+    for i in folds.into_iter().rev() {
+        let src = g.nodes[i].ins[0].clone();
+        let n = &mut g.nodes[i + 3];
+        n.op = "PackTranspose".into();
+        n.ins = vec![src];
+        g.nodes.drain(i..i + 3);
+    }
+    Ok(())
+}
+
 /// Several branches may widen one INT8 tensor before reducing it. Share
 /// identical INT16 conversions and delay the other exponents until needed.
 /// Only cross reductions of this same group, never a producer dependency.

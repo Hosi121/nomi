@@ -952,6 +952,20 @@ impl Compiler<'_> {
             "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" => {
                 self.add_copy(&mut ops, (x, y), &[elems(&shape)?], &[1], &[1], (0, 0))?
             }
+            "PackTranspose" => {
+                let [1, heads, rows, cols] = shape[..] else {
+                    bail!("expected batched matrices")
+                };
+                let dims = [heads, rows / 16, cols, 16];
+                self.add_copy(
+                    &mut ops,
+                    (x, y),
+                    &dims,
+                    &[rows * cols, 16 * cols, 1, cols],
+                    &strides(&dims)?,
+                    (0, 0),
+                )?;
+            }
             "Transpose" => {
                 let s = strides(&shape)?;
                 let p = n
@@ -1143,6 +1157,7 @@ fn compile_layout<'a>(
         "quantized pack outputs must be INT8 or INT16"
     );
     let mut shapes = shape::infer(&g)?;
+    normalize::pack_transposes(&mut g, &shapes)?;
     temporal::trim(&mut g, &mut shapes)?;
     normalize::fold_sigmoid_products(&mut g)?;
     if small {

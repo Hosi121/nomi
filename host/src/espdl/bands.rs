@@ -393,6 +393,39 @@ impl Map {
             {
                 Axis::Same
             }
+            // Batched attention uses a complete matrix per head. MatMul
+            // derives its batch count from the lengths of the three spans.
+            [Op::MatMul { m, k, n, .. }]
+                if same
+                    && h > 1
+                    && m.checked_mul(*k) == Some(maps[self.inputs[0]].pitch)
+                    && k.checked_mul(*n) == Some(maps[self.inputs[1]].pitch)
+                    && m.checked_mul(*n) == Some(self.pitch) =>
+            {
+                Axis::Same
+            }
+            [
+                Op::Copy {
+                    dims: [1, heads, panels, cols, 16],
+                    read: [_, input, panel, 1, stride],
+                    write: [_, output, step, 16, 1],
+                    from: 0,
+                    to: 0,
+                    ..
+                },
+            ] if same
+                && h > 1
+                && *heads == h
+                && cols == stride
+                && cols.checked_mul(16) == Some(*panel)
+                && panel == step
+                && panels.checked_mul(*panel) == Some(self.pitch)
+                && *input == self.pitch
+                && *output == self.pitch
+                && maps[self.inputs[0]].pitch == self.pitch =>
+            {
+                Axis::Same
+            }
             [Op::Mul { left, right, .. }] if same && left.len == right.len => Axis::Same,
             [Op::Upsample2x { hwc, .. }]
                 if inputs_have(hwc[0]) && hwc[0].checked_mul(2) == Some(h) =>
@@ -481,6 +514,8 @@ impl Map {
                 if let Axis::Pad { top, .. } = self.axis {
                     dims[2] = rows.len();
                     *to = (rows.lo + top - out.lo) * self.pitch + *to % self.pitch;
+                } else if dims[1] > 1 {
+                    dims[1] = rows.len();
                 } else {
                     dims[3] = dims[3] / self.height * rows.len();
                 }
@@ -1266,6 +1301,12 @@ impl Graph {
                     buffers[index] = saved;
                     local[index] = false;
                 }
+                // One attention head may be much larger than an image band.
+                let step = if matches!(map.ops.as_slice(), [Op::MatMul { .. }]) {
+                    1
+                } else {
+                    step
+                };
                 for lo in (range.lo..range.hi).step_by(step as usize) {
                     let wanted = Rows {
                         lo,
