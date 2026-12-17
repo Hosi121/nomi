@@ -1231,9 +1231,7 @@ mod tests {
     fn scaled_three_by_two_pool_preserves_every_signed_sum() {
         use crate::qgraph::{third_of_six, wide::round_f32};
         for sum in 6 * i32::from(i16::MIN)..=6 * i32::from(i16::MAX) {
-            let v = third_of_six(2, 1, |i| {
-                sum.div_euclid(6) + i32::from((i as i32) < sum.rem_euclid(6))
-            });
+            let v = third_of_six(|i| sum.div_euclid(6) + i32::from((i as i32) < sum.rem_euclid(6)));
             let expected = sum as f32 * (1. / 3.);
             for mode in [Rounding::HalfEven, Rounding::HalfUp] {
                 assert_eq!(v.clamp(-32768, 32767) as i16, round_f32(expected, mode));

@@ -987,9 +987,27 @@ fn average_value(sum: f32, factor: f32, rounding: Rounding) -> i8 {
 // stays within 0.01 of the exact quotient, which is always at least 1/6
 // from a half-integer. Both rounding modes therefore pick this integer.
 #[inline]
-fn third_of_six(row: usize, pixel: usize, at: impl Fn(usize) -> i32) -> i32 {
-    let sum = at(0) + at(pixel) + at(row) + at(row + pixel) + at(2 * row) + at(2 * row + pixel);
+fn third_of_six(at: impl Fn(usize) -> i32) -> i32 {
+    let sum = at(0) + at(1) + at(2) + at(3) + at(4) + at(5);
     (sum + if sum < 0 { -1 } else { 1 }) / 3
+}
+
+// Check each tap's entire channel range once. Keep a small loop independent
+// of the general pooling kernel and the target's executor dispatch.
+#[inline(never)]
+fn pool_thirds<T: Copy>(
+    input: &[T],
+    row: usize,
+    pixel: usize,
+    out: &mut [T],
+    decode: impl Fn(T) -> i32,
+    encode: impl Fn(i32) -> T,
+) {
+    let taps = [0, pixel, row, row + pixel, 2 * row, 2 * row + pixel]
+        .map(|offset| &input[offset..][..out.len()]);
+    for (ch, o) in out.iter_mut().enumerate() {
+        *o = encode(third_of_six(|tap| decode(taps[tap][ch])));
+    }
 }
 
 // Share the reduction loop across serial and parallel executor instantiations.
@@ -1891,11 +1909,9 @@ impl Op {
                             continue;
                         }
                         if [kh, kw] == [3, 2] && factor == 1. / 3. {
-                            for (ch, o) in pixel.iter_mut().enumerate() {
-                                let value =
-                                    third_of_six(w * c, c, |d| i32::from(x[start + ch + d]));
-                                *o = value.clamp(-128, 127) as i8;
-                            }
+                            pool_thirds(&x[start..], w * c, c, pixel, i32::from, |v| {
+                                v.clamp(-128, 127) as i8
+                            });
                             continue;
                         }
                         if [kh, kw] == [2, 2] && factor == 0.25 {

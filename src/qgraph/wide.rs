@@ -839,7 +839,14 @@ impl WideOp {
                 }
                 // A single output pixel can reduce hundreds of frames.
                 // Split its channels, keeping each reduction in one task.
-                let lanes = if c.is_multiple_of(8) { 8 } else { 1 };
+                let thirds = [kh, kw] == [3, 2] && factor == 1. / 3.;
+                let lanes = if thirds && ow * oh > 1 {
+                    c
+                } else if c.is_multiple_of(8) {
+                    8
+                } else {
+                    1
+                };
                 let area = kh * kw;
                 executor.run(
                     backend,
@@ -850,14 +857,15 @@ impl WideOp {
                             let i = (start + block) * lanes;
                             let pos = i / c;
                             let first = ((pos / ow * sy) * w + pos % ow * sx) * c + i % c;
-                            if [kh, kw] == [3, 2] && factor == 1. / 3. {
-                                for (ch, o) in dst.chunks_exact_mut(2).enumerate() {
-                                    let value = super::third_of_six(w * c, c, |d| {
-                                        i32::from(sample(input, first + ch + d))
-                                    });
-                                    let v = value.clamp(-32768, 32767) as i16;
-                                    o.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
-                                }
+                            if thirds {
+                                super::pool_thirds(
+                                    &input.as_chunks::<2>().0[first..],
+                                    w * c,
+                                    c,
+                                    bytemuck::cast_slice_mut(dst),
+                                    |v| i32::from(i16::from_le_bytes(v)),
+                                    |v| (v.clamp(-32768, 32767) as i16).to_le_bytes(),
+                                );
                                 continue;
                             }
                             let mut sums = super::Aligned([0i64; 8]);
