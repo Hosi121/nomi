@@ -318,10 +318,11 @@ unsafe extern "C" {
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum_s16(
         totals: *mut i64,
-        factors: *const i16,
+        high: *const i16,
         values: *const i8,
         stride: usize,
         rows: usize,
+        low: *const i16,
     );
     fn nomi_dot_s8(x: *const u8, w: *const u8, tiles: usize) -> i32;
     fn nomi_mac16(scratch: *mut u32, x: *const i8, w: *const i8, tiles: usize);
@@ -416,30 +417,20 @@ fn weighted_sums16(
     if used >= 1 << 30 {
         return false;
     }
-    let mut upper = Buffer(MaybeUninit::<[i64; 8]>::uninit());
     for (i, group) in totals.chunks_exact_mut(8).enumerate() {
         let x = values[i * step..].as_ptr();
-        // The final vector ends inside the final full row. Both calls
-        // write exactly eight lanes to aligned, disjoint buffers.
-        let high_lanes = unsafe {
+        // Both passes stay inside the final full row. The high sums are
+        // shifted in place in this aligned group of eight before adding
+        // the low products. Even 64 * 2^30 * 2^15 fits in each i64.
+        unsafe {
             nomi_weighted_sum_s16(
                 group.as_mut_ptr(),
-                low.0.as_ptr().cast(),
-                x,
-                pitch,
-                factors.len(),
-            );
-            nomi_weighted_sum_s16(
-                upper.0.as_mut_ptr().cast(),
                 high.0.as_ptr().cast(),
                 x,
                 pitch,
                 factors.len(),
+                low.0.as_ptr().cast(),
             );
-            upper.0.assume_init_ref()
-        };
-        for (v, &u) in group.iter_mut().zip(high_lanes) {
-            *v += u << 16;
         }
     }
     true

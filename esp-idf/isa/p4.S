@@ -339,8 +339,13 @@ nomi_split_weights:
     .global nomi_weighted_sum_s16
     .type nomi_weighted_sum_s16, @function
 nomi_weighted_sum_s16:
+    // Project the high halfwords first. Keep the value cursor and
+    // row count for the low halfword pass over the same rows.
+    mv a6, a2
+    mv a7, a4
     andi t3, a4, 4
     esp.zero.qacc
+.Lvalues_pass:
     li t4, 16
     beq a3, t4, .Lvalues_contiguous
     srli a4, a4, 3
@@ -362,7 +367,34 @@ nomi_weighted_sum_s16:
     esp.st.qacc.l.l.128.ip a0, 16
     esp.st.qacc.l.h.128.ip a0, 16
     esp.st.qacc.h.l.128.ip a0, 16
-    esp.st.qacc.h.h.128.ip a0, 0
+    esp.st.qacc.h.h.128.ip a0, -48
+    beqz a5, .Lvalues_done
+    // Split four 64-bit sums into even and odd halfwords. For
+    // [a,b,c,d], keep [a,c] and interleave [0,b] ahead of them.
+    // This shifts each lane left 16 with no saturation or rounding.
+    .rept 2
+        esp.vld.128.ip q0, a0, 16
+        esp.vld.128.ip q1, a0, -16
+        esp.vunzip.16 q0, q1
+        esp.zero.q q2
+        esp.vunzip.16 q1, q2
+        esp.zero.q q2
+        esp.vzip.16 q2, q1
+        esp.vzip.16 q2, q0
+        esp.vst.128.ip q2, a0, 16
+        esp.vst.128.ip q0, a0, 16
+    .endr
+    addi a0, a0, -64
+    esp.ld.qacc.l.l.128.ip a0, 16
+    esp.ld.qacc.l.h.128.ip a0, 16
+    esp.ld.qacc.h.l.128.ip a0, 16
+    esp.ld.qacc.h.h.128.ip a0, -48
+    mv a1, a5
+    li a5, 0
+    mv a2, a6
+    mv a4, a7
+    j .Lvalues_pass
+.Lvalues_done:
     ret
 // Consecutive 16-byte rows can feed the next load through the MAC.
 .Lvalues_contiguous:

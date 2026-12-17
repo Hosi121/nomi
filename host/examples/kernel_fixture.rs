@@ -759,7 +759,7 @@ impl Cases {
         }
     }
 
-    fn byte_attention(&mut self) {
+    fn attention(&mut self) {
         let exp = (0..2048)
             .map(|i| (-(i as f32) / 64.).exp())
             .collect::<Vec<_>>();
@@ -792,6 +792,42 @@ impl Cases {
                 value_scale: 1. / 64.,
                 output_scale: 128.,
             }));
+        }
+        // Compare the contiguous and strided value kernels to the host.
+        // The 44-row case is the tail of a 300-token decoder. At 141,
+        // the last 13 rows exercise the scalar remainder after 12 SIMD rows.
+        for tokens in [8, 12, 44, 64, 141] {
+            for blocked in [false, true] {
+                let qkv = core::array::from_fn(|_| self.region(tokens * 48, 0));
+                let dst = self.region(tokens * 48, 0);
+                if tokens == 64 {
+                    // All scores equal one before conversion to Q29.
+                    // Large totals of both signs must survive the shift.
+                    self.data(qkv[0]).fill(0);
+                    for (i, v) in self.data(qkv[2]).chunks_exact_mut(2).enumerate() {
+                        let x = if i % 2 == 0 { i16::MIN } else { i16::MAX };
+                        v.copy_from_slice(&x.to_le_bytes());
+                    }
+                }
+                let op = Attention {
+                    qkv,
+                    dst,
+                    heads: 1,
+                    width: 24,
+                    wide: true,
+                    exp_table,
+                    score_table,
+                    index_shift: 18,
+                    logit_scale: 1. / 536870912.,
+                    value_scale: 1. / 8192.,
+                    output_scale: 4096.,
+                };
+                self.push(if blocked {
+                    Op::BlockedAttention(op)
+                } else {
+                    Op::Attention(op)
+                });
+            }
         }
     }
 
@@ -833,7 +869,7 @@ fn cases(even: bool) -> Cases {
     cases.projections();
     cases.projection_strips(even);
     if even {
-        cases.byte_attention();
+        cases.attention();
     }
     cases.interleaves();
     cases.bilinear();

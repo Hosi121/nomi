@@ -203,7 +203,7 @@ python3 "$v" compare "$b/before" "$b/candidate"
 - 1画素の全結合層の2コア分割、S3の20ビット累積値を退避する間隔、最後の短い区間
 - 双線形補間の境界、INT8・INT16 の LayerNorm の定数行、丸めの中間値、二乗和の40ビット境界
 
-P4 では Attention の係数がゼロになる位置と最後のタイルの長さを変えた 21 演算を加え、合計 561 演算になる。各出力の前後にガード領域を設け、入力やガード領域を含む作業領域全体を最終出力として照合する。
+P4 では Attention の係数がゼロになる位置を変えた INT8 の 21 演算と、入力の配置や最後のタイルの長さを変えた INT16 の 10 演算を加え、合計 571 演算になる。各出力の前後にガード領域を設け、入力やガード領域を含む作業領域全体を最終出力として照合する。
 
 ```sh
 cargo run --locked -p nomi-host --example kernel_fixture -- "$chip" "$b/cases"
@@ -212,6 +212,15 @@ python3 "$v" run "$chip" "$b/cases/model.q8" "$nomi" "$b/guard" \
 ```
 
 追加の検査には出力先を変え、`--input` を `--pattern edges` または `--pattern random` に置き換える。失敗した演算は同じ入力に `--op 番号` を付けて切り出せる。比較先はホストのポータブル実装。対象は出力の一致と範囲外の書き込みで、実モデルの性能評価からは除外する。
+
+P4 の INT16 Attention で桁上がりや符号を調べるときは、[PIE 単体検査](../tests/pie/main/attention.c)を使う。FP32 への変換前に、値ベクトルと係数の積和を 64 ビット整数で直接照合する。8〜64 行の 15 通り、行間隔 8 通り、境界値を含む 3 種類のデータについて、8 レーンずつ計 2,880 個を比較する。
+
+```sh
+out=$(mktemp -d)
+idf.py -C tests/pie -B "$out/build" -D IDF_TARGET=esp32p4 -D SDKCONFIG="$out/sdkconfig" build merge-bin
+python3 tools/check_qemu.py "$out/build" --esp-emu esp-emu --chip esp32p4 \
+  --marker 'nomi: PIE attention PASS' --fail-on-reset
+```
 
 ### 正しさをどこまで確かめたか
 
