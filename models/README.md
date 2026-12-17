@@ -1,16 +1,25 @@
 # Run an SD model
 
-From the repository root, prepare a checkpoint and input on your computer, then run the Rust adapter and compare its output with the independent reference. Each recipe below uses `target/` for downloads and results. The same files work with the [ESP-IDF SD runner](../examples/model-sd/README.md).
+Run these commands from the repository root with Rust, Cargo and Python 3.11+. Install the Python packages for the model you choose in a virtual environment. Start with [Depth Anything](#depth-anything-v2-small) for a complete host check, then run the same files in the [ESP-EMU SD example](../examples/model-sd/README.md).
+
+Each request has its own directory under `target/`. Preparation writes `model.bin`, `input.bin` and, for inference, an independent reference. The Rust runner writes `output.bin`. Verify that file before using it as the expected output for [SD profiling](../docs/profile-sd.ja.md). The host option `--psram-mib` selects the memory budget the adapter uses for planning.
+
+To save disk space, the cache examples share one read-only `model.bin` per model through relative symbolic links. Use fresh subdirectories when preparing a different checkpoint. Keep the parent directory in place until the runs finish.
 
 ## Depth Anything V2 Small
 
-Use PyTorch, Transformers, safetensors, NumPy, Pillow and scikit-image. The example produces a relative depth for each source pixel. Add `--variant indoor` (20 m) or `--variant outdoor` (80 m) for metric depth. Network dimensions must be multiples of 14, up to 518.
+The example uses the scikit-image astronaut photograph. The adapter reads **512×512 RGB**, resizes it to **518×518** for the network and writes **512×512 relative depth** as little-endian FP32 values. Set both dimensions explicitly. The preparation script defaults to a smaller test image.
 
 ```sh
+python3 -m pip install torch transformers==5.2.0 safetensors numpy pillow scikit-image
 python3 models/depth/prepare.py --dir target/depth --source-size 512 512 --net-size 518 518
-cargo run --release --manifest-path models/runner/Cargo.toml --features depth -- --psram-mib 8 target/depth
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features depth -- --psram-mib 8 target/depth
 python3 models/depth/compare.py target/depth
 ```
+
+Look for `"passed": true`. The check compares all 262,144 pixels with Transformers using `atol=1e-4` and `rtol=1e-4`. Use `--psram-mib 32` for the P4 memory plan. [Run the same request on two emulated cores](../examples/model-sd/README.md#build-and-run)
+
+For your own photo, pass `--image FILE`. Both size options take width then height. Network dimensions must be multiples of 14 up to 518. For metric depth choose `--variant indoor` (20 m) or `--variant outdoor` (80 m) and a separate `--dir` for each checkpoint.
 
 ## FastSAM-s
 
@@ -23,7 +32,7 @@ mkdir -p "$src"
 curl -fL https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-s.pt -o "$src/FastSAM-s.pt"
 curl -fL https://raw.githubusercontent.com/ultralytics/ultralytics/v8.3.175/ultralytics/assets/bus.jpg -o "$src/bus.jpg"
 python3 models/sam/prepare.py "$src/FastSAM-s.pt" "$src/bus.jpg" "$d" --side 640 --point 120 340 --point 320 220
-cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- sam "$d"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features sam -- sam "$d"
 cmp "$d/reference.bin" "$d/output.bin"
 ```
 
@@ -59,14 +68,14 @@ pair of points.
 enc="$d/encode"
 replay="$d/replay"
 mkdir -p "$enc" "$replay"
-cp "$d/model.bin" "$enc/"
-cp "$d/model.bin" "$replay/"
+ln -s ../model.bin "$enc/model.bin"
+ln -s ../model.bin "$replay/model.bin"
 python3 models/sam/cache.py encode "$d/input.bin" "$enc/input.bin"
-cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- sam "$enc"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features sam -- sam "$enc"
 cp "$enc/output.bin" "$replay/cache.bin"
 python3 models/sam/cache.py verify "$replay/cache.bin" "$d/input.bin" "$src/FastSAM-s.pt"
 python3 models/sam/cache.py decode "$replay/cache.bin" "$replay/input.bin" --point 120 340 --point 320 220
-cargo run --release --manifest-path models/runner/Cargo.toml --features sam -- sam "$replay"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features sam -- sam "$replay"
 cmp "$d/output.bin" "$replay/output.bin"
 ```
 
@@ -75,7 +84,9 @@ reads only `input.bin` and `cache.bin`. See the [image reuse comparison](../docs
 
 ## EfficientSAM-Ti and S
 
-Use Git, PyTorch, NumPy and OpenCV. Each point or box query returns three masks and FP32 quality scores. Encoder sides range from 64 to 1024 in steps of 16. Reuse the embedding for the same image and checkpoint with `models/promptsam/cache.py encode` and `decode`.
+Use Git, PyTorch, NumPy and OpenCV. This example uses EfficientSAM-Ti, a **160×90** view of the dogs photograph and a **256×256** encoder input. The three queries use coordinates in the 160×90 image. Each returns three masks and three FP32 quality scores. Encoder sides range from 64 to 1024 in steps of 16.
+
+### Run all three queries from RGB
 
 ```sh
 src=target/efficient-sam-upstream
@@ -83,43 +94,51 @@ d=target/promptsam-run
 git clone --filter=blob:none --no-checkout https://github.com/yformer/EfficientSAM.git "$src"
 git -C "$src" sparse-checkout set --no-cone '/efficient_sam/' '/weights/efficient_sam_vitt.pt' '/figs/examples/dogs.jpg'
 git -C "$src" checkout d525f622e6f640acf5a0fc37c7ca1f243da5bde0
-python3 models/promptsam/prepare.py "$src" "$src/weights/efficient_sam_vitt.pt" "$src/figs/examples/dogs.jpg" "$d"
-cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$d"
+queries='[[[78,50,1],[82,59,1]],[[92,57,1],[78,52,0]],[[85,35,2],[115,86,3]]]'
+python3 models/promptsam/prepare.py "$src" "$src/weights/efficient_sam_vitt.pt" "$src/figs/examples/dogs.jpg" "$d" \
+  --size 160 90 --side 256 --queries "$queries"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$d"
 python3 models/promptsam/verify.py "$d/input.bin" "$d/reference.bin" "$d/output.bin"
 ```
 
-If you have all prompts at once, use `Predictor::predict_many` or the default
-`cache.py decode` to share work within each batch. For interactive use, call
-`Predictor::reserve_reuse(bytes)` once and then call `predict` for each click.
-The predictor keeps three image projections if they fit and uses the remaining
-budget for decoder weights. The first prediction fills the cache. Keep the
-checkpoint unchanged and allow room for the usual working set in addition to
-the returned allocation size. Reuse defaults to zero. Pass zero to release it.
+### Run a batch from a saved embedding
+
+Continue in the same shell. First encode the image once, then pass the saved embedding and all three queries to `cache.py decode`. It embeds the features in `batch/input.bin`. The [SD benchmark](../docs/profile-sd.ja.md#画像の保存にかかる時間と再利用の効果) for the cached batch times only the request in `batch/`. The encoder runs separately.
+
+```sh
+enc="$d/encode"
+batch="$d/batch"
+mkdir -p "$enc" "$batch"
+ln -s ../model.bin "$enc/model.bin"
+ln -s ../model.bin "$batch/model.bin"
+python3 models/promptsam/cache.py encode "$d/input.bin" "$enc/input.bin"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$enc"
+python3 models/promptsam/cache.py decode "$enc/output.bin" "$queries" "$batch/input.bin"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$batch"
+cmp "$d/output.bin" "$batch/output.bin"
+python3 models/promptsam/verify.py "$batch/input.bin" "$d/reference.bin" "$batch/output.bin"
+```
+
+### Answer one query at a time
 
 Replay the three example queries one at a time with and without 4 MiB of extra
 RAM. Each response is written before the following query is read. Both runs
 must match the original, batched output.
 
 ```sh
-enc="$d/encode"
-mkdir -p "$enc"
-cp "$d/model.bin" "$enc/"
-python3 models/promptsam/cache.py encode "$d/input.bin" "$enc/input.bin"
-cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$enc"
-queries='[[[78,50,1],[82,59,1]],[[92,57,1],[78,52,0]],[[85,35,2],[115,86,3]]]'
 for bytes in 0 4194304; do
   run="$d/clicks-$bytes"
   mkdir -p "$run"
-  cp "$d/model.bin" "$run/"
+  ln -s ../model.bin "$run/model.bin"
   python3 models/promptsam/cache.py decode "$enc/output.bin" "$queries" "$run/input.bin" \
     --interactive --reuse-bytes "$bytes"
-  cargo run --release --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$run"
+  cargo run --release --locked --manifest-path models/runner/Cargo.toml --features promptsam -- promptsam "$run"
   cmp "$d/output.bin" "$run/output.bin"
   python3 models/promptsam/verify.py "$run/input.bin" "$d/reference.bin" "$run/output.bin"
 done
 ```
 
-To compare the first response with later ones, follow the [per-query timing guide](../docs/profile-sd.ja.md#同じ画像に続けて指示したときの応答時間).
+In Rust, use `Predictor::predict_many` when all queries are known. For interactive input, call `Predictor::reserve_reuse(bytes)` once and `predict` for each click. The first prediction caches three image projections if they fit and uses the remaining budget for decoder weights. Keep the checkpoint unchanged and leave room for the working set in addition to the returned allocation size. The default budget is zero. Pass zero to release it. [Compare first and later responses](../docs/profile-sd.ja.md#同じ画像に続けて指示したときの応答時間)
 
 ## Whisper tiny and tiny.en
 
@@ -130,7 +149,7 @@ python3 -m pip install openai-whisper==20250625 scipy
 python3 models/whisper/prepare.py target/whisper-en
 python3 models/whisper/prepare.py target/whisper-ja --model tiny --language ja
 for d in target/whisper-en target/whisper-ja; do
-  cargo run --release --manifest-path models/runner/Cargo.toml --features whisper -- "$d"
+  cargo run --release --locked --manifest-path models/runner/Cargo.toml --features whisper -- "$d"
   cmp "$d/reference.bin" "$d/output.bin"
 done
 ```
@@ -146,17 +165,59 @@ mkdir -p "$d"
 url=https://huggingface.co/datasets/huggingface/documentation-images/resolve/88a9d47487e2c66f846e4fb9726346cd4858ab41
 curl -fL "$url/coco_sample.png" -o "$d/cats.png"
 python3 models/vilt/prepare.py "$d" "$d/cats.png" 'What animals are these?' 'Is this indoors or outdoors?'
-cargo run --release --manifest-path models/runner/Cargo.toml --features vilt -- "$d"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features vilt -- "$d"
 python3 models/vilt/compare.py "$d/reference.bin" "$d/output.bin"
 ```
 
 ## SmolVLM-256M
 
-Use PyTorch, Transformers, safetensors, Pillow, NumPy and scikit-image. Pass `--image` and `--question` to change the input. Image sides are 64 to 512 in steps of 64. Prompt and generation together must fit 112 tokens, including the image tokens. Use `--encode-only` and `--cache` for follow-up questions. [Lossless archive converter](smolvlm/compact.py)
+The default request uses a 256×256 cat photograph. Supply `--image` and `--question` for your own input. Image sides range from 64 to 512 in steps of 64. The prompt, including image tokens, plus the generation limit must fit 112 tokens.
 
 ```sh
+python3 -m pip install torch==2.10.0 transformers==5.2.0 safetensors pillow numpy scikit-image==0.26.0
 d=target/smolvlm-cat
 python3 models/smolvlm/prepare.py "$d"
-cargo run --release --manifest-path models/runner/Cargo.toml --features smolvlm -- smolvlm "$d"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features smolvlm -- smolvlm "$d"
 python3 models/smolvlm/compare.py "$d"
 ```
+
+### Compare direct and cached captions
+
+Use the same 512×512 coffee image, question and model for both paths. The direct request reads RGB and produces a caption. The encoder produces reusable features. The cached request reads those features from `cache.bin` and answers the question.
+
+The 512×512 comparison uses the `NSMOL001` weight layout from `463bece`. The script below uses that revision only to prepare the first request and pack the shared model. To test the current `NSMOL002` layout, start with a fresh directory, skip `git show` and run `models/smolvlm/prepare.py` in place of `"$d/prepare-rows.py"`. Both layouts support the [lossless archive converter](smolvlm/compact.py).
+
+```sh
+d=target/smolvlm-512
+mkdir -p "$d"
+python3 - "$d/coffee.png" <<'PY'
+import sys
+from PIL import Image
+from skimage.data import coffee
+Image.fromarray(coffee()).save(sys.argv[1])
+PY
+question='What is in this picture? Answer briefly.'
+git show 463bece:models/smolvlm/prepare.py > "$d/prepare-rows.py"
+python3 "$d/prepare-rows.py" "$d/rgb" --model-dir "$d" --image "$d/coffee.png" \
+  --side 512 --question "$question" --limit 22
+python3 models/smolvlm/prepare.py "$d/encode" --model-dir "$d" --image "$d/coffee.png" \
+  --side 512 --encode-only
+for mode in rgb encode; do
+  cargo run --release --locked --manifest-path models/runner/Cargo.toml --features smolvlm -- \
+    --psram-mib 8 smolvlm "$d/$mode"
+done
+python3 models/smolvlm/compare.py "$d/rgb"
+```
+
+Keep `encode/output.bin` in place. The preparation script links it to `cached/cache.bin` and checks that the image used for the Transformers reference matches the saved features.
+
+```sh
+python3 models/smolvlm/prepare.py "$d/cached" --model-dir "$d" --image "$d/coffee.png" \
+  --cache "$d/encode/output.bin" --question "$question" --limit 22
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features smolvlm -- \
+  --psram-mib 8 smolvlm "$d/cached"
+python3 models/smolvlm/compare.py "$d/cached"
+cmp "$d/rgb/output.bin" "$d/cached/output.bin"
+```
+
+Each `compare.py` checks the generated token IDs and text against Transformers and allows an absolute error of `5e-4` for the two highest logits per step. The final `cmp` checks that both Rust requests produced identical bytes. For a different question, prepare a new directory with the same `--cache` and image. [Time the three requests separately](../docs/profile-sd.ja.md#smolvlm-の直接入力と保存済み特徴量を測る)
