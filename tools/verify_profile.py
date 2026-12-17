@@ -992,13 +992,20 @@ def main():
     priority = commands.add_parser("rank", help="rank operator costs across a verified fixed-input catalog")
     priority.add_argument("catalog", type=Path)
     priority.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    impact = commands.add_parser("impact", help="estimate whole-model savings from paired operator replays")
+    impact.add_argument("baseline", type=Path, help="verified whole-model capture before the change")
+    impact.add_argument("--pair", type=Path, nargs=2, action="append", metavar=("BEFORE", "AFTER"),
+                        required=True, help="two --op captures of the same index, repeat for each index")
+    impact.add_argument("--candidate", type=Path, help="check the estimate against the new whole-model capture")
+    impact.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    impact.add_argument("--csv", type=Path, help="new CSV including operators without replays")
     for command in (run, batch, show, diff, pick, tune, matrix):
         command.add_argument("--max-arena-bytes", type=int, help="fail above this Nomi activation arena budget")
         command.add_argument("--max-pack-bytes", type=int, help="maximum bytes in the compiled Nomi pack")
         command.add_argument(
             "--min-worker-stack-bytes", type=int, help="require this much unused stack in dual-core mode"
         )
-    for command in (run, show, diff, vary, priority, matrix):
+    for command in (run, show, diff, vary, priority, matrix, impact):
         command.add_argument("--top", type=int, default=5)
     args = parser.parse_args()
     try:
@@ -1022,6 +1029,11 @@ def main():
             return
         if args.command == "rank":
             rank(args.catalog, args.cores, args.top)
+            return
+        if args.command == "impact":
+            from profile_impact import run_impact
+
+            run_impact(args)
             return
         if args.command == "inputs":
             compare_inputs([load(path) for path in args.reports], args.top)
