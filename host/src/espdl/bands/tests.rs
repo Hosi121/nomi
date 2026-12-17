@@ -65,11 +65,10 @@ fn only_leaf_outputs_can_be_deferred_past_their_siblings() {
     assert_eq!(order, [0, 1, 2, 4, 3]);
 }
 
-#[test]
-fn retaining_a_head_also_keeps_its_repeated_backbone_when_it_fits() {
-    use super::{Graph, Map};
+fn conv(input: usize, channels: u32, pitch: u32, stride: u32) -> super::Map {
+    use super::Map;
     let empty = Span { start: 0, len: 0 };
-    let conv = |input, channels, pitch, stride| Map {
+    Map {
         name: String::new(),
         height: 16,
         pitch,
@@ -93,7 +92,60 @@ fn retaining_a_head_also_keeps_its_repeated_backbone_when_it_fits() {
             stride,
             pad: 0,
         },
+    }
+}
+
+#[test]
+fn one_narrow_band_does_not_limit_an_independent_branch() {
+    use super::{Graph, Map, Order};
+    // Both projections have 16 rows. The larger expansion cannot fit as
+    // a whole but the 512-byte one fits alongside both outputs and input.
+    let graph = Graph {
+        maps: vec![
+            Map {
+                name: "image".into(),
+                height: 16,
+                pitch: 16,
+                ops: vec![],
+                inputs: vec![],
+                axis: Axis::Whole,
+            },
+            conv(0, 16, 256, 1),
+            conv(1, 256, 16, 1),
+            conv(0, 16, 32, 1),
+            conv(3, 32, 16, 1),
+        ],
+        outputs: vec![2, 4],
     };
+    let sliced = [false, true, false, true, false];
+    let limit = 1536;
+    let mut uniform = None;
+    graph
+        .fit_sections(&sliced, limit, Order::Compact, &mut uniform)
+        .unwrap();
+    let uniform = uniform.unwrap();
+    let mut best = None;
+    graph
+        .fit_independent(&sliced, limit, Order::Compact, &mut best)
+        .unwrap();
+    let best = best.unwrap();
+    assert!(best.peak <= limit);
+    assert_eq!(best.program.macs(), uniform.program.macs());
+    assert!(best.program.calls.len() < uniform.program.calls.len());
+    let mut small = best.program.calls.iter().filter_map(|(op, _)| match op {
+        Op::Conv {
+            hwc: [h, _, 32], ..
+        } => Some(*h),
+        _ => None,
+    });
+    assert_eq!(small.next(), Some(16));
+    assert_eq!(small.next(), None);
+}
+
+#[test]
+fn retaining_a_head_also_keeps_its_repeated_backbone_when_it_fits() {
+    use super::{Graph, Map};
+    let empty = Span { start: 0, len: 0 };
     let arm = Span { start: 0, len: 128 };
     let graph = Graph {
         maps: vec![

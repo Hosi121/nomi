@@ -748,6 +748,43 @@ struct Choice {
     sections: Option<Sections>,
 }
 
+impl Choice {
+    fn place_sections(
+        program: Program,
+        buffers: Vec<Option<Buffer>>,
+        limit: u32,
+        order: Order,
+        best: &mut Option<Self>,
+    ) -> bool {
+        if best
+            .as_ref()
+            .is_some_and(|old| old.program.work() <= program.work())
+        {
+            return false;
+        }
+        let sections = Sections::new(&program);
+        let layout = sections.place(&program, limit).or_else(|| {
+            if order == Order::Deferred {
+                None
+            } else {
+                sections.compact(&program, limit)
+            }
+        });
+        let Some((peak, layout)) = layout else {
+            return false;
+        };
+        *best = Some(Self {
+            program,
+            buffers,
+            peak,
+            layout,
+            cache: None,
+            sections: Some(sections),
+        });
+        true
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Order {
     Original,
@@ -775,7 +812,7 @@ impl Graph {
             && self.maps[index].len() < limit
         {
             sliced[index] = false;
-            self.fit_sections(&sliced, limit, Order::OutputsLast, &mut best)?;
+            self.fit_independent(&sliced, limit, Order::OutputsLast, &mut best)?;
         }
         if best.is_some() {
             return Ok(best);
@@ -834,7 +871,7 @@ impl Graph {
                 sliced[i] = false;
             }
         }
-        self.fit_sections(&sliced, limit, Order::Compact, best)
+        self.fit_independent(&sliced, limit, Order::Compact, best)
     }
 
     fn keep_projection(&self, limit: u32, uses: &[usize], best: &mut Option<Choice>) -> Result<()> {
@@ -857,7 +894,7 @@ impl Graph {
             }
         }
         sliced[checkpoint] = false;
-        self.fit_sections(&sliced, limit, Order::SmallOutputsFirst, best)
+        self.fit_independent(&sliced, limit, Order::SmallOutputsFirst, best)
     }
 
     // Slicing all large maps can replay an expensive shared prefix. Raise
@@ -1001,35 +1038,75 @@ impl Graph {
         limit: u32,
         order: Order,
         best: &mut Option<Choice>,
-    ) -> Result<()> {
+    ) -> Result<Option<u32>> {
         for rows in [64, 48, 32, 24, 20, 16, 12, 10, 8, 6, 4, 3, 2, 1] {
             let Some((program, buffers)) = self.schedule(sliced, rows, None, order)? else {
                 break;
             };
-            if best
-                .as_ref()
-                .is_some_and(|old| old.program.work() <= program.work())
+            if Choice::place_sections(program, buffers, limit, order, best) {
+                return Ok(Some(rows));
+            }
+        }
+        Ok(None)
+    }
+
+    // A single congested branch need not force every other branch into
+    // tiny bands. Grow one segment at a time, starting with the largest
+    // convolutions. Keep a wider band only after placing the whole program.
+    fn fit_independent(
+        &self,
+        sliced: &[bool],
+        limit: u32,
+        order: Order,
+        best: &mut Option<Choice>,
+    ) -> Result<()> {
+        let Some(rows) = self.fit_sections(sliced, limit, order, best)? else {
+            return Ok(());
+        };
+        let mut segments = self.segments(sliced, rows, None, order);
+        let mut candidates = Vec::new();
+        for (i, seg) in segments.iter().enumerate() {
+            let map = &self.maps[seg.root];
+            if seg.range.len() <= rows
+                || !map.inputs.iter().any(|&v| sliced[v])
+                || matches!(map.ops.as_slice(), [Op::MatMul { .. }])
             {
                 continue;
             }
-            let sections = Sections::new(&program);
-            let layout = sections.place(&program, limit).or_else(|| {
-                if order == Order::Deferred {
-                    None
-                } else {
-                    sections.compact(&program, limit)
+            let mut work = 0;
+            let mut calls = 0;
+            for (id, requested) in self
+                .requests(sliced, seg.root, seg.range)
+                .into_iter()
+                .enumerate()
+            {
+                if requested.is_some() {
+                    let m = &self.maps[id];
+                    for op in &m.ops {
+                        work += macs(op, m.len());
+                        calls += 1;
+                    }
                 }
-            });
-            if let Some((peak, layout)) = layout {
-                *best = Some(Choice {
-                    program,
-                    buffers,
-                    peak,
-                    layout,
-                    cache: None,
-                    sections: Some(sections),
-                });
-                break;
+            }
+            candidates.push((work, calls, i));
+        }
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        // Bound compilation work independently of the number of layers.
+        for (_, _, i) in candidates.into_iter().take(16) {
+            let height = segments[i].range.len();
+            let mut previous = 0;
+            for step in [height, rows * 8, rows * 4, rows * 2, rows + 1] {
+                if step > height || step == previous {
+                    continue;
+                }
+                previous = step;
+                segments[i].step = step;
+                if let Some((program, buffers)) = self.schedule_ranges(sliced, None, &segments)?
+                    && Choice::place_sections(program, buffers, limit, order, best)
+                {
+                    break;
+                }
+                segments[i].step = rows;
             }
         }
         Ok(())
@@ -1582,15 +1659,25 @@ impl Graph {
         cache: Option<Checkpoint>,
         policy: Order,
     ) -> Result<Option<(Program, Vec<Option<Buffer>>)>> {
+        let segments = self.segments(sliced, rows, cache, policy);
+        self.schedule_ranges(sliced, cache, &segments)
+    }
+
+    fn schedule_ranges(
+        &self,
+        sliced: &[bool],
+        cache: Option<Checkpoint>,
+        segments: &[Segment],
+    ) -> Result<Option<(Program, Vec<Option<Buffer>>)>> {
         let mut program = Program::default();
         let mut buffers = vec![None; self.maps.len()];
         let mut saved = None;
-        for Segment {
+        for &Segment {
             root,
             range,
             step,
             reuse,
-        } in self.segments(sliced, rows, cache, policy)
+        } in segments
         {
             if range.lo == range.hi {
                 continue;
