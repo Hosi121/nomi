@@ -108,6 +108,38 @@ fn strip_copy(halo: u32) -> Program {
 }
 
 #[test]
+fn equal_compute_prefers_fewer_input_bytes_even_with_more_calls() {
+    let reads = |rows: &[(u32, u32)]| {
+        let mut p = Program::default();
+        p.lives.push(Lifetime {
+            first: 0,
+            last: 0,
+            len: 64,
+        });
+        for &(offset, len) in rows {
+            p.emit(
+                Op::ReadInput {
+                    dst: Span { start: 0, len: 0 },
+                    offset,
+                },
+                vec![],
+                View {
+                    id: 0,
+                    offset: 0,
+                    len,
+                },
+            );
+        }
+        p.work()
+    };
+    let split = reads(&[(0, 16), (16, 32), (48, 16)]);
+    let overlap = reads(&[(0, 48), (32, 32)]);
+    assert!(reads(&[(0, 64)]) < split);
+    assert!(split < overlap);
+    assert_eq!(overlap, (0, 80, 2));
+}
+
+#[test]
 fn reuse_consumed_rows_but_never_the_current_row_or_a_future_halo() {
     for (halo, bytes) in [(0, 80), (1, 96), (16, 96), (17, 112), (48, 128)] {
         let program = strip_copy(halo);

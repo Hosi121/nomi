@@ -789,6 +789,13 @@ impl Graph {
             {
                 best = Some(choice);
             }
+            // When the input itself is sliced, the first short feature
+            // map may be the only useful place to stop replaying the
+            // reader and its expansion. Try a later placement of the
+            // side branches before discarding this threshold.
+            if sliced[0] {
+                self.fit_sections(&sliced, limit, Order::Compact, &mut best)?;
+            }
         }
         if let Some(map) = shared
             && self.maps[map].len() < limit
@@ -980,8 +987,14 @@ impl Program {
             .sum()
     }
 
-    fn work(&self) -> (u128, usize) {
-        (self.macs(), self.calls.len())
+    fn work(&self) -> (u128, u64, usize) {
+        let bytes = self
+            .calls
+            .iter()
+            .filter(|(op, _)| matches!(op, Op::ReadInput { .. }))
+            .map(|(_, views)| u64::from(views[0].len))
+            .sum();
+        (self.macs(), bytes, self.calls.len())
     }
 
     fn streamed(&self) -> bool {
