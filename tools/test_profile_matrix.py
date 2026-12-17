@@ -15,6 +15,7 @@ from unittest.mock import patch
 from inference_profile import validate
 from prepare_profile_photo import example
 from profile_matrix import (
+    benchmark_markdown,
     captures,
     collect,
     compare_matrices,
@@ -230,6 +231,28 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(win_rate, 0.5)
         self.assertAlmostEqual(speed, 2)
 
+    def test_markdown_counts_clips_for_the_gate_but_weights_exports_for_the_mean(self):
+        photos = self.measure()
+        photo = next(r for r in photos if r["real"])
+        clips = [
+            dict(photo, chip="p4", model="speech.espdl", model_sha256="f" * 64,
+                 input=f"{i}.wav", speedup=x, staged_speedup=x, espdl_staged_us=x * 130)
+            for i, x in enumerate([1, 4, 16])
+        ]
+        groups = {"s3": photos, "p4": clips}
+        table = benchmark_markdown(groups, 4)
+        self.assertIn("| Combined | 1 / 2 | 2.000× | 2.000× | 2 / 4 |", table)
+        self.assertIn("| P4 | 1 / 1 | 4.000× | 4.000× | 2 / 3 |", table)
+        self.assertEqual(table.count(".wav`"), 3)
+        self.assertNotIn("fixed", table)
+        self.assertIn("0.130 | 0.520 | 4.000×", table)
+        self.assertIn("| Combined | 1 / 2 | 2.000× | 2.000× | 4 |", benchmark_markdown(groups, 0))
+        self.assertNotIn("Combined", benchmark_markdown({"s3": photos}, 0))
+        for key in ("host_sha256", "emulator_sha256", "rounds", "plan", "cores"):
+            with self.subTest(key=key):
+                mixed = {"p4": [dict(r, **{key: "other"}) for r in clips], "s3": photos}
+                self.assertNotIn("Combined", benchmark_markdown(mixed, 0))
+
     def test_estimates_count_absent_categories_and_preserve_model_weights(self):
         rows = self.measure()
         photo = next(row for row in rows if row["real"])
@@ -342,6 +365,7 @@ class MatrixTests(unittest.TestCase):
             estimate_op_speedup=None,
             estimates_csv=None,
             shapes_csv=None,
+            markdown=None,
         )
 
     def test_staged_target_catches_one_slow_clip_and_ignores_synthetic_inputs(self):
@@ -376,8 +400,14 @@ class MatrixTests(unittest.TestCase):
                         run_matrix(args)
                 self.assertFalse(args.csv.exists())
                 args.min_staged_speedup = 1.1
+                args.markdown = root / "results.md"
                 with self.assertRaisesRegex(ValueError, "1/1 real inputs below 1.1x"):
                     run_matrix(args)
+                self.assertIn("| S3 | 0 / 1 | 1.000× | 1.000× | 0 / 1 |", args.markdown.read_text())
+                args.csv = None
+                with self.assertRaises(FileExistsError):
+                    run_matrix(args)
+                args.csv = root / "matrix.csv"
                 rows = list(csv.DictReader(args.csv.read_text().splitlines()))
                 self.assertEqual(len(rows), 5)
                 self.assertEqual(float(rows[0]["staged_speedup"]), 1.0)
@@ -553,6 +583,8 @@ class MatrixTests(unittest.TestCase):
                     run_matrix(args)
                 with patch.object(args, "shapes_csv", args.csv), self.assertRaisesRegex(ValueError, "distinct"):
                     run_matrix(args)
+                with patch.object(args, "markdown", args.csv), self.assertRaisesRegex(ValueError, "distinct"):
+                    run_matrix(args)
                 # The estimate exceeds the target. The measured result must still fail.
                 with self.assertRaisesRegex(ValueError, "target missed on s3"):
                     run_matrix(args)
@@ -575,10 +607,12 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "finite"):
                     run_matrix(args)
                 args.min_speedup = args.min_win_rate = 0
+                args.markdown = root / "invalid.md"
                 (root / self.photo / "report.json").unlink()
                 with self.assertRaisesRegex(ValueError, "missing photo"):
                     run_matrix(args)
                 self.assertFalse(args.csv.exists())
+                self.assertFalse(args.markdown.exists())
 
     def test_real_capture_reuse_requires_the_same_bytes_and_golden_output(self):
         data = b"real"

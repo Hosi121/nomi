@@ -68,7 +68,7 @@ do
 done
 python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
   --csv target/matrix.csv --shapes-csv target/shapes.csv --html target/matrix.html \
-  --min-speedup 1.2 --min-win-rate 0.9
+  --markdown target/benchmark.md --min-speedup 1.2 --min-win-rate 0.9
 ```
 
 ### 中断した計測を再開する
@@ -87,6 +87,10 @@ python3 "$v" coverage target/profile-p4/runs --chip p4 --filter sv_tdnn_tiny --j
 ESP-DL と対にした計測で、Nomi の検証後にプロセスが中断すると `nomi.checkpoint` と `nomi.log` が残る。`run_profile_matrix.py` と `catalog` の `--reuse-from` はこの場合も使える。単体の `run` では出力先を変え、`--resume-from 中断した計測ディレクトリ` を付ける。ホストで再コンパイル・再推論し、入力や出力、ファーム、UART ログなどが一致した場合に ESP-DL だけを再実行する。途中の記録は集計に含めず、`failure.json` がある計測からは再開しない。
 
 ### 結果を読み直す
+
+[`README` の速度比](../README.md#two-core-esp-dl-catalog) を更新するときは `--markdown` で新しいファイルに表を書き出す。チップ別の集計に加えて、実入力を転送込みの速度比が低い順に確認できる。`--min-staged-speedup 1.2` を併用すると 1.2 倍以上の実入力の件数も載る。
+
+`Combined` は対象モデルを等しく重み付けした幾何平均。各チップの平均を単純に平均すると、モデル数の少ないチップの比重が大きくなる。プラン、計測コア数、反復回数、ホスト変換器、エミュレータがチップ間で異なる場合は全体値を出さない。`--filter` を付けた場合の集計対象は絞り込んだ範囲に限る。合否は引き続きチップ別に判定する。
 
 `matrix` は保存した計測を使って、入力の欠落と速度目標を別々に判定する。たとえば P4 の話者照合だけなら、3 秒用と 6 秒用にそれぞれ公式 WAV 3 本と合成入力 4 種を用意し、同じビルドで合計 14 件を実行する。全件を測ったディレクトリからもこの 14 件だけを抽出できる。
 

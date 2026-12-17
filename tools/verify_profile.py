@@ -966,6 +966,7 @@ def main():
         command.add_argument("--filter", default="", help="substring in pinned catalog paths")
         command.add_argument("--cores", type=int, choices=(1, 2), default=2)
     matrix.add_argument("--csv", type=Path, help="new per-input CSV")
+    matrix.add_argument("--markdown", type=Path, help="new real-input speedup and latency tables for the README")
     matrix.add_argument(
         "--shapes-csv", type=Path, help="rank operator shapes by measured time share on real inputs per chip"
     )

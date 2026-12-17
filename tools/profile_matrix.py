@@ -559,13 +559,66 @@ def summarize_changes(rows, top):
         )
 
 
-def summarize(rows, top):
-    real = [r for r in rows if r["real"]]
-    synthetic = [r for r in rows if not r["real"]]
+def real_scores(real):
     scores = ratios(real, "speedup")
     staged_scores = ratios(real, "staged_speedup")
     wins = sum(x > 1 for x in scores.values())
-    speedup = geometric_mean(scores.values())
+    return scores, wins, geometric_mean(scores.values()), geometric_mean(staged_scores.values())
+
+
+def combined_inputs(subsets):
+    """A chip-specific firmware is expected. Keep the experiment itself fixed."""
+    fields = ("plan", "cores", "rounds", "host_sha256", "emulator_sha256")
+    runs = {tuple(group[0][key] for key in fields) for group in subsets.values()}
+    if len(subsets) > 1 and len(runs) == 1:
+        return [r for group in subsets.values() for r in group if r["real"]]
+    return []
+
+
+def benchmark_markdown(subsets, target):
+    """Use only verified captures. Preserve each clip's latency and threshold result."""
+    summary = [
+        "| Target | Faster exports | Inference | Including transfer | Real inputs"
+        + (f" ≥ {target:g}× including transfer" if target else "") + " |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    details = [
+        "| Export | Target | Input | Nomi (ms) | ESP-DL (ms) | Speedup |",
+        "| --- | --- | --- | ---: | ---: | ---: |",
+    ]
+
+    def append_summary(label, real):
+        scores, wins, clean, total = real_scores(real)
+        count = str(len(real))
+        if target:
+            count = f"{sum(r['staged_speedup'] >= target for r in real)} / {count}"
+        summary.append(f"| {label} | {wins} / {len(scores)} | {clean:.3f}× | {total:.3f}× | {count} |")
+
+    settings = []
+    for chip, group in subsets.items():
+        label = chip.upper()
+        first = group[0]
+        settings.append(f"{label} `{first['plan']}` ({first['cores']}c, {first['rounds']} runs)")
+        real = [r for r in group if r["real"]]
+        append_summary(label, real)
+        for r in sorted(real, key=lambda r: (r["staged_speedup"], r["model"], r["input"])):
+            details.append(
+                f"| `{r['model']}` | {label} | `{r['input']}` | {r['nomi_staged_us'] / 1000:,.3f} | "
+                f"{r['espdl_staged_us'] / 1000:,.3f} | {r['staged_speedup']:.3f}× |"
+            )
+    if combined := combined_inputs(subsets):
+        append_summary("Combined", combined)
+    return "\n".join([
+        ", ".join(settings), "", *summary, "",
+        "Speedup is ESP-DL time divided by Nomi time. Geometric means weight each export equally.",
+        "Per-input medians below include transfer of the quantized tensor from flash.", "", *details, "",
+    ])
+
+
+def summarize(rows, top):
+    real = [r for r in rows if r["real"]]
+    synthetic = [r for r in rows if not r["real"]]
+    scores, wins, speedup, total = real_scores(real)
     first = rows[0]
     print(
         f"{first['chip']} {first['cores']}c {first['plan']} | {len(rows)} verified inputs | n={first['rounds']} clean"
@@ -574,7 +627,7 @@ def summarize(rows, top):
     if saved:
         print(f"  Reused verified ESP-DL UART for {saved}/{len(rows)} inputs")
     print(
-        f"  Real inputs  {wins}/{len(scores)} model wins | ESP-DL/Nomi {speedup:.4f}x | incl. input {geometric_mean(staged_scores.values()):.4f}x"
+        f"  Real inputs  {wins}/{len(scores)} model wins | ESP-DL/Nomi {speedup:.4f}x | incl. input {total:.4f}x"
     )
     print(
         f"  Synthetic    {sum(r['speedup'] > 1 for r in synthetic)}/{len(synthetic)} input wins | ESP-DL/Nomi {geometric_mean(r['speedup'] for r in synthetic):.4f}x"
@@ -662,7 +715,7 @@ def run_matrix(args):
         require(math.isfinite(factor) and factor > 1, "--estimate-op-speedup must be finite and greater than 1")
     if args.estimates_csv:
         require(factor is not None, "--estimates-csv requires --estimate-op-speedup")
-    paths = [path.resolve() for path in (args.csv, args.estimates_csv, args.shapes_csv, args.html) if path]
+    paths = [path.resolve() for path in (args.csv, args.estimates_csv, args.shapes_csv, args.html, args.markdown) if path]
     require(len(paths) == len(set(paths)), "choose distinct output paths")
     for path in paths:
         if path.exists():
@@ -685,6 +738,9 @@ def run_matrix(args):
         _, baseline = audit(models, pins, args.baseline, args.cores)
         compare_matrices(rows, baseline, candidate, args.allow_plan_change, args.require_new_firmware)
     subsets = {chip: [r for r in rows if r["chip"] == chip] for chip in sorted({r["chip"] for r in rows})}
+    if args.markdown:
+        with args.markdown.open("x", encoding="utf-8") as f:
+            f.write(benchmark_markdown(subsets, args.min_staged_speedup))
     memory = {chip: memory_peaks(subset, limits) for chip, subset in subsets.items()}
     estimates = {}
     if factor is not None or args.html:
@@ -733,6 +789,14 @@ def run_matrix(args):
             summarize_changes(subset, args.top)
         if wins < args.min_win_rate or speedup < args.min_speedup:
             failed.append(chip)
+    if combined := combined_inputs(subsets):
+        scores, wins, clean, total = real_scores(combined)
+        print(
+            f"Combined  {wins}/{len(scores)} model wins on {len(combined)} real inputs | "
+            f"ESP-DL/Nomi {clean:.4f}x | incl. input {total:.4f}x"
+        )
+    elif len(subsets) > 1:
+        print("Combined result omitted because the plan, cores, runs, host or emulator differ")
     if failed:
         problems.append("real-input target missed on " + ", ".join(failed))
     if limit is not None:

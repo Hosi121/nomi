@@ -48,11 +48,11 @@ Nomi [`266e643`](https://github.com/Hosi121/nomi/tree/266e64348407c2e24339e6c731
 ```sh
 python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
   --min-speedup 1.2 --min-win-rate 0.9 --min-staged-speedup 1.2 \
-  --min-worker-stack-bytes 512 --csv target/matrix.csv \
+  --min-worker-stack-bytes 512 --markdown target/benchmark.md --csv target/matrix.csv \
   --shapes-csv target/shapes.csv --html target/matrix.html
 ```
 
-出力が一致しても下限を割れば失敗する。入力転送込みの不足時間を見て、[遅い演算の単体再生](verify-profile.ja.md) と [全体への影響の試算](profile-matrix.ja.md#実入力で改善の効果を見積もる) に進む。
+`target/benchmark.md` にチップ別と全体の速度比、実入力ごとの転送込みの時間が出る。出力が一致しても下限を割れば失敗する。入力転送込みの不足時間を見て、[遅い演算の単体再生](verify-profile.ja.md) と [全体への影響の試算](profile-matrix.ja.md#実入力で改善の効果を見積もる) に進む。
 カタログ外への対応状況は [別の 10 モデルの検証](espdl-holdout.ja.md) に記録した。
 
 ## 話者照合で差がついた処理
