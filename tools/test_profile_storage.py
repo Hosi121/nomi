@@ -2,12 +2,67 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import profile_storage as storage
+
+
+class DisposableCard(unittest.TestCase):
+    def test_tools_can_reopen_the_card_and_share_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with storage.disposable_card(tmp, 4096) as path:
+                self.assertEqual(path.stat().st_size, 4096)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys; open(sys.argv[1], 'r+b').write(b'sd')",
+                        str(path),
+                    ],
+                    check=True,
+                )
+                self.assertEqual(path.read_bytes()[:2], b"sd")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and Path("/proc/self/fd").is_dir(),
+        "requires Linux procfs",
+    )
+    def test_abrupt_exit_leaves_no_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = """
+import os, sys
+from profile_storage import disposable_card
+with disposable_card(sys.argv[1], 1 << 26) as path:
+    assert path.stat().st_nlink == 0
+    os._exit(19)
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", script, tmp],
+                cwd=Path(storage.__file__).parent,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 19)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_named_fallback_cleans_up_even_on_failure(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(sys, "platform", "other"),
+        ):
+            with (
+                self.assertRaisesRegex(OSError, "interrupted"),
+                storage.disposable_card(tmp, 4096) as path,
+            ):
+                self.assertEqual(path.parent, Path(tmp))
+                self.assertEqual(path.stat().st_size, 4096)
+                raise OSError("interrupted")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class CaptureStorage(unittest.TestCase):

@@ -1,8 +1,32 @@
-"""Publish profiler results only after flushing their local evidence."""
+"""Keep profile evidence durable and large scratch images temporary."""
 
 import os
+import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def disposable_card(folder, size):
+    """Give mkfs, mcopy and the emulator a path to the same private file."""
+    if sys.platform == "linux" and Path("/proc/self/fd").is_dir():
+        # A killed runner cannot clean a named multi-GiB image. Keep the
+        # inode alive only while this process or its children have it open.
+        with tempfile.TemporaryFile(dir=folder) as image:
+            image.truncate(size)
+            yield Path(f"/proc/{os.getpid()}/fd/{image.fileno()}")
+    else:
+        with tempfile.NamedTemporaryFile(
+            dir=folder, suffix=".img", delete=False
+        ) as image:
+            path = Path(image.name)
+        try:
+            with path.open("wb") as image:
+                image.truncate(size)
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
 
 
 def sync_directory(folder):

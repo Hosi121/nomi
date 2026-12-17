@@ -9,6 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from profile_storage import disposable_card
+
 
 def stop(signum, _frame):
     raise SystemExit(128 + signum)
@@ -43,11 +45,11 @@ if (directory / "cache.bin").is_file():
 mib = 1 << 20
 needed = sum(path.stat().st_size for path in files) + 32 * mib
 size = 1 << (needed - 1).bit_length()
-with tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp:
+with (
+    tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp,
+    disposable_card(temp, size) as card,
+):
     work = Path(temp)
-    card = work / "sd.img"
-    with card.open("wb") as f:
-        f.truncate(size)
     subprocess.run(["mkfs.fat", "-n", "NOMI", str(card)], check=True)
     (work / "model.txt").write_text(args.model + "\n", encoding="ascii")
     (work / "cores.txt").write_text(str(args.cores) + "\n", encoding="ascii")
