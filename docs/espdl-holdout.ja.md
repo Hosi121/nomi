@@ -48,7 +48,7 @@ ESP-DL 3.3.16 の[既存52件](../tests/fixtures/espdl_catalog.json)を使って
 ## 同じ条件で検査する
 
 [変換結果と期待する出力のハッシュ](../tests/fixtures/espdl_holdout_exports.json)も固定している。
-[計測手順](verify-profile.ja.md)の両ファームを使い、Nomi は両チップで `CONFIG_NOMI_ESPDL_TRANSFORMER=y` を有効にする。変換には ESP-PPQ が入った Python 環境を使う。
+[共通ファームの手順](verify-profile.ja.md#共通ファームを作る)で両ファームを用意し、Nomi は両チップで `CONFIG_NOMI_ESPDL_TRANSFORMER=y` を有効にする。変換には ESP-PPQ が入った Python 環境を使う。固定カタログ 52 件の結果は [一括計測](profile-matrix.ja.md) で別に集計する。
 
 以下は S3 の ShuffleNet の例。`$src` に配布元から取得したファイルを置き、`$b` に新しい作業ディレクトリを指定する。
 

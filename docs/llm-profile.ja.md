@@ -1,5 +1,7 @@
 # SD からの生成を計測する
 
+このページでは言語モデルの生成を扱う。Depth Anything や SmolVLM などの SD 版は [工程別の計測](profile-sd.ja.md)、量子化した `.espdl` の演算別比較は [ESP-EMU の計測手順](verify-profile.ja.md) を参照。
+
 [profile_llm.py](../tools/profile_llm.py) は同じ読み取り専用 SD イメージで 2 つのビルドを交互に起動する。ホストの全ロジットと 1 ビットでも違う試行があれば、速度の集計を中止する。ESP-EMU のゲスト時間であり、実機の SD 転送速度や消費電力は測っていない。
 
 ## 比較するもの

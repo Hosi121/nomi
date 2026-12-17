@@ -1,6 +1,6 @@
 # esp-profile
 
-For a quantized model, [verify_profile.py](../verify_profile.py) emits a validated inference lane. Run `target/release/esp-profile wall DIR/trace-2c.json 1 1 category` to group its spans by operator. [Build and replay instructions](../../docs/verify-profile.ja.md)
+For a quantized model, [verify_profile.py](../verify_profile.py) emits a validated inference lane. Run `target/release/esp-profile wall DIR/trace-2c.json 1 1 category` to group its spans by operator. [Build and replay instructions](../../docs/verify-profile.ja.md) · [Sample instruction addresses for a single operator](../../docs/verify-profile.ja.md#演算内で繰り返し実行される命令を調べる)
 
 Profile an ESP-IDF app from the host. Build with `cargo build --release --locked -p esp-profile` and `idf.py build merge-bin`. With ESP-EMU on PATH:
 

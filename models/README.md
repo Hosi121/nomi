@@ -71,7 +71,7 @@ cmp "$d/output.bin" "$replay/output.bin"
 ```
 
 The SD benchmark expects `model.bin` in every fixture. The mask replay
-reads only `input.bin` and `cache.bin`. See the [image reuse comparison](../docs/verify-profile.ja.md#画像の保存にかかる時間と再利用の効果).
+reads only `input.bin` and `cache.bin`. See the [image reuse comparison](../docs/profile-sd.ja.md#画像の保存にかかる時間と再利用の効果).
 
 ## EfficientSAM-Ti and S
 
@@ -118,6 +118,8 @@ for bytes in 0 4194304; do
   python3 models/promptsam/verify.py "$run/input.bin" "$d/reference.bin" "$run/output.bin"
 done
 ```
+
+To compare the first response with later ones, follow the [per-query timing guide](../docs/profile-sd.ja.md#同じ画像に続けて指示したときの応答時間).
 
 ## Whisper tiny and tiny.en
 

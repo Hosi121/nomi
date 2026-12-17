@@ -20,7 +20,7 @@ done
 
 ## Profile
 
-Build with `-D NOMI_MODEL_IO_PROFILE=ON` and prepare a host `output.bin`.
+Build with `-D NOMI_MODEL_IO_PROFILE=ON` and prepare a host `output.bin`. The [SD profiling guide (日本語)](../../docs/profile-sd.ja.md) covers the build commands, phase timings and image reuse.
 
 ```sh
 python3 tools/bench_model_sd.py depth target/depth esp32s3 target/models/build-esp32s3 \
