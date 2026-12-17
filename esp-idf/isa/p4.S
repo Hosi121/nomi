@@ -1561,15 +1561,28 @@ nomi_weighted_sum_24:
 
 // All pixels in a block use the same shifts and activation. A floor
 // of -32768 leaves the signed linear result unchanged.
-.macro nomi_proj16_params words=0
-    lw t2, 80(a0)
-    lw a4, 84(a0)
-    lw t0, 100(a0)
-    lw a5, 104(a0)
-    addi t4, a0, 64
-    esp.vld.128.ip q3, t4, 0
+.macro nomi_proj16_params words=0, layer=0
+    .if \layer
+        // a0 = bias records, a1 = input, a2 = weights, a3 = output,
+        // a4 = shift bytes, a5 = positions, tiles, pitch, groups, ReLU.
+        mv a6, a4
+        lw t2, 0(a5)
+        lw a4, 4(a5)
+        lw a7, 12(a5)
+        lw t4, 16(a5)
+        lw a5, 8(a5)
+        mv t1, a1
+        li t0, 0
+    .else
+        lw t2, 80(a0)
+        lw a4, 84(a0)
+        lw t0, 100(a0)
+        lw a5, 104(a0)
+        addi t4, a0, 64
+        esp.vld.128.ip q3, t4, 0
+        lw t4, 116(a0)
+    .endif
     esp.zero.q q4
-    lw t4, 116(a0)
     bnez t4, .Lproj16_ready\@
     li t4, 0x80008000
     .irp lane,0,1,2,3
@@ -1601,15 +1614,26 @@ nomi_weighted_sum_24:
     .endif
 .endm
 
-.macro nomi_packed_s16 name, words
+.macro nomi_packed_s16 name, words, layer=0
 nomi_rne_begin \name
-    nomi_proj16_params \words
-    slli t4, a4, 4
-    sub t0, t0, t4
+    nomi_proj16_params \words, \layer
+    .if !\layer
+        slli t4, a4, 4
+        sub t0, t0, t4
+    .endif
+    addi a4, a4, -1
+    .if \layer
+        mv t4, a6
+.Lgroup_s16\@:
+        mv a1, t1
+        mv t3, a3
+        esp.vld.l.64.ip q3, t4, 8
+        esp.zero.q q1
+        esp.vzip.8 q3, q1
+    .endif
     esp.vld.128.ip q5, a2, 16
     esp.vld.128.ip q6, a2, 16
     mv t6, a2
-    addi a4, a4, -1
     beqz a4, 3f
     .option push
     .option norvc
@@ -1633,6 +1657,14 @@ nomi_rne_begin \name
     .endr
     .option pop
 5:
+    .if \layer
+        // The last dot consumed exactly one weight record. Advance
+        // only the bias cursor and the first column of the next group.
+        addi a0, a0, 64
+        addi a3, t3, 16
+        addi a7, a7, -1
+        bnez a7, .Lgroup_s16\@
+    .endif
 nomi_rne_end \name
 .endm
 
@@ -1697,6 +1729,8 @@ nomi_rne_end \name
 
 nomi_packed_s16 nomi_project_s16, 0
 nomi_packed_s16 nomi_project_s16_words, 1
+nomi_packed_s16 nomi_layer_s16, 0, 1
+nomi_packed_s16 nomi_layer_s16_words, 1, 1
 nomi_packed_s16_w8 nomi_project_s16_w8, 0
 nomi_packed_s16_w8 nomi_project_s16_w8_words, 1
 

@@ -247,6 +247,24 @@ unsafe extern "C" {
     fn nomi_point_s16(params: &[u32; 8], x: *const u8, w: *const u8, out: *mut u8);
     fn nomi_project_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     #[cfg(target_arch = "riscv32")]
+    fn nomi_layer_s16(
+        bias: *const u8,
+        x: *const u8,
+        w: *const u8,
+        y: *mut u8,
+        shifts: *const u8,
+        shape: &[u32; 5],
+    );
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_layer_s16_words(
+        bias: *const u8,
+        x: *const u8,
+        w: *const u8,
+        y: *mut u8,
+        shifts: *const u8,
+        shape: &[u32; 5],
+    );
+    #[cfg(target_arch = "riscv32")]
     fn nomi_project_s16_w8(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_project_s16_words(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
@@ -1246,6 +1264,64 @@ impl BlockKernel for Pie {
             nomi_project_rows_s16
         };
         unsafe { project(&p, b.input.as_ptr(), b.weights.as_ptr(), out.as_mut_ptr()) };
+        true
+    }
+    #[cfg(target_arch = "riscv32")]
+    #[inline(never)]
+    fn pointwise_layer16(
+        &self,
+        layer: &nomi::qgraph::wide::PointwiseLayer16<'_>,
+        out: &mut [u8],
+    ) -> bool {
+        let width = layer.input_bytes;
+        let pitch = layer.output_bytes;
+        let filters = layer.shifts.len();
+        let output = out.as_ptr() as usize | pitch;
+        if width == 0
+            || filters == 0
+            || !filters.is_multiple_of(8)
+            || pitch / 2 < filters
+            || out.is_empty()
+            || !out.len().is_multiple_of(pitch)
+            || output & 3 != 0
+            || (width
+                | layer.input.as_ptr() as usize
+                | layer.weights.as_ptr() as usize
+                | layer.biases.as_ptr() as usize)
+                & 15
+                != 0
+            || layer.shifts.as_ptr() as usize & 7 != 0
+            || width.checked_mul(out.len() / pitch) != Some(layer.input.len())
+            || width.checked_mul(filters) != Some(layer.weights.len())
+            || filters.checked_mul(8) != Some(layer.biases.len())
+            || layer.shifts.iter().any(|&s| s > 31)
+        {
+            return false;
+        }
+        let shape = [
+            (out.len() / pitch) as u32,
+            (width / 16) as u32,
+            pitch as u32,
+            (filters / 8) as u32,
+            u32::from(layer.relu),
+        ];
+        // Every group reads 64 aligned bytes of biases and exactly eight
+        // shift bytes. Every output has room for all groups plus its tail.
+        let run = if output & 15 == 0 {
+            nomi_layer_s16
+        } else {
+            nomi_layer_s16_words
+        };
+        unsafe {
+            run(
+                layer.biases.as_ptr(),
+                layer.input.as_ptr(),
+                layer.weights.as_ptr(),
+                out.as_mut_ptr(),
+                layer.shifts.as_ptr(),
+                &shape,
+            );
+        }
         true
     }
     fn pointwise16(&self, ch: &nomi::qgraph::wide::Pointwise16<'_>, out: &mut [u8]) -> bool {

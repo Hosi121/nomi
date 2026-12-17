@@ -20,6 +20,18 @@ pub struct Pointwise16<'a> {
     pub output_stride: usize,
 }
 
+/// Packed groups of eight INT16 filters, with an optional tail in the
+/// output pitch. Each input position contains exactly `input_bytes` bytes.
+pub struct PointwiseLayer16<'a> {
+    pub input: &'a [u8],
+    pub input_bytes: usize,
+    pub weights: &'a [u8],
+    pub biases: &'a [u8],
+    pub shifts: &'a [u8],
+    pub output_bytes: usize,
+    pub relu: bool,
+}
+
 /// Eight filters sharing a sliding INT16 input window. Each run of
 /// `row_bytes` has eight weights per input. INT8 filters stay compact.
 /// Strides are in bytes, measured from the start of a run or pixel.
@@ -983,7 +995,24 @@ impl WideOp {
                         let n = band.len() / (count * 2);
                         let input = &input[x * c * 2..][..((n - 1) * c + taps) * 2];
                         let full = count / 8 * 8;
-                        for offset in (0..full).step_by(8) {
+                        let bulk = round == Rounding::HalfEven
+                            && kw == 1
+                            && !weight8
+                            && full >= 16
+                            && backend.pointwise_layer16(
+                                &PointwiseLayer16 {
+                                    input,
+                                    input_bytes: c * 2,
+                                    weights: &weights[base * c * 2..][..full * c * 2],
+                                    biases: &biases[base * 8..][..full * 8],
+                                    shifts: &scales[base..][..full],
+                                    output_bytes: count * 2,
+                                    relu,
+                                },
+                                band,
+                            );
+                        let start = if bulk { full } else { 0 };
+                        for offset in (start..full).step_by(8) {
                             let ch = base + offset;
                             let block = Projection16 {
                                 input,

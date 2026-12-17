@@ -824,6 +824,12 @@ impl Cases {
             (11, 192, 1, 12),
             (13, 384, 1, 8),
             (3, 512, 1, 16),
+            // One input vector, grouped weights with and without a tail,
+            // and the single saved row of a wide OCR classifier.
+            (5, 8, 1, 24),
+            (7, 8, 1, 26),
+            (1, 80, 1, 42),
+            (1, 80, 1, 64),
         ] {
             for weight8 in [true, false] {
                 if !weight8 && c % 8 != 0 {
@@ -843,7 +849,8 @@ impl Cases {
                     bytes.extend((0..oc).flat_map(|i| ((i as i64 - 5) * 257).to_le_bytes()));
                     let slot = self.constant(&bytes);
                     let bias = span(slot.start as usize + pad, oc * 8);
-                    let scales = [0, 1, 8, 13, 16, 20, 29, 31].into_iter().cycle().take(oc);
+                    // Distinct shifts per group catch stale shift registers.
+                    let scales = (0..oc).map(|i| [0, 1, 8, 13, 16, 20, 29, 31][(i + i / 8) % 8]);
                     let shifts = self.constant(&scales.collect::<Vec<_>>());
                     let hwc = [1, w as u32, c as u32];
                     let kernel = [1, width as u32];

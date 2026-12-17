@@ -656,6 +656,11 @@ pub trait BlockKernel {
     fn projection16(&self, _block: &wide::Projection16<'_>, _out: &mut [u8]) -> bool {
         false
     }
+    /// All complete groups of eight INT16 filters over one contiguous band.
+    /// The caller writes any remaining output channels separately.
+    fn pointwise_layer16(&self, _layer: &wide::PointwiseLayer16<'_>, _out: &mut [u8]) -> bool {
+        false
+    }
     /// Signed INT16 depthwise convolution with up to nine taps per channel.
     /// Decline before writing any pixels.
     fn depthwise16(&self, _band: &Depthwise16<'_>, _out: &mut [i8]) -> bool {
