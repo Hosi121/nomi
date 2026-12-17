@@ -87,6 +87,98 @@ fn mask_projection_and_layer_norm_tile_across_views_without_repeating_rows() {
     }
 }
 
+#[test]
+fn replay_only_private_proposals_under_a_tight_budget() {
+    use nomi::qgraph::{Op, detector::DetectorOp};
+    let linear = |x, w, y| {
+        node(
+            "Gemm",
+            &[x, w],
+            y,
+            &[("activation", Attr::Text("Linear".into()))],
+        )
+    };
+    let mut g = graph(
+        &[1, 43, 32],
+        vec![
+            node("Mul", &["x", "mask"], "masked", &[]),
+            linear("masked", "w", "project"),
+            node(
+                "LayerNormalization",
+                &["project", "gain", "bias"],
+                "norm",
+                &[("axis", Attr::Int(-1)), ("epsilon", Attr::Float(1e-5))],
+            ),
+            linear("norm", "classifier", "scores"),
+            node(
+                "ProposalIndices",
+                &["scores"],
+                "ids",
+                &[("topk", Attr::Int(7))],
+            ),
+            node(
+                "ProposalGather",
+                &["ids", "norm"],
+                "selected",
+                &[("anchor", Attr::Int(0))],
+            ),
+        ],
+        &["selected", "x"],
+    );
+    g.vals.get_mut("ids").unwrap().dtype = 6;
+    let weights: Vec<_> = (0..1024)
+        .map(|i| ((i * 7 + i / 5) % 17 - 8) as u8)
+        .collect();
+    let mask: Vec<_> = (0..43).map(|i| [64, 0, 17, 192, 128][i % 5]).collect();
+    for (name, dims, exp, raw) in [
+        ("w", vec![1, 1, 32, 32], -5, weights.as_slice()),
+        ("classifier", vec![1, 1, 32, 16], -4, &weights[..512]),
+        ("mask", vec![43, 1], -6, mask.as_slice()),
+        ("gain", vec![32], 0, &[13; 32]),
+        ("bias", vec![32], 0, &[1; 32]),
+    ] {
+        g.constants.insert(
+            name.into(),
+            Tensor {
+                dims,
+                dtype: 3,
+                exp: vec![exp],
+                raw,
+            },
+        );
+    }
+    let input: Vec<_> = (0..43 * 32).map(|i| (i * 19 + i / 11) as i8).collect();
+    let gathers = |m: &Model<'_>| {
+        m.operations()
+            .filter(|op| matches!(op, Ok(Op::Detector(DetectorOp::Gather { .. }))))
+            .count()
+    };
+    for chip in ["s3", "p4"] {
+        for (dtype, exp) in [(3, 1), (5, -7)] {
+            let output = g.vals.get_mut("selected").unwrap();
+            output.dtype = dtype;
+            output.exp = exp;
+            let original = compile_graph(g.clone(), chip, PlanMode::Small, None).unwrap();
+            let regular = Model::load(&original).unwrap();
+            assert_eq!(gathers(&regular), 1);
+            let expected = run(&regular, &input);
+            assert_ne!(expected[0][..32], expected[0][64..96]);
+            let limit = 3120;
+            assert!(regular.arena_bytes() > limit as usize);
+            let bytes = compile_graph(g.clone(), chip, PlanMode::Budget(limit), None).unwrap();
+            let compact = Model::load(&bytes).unwrap();
+            assert_eq!(gathers(&compact), 2);
+            assert!(compact.arena_bytes() <= limit as usize);
+            assert_eq!(run(&compact, &input), expected);
+            for name in ["norm", "scores"] {
+                let mut visible = g.clone();
+                visible.outputs.push(name.into());
+                assert!(compile_graph(visible, chip, PlanMode::Budget(limit), None).is_err());
+            }
+        }
+    }
+}
+
 fn pool() -> Node {
     node(
         "AveragePool",

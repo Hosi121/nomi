@@ -1131,6 +1131,12 @@ fn compile_layout<'a>(
     let small = mode != PlanMode::Full;
     let stream = mode == PlanMode::Stream;
     let stream_bands = matches!(mode, PlanMode::StreamBudget(_));
+    // Leave room for runtime allocations on the reference configurations.
+    let limit = match mode {
+        PlanMode::Budget(n) | PlanMode::StreamBudget(n) => Some(n),
+        PlanMode::Small => Some(if chip == "s3" { 15 << 19 } else { 63 << 19 }),
+        _ => None,
+    };
     let rounding = match chip {
         "s3" => Rounding::HalfUp,
         "p4" => Rounding::HalfEven,
@@ -1447,6 +1453,36 @@ fn compile_layout<'a>(
                 striped = shared;
             }
         }
+        // Keep the normal layout if it fits. Otherwise try scoring bands
+        // before spending any free space on wider entry convolutions.
+        if !stream_bands && let Some(limit) = limit.filter(|&n| n < placement.0) {
+            for window in active.windows(6) {
+                if candidate.0 <= limit {
+                    break;
+                }
+                let at = window[0];
+                let Some(seq) = sequences.get(&at) else {
+                    continue;
+                };
+                let mut proposal = striped.clone();
+                if let Some(sequence) =
+                    seq.with_selection(window, &steps, &shapes, &ids, &owners, &mut proposal)
+                {
+                    let mut layout = arena::plan_vectors(&proposal)?;
+                    if layout.0 < candidate.0 && layout.0 < placement.0 {
+                        if let Some(view) = input_view {
+                            layout.1[view] = Span {
+                                start: layout.1[0].start,
+                                len: life[view].len,
+                            };
+                        }
+                        sequences.insert(at, sequence);
+                        striped = proposal;
+                        candidate = layout;
+                    }
+                }
+            }
+        }
         // Spend unused space under the same certified peak on wider strips.
         // Fewer bands lower plan size, halo recomputation and RTOS callbacks.
         for (&index, tile) in &mut tiled {
@@ -1573,13 +1609,6 @@ fn compile_layout<'a>(
         joined,
     };
     let mut ops = vec![];
-    // Small never changes an already fitting plan to save space at
-    // the expense of recomputation. Leave room for runtime allocations.
-    let limit = match mode {
-        PlanMode::Budget(n) | PlanMode::StreamBudget(n) => Some(n),
-        PlanMode::Small => Some(if chip == "s3" { 15 << 19 } else { 63 << 19 }),
-        _ => None,
-    };
     let try_bands = (stream_bands || limit.is_some_and(|n| peak > n))
         && !stateful
         && splits.is_empty()

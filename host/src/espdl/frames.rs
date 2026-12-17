@@ -5,8 +5,12 @@ use anyhow::{Result, bail};
 use nomi::qgraph::{tensor::TensorOp, transformer::TransformerOp, wide::Operand};
 use std::collections::HashMap;
 
+mod selection;
+use selection::Selection;
+
 pub(super) struct Sequence {
     projection: usize,
+    selection: Option<Selection>,
     pub end: usize,
     rows: u32,
     band: u32,
@@ -85,6 +89,7 @@ impl Sequence {
         life[dst].first = first;
         Some(Self {
             projection,
+            selection: None,
             end,
             rows,
             band,
@@ -95,14 +100,18 @@ impl Sequence {
         &self,
         c: &mut Compiler<'_>,
         scheduled: &[(Node, Option<Node>)],
-        mut mask: Vec<Op>,
+        mut frames: Vec<Op>,
         ops: &mut Vec<u8>,
     ) -> Result<()> {
         // Lower each operation once so all bands reuse the same weight bank.
-        mask.extend(c.lower(&scheduled[self.projection].0, None)?);
-        mask.extend(c.lower(&scheduled[self.end].0, None)?);
+        let norm = self.selection.as_ref().map_or(self.end, |s| s.norm);
+        frames.extend(c.lower(&scheduled[self.projection].0, None)?);
+        frames.extend(c.lower(&scheduled[norm].0, None)?);
+        if let Some(s) = &self.selection {
+            frames.extend(c.lower(&scheduled[s.score].0, None)?);
+        }
         for start in (0..self.rows).step_by(self.band as usize) {
-            let mut local = mask.clone();
+            let mut local = frames.clone();
             let [
                 Op::Tensor(TensorOp::Broadcast {
                     left,
@@ -117,6 +126,7 @@ impl Sequence {
                 Op::Transformer(TransformerOp::LayerNorm {
                     src: values, dst, ..
                 }),
+                tail @ ..,
             ] = local.as_mut_slice()
             else {
                 bail!("expected a frame projection")
@@ -126,7 +136,25 @@ impl Sequence {
             let bytes = count * hwc[2];
             *left = sub(*left, offset, bytes)?;
             *m = sub(*m, start, count)?;
-            *dst = sub(*dst, offset, bytes)?;
+            if let Some(s) = &self.selection {
+                let [
+                    Op::Conv {
+                        src,
+                        dst: logits,
+                        hwc: input,
+                        ..
+                    },
+                ] = tail
+                else {
+                    bail!("expected a proposal classifier")
+                };
+                *dst = sub(*dst, 0, bytes)?;
+                *src = *dst;
+                *logits = sub(*logits, start * s.classes, count * s.classes)?;
+                input[1] = count;
+            } else {
+                *dst = sub(*dst, offset, bytes)?;
+            }
             shape[3] = count;
             hwc[1] = count;
             for span in [a, src, b, values] {
@@ -135,6 +163,11 @@ impl Sequence {
             for op in local {
                 ops.extend(postcard::to_allocvec(&op)?);
             }
+        }
+        if let Some(s) = &self.selection {
+            let ranks = c.lower(&scheduled[s.rank].0, None)?;
+            let take = c.lower(&scheduled[self.end].0, None)?;
+            selection::replay(ops, &mut frames[..3], &ranks, &take)?;
         }
         Ok(())
     }
