@@ -158,6 +158,17 @@ python3 "$v" tune "$chip" "$cat_model" "$nomi" "$b/tuned-cat" \
 - `--reference-image` を付けると入力ごとに先頭の候補で ESP-DL を実行し、残りの候補にも同じ入出力の SHA-256 を要求する。参照実行のあるプランを `reference_plan` に記録する。
 - `--holdout` には量子化済みの入力ファイルを複数渡せる。カタログの固定入力と登録済みの写真・音声で `full` を計測済みなら、`--reuse-full` に固定入力、続いて採点用入力と同じ順で記録ディレクトリを渡す。元のログ、ビルド、計測条件、入出力を再検査する。
 
+**上限を超える候補の実行を省く場合**は `--fit-only` を使う。次の例は ESPDet-Pico 224 の猫検出を 150,528 B 以内に収める。上の例で用意した `cat_model` と写真を使う。
+
+```sh
+python3 "$v" tune "$chip" "$cat_model" "$nomi" "$b/tuned-cat-150k" \
+  --reference-image "$ref" --cores 2 --rounds 3 --fit-only \
+  --max-arena-bytes 150528 --min-worker-stack-bytes 512 \
+  --holdout "$b/tune-cat.i8" --max-regret-pct 5
+```
+
+選択された `stream-budget` は入力を部分的に読み直す。[行読み出しの契約](#入力を行単位で読む) に従ってコールバックを実装する。省略した計画は `not_measured` に残り、先頭の実行可能な候補を ESP-DL と比較する。予算内の候補が一つだけなら、写真で遅れが 0% でも、別の方法より速いことは示せない。
+
 途中で停止したときや、同じ候補を別のメモリ上限で採点するときは、前回の `tune` の出力を `--reuse-from` に渡し、新しい出力先を指定する。たとえば先ほどの猫検出でアリーナの上限だけを緩めるには次を実行する。
 
 ```sh

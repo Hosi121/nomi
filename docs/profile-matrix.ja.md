@@ -154,6 +154,8 @@ python3 tools/run_profile_matrix.py p4 "$espdl" "$p4/plans" \
   --max-arena-bytes 2000000 --min-worker-stack-bytes 512 --max-regret-pct 5
 ```
 
+上限を超える候補を起動する必要がないときは `--tune --fit-only` と `--max-arena-bytes` または `--max-pack-bytes` を指定する。`full` を計測できないときは、`choices.csv` の `full_us`、`full_arena_bytes`、`full_eligible` と、そこから計算する節約量・速度比の欄が空になる。
+
 固定した合成入力で、入力コピー込みの中央値が最小の候補を選ぶ。その後、選択に使わなかった写真または各 WAV 由来のテンソルで、同じ制約を満たす最速候補に対する遅れを調べる。音声から特徴量を作る時間は含まない。この例では、1 件でも遅れが 5% を超えたり、選択した候補が制約を外れたりすると、そのモデルを出力しない。全モデルで試すときは、新しい出力先を指定し、`--filter` と `--max-arena-bytes` を外して `--bus "$bus"` を追加する。前回の計測は `--reuse-from "$p4/plans"` で照合して再利用できる。
 
 同じビルドで `full` の一括計測を終えていれば、上のコマンドの出力先を変え、`--cores 2 --reuse-full-from "$p4/runs"` を追加する。各モデルの固定入力と全実入力をハッシュで探し、UART ログと実行条件を検証する。これで追加計測は `full` とパックが異なる候補だけになる。複数のディレクトリを指定できる。入力の重複や欠落、コア数の違い、失敗記録があれば中止する。

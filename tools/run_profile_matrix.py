@@ -182,6 +182,9 @@ def summarize_selections(tasks, destination):
         for score in scores:
             name, expected = pins[score["input_sha256"]]
             require(score["output_sha256"] == expected, "wrong tuning output")
+            full_fields = ("full_us", "full_arena_bytes", "full_eligible")
+            baseline = any(c["plan"] == "full" and c["cores"] == best["cores"] for c in candidates)
+            require(all((k in score) == baseline for k in full_fields), "inconsistent full baseline")
             rows.append({
                 "model": model["path"], "input": name, "configurations": len(candidates),
                 "eligible": len(eligible), "min_arena_bytes": min(c["arena_bytes"] for c in eligible),
@@ -189,10 +192,10 @@ def summarize_selections(tasks, destination):
                 "fixed_us": best["median_including_input_us"],
                 **{k: score[k] for k in (
                     "selected_us", "best_plan", "best_cores", "best_us", "regret_pct",
-                    "full_us", "full_arena_bytes", "full_eligible",
                 )},
-                "arena_saved_bytes": score["full_arena_bytes"] - best["arena_bytes"],
-                "full_over_selected": score["full_us"] / score["selected_us"],
+                **{k: score.get(k) for k in full_fields},
+                "arena_saved_bytes": score["full_arena_bytes"] - best["arena_bytes"] if baseline else None,
+                "full_over_selected": score["full_us"] / score["selected_us"] if baseline else None,
             })
     with destination.open("x", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0])
@@ -210,6 +213,9 @@ def run(args):
     require(3 <= args.rounds <= 100, "expected 3..100 rounds")
     limits = (args.max_arena_bytes, args.max_pack_bytes, args.min_worker_stack_bytes, args.max_regret_pct)
     require(args.tune or all(value is None for value in limits), "selection limits require --tune")
+    if getattr(args, "fit_only", False):
+        require(args.tune and any(value is not None for value in limits[:2]),
+                "--fit-only needs --tune and either --max-arena-bytes or --max-pack-bytes")
     require(all(value is None or value >= 0 for value in limits), "limits must be nonnegative")
     require(args.max_regret_pct is None or math.isfinite(args.max_regret_pct), "expected finite regret")
     if args.cores is None:
@@ -276,6 +282,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", choices=("full", "small", "stream"), default="full")
     mode.add_argument("--tune", action="store_true", help="choose on fixed input, test on all pinned real inputs")
+    parser.add_argument("--fit-only", action="store_true", help="with --tune, skip boots over the arena or pack limit")
     parser.add_argument("--cores", type=int, choices=(1, 2), help="default: 2, or both with --tune")
     parser.add_argument("--max-arena-bytes", type=int)
     parser.add_argument("--max-pack-bytes", type=int)

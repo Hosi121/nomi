@@ -843,6 +843,7 @@ def main():
         "--plans", nargs="+", choices=plans, help="restrict candidates. By default, try budget and stream-budget if ordinary packs miss the requested limits",
     )
     tune.add_argument("--holdout", nargs="+", default=[], type=Path, help="other raw tensors to test the fixed choice")
+    tune.add_argument("--fit-only", action="store_true", help="skip boots that exceed the arena or pack limit")
     previous = tune.add_mutually_exclusive_group()
     previous.add_argument("--reuse-full", nargs="+", type=Path, help="verified full runs for fixed then each pinned holdout")
     previous.add_argument("--reuse-from", type=Path, help="recheck a previous tune directory and measure missing runs")

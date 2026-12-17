@@ -46,12 +46,15 @@ def compile_candidates(args, plans):
     psram = (8 if args.chip == "s3" else 32) << 20
     limit = args.max_arena_bytes
 
+    def exceeds(meta):
+        if limit is not None and meta["arena_bytes"] > limit:
+            return "arena over budget"
+        if args.max_pack_bytes is not None and meta["file_bytes"] > args.max_pack_bytes:
+            return "pack over budget"
+        return None
+
     def fits():
-        return any(
-            (limit is None or g["arena_bytes"] <= limit)
-            and (args.max_pack_bytes is None or g["file_bytes"] <= args.max_pack_bytes)
-            for _, g in candidates.values()
-        )
+        return any(not exceeds(g) for _, g in candidates.values())
 
     def variants():
         yield from plans
@@ -75,8 +78,12 @@ def compile_candidates(args, plans):
                 print(f"no {plan} placement within {limit} B", flush=True)
                 continue
             digest = sha(pack.read_bytes())
-            if meta["arena_bytes"] > psram or meta["file_bytes"] + 16 > PROFILE - MODEL:
-                why = "arena exceeds PSRAM" if meta["arena_bytes"] > psram else "pack exceeds model partition"
+            why = exceeds(meta) if getattr(args, "fit_only", False) else None
+            if meta["arena_bytes"] > psram:
+                why = "arena exceeds PSRAM"
+            elif meta["file_bytes"] + 16 > PROFILE - MODEL:
+                why = "pack exceeds model partition"
+            if why:
                 skipped.append({
                     "plan": plan, "pack_sha256": digest, "reason": why,
                     "arena_bytes": meta["arena_bytes"], "pack_bytes": meta["file_bytes"],
@@ -90,14 +97,18 @@ def compile_candidates(args, plans):
                 print(f"same pack: {plan} = {other}", flush=True)
             else:
                 candidates[digest] = (plan, meta)
-    require(candidates, "no plan fits the PSRAM and model partition")
-    require(not args.reuse_full or not any(x["plan"] == "full" for x in skipped), "cannot reuse an oversized full pack")
+    if not getattr(args, "fit_only", False):
+        require(candidates, "no plan fits the PSRAM and model partition")
     require(fits(), "no compiled configuration fits the arena and pack budgets")
+    require(not args.reuse_full or not any(x["plan"] == "full" for x in skipped), "cannot reuse an oversized full pack")
     return candidates, aliases, skipped
 
 
 def tune(args, *, pinned_export=None):
     """Selection always uses fixed. Optional holdouts can reject, never replace, the winner."""
+    if getattr(args, "fit_only", False):
+        require(args.max_arena_bytes is not None or args.max_pack_bytes is not None,
+                "--fit-only needs --max-arena-bytes or --max-pack-bytes")
     require(not args.output.exists() or not any(args.output.iterdir()), "choose an empty output directory")
     require(args.holdout or args.max_regret_pct is None, "--max-regret-pct requires --holdout")
     require(
@@ -181,6 +192,8 @@ def tune(args, *, pinned_export=None):
 
     def publish(report, decision):
         params = Namespace(export=args.output / "selected", host=args.host, model=args.model)
+        if getattr(args, "fit_only", False):
+            decision["limits"]["fit_only"] = True
         decision["equivalent_plans"] = aliases
         if skipped:
             decision["not_measured"] = skipped

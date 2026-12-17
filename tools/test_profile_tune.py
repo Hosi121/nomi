@@ -352,6 +352,54 @@ class TuningTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 compile_candidates(self.args, plans)
 
+    def test_fit_only_skips_over_limit_boots_and_keeps_verified_holdout(self):
+        self.args.fit_only = True
+        self.args.tune = True
+        with self.assertRaisesRegex(ValueError, "--fit-only needs"):
+            self.run_selection()
+        self.args.max_arena_bytes = 400
+        root = self.args.model.parent
+        catalog = root / "catalog.json"
+        model = {
+            "model_sha256": sha(b"model.espdl"), "path": "models/s3/model.espdl",
+            "host_plans": self.args.plans, "output_sha256": "c" * 64,
+        }
+        catalog.write_text(json.dumps({"models": [model]}))
+        pins = {sha(b"real"): ("photo", "c" * 64)}
+        tasks = [(self.args, model, pins)]
+        with (
+            redirect_stdout(io.StringIO()),
+            patch("profile_tune.CATALOG", catalog),
+            patch("profile_tune.real_inputs", return_value={model["model_sha256"]: pins}),
+            patch("profile_tune.compile_pack", self.compile),
+            patch("verify_profile.compile_pack", self.compile),
+            patch("profile_tune.capture", self.measure),
+        ):
+            self.assertEqual(run_one(*tasks[0]), "selected stream 2c")
+            self.assertEqual(self.measurements, [("stream", self.fixed, True), ("stream", b"real", True)])
+            record = self.args.output / "selected/selection.json"
+            result = json.loads(record.read_text())
+            self.assertEqual(result["reference_plan"], "stream")
+            self.assertTrue(result["limits"]["fit_only"])
+            self.assertEqual([p["plan"] for p in result["not_measured"]], ["full", "small"])
+            summarize_selections(tasks, root / "choices.csv")
+            with (root / "choices.csv").open() as stream:
+                row, = csv.DictReader(stream)
+            for key in ("full_us", "full_arena_bytes", "full_eligible", "arena_saved_bytes", "full_over_selected"):
+                self.assertEqual(row[key], "")
+            result["holdouts"][0]["full_us"] = 1
+            record.write_text(json.dumps(result))
+            with self.assertRaisesRegex(ValueError, "inconsistent full baseline"):
+                summarize_selections(tasks, root / "bad.csv")
+
+    def test_fit_only_rejects_oversized_pack_before_boot(self):
+        self.args.fit_only = True
+        self.args.max_pack_bytes = 79
+        with self.assertRaisesRegex(ValueError, "no compiled configuration"):
+            self.run_selection()
+        self.assertFalse(self.measurements)
+        self.assertFalse(self.exported)
+
     def test_invalid_plans_or_holdouts_do_not_start_the_emulator(self):
         with self.assertRaisesRegex(ValueError, "unsupported plan"):
             plans_for(self.args, {"host_plans": ["full", "small"]})
