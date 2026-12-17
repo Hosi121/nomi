@@ -65,6 +65,83 @@ fn only_leaf_outputs_can_be_deferred_past_their_siblings() {
     assert_eq!(order, [0, 1, 2, 4, 3]);
 }
 
+#[test]
+fn retaining_a_head_also_keeps_its_repeated_backbone_when_it_fits() {
+    use super::{Graph, Map};
+    let empty = Span { start: 0, len: 0 };
+    let conv = |input, channels, pitch, stride| Map {
+        name: String::new(),
+        height: 16,
+        pitch,
+        ops: vec![Op::Conv {
+            src: empty,
+            dst: empty,
+            weights: empty,
+            bias: empty,
+            shifts: empty,
+            hwc: [16 * stride, 1, channels],
+            kernel: [1; 2],
+            stride: [stride, 1],
+            pad: [0; 2],
+            groups: 1,
+            lut: None,
+        }],
+        inputs: vec![input],
+        axis: Axis::Window {
+            input: 16 * stride,
+            kernel: 1,
+            stride,
+            pad: 0,
+        },
+    };
+    let arm = Span { start: 0, len: 128 };
+    let graph = Graph {
+        maps: vec![
+            Map {
+                name: "image".into(),
+                height: 32,
+                pitch: 16,
+                ops: vec![],
+                inputs: vec![],
+                axis: Axis::Whole,
+            },
+            conv(0, 16, 16, 2),
+            conv(1, 16, 48, 1),
+            conv(2, 48, 32, 1),
+            conv(3, 32, 8, 1),
+            conv(3, 32, 8, 1),
+            Map {
+                name: "shared".into(),
+                height: 16,
+                pitch: 32,
+                inputs: vec![4, 5],
+                axis: Axis::Same,
+                ops: vec![Op::JoinedPointwise {
+                    sources: [arm, arm, empty, empty],
+                    channels: [8, 8, 0, 0],
+                    upsample: 0,
+                    spatial: [16, 1],
+                    dst: empty,
+                    weights: empty,
+                    bias: empty,
+                    shifts: empty,
+                    lut: None,
+                }],
+            },
+            conv(6, 32, 8, 1),
+            conv(6, 32, 8, 1),
+            conv(6, 32, 8, 1),
+        ],
+        outputs: vec![7, 8, 9],
+    };
+    // The 512-byte projection feeds two separately materialized arms.
+    // The three heads also need the result of joining the arms.
+    let limit = 1664;
+    let plan = graph.keep_branches(limit).unwrap().unwrap();
+    assert!(plan.peak <= limit);
+    assert_eq!(plan.program.calls.len(), 9);
+}
+
 fn strip_copy(halo: u32) -> Program {
     let mut program = Program {
         names: vec!["image".into(), "result".into()],

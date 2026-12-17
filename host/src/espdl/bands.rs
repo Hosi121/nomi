@@ -740,7 +740,7 @@ impl Graph {
         }
         let mut best = None;
         let mut previous = Vec::new();
-        for divisor in [16, 24] {
+        for divisor in [8, 16, 24] {
             let mut sliced = self.sliced(limit, divisor, true);
             let mut retained = false;
             for (i, m) in self.maps.iter().enumerate() {
@@ -756,7 +756,21 @@ impl Graph {
             for order in [Order::Compact, Order::OutputsLast] {
                 self.fit_sections(&sliced, limit, order, &mut best)?;
             }
-            previous = sliced;
+            previous.clone_from(&sliced);
+            // A split in the backbone can still replay the same strided
+            // convolution for each arm. Keep its result, then re-evaluate
+            // fan-out: the projection feeding the split may now be the
+            // only repeated filter. Bound the search to those two stages.
+            for _ in 0..2 {
+                let Some(shared) = self.repeated_conv(&sliced) else {
+                    break;
+                };
+                if self.maps[shared].len() >= limit {
+                    break;
+                }
+                sliced[shared] = false;
+                self.fit_sections(&sliced, limit, Order::OutputsLast, &mut best)?;
+            }
         }
         Ok(best)
     }
