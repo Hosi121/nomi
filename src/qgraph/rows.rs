@@ -1765,6 +1765,78 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn pair_broadcasts_keep_both_axes_the_rounding_mode_and_the_worker_origin() {
+        use crate::qgraph::{
+            tensor::TensorOp,
+            wide::{Binary, Operand},
+        };
+        let n = 3 * 5 * 7 * 2;
+        let dense = [0, 70, 14, 2, 1];
+        let mut data = vec![0i8; 1 + 4 * n + 2 * 7];
+        let a = span(1, 2 * n);
+        let dst = span(1 + 2 * n + 2 * 7, 2 * n);
+        let values = [8194i16, -32768, 32767, -3, 16384, -1, 8194];
+        for (dst, word) in data[1..].chunks_exact_mut(2).zip(values.iter().cycle()) {
+            dst.copy_from_slice(bytemuck::cast_slice(&word.to_le_bytes()));
+        }
+        for per_pair in [false, true] {
+            let steps = if per_pair {
+                [0, 0, 0, 1, 0]
+            } else {
+                [0, 2, 0, 0, 1]
+            };
+            let b = span(1 + 2 * n, if per_pair { 14 } else { 12 });
+            for (left, right, lhs, rhs) in [(a, b, dense, steps), (b, a, steps, dense)] {
+                for kind in [Binary::Add, Binary::Mul, Binary::Sub] {
+                    let op = Op::Tensor(TensorOp::Broadcast {
+                        left,
+                        right: Operand::Tensor(right),
+                        dst,
+                        shape: [1, 3, 5, 7, 2],
+                        lhs,
+                        rhs,
+                        kind,
+                        wide: true,
+                        scale: 1. / 65536.,
+                    });
+                    for round in [Rounding::HalfEven, Rounding::HalfUp] {
+                        data[dst.start as usize..].fill(99);
+                        op.execute_with(&[], round, &mut data, &Portable, &Threads)
+                            .unwrap();
+                        for (i, bytes) in data[dst.start as usize..].chunks_exact(2).enumerate() {
+                            let j = if per_pair {
+                                i / 2 % 7
+                            } else {
+                                i / 70 * 2 + i % 2
+                            };
+                            let x = values[i % 7];
+                            let y = values[j];
+                            let expected = match kind {
+                                Binary::Add => x.saturating_add(y),
+                                Binary::Sub if left == a => x.saturating_sub(y),
+                                Binary::Sub => y.saturating_sub(x),
+                                Binary::Mul => {
+                                    let v = (i32::from(x) * i32::from(y)) as f32 / 65536.;
+                                    match round {
+                                        Rounding::HalfEven => v.round_ties_even() as i16,
+                                        Rounding::HalfUp => (v + 0.5).floor() as i16,
+                                    }
+                                }
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(
+                                bytemuck::cast_slice::<i8, u8>(bytes),
+                                expected.to_le_bytes()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn softmax_and_quantization_keep_row_order_across_odd_splits() {
         use crate::qgraph::tensor::TensorOp;
         let table: [f32; 512] = core::array::from_fn(|i| {

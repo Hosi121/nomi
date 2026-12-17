@@ -77,6 +77,39 @@ fn store(out: &mut [u8], value: f32, round: Rounding) {
         out[0] = round.to_i8(value) as u8
     }
 }
+
+// One dense row of pairs, scaled or translated by a single pair or by
+// a different scalar per pair. Preserve the INT16 product's conversion to
+// FP32 before scaling. Shifting the integer product can change a tie.
+fn broadcast_pairs(
+    input: &[u8],
+    factors: &[u8],
+    out: &mut [u8],
+    per_pair: bool,
+    op: impl Fn(i16, i16) -> i16,
+) {
+    let input = input.as_chunks::<4>().0;
+    let out = out.as_chunks_mut::<4>().0;
+    let write = |dst: &mut [u8; 4], &[a, b, c, d]: &[u8; 4], x, y| {
+        let l = op(i16::from_le_bytes([a, b]), x);
+        let r = op(i16::from_le_bytes([c, d]), y);
+        dst[..2].copy_from_slice(&l.to_le_bytes());
+        dst[2..].copy_from_slice(&r.to_le_bytes());
+    };
+    if per_pair {
+        for ((dst, src), &v) in out.iter_mut().zip(input).zip(factors.as_chunks::<2>().0) {
+            let x = i16::from_le_bytes(v);
+            write(dst, src, x, x);
+        }
+    } else {
+        let x = i16::from_le_bytes([factors[0], factors[1]]);
+        let y = i16::from_le_bytes([factors[2], factors[3]]);
+        for (dst, src) in out.iter_mut().zip(input) {
+            write(dst, src, x, y);
+        }
+    }
+}
+
 fn coord(i: usize, size: usize, target: usize, round: Rounding) -> (usize, usize, i32) {
     let p = ((i as f32 + 0.5) * (size as f32 / target as f32) - 0.5).clamp(0., (size - 1) as f32);
     let start = p as usize;
@@ -327,9 +360,18 @@ impl TensorOp {
                         return Err(Error::Length);
                     }
                 }
-                // Only decompose the four outer coordinates once per row.
-                // The last stride may be zero (broadcast) on either side.
-                let pitch = dims[4] * bytes;
+                // Group adjacent pairs into rows when exactly one operand
+                // broadcasts across one of the last two axes. Swap only
+                // commutative operations, after checking both input spans.
+                let pair_op = wide && dims[4] == 2 && matches!(kind, Binary::Add | Binary::Mul);
+                let (a, b, lhs, rhs) = if pair_op && rhs[3..] == [2, 1] {
+                    (b, a, rhs, lhs)
+                } else {
+                    (a, b, lhs, rhs)
+                };
+                let pairs = pair_op && lhs[3..] == [2, 1] && matches!(rhs[3..], [0, 1] | [1, 0]);
+                let axes = if pairs { 3 } else { 4 };
+                let pitch = if pairs { dims[3] * 4 } else { dims[4] * bytes };
                 // A signed byte product and a power-of-two scale are exact
                 // in f32. INT16 products can already have lost low bits.
                 let row_shift = if !wide
@@ -350,11 +392,33 @@ impl TensorOp {
                         let band = bytemuck::cast_slice_mut::<i8, u8>(band);
                         for (local, output) in band.chunks_exact_mut(pitch).enumerate() {
                             let (mut pos, mut ai, mut bi) = (first + local, 0, 0);
-                            for j in (0..4).rev() {
+                            for j in (0..axes).rev() {
                                 let ix = pos % dims[j];
                                 pos /= dims[j];
                                 ai += ix * lhs[j] as usize;
                                 bi += ix * rhs[j] as usize;
+                            }
+                            if pairs {
+                                let row = &a[2 * ai..][..pitch];
+                                let factors = &b[2 * bi..];
+                                let per_pair = rhs[3] == 1;
+                                if matches!(kind, Binary::Add) {
+                                    broadcast_pairs(
+                                        row,
+                                        factors,
+                                        output,
+                                        per_pair,
+                                        i16::saturating_add,
+                                    );
+                                } else {
+                                    broadcast_pairs(row, factors, output, per_pair, |x, y| {
+                                        round_f32(
+                                            (i32::from(x) * i32::from(y)) as f32 * scale,
+                                            round,
+                                        )
+                                    });
+                                }
+                                continue;
                             }
                             if let Some(shift) = row_shift {
                                 let row = bytemuck::cast_slice(&a[ai..][..pitch]);
