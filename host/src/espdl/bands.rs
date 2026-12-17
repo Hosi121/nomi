@@ -14,6 +14,7 @@ use nomi::qgraph::{
 };
 use std::collections::HashMap;
 
+mod attention;
 mod sections;
 use sections::Sections;
 
@@ -581,6 +582,7 @@ impl Map {
 struct Graph {
     maps: Vec<Map>,
     outputs: Vec<usize>,
+    split_queries: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -828,10 +830,9 @@ impl Graph {
             joins |= matches!(self.maps[i].axis, Axis::Joined2x(_));
             scales |= self.maps[i].axis == Axis::ScaleChannels;
         }
-        if !joins && !scales {
-            return Ok(None);
-        }
-        if let Some(plan) = self.choose_uniform(limit)? {
+        if (joins || scales)
+            && let Some(plan) = self.choose_uniform(limit)?
+        {
             return Ok(Some(plan));
         }
         let uses = self.consumer_counts();
@@ -840,6 +841,22 @@ impl Graph {
         }
         if joins {
             self.keep_projection(limit, &uses, &mut best)?;
+        }
+        // Extra panel copies and calls only pay off if no whole-head
+        // schedule fits. Reuse the same layout and cost checks.
+        if best.is_none()
+            && self
+                .maps
+                .iter()
+                .any(|m| m.axis == Axis::Same && matches!(m.ops.as_slice(), [Op::Softmax { .. }]))
+        {
+            self.split_queries = true;
+            if joins {
+                self.keep_projection(limit, &uses, &mut best)?;
+            }
+            if best.is_none() {
+                return self.choose_uniform(limit);
+            }
         }
         Ok(best)
     }
@@ -1270,18 +1287,24 @@ impl Program {
         Ok((result.0 <= limit).then_some(result))
     }
 
-    fn reserve(&mut self, map: &Map, rows: Rows) -> Buffer {
+    fn allocate(&mut self, name: String, len: u32) -> usize {
         let id = self.lives.len();
-        self.names.push(if rows.len() == map.height {
-            map.name.clone()
-        } else {
-            format!("{}[{}..{}]", map.name, rows.lo, rows.hi)
-        });
+        self.names.push(name);
         self.lives.push(Lifetime {
             first: usize::MAX,
             last: 0,
-            len: rows.len() * map.pitch,
+            len,
         });
+        id
+    }
+
+    fn reserve(&mut self, map: &Map, rows: Rows) -> Buffer {
+        let name = if rows.len() == map.height {
+            map.name.clone()
+        } else {
+            format!("{}[{}..{}]", map.name, rows.lo, rows.hi)
+        };
+        let id = self.allocate(name, rows.len() * map.pitch);
         Buffer { id, rows }
     }
 
@@ -1437,7 +1460,11 @@ impl Graph {
                 .iter()
                 .map(|name| ids.get(name.as_str()).copied())
                 .collect::<Option<_>>()?;
-        Some(Self { maps, outputs })
+        Some(Self {
+            maps,
+            outputs,
+            split_queries: false,
+        })
     }
 
     // Shared maps are useful checkpoints when their inputs are small.
@@ -1761,6 +1788,14 @@ impl Graph {
         wanted: Rows,
     ) -> Result<()> {
         let needed = self.requests(sliced, root, wanted);
+        if self.split_queries
+            && matches!(self.maps[root].ops.as_slice(), [Op::MatMul { .. }])
+            && self
+                .attention_band(program, buffers, &needed, output, wanted)
+                .is_some()
+        {
+            return Ok(());
+        }
         for (i, request) in needed.into_iter().enumerate() {
             let Some(request) = request else { continue };
             let map = &self.maps[i];

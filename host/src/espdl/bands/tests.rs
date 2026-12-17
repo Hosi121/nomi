@@ -58,6 +58,7 @@ fn only_leaf_outputs_can_be_deferred_past_their_siblings() {
         axis: Axis::Same,
     };
     let graph = Graph {
+        split_queries: false,
         maps: vec![map(&[]), map(&[0]), map(&[1]), map(&[1]), map(&[2])],
         outputs: vec![2, 3, 4],
     };
@@ -101,6 +102,7 @@ fn one_narrow_band_does_not_limit_an_independent_branch() {
     // Both projections have 16 rows. The larger expansion cannot fit as
     // a whole but the 512-byte one fits alongside both outputs and input.
     let graph = Graph {
+        split_queries: false,
         maps: vec![
             Map {
                 name: "image".into(),
@@ -148,6 +150,7 @@ fn retaining_a_head_also_keeps_its_repeated_backbone_when_it_fits() {
     let empty = Span { start: 0, len: 0 };
     let arm = Span { start: 0, len: 128 };
     let graph = Graph {
+        split_queries: false,
         maps: vec![
             Map {
                 name: "image".into(),

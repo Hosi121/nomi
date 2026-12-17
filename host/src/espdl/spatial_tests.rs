@@ -3,16 +3,15 @@ use super::test_graph::{graph, node, run};
 use super::{PlanMode, compile_graph};
 use nomi::qgraph::Model;
 
-#[test]
-fn transposed_matrix_panels_preserve_each_head_and_observable_views() {
-    use nomi::qgraph::Op;
-    let sizes = |dims: &[i64]| {
-        dims.iter()
-            .flat_map(|n| n.to_le_bytes())
-            .collect::<Vec<_>>()
-    };
-    let split = sizes(&[1, 2, 128, 8, 16]);
-    let flat = sizes(&[1, 2, 128, 128]);
+fn panel_shapes(tokens: i64) -> (Vec<u8>, Vec<u8>) {
+    let sizes = |dims: &[i64]| dims.iter().flat_map(|n| n.to_le_bytes()).collect();
+    (
+        sizes(&[1, 2, tokens, tokens / 16, 16]),
+        sizes(&[1, 2, tokens, tokens]),
+    )
+}
+
+fn panel_graph<'a>(tokens: usize, split: &'a [u8], flat: &'a [u8], normalize: bool) -> Graph<'a> {
     let transpose = |x, y| {
         node(
             "Transpose",
@@ -32,25 +31,29 @@ fn transposed_matrix_panels_preserve_each_head_and_observable_views() {
             ],
         )
     };
-    let mut g = graph(
-        &[1, 2, 16, 128],
-        vec![
-            transpose("x", "q"),
-            matmul("q", "x", "scores", "native_kn"),
-            transpose("scores", "t"),
-            node("Reshape", &["t", "s"], "split", &[]),
-            node(
-                "Transpose",
-                &["split"],
-                "packed",
-                &[("perm", Attr::Ints(vec![0, 1, -2, -3, -1]))],
-            ),
-            node("Reshape", &["packed", "f"], "w", &[]),
-            matmul("x", "w", "y", "packed"),
-        ],
-        &["y"],
-    );
-    for (name, raw) in [("s", &split), ("f", &flat)] {
+
+    let mut nodes = vec![transpose("x", "q"), matmul("q", "x", "scores", "native_kn")];
+    if normalize {
+        nodes.extend([
+            node("Mul", &["scores", "scale"], "scaled", &[]),
+            node("Softmax", &["scaled"], "p", &[("axis", Attr::Int(-1))]),
+            node("QuantizeLinear", &["p"], "prob", &[]),
+        ]);
+    }
+    nodes.extend([
+        transpose(if normalize { "prob" } else { "scores" }, "t"),
+        node("Reshape", &["t", "s"], "split", &[]),
+        node(
+            "Transpose",
+            &["split"],
+            "packed",
+            &[("perm", Attr::Ints(vec![0, 1, -2, -3, -1]))],
+        ),
+        node("Reshape", &["packed", "f"], "w", &[]),
+        matmul("x", "w", "y", "packed"),
+    ]);
+    let mut g = graph(&[1, 2, 16, tokens], nodes, &["y"]);
+    for (name, raw) in [("s", split), ("f", flat)] {
         g.constants.insert(
             name.into(),
             Tensor {
@@ -64,6 +67,28 @@ fn transposed_matrix_panels_preserve_each_head_and_observable_views() {
     for v in g.vals.values_mut() {
         v.exp = -6;
     }
+    if normalize {
+        g.constants.insert(
+            "scale".into(),
+            Tensor {
+                dtype: 3,
+                dims: vec![1],
+                exp: vec![-2],
+                raw: &[3],
+            },
+        );
+        for name in ["x", "q", "scores", "scaled", "y"] {
+            g.vals.get_mut(name).unwrap().exp = -3;
+        }
+    }
+    g
+}
+
+#[test]
+fn transposed_matrix_panels_preserve_each_head_and_observable_views() {
+    use nomi::qgraph::Op;
+    let (split, flat) = panel_shapes(128);
+    let mut g = panel_graph(128, &split, &flat, false);
     let input: Vec<_> = (0..4096)
         .map(|i| ((i * 13 + i / 3 + i / 17) % 39 - 19) as i8)
         .collect();
@@ -101,6 +126,40 @@ fn transposed_matrix_panels_preserve_each_head_and_observable_views() {
     }
     g.vals.get_mut("split").unwrap().exp -= 1;
     assert!(compile_graph(g, "p4", PlanMode::Full, None).is_err());
+}
+
+#[test]
+fn query_panels_preserve_softmax_rows_and_a_short_last_panel() {
+    use nomi::qgraph::Op;
+    // Two heads, each with three groups of 32 queries and a tail of 16.
+    let (split, flat) = panel_shapes(112);
+    let g = panel_graph(112, &split, &flat, true);
+    let input: Vec<_> = (0..3584)
+        .map(|i| ((i * 13 + i / 3 + i / 17) % 39 - 19) as i8)
+        .collect();
+    for chip in ["s3", "p4"] {
+        let full = compile_graph(g.clone(), chip, PlanMode::Full, None).unwrap();
+        let expected = run(&Model::load(&full).unwrap(), &input);
+        assert_ne!(expected[0][..1792], expected[0][1792..]);
+        let limit = 28 * 1024;
+        let mut visible = g.clone();
+        visible.outputs.push("prob".into());
+        assert!(compile_graph(visible, chip, PlanMode::Budget(limit), None).is_err());
+        let bytes = compile_graph(g.clone(), chip, PlanMode::Budget(limit), None).unwrap();
+        let model = Model::load(&bytes).unwrap();
+        assert!(model.arena_bytes() <= limit as usize);
+        let rows: Vec<_> = model
+            .operations()
+            .filter_map(|op| match op.unwrap() {
+                Op::MatMul {
+                    m, n: 112, k: 16, ..
+                } => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, [32, 32, 32, 16, 32, 32, 32, 16]);
+        assert_eq!(run(&model, &input), expected);
+    }
 }
 
 #[test]
