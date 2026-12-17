@@ -129,6 +129,8 @@ unsafe extern "C" {
     fn nomi_narrow_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
     #[cfg(target_arch = "riscv32")]
     fn nomi_shift_i16(input: *const u8, out: *mut i8, blocks: usize, shift: u32);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_left_i16(input: *const u8, out: *mut i8, blocks: usize, factor: u32);
     fn nomi_scale_i8(params: &Scale, x: *const i8, factors: *const i8, out: *mut i8);
     fn nomi_max_i8(left: *const i8, right: *const i8, out: *mut i8, blocks: usize);
     fn nomi_pool2_16(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
@@ -770,6 +772,10 @@ impl BlockKernel for Pie {
             #[cfg(target_arch = "riscv32")]
             [2, 2] if input.len() == out.len() && (1..=15).contains(&shift) => {
                 (nomi_shift_i16 as _, shift as u32, input.len() / 16)
+            }
+            #[cfg(target_arch = "riscv32")]
+            [2, 2] if input.len() == out.len() && (-14..=-1).contains(&shift) => {
+                (nomi_left_i16 as _, 1 << -shift, input.len() / 16)
             }
             _ => return false,
         };

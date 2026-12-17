@@ -53,7 +53,29 @@ static void check(unsigned rows, unsigned width, unsigned pattern) {
     }
 }
 
+extern void nomi_left_i16(const int16_t *, int16_t *, size_t, unsigned);
+
+static void check_left(void) {
+    static _Alignas(16) int16_t input[256], output[256];
+    for (int base = INT16_MIN; base <= INT16_MAX; base += 256) {
+        for (int i = 0; i < 256; ++i) input[i] = base + i;
+        for (int factor = 2; factor < 32768; factor *= 2) {
+            nomi_left_i16(input, output, 32, factor);
+            for (int i = 0; i < 256; ++i) {
+                int x = (base + i) * factor;
+                int want = x < INT16_MIN ? INT16_MIN : x > INT16_MAX ? INT16_MAX : x;
+                if (output[i] != want) {
+                    printf("shift x=%d factor=%d expected=%d got=%d\n",
+                           base + i, factor, want, output[i]);
+                    abort();
+                }
+            }
+        }
+    }
+}
+
 void app_main(void) {
+    check_left();
     for (unsigned rows = 8; rows <= 64; rows += 4) {
         for (unsigned width = 8; width <= 64; width += 8) {
             for (unsigned pattern = 0; pattern < 3; ++pattern) {

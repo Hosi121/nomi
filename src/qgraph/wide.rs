@@ -633,6 +633,19 @@ impl WideOp {
                 {
                     return Err(Error::Length);
                 }
+                // For a positive power-of-two multiplier, the INT16
+                // product has at most 16 significant bits. Its conversion
+                // to FP32 is exact, so one rounded shift suffices.
+                let scalar_shift = if b.len() == 2
+                    && matches!(kind, Binary::Mul)
+                    && round == Rounding::HalfEven
+                    && let Ok(y) = u16::try_from(sample(b, 0))
+                    && y.is_power_of_two()
+                {
+                    product_shift(f32::from(y) * factor)
+                } else {
+                    None
+                };
                 let mul_shift = if matches!(kind, Binary::Mul)
                     && round == Rounding::HalfEven
                     && b.len().is_multiple_of(16)
@@ -646,6 +659,16 @@ impl WideOp {
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(2, 1),
                     |backend, first, out| {
+                        if let Some(s) = scalar_shift {
+                            let input = &a[first * 2..][..out.len()];
+                            if !backend.requantize_band(input, out, [2, 2], s as i8, round) {
+                                for (v, o) in input.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+                                    let x = rescale(sample(v, 0), s as i8, round);
+                                    o.copy_from_slice(bytemuck::cast_slice(&x.to_le_bytes()));
+                                }
+                            }
+                            return Ok(());
+                        }
                         // Split at broadcast boundaries. A worker can start
                         // partway through the right-hand operand.
                         let mut out = bytemuck::cast_slice_mut::<i8, u8>(out);

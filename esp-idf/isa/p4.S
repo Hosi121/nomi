@@ -1725,6 +1725,19 @@ nomi_rne_begin nomi_shift_i16
 1:  esp.vst.128.ip q0, a1, 16
 nomi_rne_end nomi_shift_i16
 
+// A positive power of two through 2^14 fits in a signed halfword.
+// Widen in QACC and saturate only on the final store to INT16.
+nomi_rne_begin nomi_left_i16
+    esp.movi.32.q q2, a3, 0
+    li a3, 0
+    esp.lp.setup 0, a2, 1f
+    esp.vld.128.ip q0, a0, 16
+    esp.zero.qacc
+    esp.vsmulas.s16.qacc q0, q2, 0
+    esp.srcmb.s16.qacc q1, a3, 1
+1:  esp.vst.128.ip q1, a1, 16
+nomi_rne_end nomi_left_i16
+
 // Keep positive PReLU lanes separate while QACC rounds the scaled product.
 // Specialize Mul and the first three PReLU scales. Larger shifts
 // use a counted loop for the saturating doublings.

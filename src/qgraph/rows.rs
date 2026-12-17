@@ -988,6 +988,50 @@ mod tests {
     }
 
     #[test]
+    fn scalar_word_product_preserves_the_fp32_rounding_step() {
+        use crate::qgraph::wide::{Binary, Operand, WideOp};
+        let n = 2 * 65536;
+        let mut data = vec![0i8; 2 * n];
+        for (x, bytes) in (i16::MIN..=i16::MAX).zip(data.chunks_exact_mut(2)) {
+            bytes.copy_from_slice(bytemuck::cast_slice(&x.to_le_bytes()));
+        }
+        // Include a product just above 1024.5 that becomes a tie in FP32.
+        for (y, bits) in [
+            (16384i16, 15),
+            (1, 15),
+            (1, 16),
+            (2, 32),
+            (8194, 16),
+            (-2, 3),
+        ] {
+            let factor = 1. / 2f32.powi(bits);
+            let op = Op::Wide(WideOp::Binary {
+                left: span(0, n),
+                right: Operand::Constant(span(0, 2)),
+                dst: span(n, n),
+                kind: Binary::Mul,
+                factor,
+            });
+            op.execute_with(
+                &y.to_le_bytes(),
+                Rounding::HalfEven,
+                &mut data,
+                &Portable,
+                &Threads,
+            )
+            .unwrap();
+            for (x, bytes) in (i16::MIN..=i16::MAX).zip(data[n..].chunks_exact(2)) {
+                let scaled = (i32::from(x) * i32::from(y)) as f32 * factor;
+                let expected = scaled.round_ties_even() as i16;
+                assert_eq!(
+                    bytemuck::cast_slice::<i8, u8>(bytes),
+                    expected.to_le_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn vector_square_rounds_the_full_integer_product_once_for_all_i16_values() {
         use crate::qgraph::wide::{Binary, Operand, WideOp};
         let n = 2 * 65536;
