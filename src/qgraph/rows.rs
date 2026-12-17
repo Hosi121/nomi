@@ -2364,13 +2364,24 @@ mod tests {
     #[test]
     fn gated_norm_resets_scratch_and_keeps_the_absolute_input_row() {
         use crate::qgraph::detector::DetectorOp;
-        // Two gains and two offsets, followed by a constant half gate.
-        let mut bank = [0u32; 3];
+        // Two gains and two offsets, then a gate rising from 0.5 to 1
+        // between 0 and 4. Negative inputs take the complement.
+        let mut bank = [0u32; 4];
         let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut bank);
         raw[..4].copy_from_slice(&[2, 0, 3, 0]);
-        raw[8..].copy_from_slice(&0.5f32.to_le_bytes());
-        let words = [2i16, 6, 10, 2, 0, 8];
-        let mut data: Vec<u8> = words.into_iter().flat_map(i16::to_le_bytes).collect();
+        raw[8..12].copy_from_slice(&0.5f32.to_le_bytes());
+        raw[12..].copy_from_slice(&1f32.to_le_bytes());
+        // Row 0 mixes to [5.5, 6.75]. Ignoring the remainders would
+        // reverse that ordering. Row 1 exercises both saturated ends.
+        let a = [8i16, 9, 10, 12, 0, 8];
+        let b = [4, 0, 0, 5, 0, 0];
+        let gates = [1, 2, -3, 0, i16::MAX, i16::MIN, 0, 5, 0, 0, 0, 0];
+        let mut data: Vec<u8> = a
+            .into_iter()
+            .chain(b)
+            .chain(gates)
+            .flat_map(i16::to_le_bytes)
+            .collect();
         data.resize(60, 0);
         let op = Op::Detector(DetectorOp::GatedNorm {
             a: span(0, 12),
@@ -2379,8 +2390,8 @@ mod tests {
             dst: span(48, 12),
             gamma: span(0, 4),
             beta: span(4, 4),
-            sigmoid: span(8, 4),
-            shift: 0,
+            sigmoid: span(8, 8),
+            shift: 2,
             scales: [1.; 5],
             epsilon: 0.,
         });

@@ -254,14 +254,21 @@ impl DetectorOp {
                 {
                     return Err(Error::Length);
                 }
-                let sig = |q: i32| {
-                    let abs = q.unsigned_abs() as usize;
+                let [a, b, g, gamma, beta] = [a, b, g, gamma, beta].map(|x| x.as_chunks::<2>().0);
+                let decode = |x| f32::from(i16::from_le_bytes(x));
+                // Division by a power of two is exact for the 15-bit
+                // interpolation remainder. Share its reciprocal across rows.
+                let mask = (1usize << shift) - 1;
+                let unit = 1. / (1 << shift) as f32;
+                let sig = |word| {
+                    let q = i16::from_le_bytes(word);
+                    let abs = usize::from(q.unsigned_abs());
                     let i = abs >> shift;
                     let last = table.len() - 1;
                     let s = if i >= last {
                         table[last]
                     } else {
-                        let frac = (abs - (i << shift)) as f32 / (1 << shift) as f32;
+                        let frac = (abs & mask) as f32 * unit;
                         table[i] + (table[i + 1] - table[i]) * frac
                     };
                     if q < 0 { 1. - s } else { s }
@@ -278,12 +285,14 @@ impl DetectorOp {
                             .enumerate()
                         {
                             let base = (first + row) * c;
+                            let a = &a[base..][..c];
+                            let b = &b[base..][..c];
+                            let (ga, gb) = g[2 * base..][..2 * c].split_at(c);
                             let mut sum = 0.;
                             for (j, m) in mixed[..c].iter_mut().enumerate() {
-                                let xa = read(a, base + j, true) as f32 * scales[0];
-                                let xb = read(b, base + j, true) as f32 * scales[1];
-                                *m = sig(read(g, 2 * base + j, true)) * xa
-                                    + sig(read(g, 2 * base + c + j, true)) * xb;
+                                let xa = decode(a[j]) * scales[0];
+                                let xb = decode(b[j]) * scales[1];
+                                *m = sig(ga[j]) * xa + sig(gb[j]) * xb;
                                 sum += *m;
                             }
                             let mean = sum * inv_c;
@@ -292,13 +301,11 @@ impl DetectorOp {
                                 sum + d * d
                             });
                             let inv = 1. / super::sqrtf(sq * inv_c + epsilon);
-                            for (j, o) in y.chunks_exact_mut(2).enumerate() {
-                                let gain = read(gamma, j, true) as f32 * scales[2];
-                                let bias = read(beta, j, true) as f32 * scales[3];
+                            for (j, o) in y.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                                let gain = decode(gamma[j]) * scales[2];
+                                let bias = decode(beta[j]) * scales[3];
                                 let value = (mixed[j] - mean) * inv * gain + bias;
-                                o.copy_from_slice(
-                                    &round_f32(value * scales[4], round).to_le_bytes(),
-                                );
+                                *o = round_f32(value * scales[4], round).to_le_bytes();
                             }
                         }
                         Ok(())
