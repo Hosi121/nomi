@@ -26,6 +26,7 @@ from profile_matrix import (
     run_matrix,
     shape_costs,
     shape_variant,
+    staged_target,
     summarize,
 )
 from run_profile_matrix import attach_full_runs, run, run_one, workloads
@@ -284,6 +285,7 @@ class MatrixTests(unittest.TestCase):
             chip="s3",
             filter="model.espdl",
             min_speedup=0,
+            min_staged_speedup=0,
             min_win_rate=0,
             max_arena_bytes=None,
             max_pack_bytes=None,
@@ -298,6 +300,44 @@ class MatrixTests(unittest.TestCase):
             estimates_csv=None,
             shapes_csv=None,
         )
+
+    def test_staged_target_catches_one_slow_clip_and_ignores_synthetic_inputs(self):
+        common = {"chip": "p4", "model": "speech", "real": True, "espdl_staged_us": 1200}
+        rows = [
+            dict(common, input="first", nomi_staged_us=500, staged_speedup=2.4),
+            dict(common, input="second", nomi_staged_us=1200, staged_speedup=1.0),
+            dict(common, input="edges", real=False, nomi_staged_us=2400, staged_speedup=0.5),
+        ]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertIsNone(staged_target(rows, 1.0, 1))
+            self.assertIn("1/2 real inputs below 1.2x", staged_target(rows, 1.2, 1))
+        self.assertIn("speech second", output.getvalue())
+        self.assertIn("save 0.200 ms incl. input", output.getvalue())
+        self.assertNotIn("edges", output.getvalue())
+
+    def test_staged_gate_preserves_evidence_and_rejects_invalid_thresholds(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            self.write(root)
+            args = self.options(root)
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"models": [self.model]}))
+            with (
+                patch("profile_matrix.CATALOG", catalog),
+                patch("profile_matrix.real_inputs", return_value=self.pins),
+            ):
+                for value in (-1, float("nan"), float("inf")):
+                    args.min_staged_speedup = value
+                    with self.assertRaisesRegex(ValueError, "--min-staged-speedup"):
+                        run_matrix(args)
+                self.assertFalse(args.csv.exists())
+                args.min_staged_speedup = 1.1
+                with self.assertRaisesRegex(ValueError, "1/1 real inputs below 1.1x"):
+                    run_matrix(args)
+                rows = list(csv.DictReader(args.csv.read_text().splitlines()))
+                self.assertEqual(len(rows), 5)
+                self.assertEqual(float(rows[0]["staged_speedup"]), 1.0)
 
     def test_comparison_requires_unchanged_reference_and_matching_protocol(self):
         rows = self.measure()

@@ -987,6 +987,10 @@ def main():
         "--min-speedup", type=float, default=0, help="minimum real-input geometric mean per chip"
     )
     matrix.add_argument(
+        "--min-staged-speedup", type=float, default=0,
+        help="minimum ESP-DL/Nomi ratio including input transfer for every individual photo or audio clip",
+    )
+    matrix.add_argument(
         "--min-win-rate", type=float, default=0, help="minimum fraction of model wins per chip"
     )
     priority = commands.add_parser("rank", help="rank operator costs across a verified fixed-input catalog")

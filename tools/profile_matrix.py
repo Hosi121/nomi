@@ -554,6 +554,30 @@ def summarize(rows, top):
     return wins / len(scores), speedup
 
 
+def staged_target(rows, target, top):
+    """Keep every pinned clip separate, including clips from the same model."""
+    real = sorted((r for r in rows if r["real"]), key=lambda r: r["staged_speedup"])
+    missed = [r for r in real if r["staged_speedup"] < target]
+    worst = real[0]
+    print(
+        f"  Incl. input  {len(real) - len(missed)}/{len(real)} real inputs at least {target:g}x | "
+        f"minimum {worst['staged_speedup']:.4f}x {worst['model']} {worst['input']}"
+    )
+    for row in missed[:top]:
+        budget = row["espdl_staged_us"] / target
+        elapsed = row["nomi_staged_us"]
+        print(
+            f"  {row['staged_speedup']:.4f}x {row['model']} {row['input']} | "
+            f"Nomi {elapsed / 1000:.3f} ms, target {budget / 1000:.3f} ms | "
+            f"save {(elapsed - budget) / 1000:.3f} ms incl. input"
+        )
+    if missed:
+        return (
+            f"{worst['chip']} {len(missed)}/{len(real)} real inputs below {target:g}x incl. input, "
+            f"worst {worst['model']} {worst['input']} ({worst['staged_speedup']:.4f}x)"
+        )
+
+
 def run_matrix(args):
     limits = {
         "arena_bytes": args.max_arena_bytes,
@@ -563,6 +587,7 @@ def run_matrix(args):
     require(all(n is None or n >= 0 for n in limits.values()), "memory limits must be nonnegative")
     for value, label in (
         (args.min_speedup, "--min-speedup"),
+        (args.min_staged_speedup, "--min-staged-speedup"),
         (args.min_win_rate, "--min-win-rate"),
     ):
         require(
@@ -628,6 +653,10 @@ def run_matrix(args):
     failed, problems = [], []
     for chip, subset in subsets.items():
         wins, speedup = summarize(subset, args.top)
+        if args.min_staged_speedup:
+            problem = staged_target(subset, args.min_staged_speedup, args.top)
+            if problem:
+                problems.append(problem)
         for item in memory[chip]:
             low = item["field"] == "worker_free_bytes"
             extreme = "min" if low else "max"
