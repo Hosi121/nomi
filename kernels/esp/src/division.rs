@@ -3,6 +3,26 @@
 //! reciprocal times each input would change the result for some inputs.
 use core::arch::asm;
 
+// Numerator-dependent steps shared by a single ratio and a row whose
+// denominator is invariant. DIVN.S makes the last rounding correction.
+macro_rules! quotient_steps {
+    () => {
+        concat!(
+            "nexp01.s {a}, {x}\n",
+            "mkdadj.s {adj}, {x}\n",
+            "neg.s {a}, {a}\n",
+            "mov.s {rem}, {a}\n",
+            "mul.s {q}, {a}, {seed}\n",
+            "addexp.s {r3}, {adj}\n",
+            "maddn.s {rem}, {negative}, {q}\n",
+            "maddn.s {q}, {rem}, {r2}\n",
+            "maddn.s {a}, {negative}, {q}\n",
+            "addexpm.s {q}, {adj}\n",
+            "divn.s {q}, {a}, {r3}\n",
+        )
+    };
+}
+
 #[derive(Clone, Copy)]
 struct Divisor {
     value: f32,
@@ -62,17 +82,7 @@ impl Divisor {
         // registers are declared inout so the next value gets fresh copies.
         unsafe {
             asm!(
-                "nexp01.s {a}, {x}",
-                "mkdadj.s {adj}, {x}",
-                "neg.s {a}, {a}",
-                "mov.s {rem}, {a}",
-                "mul.s {q}, {a}, {seed}",
-                "addexp.s {r3}, {adj}",
-                "maddn.s {rem}, {negative}, {q}",
-                "maddn.s {q}, {rem}, {r2}",
-                "maddn.s {a}, {negative}, {q}",
-                "addexpm.s {q}, {adj}",
-                "divn.s {q}, {a}, {r3}",
+            quotient_steps!(),
                 x=in(freg) x,
                 adj=inout(freg) self.value => _,
                 negative=in(freg) self.negative,
@@ -91,14 +101,43 @@ impl Divisor {
 
 /// Divide nonnegative softmax weights (each at most one) by their sum.
 /// If the sum is outside the finite softmax range the input is untouched.
+#[inline(never)]
 pub fn normalize(values: &mut [f32], divisor: f32) -> bool {
     // A maximum contributes 1. Adding weights <= 1 stops at 2^24 in FP32.
     if !(1.0..=16_777_216.0).contains(&divisor) {
         return false;
     }
     let den = Divisor::new(divisor);
-    for v in values {
-        *v = den.quotient(*v);
+    let ptr = values.as_mut_ptr();
+    // SAFETY: LOOPNEZ runs once per element. LSIP and SSIP advance two
+    // distinct registers from the same base, reading each element before
+    // replacing it. Both addresses remain within the exclusive slice for
+    // every access. The divisor and its refinements are loop invariants.
+    unsafe {
+        asm!(
+            "loopnez {count}, 2f",
+            "lsip {x}, {src}, 4",
+            "mov.s {adj}, {divisor}",
+            "mov.s {r3}, {refined}",
+            quotient_steps!(),
+            "ssip {q}, {dst}, 4",
+            "2:",
+            count=in(reg) values.len(),
+            src=inout(reg) ptr => _,
+            dst=inout(reg) ptr => _,
+            divisor=in(freg) den.value,
+            negative=in(freg) den.negative,
+            seed=in(freg) den.seed,
+            r2=in(freg) den.r2,
+            refined=in(freg) den.r3,
+            adj=out(freg) _,
+            r3=out(freg) _,
+            x=out(freg) _,
+            a=out(freg) _,
+            rem=out(freg) _,
+            q=out(freg) _,
+            options(nostack)
+        )
     }
     true
 }

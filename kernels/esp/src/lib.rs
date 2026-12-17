@@ -4,6 +4,8 @@
 
 #[cfg(target_arch = "xtensa")]
 pub mod division;
+#[cfg(target_arch = "xtensa")]
+pub mod softmax;
 
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]
 core::arch::global_asm!(include_str!("project_p4.S"), fused = const cfg!(feature = "fma") as u8);

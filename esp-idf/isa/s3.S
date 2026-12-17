@@ -2156,3 +2156,19 @@ nomi_point8in nomi_point8in_partial8, 8
 .endm
 s3_window3 nomi_window3_s1, 1
 s3_window3 nomi_window3_s2, 2
+
+// Keep the first maximal FP32 score. The row excludes padding keys.
+    .section .text.nomi_score_max, "ax", @progbits
+    .p2align 2
+    .global nomi_score_max
+    .type nomi_score_max, @function
+nomi_score_max:
+    entry sp, 16
+    wfr f0, a4
+    loopnez a3, 1f
+    lsip f1, a2, 4
+    olt.s b0, f0, f1
+    movt.s f0, f1, b0
+1:  rfr a2, f0
+    retw
+    .size nomi_score_max, .-nomi_score_max

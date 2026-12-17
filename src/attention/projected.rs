@@ -192,6 +192,11 @@ fn softmax_weights(row: &mut [f32], scale: f32, defer_scale: bool) -> f32 {
     let mut max = f32::NEG_INFINITY;
     if defer_scale {
         if scale > 0. && scale.is_finite() {
+            #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+            {
+                max = nomi_esp_kernels::softmax::maximum(row);
+            }
+            #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
             for &score in row.iter() {
                 if score > max {
                     max = score;
@@ -271,7 +276,14 @@ fn softmax_exp(x: f32) -> f32 {
     const P2: f32 = f32::from_bits(0xbb35_5215);
     let bits = x.to_bits();
     let k = if (0xbf85_1593..=0xc2a0_0000).contains(&bits) {
-        (core::f32::consts::LOG2_E * x - 0.5) as i32
+        #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+        {
+            nomi_esp_kernels::softmax::exp_shift(x)
+        }
+        #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
+        {
+            (core::f32::consts::LOG2_E * x - 0.5) as i32
+        }
     } else if (0xb900_0001..=0xbf85_1592).contains(&bits) {
         // For |x| up to 1.5 ln 2 use libm's exact half-ln-2 cutoff.
         -i32::from(bits > 0xbeb1_7218)

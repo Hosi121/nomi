@@ -8,6 +8,8 @@ fn scalar(x: f32, y: f32) -> f32 {
 
 #[inline(never)]
 pub(super) fn run() {
+    score_reduction();
+    assert!(normalize(&mut [], 1.));
     let mut state = 124433u32;
     let mut next = || {
         state = state.wrapping_mul(1103515245).wrapping_add(12345);
@@ -84,4 +86,53 @@ pub(super) fn run() {
         check(c"ratio", i, 0, scalar(x, d), quotient(x, d));
     }
     unsafe { fp32_checked(c"ratio".as_ptr(), samples) };
+}
+
+#[inline(never)]
+fn score_reduction() {
+    use nomi_esp_kernels::softmax::{exp_shift, maximum};
+    let mut count = 0;
+    let mut row = Aligned([0.; 69]);
+    for (i, x) in row.0.iter_mut().enumerate() {
+        *x = ((i * 139 % 641) as f32 - 412.) / 39.;
+    }
+    for start in 0..4 {
+        for len in 0..=64 {
+            let part = &row.0[start..][..len];
+            let first = part
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, |best, x| if x > best { x } else { best });
+            check(c"maximum", start, len, first, maximum(part));
+            count += 1;
+        }
+    }
+    for (values, expected) in [
+        ([f32::NAN, -0., 0.], -0.),
+        ([0., f32::NAN, -0.], 0.),
+        ([f32::NAN; 3], f32::NEG_INFINITY),
+        ([-2., f32::INFINITY, 3.], f32::INFINITY),
+    ] {
+        check(c"maximum", count, 0, expected, maximum(&values));
+        count += 1;
+    }
+    unsafe { fp32_checked(c"maximum".as_ptr(), count) };
+    let mut count = 0;
+    for exponent in 2..=115 {
+        let center = -((exponent as f32) - 0.5) * core::f32::consts::LN_2;
+        for bits in center.to_bits() - 3..=center.to_bits() + 3 {
+            let x = f32::from_bits(bits.clamp(0xbf85_1593, 0xc2a0_0000));
+            let expected = (core::f32::consts::LOG2_E * x - 0.5) as i32;
+            check(
+                c"shift",
+                exponent,
+                count,
+                expected as f32,
+                exp_shift(x) as f32,
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(exp_shift(-80.), -115);
+    unsafe { fp32_checked(c"shift".as_ptr(), count + 1) };
 }
