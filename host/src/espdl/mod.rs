@@ -1539,6 +1539,29 @@ fn compile_layout<'a>(
             placement = vectors;
         }
     }
+    // When the logits alone fill the arena, placing the last projection's
+    // input alongside them cannot work. Reuse the first output row only
+    // for a private input with no outstanding aliases.
+    let mut expansion = None;
+    if let PlanMode::Budget(limit) = mode
+        && placement.0 > limit
+        && retry.is_some()
+        && input_view.is_none()
+        && let Some(&(dst, _, bias)) = bias_updates.last()
+        && bias + 1 == steps.len()
+        && life[dst].len <= limit
+        && let input = &steps[bias - 1].n.ins[0]
+        && let Some(&src) = ids.get(input.as_str())
+        && let Some(recycled) =
+            frames::reuse_prefix(src, dst, bias - 1, &shapes[input], &owners, &life)
+    {
+        let layout = arena::plan_vectors(&recycled)?;
+        if layout.0 <= limit && layout.1[src].start == layout.1[dst].start {
+            life = recycled;
+            placement = layout;
+            expansion = Some((src, dst, bias - 1));
+        }
+    }
     let ordinary = placement.0;
     if let Some(original) = unshared
         && (stream_bands || matches!(mode, PlanMode::Budget(n) if ordinary > n))
@@ -1586,6 +1609,9 @@ fn compile_layout<'a>(
             })
             .collect();
         let mut layout = arena::report("i8", peak, &rows);
+        if let Some((src, dst, last_read)) = expansion {
+            layout["expansion"] = serde_json::json!({"src":src,"dst":dst,"last_read":last_read});
+        }
         if !bias_updates.is_empty() {
             layout["bias_updates"] = bias_updates.iter().map(|&(src, dst, last_read)| {
                 serde_json::json!({"src": src, "dst": dst, "last_read": last_read})
@@ -1627,6 +1653,20 @@ fn compile_layout<'a>(
         let lowered = c
             .lower(n, f.as_ref())
             .with_context(|| format!("{} ({})", n.name, n.op))?;
+        if expansion.is_some_and(|(_, _, step)| step == i)
+            && !matches!(lowered.as_slice(), [op] if op.expands_prefix())
+        {
+            // A different kernel layout must use the compact retry, where
+            // prefix reuse is disabled.
+            drop(c);
+            return compile_layout(
+                retry.context("missing compact retry")?,
+                chip,
+                mode,
+                report_path,
+                None,
+            );
+        }
         if try_bands {
             groups.push(lowered.clone());
         }

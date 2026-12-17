@@ -415,6 +415,7 @@ impl WideOp {
         arena: &mut [i8],
         backend: &K,
         executor: &impl RowExecutor<K>,
+        saved: Option<&[i8]>,
     ) -> Result<(), Error> {
         if let Self::Binary {
             left,
@@ -932,7 +933,10 @@ impl WideOp {
                 let weight8 = matches!(self, Self::PackedConvW8 { .. });
                 let ww = if weight8 { 1 } else { 2 };
                 let (sources, out) = separate(arena, dst)?;
-                let input = sources.get(src)?;
+                let input = match saved {
+                    Some(x) => bytemuck::cast_slice(x),
+                    None => sources.get(src)?,
+                };
                 let weights = filter.read(data)?;
                 let biases = bias.read(data)?;
                 let scales = shifts.read(data)?;

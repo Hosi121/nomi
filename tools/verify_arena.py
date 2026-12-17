@@ -38,6 +38,55 @@ class Binding:
         return self.first <= step <= self.last
 
 
+def check_expansion(rows, report):
+    """The projection takes over the input address on its last read."""
+    if "expansion" not in report:
+        return None
+    src, dst, step = fields(report["expansion"], ("src", "dst", "last_read"), "expansion")
+    check(report["unit"] == "i8" and 0 < src < len(rows) and dst < len(rows), "invalid expansion indices")
+    a, b = rows[src], rows[dst]
+    check(a.owner == src and b.owner == dst and a.start == b.start and 0 < a.length < b.length,
+          "expansion requires a smaller input at the output address")
+    check(a.first == a.last == step - 1 and b.first == step, "expansion lifetime mismatch")
+    check(not any(r.owner == src and r.index != src for r in rows), "expansion would overwrite a view")
+    check(any(record.get("src") == dst and record.get("last_read") == step + 1
+              for record in report.get("bias_updates", [])), "expansion missing the final bias update")
+    return {"start": a.start, "len": a.length}, {"start": b.start, "len": b.length}
+
+
+def check_projection(i, op, wide, previous):
+    """Recognize and validate the runtime's disjoint suffix and saved first row."""
+    label = f"op {i} expansion"
+    src, dst = op["src"], op["dst"]
+    check(src == previous, f"{label}: input must come from the preceding operation")
+    check(op.get("kernel") == [1, 1], f"{label}: expected a pointwise kernel")
+    if not wide:
+        check(op.get("pad") == [0, 0] and op.get("stride") == [1, 1] and op.get("groups") == 1,
+              f"{label}: expected a dense projection")
+    hwc = op.get("hwc")
+    check(isinstance(hwc, list) and len(hwc) == 3 and hwc[0] == 1
+          and all(type(n) is int and n > 0 for n in hwc), f"{label}: invalid row geometry")
+    count, channels = hwc[1:]
+    size = 2 if wide else 1
+    filters, = fields(op.get("shifts"), ("len",), label)
+    check(size * channels <= 160 and src["len"] == size * channels * count, f"{label}: invalid saved row")
+    check(size * filters >= src["len"] and dst["len"] == size * filters * count,
+          f"{label}: first output row does not cover the input")
+    return src, dst
+
+
+def decode_op(record, step):
+    label = f"op {step}"
+    check(isinstance(record, dict) and len(record) == 1, f"{label}: invalid operator")
+    name, attrs = next(iter(record.items()))
+    if name in ("Wide", "Transformer", "Tensor", "Detector"):
+        check(isinstance(attrs, dict) and len(attrs) == 1, f"{label}: invalid nested operator")
+        kind, attrs = next(iter(attrs.items()))
+        name += "." + kind
+    check(isinstance(attrs, dict) and "dst" in attrs, f"{label}: missing destination")
+    return name, attrs
+
+
 def check_aliases(rows, report, graph):
     updates = []
     for kind in ("donations", "shuffles", "bias_updates"):
@@ -85,26 +134,44 @@ def check_aliases(rows, report, graph):
             for other in rows:
                 if other.index not in (src, dst, b.owner) and other.owner == b.owner and other.live(step):
                     raise ValueError(f"{label}: would overwrite live view {other}")
+    expansion = check_expansion(rows, report)
     if graph is not None and report["unit"] == "i8":
+        check(isinstance(graph, dict) and isinstance(graph.get("ops"), list), "invalid encoded graph")
+        capacity = report["capacity"]
+        if "arena_bytes" in graph:
+            size, = fields(graph, ("arena_bytes",), "graph")
+            check(size == capacity, "encoded graph and placement disagree on arena size")
         encoded = []
+        projected = None
         previous = None
         for i, op in enumerate(graph["ops"]):
-            wide = "Wide" in op
-            inner = op.get("Wide", op)
-            bias = inner.get("Binary" if wide else "AddConstant")
-            if bias and bias.get("left" if wide else "src") == bias.get("dst"):
-                dst = bias["dst"]
-                if wide:
-                    check(bias.get("kind") == "Add", f"op {i}: unsupported in-place binary")
-                    values = bias["right"].get("Constant")
+            kind, attrs = decode_op(op, i)
+            wide = kind.startswith("Wide.")
+            dst = attrs["dst"]
+            start, length = fields(dst, ("start", "len"), f"op {i} destination")
+            check(start + length <= capacity, f"op {i}: destination out of bounds")
+            if kind in ("Conv", "AlignedConv", "Wide.PackedConv", "Wide.PackedConvW8") and "src" in attrs:
+                x, size = fields(attrs["src"], ("start", "len"), f"op {i} source")
+                check(x + size <= capacity, f"op {i}: source out of bounds")
+                if x == start and size < length:
+                    check(i == len(graph["ops"]) - 2, f"op {i}: expected expansion just before the final bias")
+                    projected = check_projection(i, attrs, wide, previous)
                 else:
-                    values = bias["values"]
+                    check(x + size <= start or start + length <= x, f"op {i}: overlapping projection")
+            if kind in ("Wide.Binary", "AddConstant") and attrs.get("left" if wide else "src") == dst:
+                if wide:
+                    check(attrs.get("kind") == "Add", f"op {i}: unsupported in-place binary")
+                    check(isinstance(attrs.get("right"), dict), f"op {i}: invalid in-place bias")
+                    values = attrs["right"].get("Constant")
+                else:
+                    values = attrs.get("values")
                 _, size = fields(values, ("start", "len"), f"op {i}")
                 check(size > 0 and not dst["len"] % size and not (wide and size % 2), f"op {i}: bias period")
                 check(previous == dst, f"op {i}: bias does not update the preceding output")
                 encoded.append(dst)
-            previous = next(iter(inner.values())).get("dst")
+            previous = dst
         check(encoded == updates, "in-place bias updates differ from the encoded graph")
+        check(projected == expansion, "expansion differs from the encoded graph")
 
 
 def input_reads(graph):
@@ -127,11 +194,7 @@ def input_reads(graph):
 def operands(op, step):
     """Decode activation spans only. Kernels and tables live in the parameter bank."""
     label = f"op {step}"
-    check(isinstance(op, dict) and len(op) == 1, f"{label}: invalid operator")
-    name, attrs = next(iter(op.items()))
-    if name in ("Wide", "Tensor"):
-        return operands(attrs, step)
-    check(isinstance(attrs, dict) and "dst" in attrs, f"{label}: missing destination")
+    name, attrs = decode_op(op, step)
     if "sources" in attrs:
         src = attrs["sources"]
         check(isinstance(src, list) and all(isinstance(s, dict) for s in src), f"{label}: invalid sources")
@@ -141,7 +204,7 @@ def operands(op, step):
     elif "left" in attrs and "right" in attrs:
         right = attrs["right"]
         inputs = [attrs["left"]]
-        if name == "Binary":
+        if name == "Wide.Binary":
             check(isinstance(right, dict) and len(right) == 1, f"{label}: invalid binary operand")
             kind, value = next(iter(right.items()))
             check(kind in ("Tensor", "Constant"), f"{label}: unknown binary operand")
@@ -297,7 +360,7 @@ def verify(report, graph=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
-    parser.add_argument("--graph", type=Path, help="check band operands against nomi-host inspect --json")
+    parser.add_argument("--graph", type=Path, help="check encoded destinations, in-place updates and band operands from nomi-host inspect --json")
     parser.add_argument("--top", type=int, default=5)
     parser.add_argument("--max-arena-bytes", type=int)
     args = parser.parse_args()
@@ -311,7 +374,9 @@ def main():
                 graph = data.get("graph")
             data = data["placement"]
         if args.graph:
-            check(isinstance(data, dict) and "bands" in data, "--graph requires a sectioned band report")
+            check(isinstance(data, dict) and data.get("unit") == "i8", "--graph requires a quantized placement")
+            check(isinstance(graph, dict) and graph.get("format") == "nomi-quant-v1"
+                  and "arena_bytes" in graph and graph.get("ops"), "--graph requires a quantized inspection")
         result = verify(data, graph)
         print(
             f"{result['bindings']} bindings, {result['arena']} arena bytes, "

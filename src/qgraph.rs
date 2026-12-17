@@ -5,6 +5,8 @@ pub mod attention;
 mod block;
 #[cfg(feature = "espdl-transformer")]
 pub mod detector;
+mod expand;
+pub use expand::MAX_PREFIX_BYTES;
 mod rows;
 #[cfg(feature = "espdl-transformer")]
 pub mod tensor;
@@ -1274,6 +1276,20 @@ impl Op {
         backend: &K,
         executor: &impl RowExecutor<K>,
     ) -> Result<(), Error> {
+        if self.expands_prefix() {
+            return self.expand(data, rounding, arena, backend, executor);
+        }
+        self.execute_disjoint(data, rounding, arena, backend, executor, None)
+    }
+    fn execute_disjoint<K: BlockKernel>(
+        &self,
+        data: &[u8],
+        rounding: Rounding,
+        arena: &mut [i8],
+        backend: &K,
+        executor: &impl RowExecutor<K>,
+        saved: Option<&[i8]>,
+    ) -> Result<(), Error> {
         use Op::*;
         match *self {
             #[cfg(feature = "espdl-transformer")]
@@ -1291,7 +1307,7 @@ impl Op {
             }
             #[cfg(feature = "espdl-transformer")]
             Transformer(op) => return op.execute(data, rounding, arena, backend, executor),
-            Wide(op) => return op.execute(data, rounding, arena, backend, executor),
+            Wide(op) => return op.execute(data, rounding, arena, backend, executor, saved),
             ReadInput { .. } => return Err(Error::ReadFailed),
             PadCopy { src, dst, prefix } => {
                 let (inputs, out) = separate(arena, dst)?;
@@ -1335,7 +1351,10 @@ impl Op {
                 lut,
             } => {
                 let (inputs, out) = separate(arena, dst)?;
-                let x = inputs.get(src)?;
+                let x = match saved {
+                    Some(x) => x,
+                    None => inputs.get(src)?,
+                };
                 let weights = as_i8(weights.read(data)?);
                 let bias: &[i32] =
                     bytemuck::try_cast_slice(bias.read(data)?).map_err(|_| Error::InvalidModel)?;

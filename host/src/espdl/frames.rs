@@ -172,3 +172,42 @@ impl Sequence {
         Ok(())
     }
 }
+
+/// Release the input as the projection takes ownership of its address.
+/// Only the projection can read it at that step, with the whole input in
+/// the first output row. No view may retain a pointer into the old rows.
+pub(super) fn reuse_prefix(
+    src: usize,
+    dst: usize,
+    at: usize,
+    shape: &[usize],
+    owners: &[usize],
+    life: &[Lifetime],
+) -> Option<Vec<Lifetime>> {
+    let (_, dims) = shape.split_last()?;
+    let rows = dims.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim))?;
+    let (input, output) = (life[src].len as usize, life[dst].len as usize);
+    if src == 0
+        || owners[src] != src
+        || owners[dst] != dst
+        || life[src].first.checked_add(1)? != at
+        || life[src].last != at
+        || life[dst].first != at
+        || owners
+            .iter()
+            .enumerate()
+            .any(|(i, &root)| i != src && root == src)
+        || rows == 0
+        || input == 0
+        || !input.is_multiple_of(rows)
+        || !output.is_multiple_of(rows)
+        || input / rows > nomi::qgraph::MAX_PREFIX_BYTES
+        || output <= input
+        || output / rows < input
+    {
+        return None;
+    }
+    let mut recycled = life.to_vec();
+    recycled[src].last = at - 1;
+    Some(recycled)
+}

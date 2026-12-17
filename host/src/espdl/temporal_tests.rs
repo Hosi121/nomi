@@ -179,6 +179,89 @@ fn replay_only_private_proposals_under_a_tight_budget() {
     }
 }
 
+#[test]
+fn private_frame_classifier_needs_only_the_output_when_each_row_covers_its_input() {
+    let (frames, ic, oc) = (4, 16, 66);
+    for (dtype, width, ww) in [(3, 1, 1), (5, 2, 2), (5, 2, 1)] {
+        let mut g = graph(
+            &[1, frames, ic],
+            vec![
+                node("Add", &["x", "offset"], "shift", &[]),
+                node("Add", &["shift", "offset"], "features", &[]),
+                node(
+                    "Gemm",
+                    &["features", "w"],
+                    "project",
+                    &[("activation", Attr::Text("Linear".into()))],
+                ),
+                node("Add", &["project", "bias"], "scores", &[]),
+            ],
+            &["scores"],
+        );
+        if width == 2 {
+            for v in g.vals.values_mut() {
+                v.dtype = dtype;
+            }
+            for n in &mut g.nodes {
+                n.attrs
+                    .insert("quant_type".into(), Attr::Text("S16".into()));
+            }
+        }
+        let weights: Vec<_> = (0..ic * oc * ww)
+            .map(|i| if i % ww == 0 { (i % 13) as u8 } else { 0 })
+            .collect();
+        let offset = vec![1; ic * width];
+        let bias: Vec<_> = (0..oc * width).map(|i| (i * 5 + 101) as u8).collect();
+        for (name, dims, dtype, exp, raw) in [
+            (
+                "w",
+                vec![1, 1, ic, oc],
+                if ww == 1 { 3 } else { 5 },
+                -5,
+                &weights,
+            ),
+            ("offset", vec![ic], dtype, 0, &offset),
+            ("bias", vec![oc], dtype, 0, &bias),
+        ] {
+            g.constants.insert(
+                name.into(),
+                Tensor {
+                    dims,
+                    dtype,
+                    exp: vec![exp],
+                    raw,
+                },
+            );
+        }
+        let input: Vec<_> = (0..frames * ic * width)
+            .map(|i| (i * 37 + i / 5) as i8)
+            .collect();
+        let cap = (frames * oc * width) as u32;
+        let full = compile_graph(g.clone(), "p4", PlanMode::Full, None).unwrap();
+        let full = Model::load(&full).unwrap();
+        assert!(full.arena_bytes() > cap as usize);
+        let packed = compile_graph(g.clone(), "p4", PlanMode::Budget(cap), None).unwrap();
+        let model = Model::load(&packed).unwrap();
+        assert_eq!(model.arena_bytes(), cap as usize);
+        assert_eq!(
+            model
+                .operations()
+                .filter(|op| op.as_ref().unwrap().expands_prefix())
+                .count(),
+            1
+        );
+        let reference = run(&full, &input);
+        assert_ne!(
+            reference[0][..oc * width],
+            reference[0][oc * width..2 * oc * width]
+        );
+        assert_eq!(run(&model, &input), reference);
+        assert!(compile_graph(g.clone(), "p4", PlanMode::Budget(cap - 1), None).is_err());
+        g.outputs.push("features".into());
+        assert!(compile_graph(g, "p4", PlanMode::Budget(cap), None).is_err());
+    }
+}
+
 fn pool() -> Node {
     node(
         "AveragePool",

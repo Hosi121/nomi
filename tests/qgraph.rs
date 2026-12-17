@@ -5,6 +5,53 @@ fn span(start: u32, len: u32) -> Span {
 }
 
 #[test]
+fn expanding_projection_handles_an_exact_prefix_and_rejects_unsafe_splits() {
+    let op = |start, rows, channels, filters| Op::Conv {
+        src: span(16, rows * channels),
+        dst: span(start, rows * filters),
+        hwc: [1, rows, channels],
+        kernel: [1, 1],
+        pad: [0, 0],
+        stride: [1, 1],
+        groups: 1,
+        weights: span(filters * 4, channels * filters),
+        bias: span(0, filters * 4),
+        shifts: span((4 + channels) * filters, filters),
+        lut: None,
+    };
+    let (rows, channels, filters) = (3, 160, 480);
+    let mut params = vec![0u32; (filters * (channels + 5) / 4) as usize];
+    let data = bytemuck::cast_slice_mut::<_, u8>(&mut params);
+    data[1920..78720].fill(1);
+    data[78720..].fill(3);
+    let mut arena = [77; 16 + 480 + 1440];
+    for (i, row) in arena[16..496].chunks_exact_mut(160).enumerate() {
+        row.fill(i as i8 - 1);
+    }
+    let mut expected = arena;
+    for rule in [Rounding::HalfEven, Rounding::HalfUp] {
+        op(496, rows, channels, filters)
+            .execute(data, rule, &mut expected)
+            .unwrap();
+        let mut actual = arena;
+        op(16, rows, channels, filters)
+            .execute(data, rule, &mut actual)
+            .unwrap();
+        assert_eq!(actual[16..1456], expected[496..]);
+        assert_eq!(actual[..16], arena[..16]);
+        assert_eq!(actual[1456..], arena[1456..]);
+        for invalid in [op(16, 3, 160, 479), op(16, 2, 161, 480), op(16, 1, 0, 16)] {
+            let mut untouched = arena;
+            assert_eq!(
+                invalid.execute(data, rule, &mut untouched),
+                Err(Error::InvalidShape)
+            );
+            assert_eq!(untouched, arena);
+        }
+    }
+}
+
+#[test]
 fn parameter_free_relu_covers_all_signed_inputs() {
     let mut arena = [0i8; 512];
     for (i, value) in arena[..256].iter_mut().enumerate() {

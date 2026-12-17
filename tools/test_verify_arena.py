@@ -33,6 +33,68 @@ def plan():
 
 
 class ArenaTests(unittest.TestCase):
+    def test_ordinary_quantized_plan_checks_nested_writes_and_projection_sources(self):
+        arena = {"unit": "i8", "capacity": 32, "peak_live": 32,
+                 "bindings": [row(0, 0, 16, 16, 0, 0), row(1, 16, 16, 16, 0, 1)]}
+        src = {"start": 0, "len": 16}
+        dst = {"start": 16, "len": 16}
+        graph = {"arena_bytes": 32, "ops": [{"Transformer": {"LayerNorm": {"dst": dst}}}]}
+        self.assertEqual(verify(arena, graph)["peak"], 32)
+        with self.assertRaisesRegex(ValueError, "disagree on arena size"):
+            verify(arena, {**graph, "arena_bytes": 31})
+        dst["start"] = 17
+        with self.assertRaisesRegex(ValueError, "destination out of bounds"):
+            verify(arena, graph)
+        dst["start"] = 16
+        graph["ops"] = [{"Conv": {"src": src, "dst": dst}}]
+        self.assertEqual(verify(arena, graph)["peak"], 32)
+        src["start"] = 1
+        with self.assertRaisesRegex(ValueError, "overlapping projection"):
+            verify(arena, graph)
+        src["start"] = 17
+        with self.assertRaisesRegex(ValueError, "source out of bounds"):
+            verify(arena, graph)
+
+    def test_expanding_projection_requires_a_dead_prefix_and_a_full_row(self):
+        for wide in (False, True):
+            unit = 2 if wide else 1
+            src = {"start": 0, "len": 320}
+            dst = {"start": 0, "len": 640}
+            values = {"start": 32, "len": 320}
+            project = {
+                "src": src, "dst": dst, "hwc": [1, 2, 160 // unit],
+                "kernel": [1, 1], "pad": [0, 0], "stride": [1, 1], "groups": 1,
+                "shifts": {"start": 0, "len": 320 // unit},
+            }
+            bias = {"kind": "Add", "left": dst, "right": {"Constant": values}, "dst": dst}
+            graph = {"ops": [
+                {"AddConstant": {"src": {"start": 320, "len": 320}, "dst": src, "values": values}},
+                {"Wide": {"PackedConv": project}} if wide else {"Conv": project},
+                {"Wide": {"Binary": bias}} if wide else {"AddConstant": {"src": dst, "dst": dst, "values": values}},
+            ]}
+            arena = {
+                "unit": "i8", "capacity": 640, "peak_live": 640,
+                "bindings": [row(0, 320, 320, 320, 0, 0), row(1, 0, 320, 320, 0, 0),
+                             row(2, 0, 640, 640, 1, 3), row(2, 0, 640, 0, 2, 3)],
+                "expansion": {"src": 1, "dst": 2, "last_read": 1},
+                "bias_updates": [{"src": 2, "dst": 3, "last_read": 2}],
+            }
+            self.assertEqual(verify(arena, graph)["arena"], 640)
+            with self.assertRaisesRegex(ValueError, "expansion differs"):
+                verify({k: v for k, v in arena.items() if k != "expansion"}, graph)
+            with self.assertRaisesRegex(ValueError, "lifetime mismatch"):
+                verify({**arena, "expansion": {"src": 1, "dst": 2, "last_read": 2}}, graph)
+            project["hwc"] = [1, 1, 320 // unit]
+            with self.assertRaisesRegex(ValueError, "invalid saved row"):
+                verify(arena, graph)
+            project["hwc"] = [1, 4, 80 // unit]
+            project["shifts"]["len"] //= 2
+            with self.assertRaisesRegex(ValueError, "first output row"):
+                verify(arena, graph)
+            arena["bindings"].append(row(1, 0, 8, 0, 0, 0))
+            with self.assertRaisesRegex(ValueError, "overwrite a view"):
+                verify(arena)
+
     def test_private_bias_matches_graph_and_rejects_overlapping_readers(self):
         arena = {
             "unit": "i8", "capacity": 48, "peak_live": 48,
