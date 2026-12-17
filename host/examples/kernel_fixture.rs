@@ -131,9 +131,11 @@ impl Cases {
         use nomi::qgraph::transformer::TransformerOp;
         for wide in [false, true] {
             let bytes = 1 + usize::from(wide);
-            for (n, skew) in [(3, 1), (64, 0), (128, 0), (504, 0), (512, 0)] {
+            for (n, skew) in [(3, 1), (64, 0), (128, 0), (256, 0), (504, 0), (512, 0)] {
                 let pitch = n * bytes;
-                let src = self.region(pitch * 4, skew);
+                // Exercise both prepared and direct affine transforms.
+                let rows = if matches!(n, 128 | 256) { 9 } else { 4 };
+                let src = self.region(pitch * rows, skew);
                 // Extreme squares, constant rows, both signs and exact
                 // half-unit ties in the bias. Test the 40-bit limit too.
                 for (j, v) in self.data(src)[..2 * pitch]
@@ -152,7 +154,7 @@ impl Cases {
                 let gain = self.constant(&gains);
                 let bias = self.constant(&biases);
                 for (epsilon, gain_scale) in [(1e-5, 2.), (0., 1.), (1., 0.5)] {
-                    let dst = self.region(pitch * 4, skew);
+                    let dst = self.region(pitch * rows, skew);
                     self.push(Op::Transformer(TransformerOp::LayerNorm {
                         src,
                         dst,

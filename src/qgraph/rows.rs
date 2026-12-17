@@ -2152,7 +2152,36 @@ mod tests {
     #[cfg(feature = "espdl-transformer")]
     #[test]
     fn layer_norm_preserves_signed_extremes_and_constant_rows() {
-        use crate::qgraph::transformer::TransformerOp;
+        use crate::qgraph::{
+            BlockKernel,
+            transformer::{ScaledNorm, TransformerOp},
+        };
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Check(AtomicUsize);
+        impl BlockKernel for Check {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn uses_scaled_norm(&self) -> bool {
+                true
+            }
+            fn normalize_scaled(
+                &self,
+                _: &[i8],
+                affine: &ScaledNorm<'_>,
+                _: &mut [i8],
+                _: [f32; 2],
+            ) -> bool {
+                assert_eq!(
+                    affine.pairs(),
+                    &[[3., 0.5], [3., 1.5], [3., -1.5], [3., -0.5]]
+                );
+                self.0.fetch_add(1, Ordering::Relaxed);
+                // Decline the row to exercise the portable fallback too.
+                false
+            }
+        }
         for wide in [false, true] {
             let encode = |v: i16| {
                 if wide {
@@ -2174,9 +2203,11 @@ mod tests {
                 .into_iter()
                 .flat_map(encode)
                 .collect();
+            let pitch = data.len() / 3;
+            data = data.repeat(3);
             let n = data.len();
             data.resize(2 * n, 0);
-            let pitch = n / 3;
+            let check = Check(AtomicUsize::new(0));
             let op = Op::Transformer(TransformerOp::LayerNorm {
                 src: span(0, n),
                 dst: span(n, n),
@@ -2192,7 +2223,7 @@ mod tests {
                 &bank,
                 Rounding::HalfEven,
                 bytemuck::cast_slice_mut(&mut data),
-                &Portable,
+                &check,
                 &Threads,
             )
             .unwrap();
@@ -2202,7 +2233,17 @@ mod tests {
                 .into_iter()
                 .flat_map(encode)
                 .collect();
-            assert_eq!(&data[n..], expected);
+            assert_eq!(&data[n..], expected.repeat(3));
+            assert_eq!(check.0.load(Ordering::Relaxed), 9);
+            op.execute_with(
+                &bank,
+                Rounding::HalfUp,
+                bytemuck::cast_slice_mut(&mut data),
+                &check,
+                &Threads,
+            )
+            .unwrap();
+            assert_eq!(check.0.load(Ordering::Relaxed), 9);
         }
     }
 

@@ -47,6 +47,44 @@ fn load(data: &[u8], i: usize) -> i32 {
     i32::from(i16::from_le_bytes([data[2 * i], data[2 * i + 1]]))
 }
 
+/// FP32 coefficients prepared once in the calling task and borrowed by
+/// both workers. Each magnitude is bounded by 2^15 * 2^32.
+pub struct ScaledNorm<'a>(&'a [[f32; 2]]);
+
+impl ScaledNorm<'_> {
+    pub fn pairs(&self) -> &[[f32; 2]] {
+        self.0
+    }
+}
+
+const MAX_NORM_CHANNELS: usize = 256;
+
+// Allocate the 2 KiB table only on the caller's stack and only when the
+// selected backend will use it. The synchronous executor joins both bands
+// before the table goes out of scope.
+#[inline(never)]
+fn with_scaled_norm<T>(
+    a: &[u8],
+    b: &[u8],
+    wide: bool,
+    scales: [f32; 2],
+    run: impl FnOnce(Option<ScaledNorm<'_>>) -> T,
+) -> T {
+    let n = a.len() / (1 + usize::from(wide));
+    let mut coefficients = [[0.; 2]; MAX_NORM_CHANNELS];
+    for (i, pair) in coefficients[..n].iter_mut().enumerate() {
+        let value = |d: &[u8]| {
+            if wide {
+                load(d, i)
+            } else {
+                i32::from(d[i] as i8)
+            }
+        };
+        *pair = [value(a) as f32 * scales[0], value(b) as f32 * scales[1]];
+    }
+    run(Some(ScaledNorm(&coefficients[..n])))
+}
+
 fn moments(row: &[i8], wide: bool) -> (i32, i64) {
     // At most 65535 samples. The signed sum fits i32 even
     // for INT16. Only the wider squares require i64.
@@ -113,58 +151,82 @@ impl TransformerOp {
                 }
                 let inv = 1. / n as f32;
                 let pitch = n * bytes;
-                executor.run(
-                    backend,
-                    out,
-                    RowWork::new(pitch, 6),
-                    |kernel, first, band| {
-                        let input = &x[first * pitch..][..band.len()];
-                        for (row, y) in input.chunks_exact(pitch).zip(band.chunks_exact_mut(pitch))
-                        {
-                            let (sum, squares) = kernel
-                                .row_moments(row, wide)
-                                .unwrap_or_else(|| moments(row, wide));
-                            let mean = sum as f32 * inv;
-                            let sum = i64::from(sum);
-                            let var = crate::quant::accumulator_f32(n as i64 * squares - sum * sum)
-                                * (inv * inv);
-                            let norm = (1.
-                                / super::sqrtf(var * (input_scale * input_scale) + epsilon))
-                                * input_scale;
-                            let params = [mean, norm, gain_scale, bias_scale];
-                            let done = match round {
-                                Rounding::HalfEven => {
-                                    kernel.normalize_row(row, a, b, y, wide, params)
+                let mut run = |scaled: Option<ScaledNorm<'_>>| {
+                    executor.run(
+                        backend,
+                        out,
+                        RowWork::new(pitch, 6),
+                        |kernel, first, band| {
+                            let input = &x[first * pitch..][..band.len()];
+                            for (row, y) in
+                                input.chunks_exact(pitch).zip(band.chunks_exact_mut(pitch))
+                            {
+                                let (sum, squares) = kernel
+                                    .row_moments(row, wide)
+                                    .unwrap_or_else(|| moments(row, wide));
+                                let mean = sum as f32 * inv;
+                                let sum = i64::from(sum);
+                                let var =
+                                    crate::quant::accumulator_f32(n as i64 * squares - sum * sum)
+                                        * (inv * inv);
+                                let norm = (1.
+                                    / super::sqrtf(var * (input_scale * input_scale) + epsilon))
+                                    * input_scale;
+                                if let Some(affine) = &scaled
+                                    && kernel.normalize_scaled(row, affine, y, [mean, norm])
+                                {
+                                    continue;
                                 }
-                                Rounding::HalfUp => {
-                                    kernel.normalize_row_half_up(row, a, b, y, wide, params)
+                                let params = [mean, norm, gain_scale, bias_scale];
+                                let done = match round {
+                                    Rounding::HalfEven => {
+                                        kernel.normalize_row(row, a, b, y, wide, params)
+                                    }
+                                    Rounding::HalfUp => {
+                                        kernel.normalize_row_half_up(row, a, b, y, wide, params)
+                                    }
+                                };
+                                if done {
+                                    continue;
                                 }
-                            };
-                            if done {
-                                continue;
+                                if wide {
+                                    let row = bytemuck::cast_slice(row);
+                                    for (j, o) in y.chunks_exact_mut(2).enumerate() {
+                                        let v = ((load(row, j) as f32 - mean) * norm)
+                                            * (load(a, j) as f32 * gain_scale)
+                                            + load(b, j) as f32 * bias_scale;
+                                        o.copy_from_slice(bytemuck::cast_slice(
+                                            &round_f32(v, round).to_le_bytes(),
+                                        ));
+                                    }
+                                } else {
+                                    for (((&v, &gain), &bias), o) in row.iter().zip(a).zip(b).zip(y)
+                                    {
+                                        let z = ((f32::from(v) - mean) * norm)
+                                            * (f32::from(gain as i8) * gain_scale)
+                                            + f32::from(bias as i8) * bias_scale;
+                                        *o = round.to_i8(z);
+                                    }
+                                }
                             }
-                            if wide {
-                                let row = bytemuck::cast_slice(row);
-                                for (j, o) in y.chunks_exact_mut(2).enumerate() {
-                                    let v = ((load(row, j) as f32 - mean) * norm)
-                                        * (load(a, j) as f32 * gain_scale)
-                                        + load(b, j) as f32 * bias_scale;
-                                    o.copy_from_slice(bytemuck::cast_slice(
-                                        &round_f32(v, round).to_le_bytes(),
-                                    ));
-                                }
-                            } else {
-                                for (((&v, &gain), &bias), o) in row.iter().zip(a).zip(b).zip(y) {
-                                    let z = ((f32::from(v) - mean) * norm)
-                                        * (f32::from(gain as i8) * gain_scale)
-                                        + f32::from(bias as i8) * bias_scale;
-                                    *o = round.to_i8(z);
-                                }
-                            }
-                        }
-                        Ok(())
-                    },
-                )?;
+                            Ok(())
+                        },
+                    )
+                };
+                // Share the two coefficient products across rows. Keep the
+                // two remaining products and the addition separately rounded.
+                if backend.uses_scaled_norm()
+                    && round == Rounding::HalfEven
+                    && n <= MAX_NORM_CHANNELS
+                    && n.is_multiple_of(4)
+                    && x.len() / pitch >= 8
+                    && gain_scale.abs() <= (1u64 << 32) as f32
+                    && bias_scale.abs() <= (1u64 << 32) as f32
+                {
+                    with_scaled_norm(a, b, wide, [gain_scale, bias_scale], run)?;
+                } else {
+                    run(None)?;
+                }
             }
             Self::Rotary {
                 src,

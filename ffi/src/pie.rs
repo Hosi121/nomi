@@ -267,6 +267,30 @@ unsafe extern "C" {
         params: &[f32; 4],
         blocks: usize,
     );
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn nomi_norm_scaled_s8(
+        x: *const i8,
+        pairs: *const [f32; 2],
+        out: *mut i8,
+        stats: &[f32; 2],
+        blocks: usize,
+    );
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn nomi_norm_scaled_s16(
+        x: *const i8,
+        pairs: *const [f32; 2],
+        out: *mut i8,
+        stats: &[f32; 2],
+        blocks: usize,
+    );
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_dots_64(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
@@ -1492,6 +1516,59 @@ impl BlockKernel for Pie {
                 out.as_mut_ptr(),
                 &params,
                 row.len() >> usize::from(wide),
+            );
+        }
+        true
+    }
+
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn uses_scaled_norm(&self) -> bool {
+        true
+    }
+
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn normalize_scaled(
+        &self,
+        row: &[i8],
+        affine: &nomi::qgraph::transformer::ScaledNorm<'_>,
+        out: &mut [i8],
+        stats: [f32; 2],
+    ) -> bool {
+        let pairs = affine.pairs();
+        if pairs.is_empty()
+            || !pairs.len().is_multiple_of(4)
+            || row.len() != out.len()
+            || !stats.iter().all(|x| x.abs() <= (1u64 << 32) as f32)
+        {
+            return false;
+        }
+        let normalize = if row.len() == pairs.len() {
+            nomi_norm_scaled_s8
+        } else if row.len() == pairs.len() * 2
+            && (row.as_ptr() as usize | out.as_ptr() as usize) & 1 == 0
+        {
+            nomi_norm_scaled_s16
+        } else {
+            return false;
+        };
+        // Four aligned pairs of FP32 coefficients and four signed input
+        // and output samples per iteration. With gains and biases at most
+        // 2^47, all intermediate values are finite (same bound as below).
+        unsafe {
+            normalize(
+                row.as_ptr(),
+                pairs.as_ptr(),
+                out.as_mut_ptr(),
+                &stats,
+                pairs.len() / 4,
             );
         }
         true

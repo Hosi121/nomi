@@ -617,6 +617,23 @@ pub trait BlockKernel {
     fn row_moments(&self, _row: &[i8], _wide: bool) -> Option<(i32, i64)> {
         None
     }
+    /// Request one shared table of scaled LayerNorm gains and biases.
+    #[cfg(feature = "espdl-transformer")]
+    fn uses_scaled_norm(&self) -> bool {
+        false
+    }
+    /// Apply a prepared affine transform with separate FP32 operations
+    /// and half-even rounding. Return false without writing to decline.
+    #[cfg(feature = "espdl-transformer")]
+    fn normalize_scaled(
+        &self,
+        _row: &[i8],
+        _affine: &transformer::ScaledNorm<'_>,
+        _out: &mut [i8],
+        _stats: [f32; 2],
+    ) -> bool {
+        false
+    }
     /// Apply a layer normalization row using [mean, norm, gain scale, bias scale].
     /// Keep FP32 products and sums separate. Round to nearest even, mapping NaN to zero.
     #[cfg(feature = "espdl-transformer")]
