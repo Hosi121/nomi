@@ -132,19 +132,66 @@ def read_baseline(path, revision, models):
     return result
 
 
-def pressure(n, interface):
+def pressure(n, interface, *, streamed=False):
     # Outputs may alias. The sum of their logical sizes isn't a lower bound.
     largest = max(o["bytes"] for o in interface["outputs"])
     for field, size in (
         ("input", interface["input_bytes"]),
         ("largest-output", largest),
     ):
-        if size >= n:
+        if size >= n and not (streamed and field == "input"):
             return field + ("-equals-limit" if size == n else "-exceeds-limit")
     return "layout"
 
 
-def sweep(host, root, row, percentages, limits, host_sha, baseline, stream_plan):
+def smallest(attempts):
+    """Pick a verified pack, retaining the exact limit that produced it."""
+    return min(
+        ((key, info) for key, info in attempts.items() if info is not None),
+        key=lambda item: (
+            item[1]["arena_bytes"],
+            item[1]["conv_macs"],
+            item[1]["input_read_bytes"],
+            item[0][1] or 0,
+            item[0][0],
+        ),
+    )
+
+
+def probe_nearby(failed, interface, stream_plan, steps, attempts, check):
+    # Use bisection to choose probes only. A missed placement at one limit
+    # says nothing about every lower limit. A pack can also use less than
+    # its compile limit, so always report both numbers.
+    largest = max(o["bytes"] for o in interface["outputs"])
+    for limit in sorted(failed):
+        low = max(limit + 1, largest)
+        if stream_plan != "stream-budget":
+            low = max(low, interface["input_bytes"])
+        for _ in range(steps):
+            high = smallest(attempts)[1]["arena_bytes"]
+            if low >= high:
+                break
+            mid = (low + high) // 2
+            resident = check("budget", mid) if mid >= interface["input_bytes"] else None
+            streamed = (
+                check("stream-budget", mid) if stream_plan == "stream-budget" else None
+            )
+            if not (resident or streamed):
+                low = mid + 1
+    return smallest(attempts)
+
+
+def sweep(
+    host,
+    root,
+    row,
+    percentages,
+    limits,
+    host_sha,
+    baseline,
+    stream_plan,
+    nearby_steps=0,
+):
     model = root / row["path"]
     chip = model.parent.name
     require(
@@ -153,11 +200,15 @@ def sweep(host, root, row, percentages, limits, host_sha, baseline, stream_plan)
     )
     replayed = set()
     interface = {}
+    attempts = {}
 
     def check(plan, limit=None):
-        return measure(
-            host, model, chip, row, plan, replayed, limit, interface=interface
-        )
+        key = plan, limit
+        if key not in attempts:
+            attempts[key] = measure(
+                host, model, chip, row, plan, replayed, limit, interface=interface
+            )
+        return attempts[key]
 
     full, small = check("full"), check("small")
     stream = None
@@ -183,6 +234,8 @@ def sweep(host, root, row, percentages, limits, host_sha, baseline, stream_plan)
     cases = [(f"{p}%", anchor * p // 100) for p in percentages] + [
         (f"{n} B", n) for n in limits
     ]
+    results = []
+    failed = set()
     for label, n in cases:
         require(n > 0, "budget rounded down to zero bytes")
         info = check("budget", n)
@@ -192,21 +245,48 @@ def sweep(host, root, row, percentages, limits, host_sha, baseline, stream_plan)
             stream_status = "verified" if stream else "no-plan"
         elif stream:
             stream_status = "verified" if stream["arena_bytes"] <= n else "over-limit"
-        yield {
-            **base,
-            "target": label,
-            "limit_bytes": n,
-            "status": "verified" if info else "no-plan",
-            "pressure": "" if info else pressure(n, interface),
-            **(info if info else dict.fromkeys(full, "")),
-            "stream_plan": stream_plan or "",
-            "stream_status": stream_status,
-            **{f"stream_{key}": stream[key] if stream else "" for key in full},
-        }
+        if not info and stream_status != "verified":
+            failed.add(n)
+        results.append(
+            {
+                **base,
+                "target": label,
+                "limit_bytes": n,
+                "status": "verified" if info else "no-plan",
+                "pressure": "" if info else pressure(n, interface),
+                **(info if info else dict.fromkeys(full, "")),
+                "stream_plan": stream_plan or "",
+                "stream_status": stream_status,
+                "stream_pressure": (
+                    pressure(n, interface, streamed=True)
+                    if stream_status == "no-plan"
+                    else ""
+                ),
+                **{f"stream_{key}": stream[key] if stream else "" for key in full},
+            }
+        )
+
+    if nearby_steps:
+        (plan, cap), best = probe_nearby(
+            failed, interface, stream_plan, nearby_steps, attempts, check
+        )
+        for result in results:
+            n = result["limit_bytes"]
+            fields = {
+                "nearby_plan": plan,
+                "nearby_compile_bytes": cap,
+                "nearby_arena_bytes": best["arena_bytes"],
+                "nearby_extra_bytes": max(0, best["arena_bytes"] - n),
+                "nearby_live_bytes": best["live_bytes"],
+                "nearby_pack_sha256": best["pack_sha256"],
+                "nearby_output_sha256": best["output_sha256"],
+            }
+            result.update(fields if n in failed else dict.fromkeys(fields, ""))
 
     require(
         sha(model.read_bytes()) == row["model_sha256"], "source changed during sweep"
     )
+    yield from results
 
 
 def run(args):
@@ -218,6 +298,8 @@ def run(args):
         and args.filter in r["path"]
     ]
     require(models, "no catalog entries matched")
+    nearby_steps = getattr(args, "nearby_steps", 0)
+    require(0 <= nearby_steps <= 32, "--nearby-steps must be in 0..32")
     limits = args.limits or []
     percentages = args.percent or ([] if limits else [90, 75, 50])
     require(all(1 <= p <= 100 for p in percentages), "percentages must be in 1..100")
@@ -248,6 +330,7 @@ def run(args):
             host_sha,
             baseline,
             args.stream,
+            nearby_steps,
         ):
             results.append(
                 {"catalog": catalog["revision"], "host_sha256": host_sha, **item}
@@ -274,6 +357,14 @@ def run(args):
             extra = sum(r["status"] == "no-plan" for r in streamed)
             line += f", {len(streamed)} {args.stream} verified ({extra} additional)"
         print(line)
+        for r in group:
+            if r.get("nearby_plan"):
+                cap = r["nearby_compile_bytes"]
+                source = f" (compile limit {cap} B)" if cap is not None else ""
+                print(
+                    f"  {r['chip']} {Path(r['model']).stem}: verified {r['nearby_plan']}{source}, "
+                    f"{r['nearby_arena_bytes']} B arena (+{r['nearby_extra_bytes']} B)"
+                )
 
 
 def main():
@@ -312,6 +403,12 @@ def main():
     )
     parser.add_argument(
         "--bytes", dest="limits", type=int, nargs="+", help="absolute activation limits"
+    )
+    parser.add_argument(
+        "--nearby-steps",
+        type=int,
+        default=0,
+        help="on a miss, try up to N other limits per target and report the smallest verified pack arena found",
     )
     try:
         run(parser.parse_args())

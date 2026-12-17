@@ -133,6 +133,28 @@ python3 tools/verify_budgets.py "$espdl" --baseline "$b/budgets.csv" --stream-bu
 * `conv_macs` と `full_conv_macs` の差で、分割による畳み込みの再計算量を調べられる。画像外のパディングや SIMD の余分なレーンは数えない。端末への集計は通常入力で上限内に収まり、`full_conv_macs` が正の全件について、増減率の中央値と最大値を示す。
 * 速度とゲストでの一致は、候補行の `limit_bytes` を上の `--max-arena-bytes` に渡して確かめる。
 
+### 上限に収まらないときの見通しを立てる
+
+`--nearby-steps` を指定すると、選んだ入力方式のすべてが上限を超えた条件ごとに、追加で試す上限の数を指定できる（0～32、既定は 0）。行入力の失敗理由 `stream_pressure` では、入力全体を常駐させる場合の制約を除く。
+
+```sh
+python3 tools/verify_budgets.py "$espdl" --chip p4 --filter yolo26n_512_s8_p4 \
+  --bytes 917504 --stream-budget --nearby-steps 7 --csv "$b/yolo26-nearby.csv"
+```
+
+追加の試行でも固定入力に対する全出力を照合する。元の上限での `status`、`stream_status` と成功件数は変えない。
+同じモデルで試した全候補のうち、検証済みで作業領域が最も小さいものを `nearby_plan` に記録する。
+
+| 確認したいこと | CSV で見る値 |
+| --- | --- |
+| アプリ側で確保する容量 | `nearby_arena_bytes`。このうちピーク時に同時に使う量が `nearby_live_bytes` |
+| 元の上限から増やす量 | `nearby_extra_bytes`。別の上限で生成したパックが元の上限に収まれば 0 |
+| 同じ計画を再生成する条件 | `nearby_plan` と `nearby_compile_bytes`。後者が空欄ならコンパイル時の上限指定は不要 |
+| 生成物と推論結果の照合 | `nearby_pack_sha256` と `nearby_output_sha256` |
+
+計画の分割位置は上限によって変わる。追加の上限は二分して選ぶため、試していない上限でもっと小さな計画が見つかる可能性がある。
+再現するときは同じモデルとコンパイラを使い、`run` の `--plan` と `--max-arena-bytes` に生成時の条件を渡す。
+
 ## メモリの上限から構成を選び、計測したパックを書き出す
 
 写真の用意に NumPy と Pillow を使う。全カタログに同じ条件を適用するには [複数モデルのプラン選択](profile-matrix.ja.md#モデルごとにプランとコア数を選ぶ) へ進む。

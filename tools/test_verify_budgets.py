@@ -186,6 +186,89 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(c["stream_output_sha256"], "")
         self.assertEqual(self.execute.call_count, 4)
 
+    def test_nearby_keeps_failed_target_and_the_actual_replay_limit(self):
+        self.args.stream = "stream-budget"
+        self.args.limits = [29]
+        self.args.nearby_steps = 4
+        budgets.run(self.args)
+        with self.args.csv.open() as f:
+            (row,) = csv.DictReader(f)
+        self.assertEqual((row["status"], row["stream_status"]), ("no-plan", "no-plan"))
+        self.assertEqual((row["arena_bytes"], row["stream_arena_bytes"]), ("", ""))
+        self.assertEqual(row["nearby_plan"], "stream-budget")
+        self.assertEqual(row["nearby_compile_bytes"], "65")
+        self.assertEqual(row["nearby_arena_bytes"], "30")
+        self.assertEqual(row["nearby_extra_bytes"], "1")
+        self.assertEqual(row["nearby_live_bytes"], "29")
+        self.assertEqual(row["nearby_pack_sha256"], budgets.sha(bytes(30)))
+        self.assertEqual(row["nearby_output_sha256"], self.row["output_sha256"])
+        self.assertEqual(self.compile.call_count, 6)
+        self.assertEqual(self.execute.call_count, 4)
+
+    def test_another_limit_can_reveal_a_fit_without_reclassifying_a_miss(self):
+        self.args.limits = [51, 70]
+        self.args.nearby_steps = 1
+
+        def nonmonotonic(*args, **kwargs):
+            if kwargs.get("arena_limit") == 51:
+                raise subprocess.CalledProcessError(
+                    1,
+                    [args[0], "compile-espdl-budget"],
+                    stderr="Error: no supported band plan fits 51 bytes (ordinary plan uses 101)",
+                )
+            return self.make_pack(*args, **kwargs)
+
+        self.compile.side_effect = nonmonotonic
+        budgets.run(self.args)
+        with self.args.csv.open() as f:
+            a, b = csv.DictReader(f)
+        self.assertEqual(a["status"], "no-plan")
+        self.assertEqual(a["nearby_compile_bytes"], "70")
+        self.assertEqual(a["nearby_extra_bytes"], "0")
+        self.assertEqual(b["status"], "verified")
+        self.assertEqual(b["nearby_plan"], "")
+        self.assertEqual(self.compile.call_count, 4)
+
+    def test_nearby_preserves_plain_stream_and_separates_input_pressure(self):
+        self.enable_stream()
+        self.args.limits = [7, 36]
+        self.args.nearby_steps = 1
+        budgets.run(self.args)
+        with self.args.csv.open() as f:
+            a, b = csv.DictReader(f)
+        self.assertEqual(a["stream_status"], "over-limit")
+        self.assertEqual(a["nearby_plan"], "stream")
+        self.assertEqual(a["nearby_compile_bytes"], "")
+        self.assertEqual(a["nearby_extra_bytes"], "28")
+        self.assertEqual(b["nearby_extra_bytes"], "")
+        io = {"input_bytes": 8, "outputs": [{"bytes": 3}]}
+        self.assertEqual(budgets.pressure(7, io), "input-exceeds-limit")
+        self.assertEqual(budgets.pressure(7, io, streamed=True), "layout")
+        self.assertEqual(
+            budgets.pressure(3, io, streamed=True), "largest-output-equals-limit"
+        )
+
+    def test_nearby_does_not_hide_a_replay_mismatch(self):
+        self.args.limits = [49]
+        self.args.nearby_steps = 1
+
+        def fail_extra(host, command, pack, x, y):
+            self.predict(host, command, pack, x, y)
+            if pack.stat().st_size == 50:
+                y.write_bytes(b"bad")
+
+        self.execute.side_effect = fail_extra
+        with self.assertRaisesRegex(ValueError, "output differs"):
+            budgets.run(self.args)
+        self.assertFalse(self.args.csv.exists())
+
+    def test_invalid_probe_counts_do_not_compile(self):
+        for steps in (-1, 33):
+            self.args.nearby_steps = steps
+            with self.assertRaisesRegex(ValueError, "--nearby-steps"):
+                budgets.run(self.args)
+        self.assertFalse(self.compile.called)
+
     def test_interface_drift_aborts_before_host_replay(self):
         self.enable_stream()
 
