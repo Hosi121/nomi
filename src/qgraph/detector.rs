@@ -347,6 +347,8 @@ impl DetectorOp {
                 if loc.len() != product(&[rows, samples, 4])? || probs.len() != loc.len() {
                     return Err(Error::Length);
                 }
+                let loc = loc.as_chunks::<4>().0;
+                let probs = probs.as_chunks::<4>().0;
                 // Each work row is one query/head pair. The band may begin
                 // inside a query, so index both inputs by the absolute row.
                 executor.run(
@@ -368,16 +370,16 @@ impl DetectorOp {
                                 for _ in 0..p {
                                     let j = point;
                                     point += 1;
-                                    let a = f32::from_le_bytes(
-                                        probs[4 * j..][..4]
-                                            .try_into()
-                                            .map_err(|_| Error::Length)?,
-                                    );
-                                    let x =
-                                        read(loc, 2 * j, true) as f32 * scales[1] * w as f32 - 0.5;
-                                    let y =
-                                        read(loc, 2 * j + 1, true) as f32 * scales[1] * h as f32
-                                            - 0.5;
+                                    let a = f32::from_le_bytes(probs[j]);
+                                    let [x0, x1, y0, y1] = loc[j];
+                                    let x = f32::from(i16::from_le_bytes([x0, x1]))
+                                        * scales[1]
+                                        * w as f32
+                                        - 0.5;
+                                    let y = f32::from(i16::from_le_bytes([y0, y1]))
+                                        * scales[1]
+                                        * h as f32
+                                        - 0.5;
                                     if a == 0.
                                         || x <= -1.
                                         || y <= -1.
@@ -391,23 +393,40 @@ impl DetectorOp {
                                     let (ix, iy) = (cell(x), cell(y));
                                     let (lx, rx) = (ix as f32 + 1. - x, x - ix as f32);
                                     let (ty, by) = (iy as f32 + 1. - y, y - iy as f32);
-                                    // Validate the neighbors once for the whole head. A missing
-                                    // neighbor contributes zero, even at the edge of a level.
-                                    let [(tl, a0), (bl, a1), (tr, a2), (br, a3)] = [
-                                        (ix, iy, lx * ty),
-                                        (ix, iy + 1, lx * by),
-                                        (ix + 1, iy, rx * ty),
-                                        (ix + 1, iy + 1, rx * by),
-                                    ]
-                                    .map(|(x, y, weight)| {
-                                        if (x as usize) < w && (y as usize) < h {
-                                            let i = (base + y as usize * w + x as usize) * channels
-                                                + head * width;
-                                            (&v[i..][..width], weight * scales[0])
-                                        } else {
-                                            (&[0; 64][..width], 0.)
-                                        }
-                                    });
+                                    // Interior taps share one origin and two strides. At an
+                                    // edge a missing neighbor still contributes exactly zero.
+                                    let weights = [lx * ty, lx * by, rx * ty, rx * by];
+                                    let [(tl, a0), (bl, a1), (tr, a2), (br, a3)] = if (ix as usize)
+                                        < w - 1
+                                        && (iy as usize) < h - 1
+                                    {
+                                        let i = (base + iy as usize * w + ix as usize) * channels
+                                            + head * width;
+                                        let dy = w * channels;
+                                        let offsets = [0, dy, channels, dy + channels];
+                                        let data = &v[i..];
+                                        core::array::from_fn(|k| {
+                                            (&data[offsets[k]..][..width], weights[k] * scales[0])
+                                        })
+                                    } else {
+                                        let cells = [
+                                            (ix, iy),
+                                            (ix, iy + 1),
+                                            (ix + 1, iy),
+                                            (ix + 1, iy + 1),
+                                        ];
+                                        core::array::from_fn(|k| {
+                                            let (x, y) = cells[k];
+                                            if (x as usize) < w && (y as usize) < h {
+                                                let i = (base + y as usize * w + x as usize)
+                                                    * channels
+                                                    + head * width;
+                                                (&v[i..][..width], weights[k] * scales[0])
+                                            } else {
+                                                (&[0; 64][..width], 0.)
+                                            }
+                                        })
+                                    };
                                     // Use the same tap order for all independent channels.
                                     let mix = |p: u8, q: u8, r: u8, s: u8| {
                                         let mut value = f32::from(p as i8) * a0;
