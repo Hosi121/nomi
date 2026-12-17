@@ -285,6 +285,64 @@ fn nearest_neighbors_keep_the_global_phase_even_for_partial_repeats() {
 }
 
 #[test]
+fn joined_rows_retain_the_global_phase_for_each_source() {
+    let height = 18;
+    for mask in 1..16 {
+        let axis = Axis::Joined2x(mask);
+        for lo in 0..height {
+            for hi in lo + 1..=height {
+                let (rows, output) = axis.window(Rows { lo, hi }, height);
+                assert!(output.lo <= lo && hi <= output.hi && output.hi <= height);
+                for i in 0..4 {
+                    let x = axis.operand(i, rows);
+                    let scale = if mask & (1 << i) == 0 { 1 } else { 2 };
+                    assert_eq!(x.len() * scale, output.len());
+                    for y in lo..hi {
+                        assert_eq!(x.lo + (y - output.lo) / scale, y / scale);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn channel_scales_must_repeat_within_every_row() {
+    use super::Map;
+    let span = |len| Span { start: 0, len };
+    let map = |pitch, height| Map {
+        name: String::new(),
+        pitch,
+        height,
+        inputs: vec![],
+        ops: vec![],
+        axis: Axis::Whole,
+    };
+    for (pitch, height) in [(8, 1), (8, 2), (12, 1)] {
+        let sources = [map(32, 6), map(pitch, height)];
+        let product = Map {
+            inputs: vec![0, 1],
+            ops: vec![Op::Mul {
+                left: span(192),
+                right: span(pitch * height),
+                dst: span(192),
+                shift: 0,
+            }],
+            ..map(32, 6)
+        };
+        let axis = product.operand_axis(&sources);
+        if (pitch, height) == (8, 1) {
+            let axis = axis.unwrap();
+            let rows = Rows { lo: 3, hi: 6 };
+            assert_eq!(axis.operand(0, rows), rows);
+            assert_eq!(axis.operand(1, rows), Rows { lo: 0, hi: 1 });
+        } else {
+            assert!(axis.is_none());
+        }
+    }
+}
+
+#[test]
 fn every_window_preserves_stride_phase_and_taps_at_both_edges() {
     for input in 1..=17 {
         for kernel in 1..=7 {

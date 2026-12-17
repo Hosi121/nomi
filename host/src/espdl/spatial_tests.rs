@@ -207,6 +207,25 @@ fn nearest_concat_can_feed_multiple_private_projections_with_a_channel_tail() {
             let expected = run(&full, &input);
             assert_ne!(expected[0], expected[1]);
             assert_eq!(run(&joined, &input), expected[..2]);
+            // Both 3900-byte outputs must fit alongside the final input
+            // rows. Exercise both positions of the half-resolution arm.
+            let packed =
+                compile_graph(g.clone(), chip, PlanMode::StreamBudget(8352), None).unwrap();
+            let banded = Model::load(&packed).unwrap();
+            assert!(banded.arena_bytes() <= 8352 && banded.streams_input());
+            let mut arena = vec![-51; banded.arena_bytes()];
+            let mut partial = false;
+            banded
+                .run_from_reader(&mut arena, |start, dst| {
+                    partial |= dst.len() < input.len();
+                    dst.copy_from_slice(&input[start..][..dst.len()]);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(partial);
+            for (i, output) in expected[..2].iter().enumerate() {
+                assert_eq!(banded.output(i).unwrap().0.read(&arena).unwrap(), output);
+            }
         }
     }
 }

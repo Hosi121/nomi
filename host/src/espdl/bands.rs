@@ -61,14 +61,36 @@ enum Axis {
     Enlarge(u32),
     Repeat(u32),
     Subpixel,
+    Joined2x(u8),
+    ScaleChannels,
 }
 
 impl Axis {
+    // Most operators read the same row range from every input. A joined
+    // projection can read half as many rows from selected sources. A
+    // channel multiplier always reads its complete one-row period.
+    fn operand(self, index: usize, rows: Rows) -> Rows {
+        match self {
+            Self::Joined2x(mask) if mask & (1 << index) != 0 => Rows {
+                lo: rows.lo / 2,
+                hi: rows.hi / 2,
+            },
+            Self::ScaleChannels if index == 1 => Rows { lo: 0, hi: 1 },
+            _ => rows,
+        }
+    }
+
     // Interior convolutions consume the halo with zero vertical padding.
     // At either image edge keep symmetric padding and discard excess rows.
     fn window(self, y: Rows, height: u32) -> (Rows, Rows) {
         match self {
-            Self::Same => (y, y),
+            Self::Same | Self::ScaleChannels => (y, y),
+            Self::Joined2x(_) => {
+                // The low-resolution operand repeats on even row pairs.
+                // Expand both ends before deriving the individual views.
+                let (_, pair) = Self::Repeat(2).window(y, height);
+                (pair, pair)
+            }
             Self::Pad { input, top } => {
                 // A band wholly in the padding still copies one real row.
                 // This keeps the ordinary Fill + Copy pair nonempty and
@@ -256,6 +278,35 @@ fn channel_copy(op: &Op, height: u32) -> bool {
 impl Map {
     fn len(&self) -> u32 {
         self.height * self.pitch
+    }
+
+    fn operand_axis(&self, maps: &[Self]) -> Option<Axis> {
+        match self.ops.as_slice() {
+            [
+                Op::JoinedPointwise {
+                    upsample, spatial, ..
+                },
+            ] if *upsample != 0
+                && spatial[0] == self.height
+                && self.height.is_multiple_of(2)
+                && self.inputs.iter().enumerate().all(|(i, &v)| {
+                    let repeat = upsample & (1 << i) != 0;
+                    maps[v].height == self.height / if repeat { 2 } else { 1 }
+                }) =>
+            {
+                Some(Axis::Joined2x(*upsample))
+            }
+            [Op::Mul { left, right, .. }]
+                if left.len == self.len()
+                    && right.len != 0
+                    && self.pitch.is_multiple_of(right.len)
+                    && maps[self.inputs[0]].height == self.height
+                    && maps[self.inputs[1]].height == 1 =>
+            {
+                Some(Axis::ScaleChannels)
+            }
+            _ => None,
+        }
     }
 
     // insert_zeros::project_rows emits one 1x1 operation per output
@@ -609,13 +660,17 @@ pub(super) fn plan(
         // Treat the external input as a zero-argument producer. The same
         // backwards pass that unions convolution halos now determines the
         // byte range to request exactly once per band, even across a fork.
-        if graph.outputs.contains(&0)
-            || graph
-                .maps
-                .iter()
-                .any(|m| m.axis == Axis::Whole && m.inputs.contains(&0))
-        {
+        if graph.outputs.contains(&0) {
             return Ok(None);
+        }
+        for i in 1..graph.maps.len() {
+            let map = &graph.maps[i];
+            if map.axis == Axis::Whole && map.inputs.contains(&0) {
+                let Some(axis) = map.operand_axis(&graph.maps) else {
+                    return Ok(None);
+                };
+                graph.maps[i].axis = axis;
+            }
         }
         graph.maps[0].axis = Axis::Same;
         graph.maps[0].ops.push(Op::ReadInput {
@@ -699,13 +754,116 @@ enum Order {
     Deferred,
     Compact,
     OutputsLast,
+    SmallOutputsFirst,
 }
 
 impl Graph {
+    fn choose(&mut self, limit: u32) -> Result<Option<Choice>> {
+        if self.outputs.iter().any(|&i| self.maps[i].len() > limit)
+            || (self.maps[0].ops.is_empty() && self.maps[0].len() > limit)
+        {
+            return Ok(None);
+        }
+        // Keep the established pack whenever it fits. More cuts can
+        // otherwise cause expensive prefixes to be evaluated twice.
+        if let Some(plan) = self.choose_uniform(limit)? {
+            return Ok(Some(plan));
+        }
+        let mut best = None;
+        let mut sliced = self.sliced(limit, 8, true);
+        if let Some(index) = self.repeated_conv(&sliced)
+            && self.maps[index].len() < limit
+        {
+            sliced[index] = false;
+            self.fit_sections(&sliced, limit, Order::OutputsLast, &mut best)?;
+        }
+        if best.is_some() {
+            return Ok(best);
+        }
+        let mut joins = false;
+        let mut scales = false;
+        for i in 1..self.maps.len() {
+            if self.maps[i].axis == Axis::Whole
+                && let Some(axis) = self.maps[i].operand_axis(&self.maps)
+            {
+                self.maps[i].axis = axis;
+            }
+            joins |= matches!(self.maps[i].axis, Axis::Joined2x(_));
+            scales |= self.maps[i].axis == Axis::ScaleChannels;
+        }
+        if !joins && !scales {
+            return Ok(None);
+        }
+        if let Some(plan) = self.choose_uniform(limit)? {
+            return Ok(Some(plan));
+        }
+        let uses = self.consumer_counts();
+        if scales {
+            self.keep_reductions(limit, &uses, &mut best)?;
+        }
+        if joins {
+            self.keep_projection(limit, &uses, &mut best)?;
+        }
+        Ok(best)
+    }
+
+    fn consumer_counts(&self) -> Vec<usize> {
+        let mut uses = vec![0; self.maps.len()];
+        for map in &self.maps {
+            for &source in &map.inputs {
+                uses[source] += 1;
+            }
+        }
+        uses
+    }
+
+    fn keep_reductions(&self, limit: u32, uses: &[usize], best: &mut Option<Choice>) -> Result<()> {
+        // Collapse each group of gated arms before scheduling the next
+        // group. Keep the shared residual projection and its lookup.
+        let mut sliced = self.sliced(limit, 8, true);
+        for (i, map) in self.maps.iter().enumerate().skip(1) {
+            let reduced = matches!(map.ops.as_slice(), [Op::Add { .. }])
+                && map
+                    .inputs
+                    .iter()
+                    .any(|&v| self.maps[v].axis == Axis::ScaleChannels);
+            let lookup = matches!(map.ops.as_slice(), [Op::Lut { .. }]) && uses[map.inputs[0]] > 1;
+            if (map.len() <= limit / 4 && (reduced || uses[i] >= 3))
+                || (map.len() <= limit / 3 * 2 && lookup)
+            {
+                sliced[i] = false;
+            }
+        }
+        self.fit_sections(&sliced, limit, Order::Compact, best)
+    }
+
+    fn keep_projection(&self, limit: u32, uses: &[usize], best: &mut Option<Choice>) -> Result<()> {
+        // Rebuild the channel splits from one saved projection instead
+        // of keeping half a feature map live across a second pyramid.
+        let mut sliced = self.cuts(limit, 16, true, true);
+        let Some(shared) = self.repeated_conv(&self.sliced(limit, 8, true)) else {
+            return Ok(());
+        };
+        let mut checkpoint = shared;
+        for (i, map) in self.maps.iter().enumerate().skip(1) {
+            if map.inputs.as_slice() == [shared]
+                && uses[i] > 1
+                && map.len() <= self.maps[shared].len()
+            {
+                checkpoint = i;
+            }
+            if uses[i] >= 3 && map.inputs.len() > 1 && map.len() <= limit / 2 {
+                sliced[i] = false;
+            }
+        }
+        sliced[checkpoint] = false;
+        self.fit_sections(&sliced, limit, Order::SmallOutputsFirst, best)
+    }
+
     // Slicing all large maps can replay an expensive shared prefix. Raise
     // the threshold in steps, letting smaller maps stay resident when the
     // actual layout permits. Only the host evaluates the alternatives.
-    fn choose(&self, limit: u32) -> Result<Option<Choice>> {
+    fn choose_uniform(&self, limit: u32) -> Result<Option<Choice>> {
         // Fixed padding makes interior tiles compute extra outputs. Prefer
         // cutting around these filters whenever the whole rows still fit.
         if self
@@ -732,12 +890,7 @@ impl Graph {
         }) else {
             return Ok(None);
         };
-        let mut uses = vec![0; self.maps.len()];
-        for map in &self.maps {
-            for &source in &map.inputs {
-                uses[source] += 1;
-            }
-        }
+        let uses = self.consumer_counts();
         let mut best = None;
         let mut previous = Vec::new();
         for divisor in [8, 16, 24] {
@@ -849,7 +1002,7 @@ impl Graph {
         order: Order,
         best: &mut Option<Choice>,
     ) -> Result<()> {
-        for rows in [64, 48, 32, 24, 20, 16, 12, 10, 8, 6, 4, 2, 1] {
+        for rows in [64, 48, 32, 24, 20, 16, 12, 10, 8, 6, 4, 3, 2, 1] {
             let Some((program, buffers)) = self.schedule(sliced, rows, None, order)? else {
                 break;
             };
@@ -1214,14 +1367,17 @@ impl Graph {
     // A wide sibling that is still needed on both branches can instead
     // be shared within each band by merging the two requests below.
     fn sliced(&self, limit: u32, divisor: u32, cut_padded: bool) -> Vec<bool> {
-        let mut uses = vec![0; self.maps.len()];
+        self.cuts(limit, divisor, cut_padded, false)
+    }
+
+    fn cuts(&self, limit: u32, divisor: u32, cut_padded: bool, cut_splits: bool) -> Vec<bool> {
+        let uses = self.consumer_counts();
         let mut fixed = vec![false; self.maps.len()];
         for (i, map) in self.maps.iter().enumerate() {
             let whole = map.axis == Axis::Whole
                 || (!cut_padded && matches!(map.axis, Axis::FixedPad3 { .. }));
             fixed[i] |= whole;
             for &index in &map.inputs {
-                uses[index] += 1;
                 fixed[index] |= whole;
             }
         }
@@ -1235,6 +1391,9 @@ impl Graph {
                 let checkpoint = v.len() <= limit / 4
                     && (matches!(v.ops.as_slice(), [Op::Pool { .. }])
                         || (uses[i] > 1
+                            && !(cut_splits
+                                && v.axis == Axis::Same
+                                && matches!(v.ops.as_slice(), [Op::Copy { .. }]))
                             && v.inputs.iter().all(|&j| self.maps[j].len() <= limit / 2)));
                 !fixed[i] && (i == 0 || (!checkpoint && v.len() > limit / divisor))
             })
@@ -1295,7 +1454,7 @@ impl Graph {
         }
         let mut order: Vec<_> = (0..self.maps.len()).collect();
         order.sort_by_key(|&i| at[i]);
-        if policy == Order::OutputsLast {
+        if matches!(policy, Order::OutputsLast | Order::SmallOutputsFirst) {
             // Only terminal results may move past the rest of the graph.
             let mut terminal = vec![false; self.maps.len()];
             for &i in &self.outputs {
@@ -1306,7 +1465,15 @@ impl Graph {
                     terminal[v] = false;
                 }
             }
-            order.sort_by_key(|&i| terminal[i]);
+            order.sort_by_key(|&i| {
+                if !terminal[i] {
+                    0
+                } else if policy == Order::SmallOutputsFirst {
+                    self.maps[i].len()
+                } else {
+                    1
+                }
+            });
         }
         order
     }
@@ -1487,8 +1654,9 @@ impl Graph {
             let Some(request) = needed[i] else { continue };
             let m = &self.maps[i];
             let (x, _) = m.axis.window(request, m.height);
-            for &v in &m.inputs {
+            for (operand, &v) in m.inputs.iter().enumerate() {
                 if sliced[v] {
+                    let x = m.axis.operand(operand, x);
                     needed[v] = Some(needed[v].map_or(x, |y| x.union(y)));
                 }
             }
@@ -1568,7 +1736,7 @@ impl Graph {
             for _ in fields(&mut op).context("band fields")?.0 {
                 let &v = sources.next().context("band input")?;
                 let buf = buffers[v].context("band buffer")?;
-                let x = window.map_or(buf.rows, |p| p.0);
+                let x = window.map_or(buf.rows, |p| map.axis.operand(inputs.len(), p.0));
                 ensure!(
                     buf.rows.lo <= x.lo && x.hi <= buf.rows.hi,
                     "missing halo rows"
