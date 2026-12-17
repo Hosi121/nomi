@@ -1765,6 +1765,74 @@ mod tests {
 
     #[cfg(feature = "espdl-transformer")]
     #[test]
+    fn softmax_and_quantization_keep_row_order_across_odd_splits() {
+        use crate::qgraph::tensor::TensorOp;
+        let table: [f32; 512] = core::array::from_fn(|i| {
+            let distance = if i < 256 { i } else { (i - 256) * 256 };
+            (-(distance as f32) / 4096.).exp()
+        });
+        for w in [1, 12, 33] {
+            let n = 5 * w;
+            let mut data = vec![0i8; 1 + 8 * n];
+            let values: Vec<i16> = (0..n)
+                .map(|i| match i % 7 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    _ => (i * 4991) as i16,
+                })
+                .collect();
+            for (dst, v) in data[1..].chunks_exact_mut(2).zip(&values) {
+                dst.copy_from_slice(bytemuck::cast_slice(&v.to_le_bytes()));
+            }
+            let scores = span(1 + 2 * n, 4 * n);
+            let softmax = Op::Tensor(TensorOp::Softmax16 {
+                src: span(1, 2 * n),
+                dst: scores,
+                width: w as u32,
+                tables: span(0, 2048),
+            });
+            let quantize = Op::Tensor(TensorOp::Quantize16 {
+                src: scores,
+                dst: span(1 + 6 * n, 2 * n),
+                scale: 16384.,
+            });
+            for op in [softmax, quantize] {
+                op.execute_with(
+                    bytemuck::cast_slice(&table),
+                    Rounding::HalfEven,
+                    &mut data,
+                    &Portable,
+                    &Threads,
+                )
+                .unwrap();
+            }
+            for (i, row) in values.chunks_exact(w).enumerate() {
+                let peak = i32::from(*row.iter().max().unwrap());
+                let exps: Vec<_> = row
+                    .iter()
+                    .map(|&v| {
+                        let diff = (peak - i32::from(v)) as usize;
+                        table[diff % 256] * table[256 + diff / 256]
+                    })
+                    .collect();
+                let inv = 1. / exps.iter().sum::<f32>();
+                for (j, e) in exps.into_iter().enumerate() {
+                    let p = e * inv;
+                    let k = i * w + j;
+                    let f = &data[1 + 2 * n + 4 * k..][..4];
+                    let q = &data[1 + 6 * n + 2 * k..][..2];
+                    assert_eq!(bytemuck::cast_slice::<i8, u8>(f), p.to_le_bytes());
+                    assert_eq!(
+                        bytemuck::cast_slice::<i8, u8>(q),
+                        ((p * 16384.).round_ties_even() as i16).to_le_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "espdl-transformer")]
+    #[test]
     fn tensor_bands_keep_broadcast_strides_and_bilinear_pixel_positions() {
         use crate::qgraph::{
             tensor::TensorOp,

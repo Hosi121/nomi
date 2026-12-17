@@ -453,24 +453,40 @@ impl TensorOp {
                 {
                     return Err(Error::Length);
                 }
-                for (row, out) in x.chunks_exact(n).zip(out.chunks_exact_mut(4 * w)) {
-                    let peak = (0..w)
-                        .map(|i| read(row, i, true))
-                        .max()
-                        .ok_or(Error::Length)?;
-                    let mut sum = 0.;
-                    for (i, o) in out.chunks_exact_mut(4).enumerate() {
-                        let diff = (peak - read(row, i, true)) as usize;
-                        let e = table[diff % 256] * table[256 + diff / 256];
-                        sum += e;
-                        o.copy_from_slice(&e.to_le_bytes());
-                    }
-                    let inv = 1. / sum;
-                    for o in out.chunks_exact_mut(4) {
-                        let e = f32::from_le_bytes([o[0], o[1], o[2], o[3]]);
-                        o.copy_from_slice(&(e * inv).to_le_bytes());
-                    }
-                }
+                // Keep each FP32 reduction in key order. A band consists
+                // of complete, independent rows even for odd widths.
+                let pitch = product(&[w, 4])?;
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(pitch, 8),
+                    |_, first, band| {
+                        let input = &x[first * n..][..band.len() / 2];
+                        let output = bytemuck::cast_slice_mut::<i8, u8>(band);
+                        for (row, dst) in input.chunks_exact(n).zip(output.chunks_exact_mut(pitch))
+                        {
+                            let row = row.as_chunks::<2>().0;
+                            let dst = dst.as_chunks_mut::<4>().0;
+                            let peak = row
+                                .iter()
+                                .map(|&x| i16::from_le_bytes(x))
+                                .max()
+                                .ok_or(Error::Length)?;
+                            let mut sum = 0.;
+                            for (&v, o) in row.iter().zip(&mut *dst) {
+                                let diff = peak.abs_diff(i16::from_le_bytes(v)) as usize;
+                                let e = table[diff % 256] * table[256 + diff / 256];
+                                sum += e;
+                                *o = e.to_le_bytes();
+                            }
+                            let inv = 1. / sum;
+                            for o in dst {
+                                *o = (f32::from_le_bytes(*o) * inv).to_le_bytes();
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             Self::Quantize16 { src, dst, scale } => {
                 let (pre, out) = separate(arena, dst)?;
@@ -478,13 +494,24 @@ impl TensorOp {
                 if !x.len().is_multiple_of(4) || x.len() / 2 != out.len() {
                     return Err(Error::Length);
                 }
-                for (v, o) in x.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
-                    store(
-                        o,
-                        f32::from_le_bytes([v[0], v[1], v[2], v[3]]) * scale,
-                        round,
-                    );
-                }
+                executor.run(
+                    backend,
+                    bytemuck::cast_slice_mut(out),
+                    RowWork::new(2, 4),
+                    |_, first, band| {
+                        let input = &x[first * 4..][..band.len() * 2];
+                        let output = bytemuck::cast_slice_mut::<i8, u8>(band);
+                        for (&v, o) in input
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(output.as_chunks_mut::<2>().0)
+                        {
+                            *o = round_f32(f32::from_le_bytes(v) * scale, round).to_le_bytes();
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())
