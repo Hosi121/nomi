@@ -273,13 +273,23 @@ impl Cases {
             (13, 18, 1, 96, 20),
             (3, 9, 1, 48, 36),
             (7, 3, 1, 16, 24),
+            // Unpadded classifiers with several full groups and a tail.
+            (1, 1, 1, 16, 34),
+            (1, 13, 1, 16, 58),
+            (5, 3, 1, 80, 42),
         ] {
             let k = if input == 3 { 3 } else { 1 };
             let taps = k * k * input;
             let pitch = taps.next_multiple_of(16);
             let src = self.region(h * w * input, 0);
             let pixels = h.div_ceil(stride) * w.div_ceil(stride);
-            let filters = (0..pitch * channels.next_multiple_of(16))
+            let packed_tail = channels >= 32 && channels % 4 == 2;
+            let stored = if packed_tail {
+                channels
+            } else {
+                channels.next_multiple_of(16)
+            };
+            let filters = (0..pitch * stored)
                 .map(|i| {
                     if i / 16 % pitch < taps {
                         (((i * 13 + i / 16) % 7) as u8).wrapping_sub(3)
@@ -296,7 +306,7 @@ impl Cases {
             );
             let shifts = self.constant(
                 &(0..channels)
-                    .map(|i| 5 + ((if even { i } else { i / 16 }) % 4) as u8)
+                    .map(|i| 5 + ((if even { i + i / 16 } else { i / 16 }) % 4) as u8)
                     .collect::<Vec<_>>(),
             );
             for lut in [None, Some(Lookup::RELU), Some(table)] {
@@ -318,7 +328,7 @@ impl Cases {
                         }
                     };
                 }
-                self.push(if input == 3 || channels % 16 != 0 {
+                self.push(if input == 3 || (channels % 16 != 0 && !packed_tail) {
                     conv!(AlignedConv)
                 } else {
                     conv!(Conv)

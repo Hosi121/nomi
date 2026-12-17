@@ -865,6 +865,12 @@ pub trait BlockKernel {
     fn pointwise_layer(&self, _layer: &PointwiseLayer<'_>, _out: &mut [i8]) -> bool {
         false
     }
+    /// Half-even 1×1 filters ending in a partial group. Write only the
+    /// complete groups, leaving the last 1..15 channels of each pixel to
+    /// the caller. The full shift slice gives the output pitch in bytes.
+    fn pointwise_prefix(&self, _layer: &PointwiseLayer<'_>, _out: &mut [i8]) -> bool {
+        false
+    }
     /// Offer all complete channel blocks of a temporal depthwise layer.
     fn depthwise_line(&self, _layer: &DepthwiseLine<'_>, _out: &mut [i8]) -> bool {
         false
@@ -1568,11 +1574,13 @@ impl Op {
                     }
                     let mut lut = lut;
                     let deferred = lut.take_if(|t| backend.prefer_band_lookup(*t, out));
+                    let mut skip = 0;
                     if (rounding == Rounding::HalfEven || has_limits)
                         && !aligned
                         && groups == 1
                         && ic.is_multiple_of(16)
-                        && oc.is_multiple_of(16)
+                        && (oc.is_multiple_of(16)
+                            || (rounding == Rounding::HalfEven && oc >= 32 && oc.is_multiple_of(2)))
                         && kernel == [1, 1]
                         && stride == [1, 1]
                         && pad == [0, 0]
@@ -1595,9 +1603,13 @@ impl Op {
                             rounding,
                             lut,
                         };
-                        if backend.pointwise_layer(&layer, out) {
-                            activate_band(backend, deferred, out);
-                            return Ok(());
+                        if oc.is_multiple_of(16) {
+                            if backend.pointwise_layer(&layer, out) {
+                                activate_band(backend, deferred, out);
+                                return Ok(());
+                            }
+                        } else if backend.pointwise_prefix(&layer, out) {
+                            skip = oc / 16;
                         }
                     }
                     if aligned && !direct {
@@ -1656,7 +1668,7 @@ impl Op {
                     let partial = oc % 16 == 8
                         && ic.is_multiple_of(8)
                         && (groups != 1 || (kernel == [1, 1] && stride == [1, 1] && pad == [0, 0]));
-                    for (block, record) in bias.chunks(16 + usize::from(has_limits)).enumerate() {
+                    for (block, record) in bias.chunks(record_width).enumerate().skip(skip) {
                         let biases = &record[..record.len().min(16)];
                         let base = block * 16;
                         let lanes = biases.len();

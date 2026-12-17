@@ -247,6 +247,15 @@ unsafe extern "C" {
     fn nomi_point_s16(params: &[u32; 8], x: *const u8, w: *const u8, out: *mut u8);
     fn nomi_project_s16(params: &Projection, x: *const u8, weights: *const u8, out: *mut u8);
     #[cfg(target_arch = "riscv32")]
+    fn nomi_layer_s8_pairs(
+        bias: *const i32,
+        x: *const i8,
+        w: *const i8,
+        y: *mut i8,
+        shifts: *const i8,
+        shape: &[u32; 5],
+    );
+    #[cfg(target_arch = "riscv32")]
     fn nomi_layer_s16(
         bias: *const u8,
         x: *const u8,
@@ -2101,6 +2110,53 @@ impl BlockKernel for Pie {
         block_bytes: usize,
     ) -> bool {
         weighted_sums16(totals, factors, values, Some(block_bytes))
+    }
+
+    #[cfg(target_arch = "riscv32")]
+    #[inline(never)]
+    fn pointwise_prefix(&self, layer: &nomi::qgraph::PointwiseLayer<'_>, out: &mut [i8]) -> bool {
+        let ic = layer.input_channels;
+        let oc = layer.shifts.len();
+        if layer.rounding != nomi::quant::Rounding::HalfEven
+            || layer.lut.is_some_and(|t| !t.is_relu())
+            || ic == 0
+            || oc < 16
+            || out.is_empty()
+            || (oc | out.as_ptr() as usize) & 1 != 0
+            || !out.len().is_multiple_of(oc)
+            || (ic
+                | layer.input.as_ptr() as usize
+                | layer.weights.as_ptr() as usize
+                | layer.bias.as_ptr() as usize
+                | layer.shifts.as_ptr() as usize)
+                & 15
+                != 0
+            || layer.bias.len() != oc
+            || ic.checked_mul(oc) != Some(layer.weights.len())
+            || (out.len() / oc).checked_mul(ic) != Some(layer.input.len())
+        {
+            return false;
+        }
+        let shape = [
+            (out.len() / oc) as u32,
+            (ic / 16) as u32,
+            oc as u32,
+            (oc / 16) as u32,
+            u32::from(layer.lut.is_some()),
+        ];
+        // Each full group has 16 biases, shifts and input-sized filters.
+        // The eight halfword stores end before any partial group.
+        unsafe {
+            nomi_layer_s8_pairs(
+                layer.bias.as_ptr(),
+                layer.input.as_ptr(),
+                layer.weights.as_ptr(),
+                out.as_mut_ptr(),
+                layer.shifts.as_ptr(),
+                &shape,
+            );
+        }
+        true
     }
 
     #[inline(never)]

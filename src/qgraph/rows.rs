@@ -1615,12 +1615,23 @@ mod tests {
                 false
             }
             fn pointwise_layer(&self, layer: &PointwiseLayer<'_>, out: &mut [i8]) -> bool {
+                assert!(layer.shifts.len().is_multiple_of(16));
+                self.groups(layer, out)
+            }
+            fn pointwise_prefix(&self, layer: &PointwiseLayer<'_>, out: &mut [i8]) -> bool {
+                assert_eq!(layer.rounding, Rounding::HalfEven);
+                assert!(!layer.shifts.len().is_multiple_of(16));
+                self.groups(layer, out)
+            }
+        }
+        impl Bands {
+            fn groups(&self, layer: &PointwiseLayer<'_>, out: &mut [i8]) -> bool {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 let ic = layer.input_channels;
                 let oc = layer.shifts.len();
                 assert_eq!(layer.input.len() / ic, out.len() / oc);
                 for (pixel, cell) in layer.input.chunks_exact(ic).zip(out.chunks_exact_mut(oc)) {
-                    for (j, x) in cell.iter_mut().enumerate() {
+                    for (j, x) in cell[..oc / 16 * 16].iter_mut().enumerate() {
                         let weights = &layer.weights[j / 16 * 16 * ic..];
                         let suffixes = if layer.rounding == Rounding::HalfUp {
                             j / 16
@@ -1637,18 +1648,27 @@ mod tests {
                 true
             }
         }
-        for (h, w) in [(3, 5), (4, 3), (1, 7)] {
-            let (ic, oc) = (16, 32);
+        for (h, w, oc) in [
+            (3, 5, 32usize),
+            (4, 3, 32),
+            (1, 7, 32),
+            (3, 5, 34),
+            (1, 7, 42),
+        ] {
+            let ic = 16;
             let pixels = h * w;
             let mut data: Vec<i8> = (0..pixels * (ic + oc)).map(|v| (v * 13) as i8).collect();
             for mode in [Rounding::HalfEven, Rounding::HalfUp] {
                 let bias_bytes = if mode == Rounding::HalfUp {
+                    if !oc.is_multiple_of(16) {
+                        continue;
+                    }
                     2 * 68
                 } else {
-                    2 * 64
+                    oc * 4
                 };
                 let offset = ic * oc + bias_bytes;
-                let mut bank = vec![0u32; (offset + oc) / 4];
+                let mut bank = vec![0u32; (offset + oc).div_ceil(4)];
                 let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut bank);
                 for (i, x) in raw[..ic * oc].iter_mut().enumerate() {
                     *x = (i * 17) as u8;

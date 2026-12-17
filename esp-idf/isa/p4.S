@@ -2484,6 +2484,62 @@ nomi_point_kernel nomi_point_strip16, 0
 nomi_point_kernel nomi_point_partial16, 1
 nomi_point_kernel nomi_point_pairs16, 0, 1
 
+// Complete groups on a halfword pitch. Keep the input base and advance
+// filter, bias and shift records together, without reading a partial group.
+nomi_rne_begin nomi_layer_s8_pairs
+    mv a6, a4
+    mv t1, a1
+    lw t0, 0(a5)
+    lw t2, 12(a5)
+    lw t4, 16(a5)
+    lw a4, 8(a5)
+    lw a5, 4(a5)
+    addi a5, a5, -1
+    esp.zero.q q4
+    bnez t4, .Lpair_group
+    nomi_repeat_word q4, 0x80808080
+.Lpair_group:
+    mv a1, t1
+    mv t3, a3
+    mv t4, a6
+    esp.vld.128.ip q3, t4, 16
+    mv a6, t4
+    esp.vld.128.ip q6, a2, 16
+    esp.vld.128.ip q7, a2, 16
+    mv t6, a2
+    beqz a5, 3f
+    .option push
+    .option norvc
+    .irp many,1,0
+        .if !\many
+3:
+        .endif
+        esp.lp.setup 1, t0, 4f
+        nomi_repeat_bias
+        mv a2, t6
+        nomi_strip_first
+        .if \many
+            nomi_strip_tiles a5, 1
+        .else
+            nomi_mac12
+        .endif
+        nomi_point_finish
+        .irp i,0,1,2,3,4,5,6,7
+            esp.movi.16.a q0, t4, \i
+            sh t4, (2 * \i)(a3)
+        .endr
+4:      add a3, a3, a4
+        .if \many
+            j 5f
+        .endif
+    .endr
+    .option pop
+5:  addi a0, a0, 64
+    addi a3, t3, 16
+    addi t2, t2, -1
+    bnez t2, .Lpair_group
+nomi_rne_end nomi_layer_s8_pairs
+
 // Pair each eight-byte input with eight rows of 8 or 16 output weights.
 // Adjacent pixels can alternate between 16-byte and 8-byte alignment.
 .macro nomi_point8in name, partial
