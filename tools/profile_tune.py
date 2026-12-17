@@ -45,13 +45,25 @@ def compile_candidates(args, plans):
     candidates, aliases, skipped = {}, {}, []
     psram = (8 if args.chip == "s3" else 32) << 20
     limit = args.max_arena_bytes
+
+    def fits():
+        return any(
+            (limit is None or g["arena_bytes"] <= limit)
+            and (args.max_pack_bytes is None or g["file_bytes"] <= args.max_pack_bytes)
+            for _, g in candidates.values()
+        )
+
+    def variants():
+        yield from plans
+        # Only decide after compiling the ordinary plans. Compare both
+        # input modes when the caller needs a tighter placement.
+        if not args.plans and "small" in plans and limit and not fits():
+            yield from BUDGET_PLANS
+
     with tempfile.TemporaryDirectory(prefix="nomi-candidates-") as tmp:
         # Keep a full timing baseline when it can run, even if the caller
         # sets a tighter limit. Never boot an impossible firmware request.
-        fallback = not args.plans and "small" in plans and limit
-        for plan in [*plans, *(["budget"] if fallback else [])]:
-            if plan == "budget" and fallback and any(g["arena_bytes"] <= limit for _, g in candidates.values()):
-                continue
+        for plan in variants():
             work = Path(tmp) / plan
             work.mkdir()
             try:
@@ -80,6 +92,7 @@ def compile_candidates(args, plans):
                 candidates[digest] = (plan, meta)
     require(candidates, "no plan fits the PSRAM and model partition")
     require(not args.reuse_full or not any(x["plan"] == "full" for x in skipped), "cannot reuse an oversized full pack")
+    require(fits(), "no compiled configuration fits the arena and pack budgets")
     return candidates, aliases, skipped
 
 

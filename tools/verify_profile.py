@@ -840,7 +840,7 @@ def main():
     tune.set_defaults(pattern="fixed", expected=None, op=None, check_ops=True, reference_ops=False)
     plans = ["full", "small", "stream", *BUDGET_PLANS]
     tune.add_argument(
-        "--plans", nargs="+", choices=plans, help="catalog plans or full small by default. budget and stream-budget use --max-arena-bytes",
+        "--plans", nargs="+", choices=plans, help="restrict candidates. By default, try budget and stream-budget if ordinary packs miss the requested limits",
     )
     tune.add_argument("--holdout", nargs="+", default=[], type=Path, help="other raw tensors to test the fixed choice")
     previous = tune.add_mutually_exclusive_group()

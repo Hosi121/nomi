@@ -158,6 +158,60 @@ class TuningTest(unittest.TestCase):
         self.assertEqual([r[0] for r in self.measurements], ["full", "full", "budget", "budget"])
         self.assertFalse(self.exported[0][2]["holdouts"][0]["full_eligible"])
 
+    def test_default_fallback_measures_row_input_when_resident_budget_fails(self):
+        self.args.plans = None
+        self.args.max_arena_bytes = 408
+        original = self.compile
+        graph = self.graph
+        self.graph = lambda plan: graph("stream" if plan == "stream-budget" else plan)
+        self.packed = lambda plan: (b"s" if plan == "stream-budget" else b"f") * 80
+
+        def compile_plan(host, model, chip, plan, work, *, arena_limit):
+            if plan == "budget":
+                raise subprocess.CalledProcessError(
+                    1, ["host", "compile-espdl-budget"],
+                    stderr="Error: no supported band plan fits 408 bytes (ordinary plan uses 512)\n",
+                )
+            return original(host, model, chip, plan, work, arena_limit=arena_limit)
+
+        self.compile = compile_plan
+        self.assertEqual(self.run_selection(), ("stream-budget", 2))
+        self.assertEqual([m[0] for m in self.measurements], ["full"] * 2 + ["stream-budget"] * 2)
+        record = self.exported[0][2]
+        self.assertEqual(record["reference_plan"], "full")
+        self.assertEqual(record["not_measured"], [{"plan": "budget", "reason": "no-plan", "compile_arena_bytes": 408}])
+        self.assertFalse(record["holdouts"][0]["full_eligible"])
+
+    def test_fallback_compares_both_budget_modes_when_pack_limit_excludes_ordinary_plans(self):
+        self.args.plans = None
+        self.args.max_arena_bytes = 512
+        self.args.max_pack_bytes = 70
+        original = self.graph
+
+        def sizes(plan):
+            meta = original(plan)
+            if plan in ("budget", "stream-budget"):
+                meta.update(file_bytes=64, arena_bytes=400, streams_input=plan == "stream-budget")
+            return meta
+
+        self.graph = sizes
+        self.packed = lambda plan: {"budget": b"b" * 64, "stream-budget": b"s" * 64}.get(plan, b"f" * 80)
+        self.run_selection()
+        self.assertEqual([m[0] for m in self.measurements], ["full"] * 2 + ["budget"] * 2 + ["stream-budget"] * 2)
+
+    def test_explicit_plans_and_impossible_limits_never_start_extra_emulators(self):
+        self.args.plans = ["full", "small"]
+        self.args.max_arena_bytes = 400
+        with self.assertRaisesRegex(ValueError, "no compiled configuration"):
+            self.run_selection()
+        self.assertFalse(self.measurements)
+        self.assertFalse(self.exported)
+        self.args.plans = None
+        self.args.max_arena_bytes = 512
+        with patch.object(self, "compile", wraps=self.compile) as calls:
+            self.run_selection()
+            self.assertEqual([c.args[3] for c in calls.call_args_list], ["full", "small"])
+
     def test_only_the_reference_plan_rechecks_saved_espdl_logs(self):
         saved = self.args.output.parent / "saved"
         saved.mkdir()
