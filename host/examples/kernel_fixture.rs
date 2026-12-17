@@ -551,6 +551,57 @@ impl Cases {
         }
     }
 
+    fn averages(&mut self) {
+        // Every possible four-byte sum, including negative ties, appears
+        // in a complete vector. Fill the other windows with guard data.
+        for (h, w, c, skew) in [
+            (2, 128, 16, 0),
+            (9, 7, 48, 0),
+            (6, 11, 16, 1),
+            (9, 6, 17, 0),
+        ] {
+            for (kh, factor) in [(2, 0.25), (3, 1. / 3.)] {
+                if h < kh {
+                    continue;
+                }
+                let src = self.region(h * w * c, skew);
+                if h == 2 {
+                    let x = self.data(src);
+                    for i in 0..=1020 {
+                        for j in 0..4 {
+                            let pixel = (j / 2) * w + 2 * (i / c) + j % 2;
+                            x[pixel * c + i % c] = ((i + j) / 4).wrapping_sub(128) as u8;
+                        }
+                    }
+                }
+                let hwc = [h as u32, w as u32, c as u32];
+                let kernel = [kh as u32, 2];
+                let n = (h / kh) * (w / 2) * c;
+                let dst = self.region(n, skew);
+                self.push(Op::AveragePool {
+                    src,
+                    dst,
+                    hwc,
+                    kernel,
+                    stride: kernel,
+                    factor,
+                });
+                if kh == 3 {
+                    let src = self.region(h * w * c * 2, skew);
+                    let dst = self.region(n * 2, skew);
+                    self.push(Op::Wide(WideOp::Average {
+                        src,
+                        dst,
+                        hwc,
+                        kernel,
+                        stride: kernel,
+                        factor,
+                    }));
+                }
+            }
+        }
+    }
+
     fn temporal_depthwise(&mut self, even: bool) {
         for taps in 2usize..=7 {
             for (case, (frames, columns, channels)) in
@@ -920,6 +971,7 @@ fn cases(even: bool) -> Cases {
     cases.windows(even);
     cases.depthwise(even);
     cases.depthwise16(even);
+    cases.averages();
     cases.temporal_depthwise(even);
     cases.projections();
     cases.projection_strips(even);

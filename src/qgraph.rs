@@ -441,6 +441,64 @@ pub struct DepthwiseLine<'a> {
     pub pitch: usize,
 }
 
+/// Integer reductions over two adjacent NHWC pixels per input row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AveragePair {
+    /// Four signed bytes scaled by 1/4.
+    Quarter,
+    /// Six signed bytes scaled by 1/3.
+    Third,
+    /// Six little-endian signed halfwords scaled by 1/3.
+    Third16,
+}
+
+impl AveragePair {
+    pub fn rows(self) -> usize {
+        if self == Self::Quarter { 2 } else { 3 }
+    }
+}
+
+/// A row of complete, non-overlapping two-column windows. All lengths
+/// including channel and row pitches are in bytes for both sample widths.
+#[derive(Clone, Copy)]
+pub struct AverageStrip<'a> {
+    pub input: &'a [i8],
+    pub pitch: usize,
+    pub pixel: usize,
+    pub kind: AveragePair,
+    pub rounding: Rounding,
+}
+
+impl AverageStrip<'_> {
+    // A worker can start or finish partway through a row. Never join two
+    // rows even when the input happens to have an even width.
+    fn reduce(
+        self,
+        backend: &impl BlockKernel,
+        mut pos: usize,
+        width: usize,
+        stride_y: usize,
+        mut out: &mut [i8],
+    ) -> bool {
+        let extra = (self.kind.rows() - 1) * self.pitch;
+        while !out.is_empty() {
+            let x = pos % width;
+            let from = pos / width * stride_y * self.pitch + 2 * x * self.pixel;
+            let (row, rest) = out.split_at_mut(out.len().min((width - x) * self.pixel));
+            let strip = Self {
+                input: &self.input[from..][..extra + 2 * row.len()],
+                ..self
+            };
+            if !backend.average_strip(strip, row) {
+                return false;
+            }
+            pos += row.len() / self.pixel;
+            out = rest;
+        }
+        true
+    }
+}
+
 /// Optional 16-output NHWC multiply-accumulate implementation. The weights
 /// contain one 16-element row per input. Return false without changing sums
 /// to select the portable implementation.
@@ -570,6 +628,11 @@ pub trait BlockKernel {
         _channels: usize,
         _kernel: usize,
     ) -> bool {
+        false
+    }
+    /// Average an entire row strip with target rounding. Decline before
+    /// writing to fall back to the portable implementation.
+    fn average_strip(&self, _strip: AverageStrip<'_>, _out: &mut [i8]) -> bool {
         false
     }
     /// One signed INT16 pointwise channel, including its final requantization.
@@ -1891,54 +1954,76 @@ impl Op {
                 if product(&[oh, ow, c])? != out.len() {
                     return Err(Error::Length);
                 }
-                executor.run(backend, out, RowWork::new(c, kh * kw), |_, first, out| {
-                    for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
-                        let pos = first + i;
-                        let start = (pos / ow * sy * w + pos % ow * sx) * c;
-                        if [kh, kw] == [1, 3] && (factor == 1. / 3. || factor == 2. / 3.) {
-                            // The reciprocal has error 1/3072. Even at sum = -384
-                            // this moves the product by only 1/8, less than the
-                            // 1/6 distance to a rounding boundary for either factor.
-                            let multiplier = if factor == 2. / 3. { 683 } else { 341 };
-                            let (left, rest) = x[start..][..3 * c].split_at(c);
-                            let (mid, right) = rest.split_at(c);
-                            for (((a, b), d), o) in left.iter().zip(mid).zip(right).zip(pixel) {
-                                let sum = i32::from(*a) + i32::from(*b) + i32::from(*d);
-                                *o = ((sum * multiplier + 512) >> 10).clamp(-128, 127) as i8;
+                let pairs = match [kh, kw, sx] {
+                    [2, 2, 2] if factor == 0.25 => Some(AveragePair::Quarter),
+                    [3, 2, 2] if factor == 1. / 3. => Some(AveragePair::Third),
+                    _ => None,
+                };
+                executor.run(
+                    backend,
+                    out,
+                    RowWork::new(c, kh * kw),
+                    |backend, first, out| {
+                        if let Some(kind) = pairs {
+                            let strip = AverageStrip {
+                                input: x,
+                                pitch: w * c,
+                                pixel: c,
+                                kind,
+                                rounding,
+                            };
+                            if strip.reduce(backend, first, ow, sy, out) {
+                                return Ok(());
                             }
-                            continue;
                         }
-                        if [kh, kw] == [3, 2] && factor == 1. / 3. {
-                            pool_thirds(&x[start..], w * c, c, pixel, i32::from, |v| {
-                                v.clamp(-128, 127) as i8
-                            });
-                            continue;
-                        }
-                        if [kh, kw] == [2, 2] && factor == 0.25 {
-                            // The four-byte sum and division by four are both exact in f32.
-                            let top = &x[start..][..2 * c];
-                            let bottom = &x[start + w * c..][..2 * c];
-                            for (ch, o) in pixel.iter_mut().enumerate() {
-                                let sum = i32::from(top[ch])
-                                    + i32::from(top[ch + c])
-                                    + i32::from(bottom[ch])
-                                    + i32::from(bottom[ch + c]);
-                                *o = crate::quant::requantize(sum, 2, rounding);
-                            }
-                            continue;
-                        }
-                        for (ch, o) in pixel.iter_mut().enumerate() {
-                            let mut sum = 0i64;
-                            for ky in 0..kh {
-                                for kx in 0..kw {
-                                    sum += i64::from(x[start + (ky * w + kx) * c + ch]);
+                        for (i, pixel) in out.chunks_exact_mut(c).enumerate() {
+                            let pos = first + i;
+                            let start = (pos / ow * sy * w + pos % ow * sx) * c;
+                            if [kh, kw] == [1, 3] && (factor == 1. / 3. || factor == 2. / 3.) {
+                                // The reciprocal has error 1/3072. Even at sum = -384
+                                // this moves the product by only 1/8, less than the
+                                // 1/6 distance to a rounding boundary for either factor.
+                                let multiplier = if factor == 2. / 3. { 683 } else { 341 };
+                                let (left, rest) = x[start..][..3 * c].split_at(c);
+                                let (mid, right) = rest.split_at(c);
+                                for (((a, b), d), o) in left.iter().zip(mid).zip(right).zip(pixel) {
+                                    let sum = i32::from(*a) + i32::from(*b) + i32::from(*d);
+                                    *o = ((sum * multiplier + 512) >> 10).clamp(-128, 127) as i8;
                                 }
+                                continue;
                             }
-                            *o = rounding.to_i8(sum as f32 * factor);
+                            if [kh, kw] == [3, 2] && factor == 1. / 3. {
+                                pool_thirds(&x[start..], w * c, c, pixel, i32::from, |v| {
+                                    v.clamp(-128, 127) as i8
+                                });
+                                continue;
+                            }
+                            if [kh, kw] == [2, 2] && factor == 0.25 {
+                                // The four-byte sum and division by four are both exact in f32.
+                                let top = &x[start..][..2 * c];
+                                let bottom = &x[start + w * c..][..2 * c];
+                                for (ch, o) in pixel.iter_mut().enumerate() {
+                                    let sum = i32::from(top[ch])
+                                        + i32::from(top[ch + c])
+                                        + i32::from(bottom[ch])
+                                        + i32::from(bottom[ch + c]);
+                                    *o = crate::quant::requantize(sum, 2, rounding);
+                                }
+                                continue;
+                            }
+                            for (ch, o) in pixel.iter_mut().enumerate() {
+                                let mut sum = 0i64;
+                                for ky in 0..kh {
+                                    for kx in 0..kw {
+                                        sum += i64::from(x[start + (ky * w + kx) * c + ch]);
+                                    }
+                                }
+                                *o = rounding.to_i8(sum as f32 * factor);
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
             }
             GlobalAverage { src, dst, factor } => {
                 let (inputs, out) = separate(arena, dst)?;

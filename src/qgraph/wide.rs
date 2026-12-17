@@ -853,6 +853,18 @@ impl WideOp {
                     bytemuck::cast_slice_mut(out),
                     RowWork::new(2 * lanes, area),
                     |backend, start, out| {
+                        if thirds && lanes == c && sx == 2 {
+                            let strip = super::AverageStrip {
+                                input: bytemuck::cast_slice(input),
+                                pitch: 2 * w * c,
+                                pixel: 2 * c,
+                                kind: super::AveragePair::Third16,
+                                rounding: round,
+                            };
+                            if strip.reduce(backend, start, ow, sy, out) {
+                                return Ok(());
+                            }
+                        }
                         for (block, dst) in out.chunks_exact_mut(2 * lanes).enumerate() {
                             let i = (start + block) * lanes;
                             let pos = i / c;

@@ -1087,6 +1087,73 @@ nomi_softmax_write:
     .size \name, .-\name
 .endm
 
+#include "average.inc"
+.macro nomi_repeat_word reg, value
+    li t4, \value
+    .irp lane,0,1,2,3
+        esp.movi.32.q \reg, t4, \lane
+    .endr
+.endm
+
+// A third rounded to either signed output width can be computed exactly
+// after saturation. 341/1024 and 87381/262144 are low by 1/(3*2^shift).
+// For |sum| <= 3 * 2^(bits-1) the error is <= 1/8, below the 1/6
+// gap to a half. Split each multiplier into three signed vector products.
+.macro nomi_third_row row, dtype
+    esp.vld.128.xp q0, \row, a3
+    esp.vmulas.\dtype\().qacc q0, q2
+    esp.vmulas.\dtype\().qacc q0, q2
+    esp.vmulas.\dtype\().qacc.ld.xp q1, \row, t3, q0, q4
+    esp.vmulas.\dtype\().qacc q1, q2
+    esp.vmulas.\dtype\().qacc q1, q2
+    esp.vmulas.\dtype\().qacc q1, q4
+.endm
+
+.macro nomi_average name, rows, dtype
+nomi_rne_begin \name
+    add a5, a0, a2
+    srli a7, a3, 4
+    li t3, 16
+    sub t3, t3, a3
+    .if \rows == 2
+        nomi_repeat_word q2, 0x01010101
+        nomi_repeat_word q3, 0x02020202
+    .else
+        add a2, a5, a2
+        .ifc \dtype,s16
+            nomi_repeat_word q2, 0x71c771c7
+            esp.orq q4, q2, q2
+            nomi_repeat_word q3, 0x00120012
+        .else
+            nomi_repeat_word q2, 0x72727272
+            nomi_repeat_word q4, 0x71717171
+            nomi_repeat_word q3, 0x0a0a0a0a
+        .endif
+    .endif
+1:  esp.lp.setup 0, a7, 2f
+    esp.zero.qacc
+    .if \rows == 2
+        nomi_four_taps esp, a0, a5, a3, t3
+    .else
+        nomi_third_row a0, \dtype
+        nomi_third_row a5, \dtype
+        nomi_third_row a2, \dtype
+    .endif
+    esp.srcmb.\dtype\().q.qacc q0, q3, 1
+2:  esp.vst.128.ip q0, a1, 16
+    add a0, a0, a3
+    add a5, a5, a3
+    .if \rows == 3
+        add a2, a2, a3
+    .endif
+    addi a4, a4, -1
+    bnez a4, 1b
+nomi_rne_end \name
+.endm
+nomi_average nomi_quarters, 2, s8
+nomi_average nomi_thirds, 3, s8
+nomi_average nomi_thirds16, 3, s16
+
 // One query stays resident across a key tile. a0=query, a1=keys,
 // a2=one signed dot per key, a3=number of keys (including short tiles).
 .macro nomi_key_tile name, width, wide

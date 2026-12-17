@@ -1044,6 +1044,40 @@ nomi_pool ee, nomi_pool2_8,  2,  8, a2, a3, a4, a5, a6, a7, a8, a9, a10
 nomi_pool ee, nomi_pool3_16, 3, 16, a2, a3, a4, a5, a6, a7, a8, a9, a10
 nomi_pool ee, nomi_pool3_8,  3,  8, a2, a3, a4, a5, a6, a7, a8, a9, a10
 
+#include "average.inc"
+// Quarter scale with ties towards positive infinity. Start every signed
+// accumulator at two before shifting the four-pixel sum right by two.
+    .section .text.nomi_quarters, "ax", @progbits
+    .p2align 2
+    .global nomi_quarters
+    .type nomi_quarters, @function
+nomi_quarters:
+    entry sp, 16
+    add a7, a2, a4
+    srli a8, a5, 4
+    movi a9, 16
+    sub a9, a9, a5
+    movi a10, 257
+    slli a11, a10, 16
+    or a10, a10, a11
+    .irp lane,0,1,2,3
+        ee.movi.32.q q2, a10, \lane
+    .endr
+    movi a4, 2
+    ee.movi.32.q q3, a4, 0
+1:  loopnez a8, 2f
+    ee.zero.qacc
+    ee.vsmulas.s8.qacc q2, q3, 0
+    nomi_four_taps ee, a2, a7, a5, a9
+    ee.srcmb.s8.qacc q0, a4, 0
+    ee.vst.128.ip q0, a3, 16
+2:  add a2, a2, a5
+    add a7, a7, a5
+    addi a6, a6, -1
+    bnez a6, 1b
+    retw
+    .size nomi_quarters, .-nomi_quarters
+
 // Start with one maximum per byte lane. Four pairwise reductions
 // leave the maximum signed score in the first byte.
     .section .text.nomi_softmax_peak, "ax", @progbits

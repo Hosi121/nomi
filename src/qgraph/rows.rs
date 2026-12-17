@@ -1233,10 +1233,67 @@ mod tests {
         for sum in 6 * i32::from(i16::MIN)..=6 * i32::from(i16::MAX) {
             let v = third_of_six(|i| sum.div_euclid(6) + i32::from((i as i32) < sum.rem_euclid(6)));
             let expected = sum as f32 * (1. / 3.);
+            // The P4 QACC uses three signed multiplies per tap. Any ties
+            // in the fixed-point product are already beyond saturation.
+            let wide = (i64::from(sum) * (3 * 29127) + (1 << 17)) >> 18;
+            assert_eq!(wide.clamp(-32768, 32767), i64::from(v.clamp(-32768, 32767)));
+            if (-768..=762).contains(&sum) {
+                let byte = (sum * (114 + 114 + 113) + 512) >> 10;
+                assert_eq!(byte.clamp(-128, 127), v.clamp(-128, 127));
+            }
             for mode in [Rounding::HalfEven, Rounding::HalfUp] {
                 assert_eq!(v.clamp(-32768, 32767) as i16, round_f32(expected, mode));
                 assert_eq!(v.clamp(-128, 127) as i8, mode.to_i8(expected));
             }
+        }
+    }
+
+    #[test]
+    fn average_strips_keep_the_input_pitch_across_a_worker_split() {
+        use crate::qgraph::{AveragePair, AverageStrip, BlockKernel};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Check(AtomicUsize);
+        impl BlockKernel for Check {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn average_strip(&self, s: AverageStrip<'_>, out: &mut [i8]) -> bool {
+                assert!(s.kind == AveragePair::Quarter);
+                assert_eq!(s.pixel, 16);
+                assert_eq!(s.pitch, 11 * 16);
+                assert_eq!(s.input.len(), s.pitch + 2 * out.len());
+                self.0.fetch_add(out.len(), Ordering::Relaxed);
+                for (i, dest) in out.iter_mut().enumerate() {
+                    let x = i + i / s.pixel * s.pixel;
+                    let sum: i32 = [0, s.pixel, s.pitch, s.pitch + s.pixel]
+                        .map(|k| i32::from(s.input[x + k]))
+                        .into_iter()
+                        .sum();
+                    *dest = s.rounding.to_i8(sum as f32 * 0.25);
+                }
+                true
+            }
+        }
+        let n = 8 * 11 * 16;
+        let bytes = 3 * 5 * 16;
+        let op = Op::AveragePool {
+            src: span(0, n),
+            dst: span(n, bytes),
+            hwc: [8, 11, 16],
+            kernel: [2, 2],
+            stride: [3, 2],
+            factor: 0.25,
+        };
+        for rounding in [Rounding::HalfUp, Rounding::HalfEven] {
+            let mut data: Vec<_> = (0..n + bytes).map(|i| (i * 59 + i / 5) as i8).collect();
+            let mut expected = data.clone();
+            let check = Check(AtomicUsize::new(0));
+            op.execute_with(&[], rounding, &mut expected, &Portable, &Serial)
+                .unwrap();
+            op.execute_with(&[], rounding, &mut data, &check, &Threads)
+                .unwrap();
+            assert_eq!(check.0.load(Ordering::Relaxed), bytes);
+            assert_eq!(data, expected);
         }
     }
 

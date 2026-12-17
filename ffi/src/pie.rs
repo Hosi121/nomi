@@ -137,6 +137,11 @@ unsafe extern "C" {
     fn nomi_pool2_8(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
     fn nomi_pool3_16(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
     fn nomi_pool3_8(x: *const i8, out: *mut i8, pitch: usize, channels: usize, pixels: usize);
+    fn nomi_quarters(x: *const i8, out: *mut i8, pitch: usize, pixel: usize, pixels: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_thirds(x: *const i8, out: *mut i8, pitch: usize, pixel: usize, pixels: usize);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_thirds16(x: *const i8, out: *mut i8, pitch: usize, pixel: usize, pixels: usize);
     fn nomi_softmax_peak(x: *const i8, blocks: usize) -> i32;
     fn nomi_softmax_sum(x: *const i8, table: *const f32, width: usize, peak: i32) -> u32;
     fn nomi_softmax_write(
@@ -1035,6 +1040,45 @@ impl BlockKernel for Pie {
                 pitch,
                 channels,
                 out.len() / channels,
+            );
+        }
+        true
+    }
+
+    fn average_strip(&self, strip: nomi::qgraph::AverageStrip<'_>, out: &mut [i8]) -> bool {
+        use nomi::{qgraph::AveragePair, quant::Rounding};
+        let run = match (strip.kind, strip.rounding) {
+            #[cfg(target_arch = "xtensa")]
+            (AveragePair::Quarter, Rounding::HalfUp) => nomi_quarters,
+            #[cfg(target_arch = "riscv32")]
+            (AveragePair::Quarter, Rounding::HalfEven) => nomi_quarters,
+            #[cfg(target_arch = "riscv32")]
+            (AveragePair::Third, Rounding::HalfEven) => nomi_thirds,
+            #[cfg(target_arch = "riscv32")]
+            (AveragePair::Third16, Rounding::HalfEven) => nomi_thirds16,
+            _ => return false,
+        };
+        let width = out.len().saturating_mul(2);
+        let rows = strip.kind.rows();
+        if (strip.input.as_ptr() as usize | out.as_ptr() as usize | strip.pitch | strip.pixel) & 15
+            != 0
+            || strip.pixel == 0
+            || out.is_empty()
+            || !out.len().is_multiple_of(strip.pixel)
+            || width > strip.pitch
+            || strip.pitch.saturating_mul(rows - 1).saturating_add(width) != strip.input.len()
+        {
+            return false;
+        }
+        // Each step consumes two complete pixel vectors from each of the
+        // checked rows and writes one vector inside the disjoint output.
+        unsafe {
+            run(
+                strip.input.as_ptr(),
+                out.as_mut_ptr(),
+                strip.pitch,
+                strip.pixel,
+                out.len() / strip.pixel,
             );
         }
         true
