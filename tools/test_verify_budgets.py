@@ -10,6 +10,19 @@ from unittest.mock import patch
 import verify_budgets as budgets
 
 
+class CatalogBaselineTests(unittest.TestCase):
+    def test_frozen_arena_sizes_cover_the_pinned_catalog_once(self):
+        catalog = json.loads(budgets.CATALOG.read_text())
+        path = budgets.CATALOG.with_name("espdl_arena.csv")
+        sizes = budgets.read_baseline(path, catalog["revision"], catalog["models"])
+        with path.open(newline="") as source:
+            rows = list(csv.DictReader(source))
+        self.assertEqual(len(rows), len(sizes))
+        for row in rows:
+            size, _ = sizes[row["model"]]
+            self.assertEqual(size, min(int(row["full_bytes"]), int(row["small_bytes"])))
+
+
 class BudgetTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

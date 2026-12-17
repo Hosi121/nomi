@@ -110,6 +110,19 @@ python3 tools/verify_arena.py "$b/arena.json" --max-arena-bytes 8388608
 
 ## 複数モデルで同じ上限を再現する
 
+[測定結果](benchmarks.ja.md#メモリ上限と実行方法の選択)と同じ上限を使うには、[52 件の基準サイズ](../tests/fixtures/espdl_arena.csv) を指定する。
+各行には ESP-DL のリビジョン、対象チップ、モデルとコンパイラの SHA-256、基準版の `full` と `small` のバイト数を記録した。
+
+```sh
+python3 tools/verify_budgets.py "$espdl" --baseline tests/fixtures/espdl_arena.csv \
+  --stream-budget --nearby-steps 7 --csv "$b/catalog-limits.csv"
+```
+
+50% の行で `status` が `verified` なら入力を常駐できる。`status` と `stream_status` のどちらかが `verified` なら行読み出しも許す場合の件数に一度だけ数える。
+追加で探索した上限でのみ収まる場合は件数に含めない。
+
+### 自分で基準を作る場合
+
 シミュレータで時間を測る前に、カタログの固定入力で出力と配置を検査できる。
 次の例では各モデルの `full` と `small` のうち小さい方を基準に、90%、75%、50% の上限を試す。2 行目の例では P4 の OCR にバイト単位の上限を指定する。
 
