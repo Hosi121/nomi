@@ -659,10 +659,16 @@ impl Cases {
     }
 
     fn depthwise(&mut self, even: bool) {
+        let bank = self.constant(
+            &(0..=255u8)
+                .flat_map(|v| [v ^ 0x55, v.wrapping_mul(7), v.reverse_bits(), !v])
+                .collect::<Vec<_>>(),
+        );
         // The same 3x3 weights are clipped on up to four sides. Cover one
         // window, short vertical runs, uneven core splits and many blocks.
         for (h, w, c, sy, sx, py, px) in [
             (3usize, 3usize, 16usize, 1, 1, 0, 0),
+            (5, 11, 16, 1, 1, 1, 1),
             (3, 3, 32, 1, 1, 1, 1),
             (5, 3, 48, 2, 1, 1, 0),
             (4, 9, 64, 1, 2, 0, 1),
@@ -695,7 +701,12 @@ impl Cases {
                     .collect::<Vec<_>>(),
             );
             let src = self.region(h * w * c, 0);
-            for lut in [None, Some(Lookup::RELU)] {
+            // Exercise in-place activation after all channel blocks, both
+            // on a singleton and across a core split with clipped edges.
+            let tables = (0..4)
+                .filter(|_| c == 16 || (h, w, c) == (5, 3, 48))
+                .map(|i| Some(span(bank.start as usize + i, 1021)));
+            for lut in [None, Some(Lookup::RELU)].into_iter().chain(tables) {
                 let dst = self.region(oh * ow * c, 0);
                 self.push(Op::Conv {
                     src,

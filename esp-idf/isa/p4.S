@@ -504,9 +504,7 @@ nomi_requant16:
 // Each byte of q0 indexes one aligned four-byte record. The record holds
 // one byte from each of four independent tables. Unzip the selected column
 // while retaining q3 (per-channel shifts) and q6/q7 (cached weights).
-    .section .text.nomi_lookup_bytes, "ax", @progbits
-    .p2align 2
-.Lnomi_lookup_bytes:
+.macro nomi_gather_bank
     esp.vext.u8 q4, q5, q0
     // Finish reading q4 offsets before reusing q4 as a gather destination.
     .irp lane,0,1,2,3
@@ -519,6 +517,12 @@ nomi_requant16:
     .endr
     esp.vunzip.16 q0, q1
     esp.vunzip.16 q2, q4
+.endm
+
+    .section .text.nomi_lookup_bytes, "ax", @progbits
+    .p2align 2
+.Lnomi_lookup_bytes:
+    nomi_gather_bank
     andi a4, a5, 2
     bnez a4, .Lupper
     esp.vunzip.8 q0, q2
@@ -551,19 +555,37 @@ nomi_requant16:
 .Llinear\@:
 .endm
 
+// The selected column is constant across the whole activation band.
+// Load all sixteen indices before writing to a possibly identical output.
+.macro nomi_lut_column low, high, selected
+    .option push
+    .option norvc
+    esp.lp.setup 0, a3, 1f
+    esp.vld.128.ip q0, a1, 16
+    nomi_gather_bank
+    esp.vunzip.8 \low, \high
+1:  esp.vst.128.ip \selected, a2, 16
+    .option pop
+    ret
+.endm
     .section .text.nomi_lut16, "ax", @progbits
     .p2align 2
     .global nomi_lut16
     .type nomi_lut16, @function
 nomi_lut16:
     mv t4, a0
-    mv a5, a4
-1:  esp.vld.128.ip q0, a1, 16
-    jal t0, .Lnomi_lookup_bytes
-    esp.vst.128.ip q0, a2, 16
-    addi a3, a3, -1
-    bnez a3, 1b
-    ret
+    andi a5, a4, 2
+    bnez a5, .Lupper_columns
+    bnez a4, .Lcolumn1
+    nomi_lut_column q0, q2, q0
+.Lcolumn1:
+    nomi_lut_column q0, q2, q2
+.Lupper_columns:
+    andi a5, a4, 1
+    bnez a5, .Lcolumn3
+    nomi_lut_column q1, q4, q1
+.Lcolumn3:
+    nomi_lut_column q1, q4, q4
     .size nomi_lut16, .-nomi_lut16
 
 // Restore the cursor when the same bias is used for every output pixel.

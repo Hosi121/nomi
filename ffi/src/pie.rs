@@ -504,6 +504,18 @@ impl BlockKernel for Pie {
         }
         true
     }
+    fn lookup_in_place(&self, table: Lookup<'_>, values: &mut [i8]) -> bool {
+        let Some((bank, column)) = native_lookup(table) else {
+            return false;
+        };
+        let p = values.as_mut_ptr();
+        if values.is_empty() || (p.addr() | values.len()) & 15 != 0 {
+            return false;
+        }
+        // Both PIE loops read each full vector before overwriting it.
+        unsafe { nomi_lut16(bank, p, p, values.len() / 16, column) };
+        true
+    }
     fn lookup16(
         &self,
         bank: &[u8],

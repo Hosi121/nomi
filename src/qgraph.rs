@@ -521,6 +521,10 @@ pub trait BlockKernel {
     fn lookup(&self, _table: Lookup<'_>, _x: &[i8], _out: &mut [i8]) -> bool {
         false
     }
+    /// Transform rounded bytes in place. Decline before changing any byte.
+    fn lookup_in_place(&self, _table: Lookup<'_>, _values: &mut [i8]) -> bool {
+        false
+    }
     /// Apply a signed halfword lookup to a band. The parameter bank and
     /// table extent let vector backends validate complete gather loads.
     fn lookup16(
@@ -1492,13 +1496,11 @@ impl Op {
                     }
                     if groups != 1
                         && kernel == [3, 3]
-                        && oc >= 32
                         && oc.is_multiple_of(16)
                         && h >= 3
                         && w >= 3
                         && py <= 1
                         && px <= 1
-                        && lut.is_none_or(Lookup::is_relu)
                         && shifts.iter().all(|&s| (0..=31).contains(&s))
                         && bias
                             .iter()
@@ -1512,11 +1514,21 @@ impl Op {
                                 bias,
                                 shifts,
                                 rounding,
-                                relu: lut.is_some(),
+                                relu: lut.is_some_and(Lookup::is_relu),
                             },
                             out,
                         )
                     {
+                        // The filter writes all channels of this worker's
+                        // band. Apply non-linear tables once in address
+                        // order, after requantization and saturation.
+                        if let Some(table) = lut.filter(|t| !t.is_relu())
+                            && !backend.lookup_in_place(table, out)
+                        {
+                            for v in out {
+                                *v = table.apply(*v);
+                            }
+                        }
                         return Ok(());
                     }
                     if (rounding == Rounding::HalfEven || has_limits)
