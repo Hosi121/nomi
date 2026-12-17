@@ -999,13 +999,18 @@ def main():
     impact.add_argument("--candidate", type=Path, help="check the estimate against the new whole-model capture")
     impact.add_argument("--cores", type=int, choices=(1, 2), default=2)
     impact.add_argument("--csv", type=Path, help="new CSV including operators without replays")
+    bands = commands.add_parser("bands", help="attribute changes in convolution work and time across row plans")
+    bands.add_argument("baseline", type=Path, help="verified whole-model capture from the same firmware")
+    bands.add_argument("candidate", type=Path, help="verified capture sharing the same full pack")
+    bands.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    bands.add_argument("--csv", type=Path, help="new CSV including every convolution geometry")
     for command in (run, batch, show, diff, pick, tune, matrix):
         command.add_argument("--max-arena-bytes", type=int, help="fail above this Nomi activation arena budget")
         command.add_argument("--max-pack-bytes", type=int, help="maximum bytes in the compiled Nomi pack")
         command.add_argument(
             "--min-worker-stack-bytes", type=int, help="require this much unused stack in dual-core mode"
         )
-    for command in (run, show, diff, vary, priority, matrix, impact):
+    for command in (run, show, diff, vary, priority, matrix, impact, bands):
         command.add_argument("--top", type=int, default=5)
     args = parser.parse_args()
     try:
@@ -1034,6 +1039,11 @@ def main():
             from profile_impact import run_impact
 
             run_impact(args)
+            return
+        if args.command == "bands":
+            from profile_bands import run_bands
+
+            run_bands(args)
             return
         if args.command == "inputs":
             compare_inputs([load(path) for path in args.reports], args.top)
