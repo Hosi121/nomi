@@ -34,39 +34,44 @@ The importer matched ESP-DL on a fixed input for all [22 S3 and 30 P4 catalog ex
 
 ### Two-core ESP-DL catalog
 
-On ESP-EMU 1.5.0, Nomi at `a7ca1f5` matched ESP-DL 3.3.16 byte for byte on all 264 model and input pairs. The table gives geometric means across models for 50 photograph inputs and six audio clips. Each timing is the median of three runs after warm-up. Input transfer starts at the quantized tensor in flash. Image and audio preprocessing are outside both intervals.
+**Nomi ran all 52 catalog exports faster than ESP-DL 3.3.16 in ESP-EMU.** The geometric mean speedup was **1.579×** for inference and **1.571×** including input transfer. All 56 real inputs matched ESP-DL's output length and SHA-256.
 
-| Target | Models faster in inference | Inference speedup | Speedup including input transfer | Real inputs at least 1.2× faster including transfer |
+| Target | Faster exports | Inference | Including transfer | Inputs at or above 1.20× including transfer |
 | --- | ---: | ---: | ---: | ---: |
-| ESP32-S3 | 22 / 22 | 1.666× | 1.657× | 22 / 22 |
-| ESP32-P4 rev3 | 30 / 30 | 1.402× | 1.397× | 24 / 34 |
+| ESP32-S3 | 22 / 22 | 1.718× | 1.709× | 22 / 22 |
+| ESP32-P4 rev3 | 30 / 30 | 1.483× | 1.477× | 34 / 34 |
+| **Combined** | **52 / 52** | **1.579×** | **1.571×** | **56 / 56** |
 
-[Measurement details and model results (日本語)](docs/benchmarks.ja.md) · [Reproduce the comparison](docs/profile-matrix.ja.md#入力を作って同じ条件で測り直す) · [Speaker verification timings](docs/benchmarks.ja.md#話者照合で差がついた処理)
+Compared with `a7ca1f5`, Nomi at [`266e643`](https://github.com/Hosi121/nomi/tree/266e64348407c2e24339e6c7310ca5a68811534d) used **4.4% less time** including transfer on the same inputs. The number reaching 1.20× rose from 46 to 56. The smallest margin was 1.205× on P4 speaker verification.
 
-### Nomi and ESP-DL on two INT8 models
+The [catalog](tests/fixtures/espdl_catalog.json) counts each chip and resolution separately. We used 50 photograph inputs and three WAV clips for each of two speaker models. Speedup is ESP-DL time divided by Nomi time. We take the geometric mean within each export, then across exports, giving each export equal weight.
 
-This earlier baseline used Nomi at `23b0bd2`, ESP-IDF 5.5.2 and ESP-EMU 1.4.0. S3 ran at 160 MHz with 8 MiB PSRAM and P4 rev3 at 400 MHz with 32 MiB. Times are median **guest milliseconds** over three runs of each model's quantized photograph with operator timing disabled. Physical-board latency and power remain unmeasured.
+### Example latencies
 
-| Model | Target | ESP-DL 3.3.16, 1 core | Nomi, 1 core | ESP-DL, 2 cores | Nomi, 2 cores | 2-core speedup |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| YOLO11n 320 | S3 | 690.51 | 571.87 | 374.84 | **301.52** | 1.24× |
-| YOLO11n 320 | P4 rev3 | 225.72 | 188.66 | 121.00 | **97.34** | 1.24× |
-| MobileNetV2 224 | S3 | 275.85 | 236.17 | 143.84 | **134.01** | 1.07× |
-| MobileNetV2 224 | P4 rev3 | 95.80 | 87.69 | 50.52 | **46.95** | 1.08× |
+Median **guest milliseconds including input transfer** from a quantized tensor in flash. Image preprocessing, WAV feature extraction, postprocessing and output checks are outside the timed interval.
 
-Nomi used resident inputs and flash-mapped weights. ESP-DL used default parameter placement. Timing excludes preprocessing, postprocessing and output checks. All 302,400 detector bytes and 1,000 classifier bytes matched ESP-DL. The second Nomi worker used 4,748 additional bytes of internal heap in the detector example.
+| Model | Target | Nomi | ESP-DL | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| MobileNetV2 224 | S3 | 98.256 | 144.430 | 1.470× |
+| MobileNetV2 224 | P4 | 35.936 | 50.766 | 1.413× |
+| YOLO11n 320 | S3 | 231.544 | 376.084 | 1.624× |
+| YOLO11n 320 | P4 | 87.583 | 121.512 | 1.387× |
+| YOLO26n 640 | S3 | 1,065.681 | 1,626.549 | 1.526× |
+| YOLO26n 640 | P4 | 370.287 | 542.199 | 1.464× |
+| LT-DETRv2 S 512 | P4 | 2,297.475 | 2,816.540 | 1.226× |
+| LT-DETRv2 S 640 | P4 | 3,687.518 | 4,593.040 | 1.246× |
+| Speaker verification, 3 s | P4 | 23.523 | 28.340 | 1.205× |
+| Speaker verification, 6 s | P4 | 46.713 | 56.791 | 1.216× |
 
-Across five inputs Nomi finished sooner in 19 of 20 two-core pairs. S3 MobileNetV2 on zeros took 150.3 ms versus ESP-DL's 143.8 ms. [Reproduce the MobileNetV2 comparison](docs/guide.ja.md#mobilenetv2-と-esp-dl-を比較する) · [Original timing samples](https://github.com/Hosi121/nomi/tree/15454f6059cdf3c82d65c212b255959920849593/verification)
+We used Nomi's `full` plan, ESP-IDF 5.5.2 and ESP-EMU 1.5.0 on two cores. S3 ran at 160 MHz with 8 MiB PSRAM and P4 rev3 at 400 MHz with 32 MiB. For each input we warmed up once, then timed three runs with operator profiling disabled. Physical-board latency and power remain unmeasured.
 
-### YOLO11n memory versus latency
+[Measurement details (日本語)](docs/benchmarks.ja.md) · [Reproduce the comparison](docs/profile-matrix.ja.md#入力を作って同じ条件で測り直す) · [Speaker verification from WAV](docs/benchmarks.ja.md#公式-wav-から埋め込みまで) · [Earlier one- and two-core measurements](https://github.com/Hosi121/nomi/blob/2b99ddb110b4f272bf15a9ed0bf44b88f49151cd/README.md#nomi-and-esp-dl-on-two-int8-models)
 
-The same INT8 detector can accept a full image or request rows on demand. All three plans matched ESP-DL on five inputs. The table shows median times for the photograph over three two-core runs with Nomi at `8d5bae7` on ESP-EMU 1.4.0. Row-fed timings include copying the image bands during inference.
+### Arena limits
 
-| Input plan | Arena | S3 | P4 rev3 |
-| --- | ---: | ---: | ---: |
-| Resident | 700 KiB | 308.6 ms | 98.4 ms |
-| Resident, tiled convolutions | 500 KiB | 312.5 ms | 99.3 ms |
-| Rows on demand | **475 KiB** | 318.3 ms | 100.8 ms |
+At 75% of each export's [baseline arena](tests/fixtures/espdl_arena.csv), the compiler at `6f891e9` fit all 52 exports with resident inputs. At 50%, 24 fit with resident inputs and 42 fit when the compiler could also request rows on demand. We verified the resulting plans on the host against the fixed ESP-DL outputs.
+
+For ESPDet-Pico 224 cat detection, reading rows on demand cut the arena by 58.4%. Including input transfer, the same photograph took 31.293 → 36.896 ms on S3 and 11.471 → 13.660 ms on P4. [Memory and latency by plan](docs/benchmarks.ja.md#メモリ上限と実行方法の選択)
 
 ### YOWOv2-Nano video inference
 

@@ -26,7 +26,7 @@ target/release/nomi-host compile-espdl-stream "$chip" "target/$chip.espdl" \
 python3 tools/verify_arena.py target/int8/placement.json --top 5
 ```
 
-`arena bytes` はアプリ側で用意する作業領域の大きさ。`bytes required simultaneously` は、同時に必要なバッファの合計が最大になる時点の値。スタックや重みは別に見積もる。[メモリ上限から計画を選ぶ](profile-memory.ja.md) · [入力方式ごとの時間とメモリ](../README.md#yolo11n-memory-versus-latency)
+`arena bytes` はアプリ側で用意する作業領域の大きさ。`bytes required simultaneously` は、同時に必要なバッファの合計が最大になる時点の値。スタックや重みは別に見積もる。[メモリ上限から計画を選ぶ](profile-memory.ja.md) · [入力方式ごとの時間とメモリ](benchmarks.ja.md#メモリ上限と実行方法の選択)
 
 ### FP32 の出力を ONNX Runtime と照合する
 
@@ -64,7 +64,7 @@ ESP-EMU 1.5.0 で現在のビルドを測る。時間はエミュレータ内の
 
 ## MobileNetV2 と ESP-DL を比較する
 
-[README の旧ベンチマーク](../README.md#nomi-and-esp-dl-on-two-int8-models) に合わせる場合は Nomi `23b0bd2` を使う。現行版でも同じ写真と重みを使って測り直せる。ESP-IDF 5.5.2 の環境を有効にし、対象チップの Rust ツールチェーン、ESP-EMU 1.4.0、Pillow 12.1.1 を用意する。`espdl` は ESP-DL 3.3.16 のチェックアウトの絶対パスに置き換える。
+[README の旧ベンチマーク](https://github.com/Hosi121/nomi/blob/2b99ddb110b4f272bf15a9ed0bf44b88f49151cd/README.md#nomi-and-esp-dl-on-two-int8-models) に合わせる場合は Nomi `23b0bd2` を使う。現行版でも同じ写真と重みを使って測り直せる。ESP-IDF 5.5.2 の環境を有効にし、対象チップの Rust ツールチェーン、ESP-EMU 1.4.0、Pillow 12.1.1 を用意する。`espdl` は ESP-DL 3.3.16 のチェックアウトの絶対パスに置き換える。
 
 ```sh
 (
