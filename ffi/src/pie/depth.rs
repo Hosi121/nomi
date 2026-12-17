@@ -1,21 +1,38 @@
 //! Reuse the geometry of a clipped depthwise layer across channel blocks.
-use super::{Projection, nomi_depth_rows16, nomi_depth3_strip16};
+use super::{Projection, nomi_depth3_strip16};
 use nomi::{qgraph::Depthwise3x3, quant::Rounding};
 
-// Byte offsets refer to the first sixteen channels. The weight offset and
-// row stride are both smaller than a single 144-byte filter block.
+// The offsets point into the first 16-channel block. A 3x3 window clipped
+// on one or two sides contains 2x3, 3x2 or 2x2 taps. Advance from the last
+// tap in a row to the first tap below it, or to the next output's window.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Run {
-    input: usize,
-    output: usize,
-    pixels: usize,
-    input_row_stride: u32,
-    input_step: u32,
-    output_gap: u32,
+struct Edge {
+    input: u32,
+    output: u32,
+    pixels: u32,
+    next_row: u32,
+    next_window: u32,
+    output_step: u32,
     weight: u8,
-    weight_row_stride: u8,
     rows: u8,
     columns: u8,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Edge>() == 28);
+    assert!(core::mem::offset_of!(Edge, weight) == 24);
+};
+
+unsafe extern "C" {
+    fn nomi_depth3_edges16(
+        params: &Projection,
+        x: *const i8,
+        w: *const i8,
+        y: *mut i8,
+        first: *const Edge,
+        end: *const Edge,
+    );
 }
 
 #[inline(never)]
@@ -55,27 +72,30 @@ pub(super) fn run(layer: &Depthwise3x3<'_>, out: &mut [i8]) -> bool {
         column: if layer.relu { Projection::RELU } else { 0 },
         ..Projection::default()
     };
-    // At most four edges, four corners and a single interior rectangle.
-    let mut runs = [Run::default(); 9];
+    let mut edges = [Edge::default(); 8];
     let mut len = 0;
-    let mut steps = [0; 3];
+    let mut interior = None;
     if !layer.visit_first_block(out, |strip, dst, grid| {
-        params.set_strip(&strip, dst, true);
+        let x = strip.input.as_ptr().addr() - input.addr();
+        let y = dst.as_ptr().addr() - output_start;
         if strip.rows == 3 && strip.columns == 3 {
-            steps = Projection::row_steps(&strip, grid);
-        } else {
-            debug_assert_eq!(grid.count, 1);
-            params.advance_depth_rows();
+            params.set_strip(&strip, dst, true);
+            interior = Some((x, y, strip.pixels, Projection::row_steps(&strip, grid)));
+            return;
         }
-        runs[len] = Run {
-            input: strip.input.as_ptr().addr() - input.addr(),
-            output: dst.as_ptr().addr() - output_start,
-            pixels: strip.pixels,
-            input_row_stride: params.input_row_stride,
-            input_step: params.input_step,
-            output_gap: params.output_gap,
+        debug_assert_eq!(grid.count, 1);
+        debug_assert!((2..=3).contains(&strip.rows) && (2..=3).contains(&strip.columns));
+        debug_assert!(strip.rows != 2 || strip.columns != 2 || strip.pixels == 1);
+        let right = (strip.columns - 1) * strip.input_channels;
+        let last = (strip.rows - 1) * strip.input_row_stride + right;
+        edges[len] = Edge {
+            input: x as u32,
+            output: y as u32,
+            pixels: strip.pixels as u32,
+            next_row: (strip.input_row_stride - right) as u32,
+            next_window: strip.input_pixel_stride.wrapping_sub(last) as u32,
+            output_step: strip.output_pixel_stride as u32,
             weight: (strip.weights.as_ptr().addr() - weights.addr()) as u8,
-            weight_row_stride: params.weight_row_stride as u8,
             rows: strip.rows as u8,
             columns: strip.columns as u8,
         };
@@ -85,28 +105,23 @@ pub(super) fn run(layer: &Depthwise3x3<'_>, out: &mut [i8]) -> bool {
     }
 
     let output = out.as_mut_ptr();
+    params.channels = layer.bias.len() as u32;
+    let range = edges[..len].as_ptr_range();
     for (block, (bias, shifts)) in blocks.enumerate() {
         params.set_scales(bias, shifts);
         let base = 16 * block;
-        for run in &runs[..len] {
-            params.rows = run.rows.into();
-            params.tiles = run.columns.into();
-            params.input_row_stride = run.input_row_stride;
-            params.weight_row_stride = run.weight_row_stride.into();
-            params.input_step = run.input_step;
-            params.output_gap = run.output_gap;
-            // Each checked pixel has all channels. The same clipped taps
-            // exist in every block of nine aligned weight vectors. Neither
-            // counted kernel accesses a pixel beyond its last live lane.
-            unsafe {
-                let x = input.add(run.input + base);
-                let w = weights.add(usize::from(run.weight) + 9 * base);
-                let y = output.add(run.output + base);
-                if run.rows == 3 && run.columns == 3 {
-                    nomi_depth3_strip16(&params, x, w, y, run.pixels, steps.as_ptr());
-                } else {
-                    nomi_depth_rows16(&params, x, w, y, run.pixels);
-                }
+        // Each checked pixel has all channels. The clipped taps exist at
+        // the same offsets in every block of nine aligned weight vectors.
+        // Neither kernel reads past the last visible tap.
+        unsafe {
+            let x = input.add(base);
+            let w = weights.add(9 * base);
+            let y = output.add(base);
+            if let Some((dx, dy, pixels, steps)) = &interior {
+                nomi_depth3_strip16(&params, x.add(*dx), w, y.add(*dy), *pixels, steps.as_ptr());
+            }
+            if len > 0 {
+                nomi_depth3_edges16(&params, x, w, y, range.start, range.end);
             }
         }
     }

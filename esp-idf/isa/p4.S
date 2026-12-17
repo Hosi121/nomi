@@ -778,6 +778,80 @@ nomi_project nomi_depth_strip8, 1, 1, 8
     ret
     .size \name, .-\name
 .endm
+// One pass over all clipped runs in a 16-channel block. The corners
+// always contain one output. Side runs advance vertically, the other
+// two runs horizontally. Reuse the rounding mode, shifts and clamp.
+.macro nomi_edge_run rows, cols
+    nomi_edge_weights esp, a2, \rows, \cols
+    .if \rows * \cols == 6
+        lw t6, 8(a6)
+        esp.lp.setup 0, t6, 1f
+    .endif
+    nomi_repeat_bias
+    nomi_edge_taps esp, a1, a2, a4, a5, t3, \rows, \cols
+    esp.srcmb.s8.q.qacc q0, q3, 1
+    esp.vmax.s8 q0, q0, q6
+1:  esp.vst.128.xp q0, a3, t4
+.endm
+
+    .section .text.nomi_depth3_edges16, "ax", @progbits
+    .p2align 2
+    .global nomi_depth3_edges16
+    .type nomi_depth3_edges16, @function
+nomi_depth3_edges16:
+    mv t0, a1
+    mv t1, a2
+    mv t2, a3
+    mv a6, a4
+    mv a7, a5
+    esp.movx.r.cfg t5
+    andi t4, t5, -241
+    ori t4, t4, 96
+    esp.movx.w.cfg t4
+    lw a4, 96(a0)
+    addi t4, a0, 64
+    esp.vld.128.ip q3, t4, 0
+    esp.zero.q q6
+    lw t4, 116(a0)
+    bnez t4, .Ledge_next
+    li t4, 0x80808080
+    .irp lane,0,1,2,3
+        esp.movi.32.q q6, t4, \lane
+    .endr
+    .option push
+    .option norvc
+.Ledge_next:
+    lw a1, 0(a6)
+    lw a3, 4(a6)
+    lbu a2, 24(a6)
+    lw a5, 12(a6)
+    lw t3, 16(a6)
+    add a1, a1, t0
+    add a3, a3, t2
+    add a2, a2, t1
+    lbu t6, 26(a6)
+    li t4, 3
+    beq t6, t4, .Ledge_horizontal
+    lbu t6, 25(a6)
+    beq t6, t4, .Ledge_vertical
+    lw t4, 20(a6)
+    nomi_edge_run 2, 2
+    j .Ledge_done
+.Ledge_horizontal:
+    lw t4, 20(a6)
+    nomi_edge_run 2, 3
+    j .Ledge_done
+.Ledge_vertical:
+    lw t4, 20(a6)
+    nomi_edge_run 3, 2
+.Ledge_done:
+    addi a6, a6, 28
+    bne a6, a7, .Ledge_next
+    .option pop
+    esp.movx.w.cfg t5
+    ret
+    .size nomi_depth3_edges16, .-nomi_depth3_edges16
+
 nomi_depth3_kernel nomi_depth3_strip16, 0
 nomi_depth3_kernel nomi_depth3_partial16, 16
 nomi_depth3_kernel nomi_depth3_partial8, 8

@@ -110,3 +110,50 @@
     \isa\().vld.128.xp q1, \w, \wstep
 9:  \isa\().vmulas.s8.qacc q0, q1
 .endm
+
+// Skip the third coefficient of a clipped row. Four taps always fit in
+// q1, q2, q4, q5. S3 keeps both remaining taps in registers as well.
+// P4 uses one of those registers for per-lane shifts.
+.macro nomi_edge_weights isa, w, rows, cols
+    \isa\().vld.128.ip q1, \w, 16
+    \isa\().vld.128.ip q2, \w, (16 * (4 - \cols))
+    \isa\().vld.128.ip q4, \w, 16
+    \isa\().vld.128.ip q5, \w, (16 * (4 - \cols))
+    .ifc \isa,ee
+        .if \rows * \cols == 6
+            ee.vld.128.ip q6, \w, 16
+            ee.vld.128.ip q7, \w, 0
+        .endif
+    .endif
+.endm
+
+.macro nomi_edge_taps isa, x, w, c, down, step, rows, cols
+    \isa\().vld.128.xp q0, \x, \c
+    .if \cols == 3
+        \isa\().vmulas.s8.qacc.ld.xp q0, \x, \c, q0, q1
+        \isa\().vmulas.s8.qacc.ld.xp q0, \x, \down, q0, q2
+    .else
+        \isa\().vmulas.s8.qacc.ld.xp q0, \x, \down, q0, q1
+        \isa\().vmulas.s8.qacc.ld.xp q0, \x, \c, q0, q2
+    .endif
+    .if \rows * \cols == 4
+        \isa\().vmulas.s8.qacc.ld.xp q0, \x, \step, q0, q4
+        \isa\().vmulas.s8.qacc q0, q5
+    .else
+        .if \cols == 3
+            \isa\().vmulas.s8.qacc.ld.xp q0, \x, \c, q0, q4
+        .else
+            \isa\().vmulas.s8.qacc.ld.xp q0, \x, \down, q0, q4
+        .endif
+        \isa\().vmulas.s8.qacc.ld.xp q0, \x, \c, q0, q5
+        .ifc \isa,ee
+            ee.vmulas.s8.qacc.ld.xp q0, \x, \step, q0, q6
+            ee.vmulas.s8.qacc q0, q7
+        .else
+            esp.vld.128.ip q7, \w, 16
+            esp.vmulas.s8.qacc.ld.ip q7, \w, -16, q0, q7
+            esp.vld.128.xp q0, \x, \step
+            esp.vmulas.s8.qacc q0, q7
+        .endif
+    .endif
+.endm

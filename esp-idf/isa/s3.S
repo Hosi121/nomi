@@ -643,6 +643,62 @@ nomi_project nomi_depth_strip8, 1, 1, 8
 4:  retw
     .size \name, .-\name
 .endm
+// One call per 16-channel block shares the shift and clamp across
+// all corners and sides. Each side keeps all six weights in registers.
+.macro nomi_edge_run rows, cols
+    nomi_edge_weights ee, a9, \rows, \cols
+    l8ui a15, a2, 64
+    .if \rows * \cols == 6
+        l32i a9, a6, 8
+        loopnez a9, 1f
+    .endif
+    nomi_load_bias
+    nomi_edge_taps ee, a8, a9, a11, a12, a13, \rows, \cols
+    ee.srcmb.s8.qacc q0, a15, 0
+    ee.vmax.s8 q0, q0, q3
+    ee.vst.128.xp q0, a10, a14
+1:
+.endm
+
+    .section .text.nomi_depth3_edges16, "ax", @progbits
+    .align 4
+    .global nomi_depth3_edges16
+    .type nomi_depth3_edges16, @function
+nomi_depth3_edges16:
+    entry sp, 16
+    l32i a11, a2, 96
+    ee.zero.q q3
+    l32i a8, a2, 116
+    bnez a8, .Ledge_next
+    movi a8, .Lnomi_lut_flip
+    ee.vld.128.ip q3, a8, 0
+.Ledge_next:
+    l32i a8, a6, 0
+    l32i a10, a6, 4
+    l8ui a9, a6, 24
+    l32i a12, a6, 12
+    l32i a13, a6, 16
+    l32i a14, a6, 20
+    add a8, a8, a3
+    add a10, a10, a5
+    add a9, a9, a4
+    l8ui a15, a6, 26
+    beqi a15, 3, .Ledge_horizontal
+    l8ui a15, a6, 25
+    beqi a15, 3, .Ledge_vertical
+    nomi_edge_run 2, 2
+    j .Ledge_done
+.Ledge_horizontal:
+    nomi_edge_run 2, 3
+    j .Ledge_done
+.Ledge_vertical:
+    nomi_edge_run 3, 2
+.Ledge_done:
+    addi a6, a6, 28
+    bne a6, a7, .Ledge_next
+    retw
+    .size nomi_depth3_edges16, .-nomi_depth3_edges16
+
 nomi_depth3_kernel nomi_depth3_strip16, 0
 nomi_depth3_kernel nomi_depth3_partial16, 16
 nomi_depth3_kernel nomi_depth3_partial8, 8
