@@ -73,6 +73,15 @@ python3 tools/verify_profile.py matrix target/profile-{s3,p4}/runs \
 
 ### 中断した計測を再開する
 
+どこまで測れたかを調べるには、実行中または中断したディレクトリを `coverage` に渡す。次はチップ別の検証済み入力数、実入力数、全入力が揃ったモデル数と、モデルごとに残っている入力を表示する。
+
+```sh
+python3 "$v" coverage target/profile-{s3,p4}/runs
+python3 "$v" coverage target/profile-p4/runs --chip p4 --filter sv_tdnn_tiny --json
+```
+
+保存された JSON と UART ログを照合する。全入力が揃うと終了コード 0、未完了なら 1、重複やビルドの混在、照合エラー、失敗記録があれば 2 を返す。`--json` では `chips` の各チップの `missing` に未完了の入力名が並ぶ。途中のチェックポイントは数えない。速度の判定には全件が揃った後で `matrix` を使う。
+
 すべての出力先に新しいディレクトリを指定する。中断した場合は新しい出力先で同じコマンドに `--reuse-from "$root/runs"` を追加する。完了している計測はバイナリ、入力、出力と UART ログを照合してコピーし、未完了の分を実行する。ファームなどが変わったときは再利用を外して再測定する。全件では時間がかかるので `--jobs` で同時実行数を調整する。表示する時間はシミュレータ内の経過時間で、並列実行の待ち時間を含まない。
 
 ESP-DL と対にした計測で、Nomi の検証後にプロセスが中断すると `nomi.checkpoint` と `nomi.log` が残る。`run_profile_matrix.py` と `catalog` の `--reuse-from` はこの場合も使える。単体の `run` では出力先を変え、`--resume-from 中断した計測ディレクトリ` を付ける。ホストで再コンパイル・再推論し、入力や出力、ファーム、UART ログなどが一致した場合に ESP-DL だけを再実行する。途中の記録は集計に含めず、`failure.json` がある計測からは再開しない。

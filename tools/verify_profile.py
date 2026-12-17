@@ -954,12 +954,17 @@ def main():
     matrix = commands.add_parser(
         "matrix", help="verify complete pinned real and synthetic inputs, summarize per chip"
     )
-    matrix.add_argument(
-        "sources", nargs="+", type=Path, help="capture directories, searched recursively including UART logs"
+    coverage = commands.add_parser(
+        "coverage", help="recheck matrix captures and list missing inputs, exit 1 until complete"
     )
-    matrix.add_argument("--chip", choices=("p4", "s3"), help="default requires both chips")
-    matrix.add_argument("--filter", default="", help="substring in pinned catalog paths")
-    matrix.add_argument("--cores", type=int, choices=(1, 2), default=2)
+    coverage.add_argument("--json", action="store_true", help="write coverage and missing inputs as JSON")
+    for command in (matrix, coverage):
+        command.add_argument(
+            "sources", nargs="+", type=Path, help="capture directories, searched recursively including UART logs"
+        )
+        command.add_argument("--chip", choices=("p4", "s3"), help="default requires both chips")
+        command.add_argument("--filter", default="", help="substring in pinned catalog paths")
+        command.add_argument("--cores", type=int, choices=(1, 2), default=2)
     matrix.add_argument("--csv", type=Path, help="new per-input CSV")
     matrix.add_argument(
         "--shapes-csv", type=Path, help="rank operator shapes by measured time share on real inputs per chip"
@@ -1031,6 +1036,11 @@ def main():
             from profile_report import export_html
 
             export_html(args.sources, args.cores, args.output, args.baseline, args.allow_plan_change)
+            return
+        if args.command == "coverage":
+            from profile_matrix import show_coverage
+
+            show_coverage(args)
             return
         if args.command == "matrix":
             from profile_matrix import run_matrix

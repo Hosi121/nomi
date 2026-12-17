@@ -55,18 +55,18 @@ def real_inputs(fixtures):
     return inputs
 
 
-def captures(sources):
+def captures(sources, *, allow_empty=False):
     for source in sources:
         require(source.is_dir(), f"expected a directory with reports and UART logs: {source}")
         paths = sorted(p for p in source.rglob("*.json") if p.name in ("report.json", "failure.json"))
-        require(paths, f"no captures in {source}")
+        require(paths or allow_empty, f"no captures in {source}")
         for path in paths:
             require(path.name != "failure.json", f"failed measurement: {path}")
             # Pass a directory, never just the JSON. load replays both UART logs.
             yield path.parent, load(path.parent)
 
 
-def check_series(model, pins, series, core):
+def check_series(model, pins, series, core, *, allow_missing=False):
     """Validate one capture for each expected tensor, with no per-input tuning."""
     first = series[0][1]
     graph = first["graph"]
@@ -102,7 +102,7 @@ def check_series(model, pins, series, core):
         require(golden is None or golden == r["output_sha256"], f"{kind} differs from the pinned output")
         seen[kind] = (path, r, digest in pins)
     missing = [k for k, _ in expected.values() if k not in seen]
-    require(not missing, f"missing {', '.join(missing)}")
+    require(not missing or allow_missing, f"missing {', '.join(missing)}")
     return seen
 
 
@@ -168,7 +168,7 @@ def measure(model, series, core):
     return rows
 
 
-def collect(models, pins, reports, core):
+def group_reports(models, reports):
     selected = {m["model_sha256"]: m for m in models}
     require(selected and len(selected) == len(models), "expected distinct matching catalog exports")
     by_model = defaultdict(list)
@@ -185,9 +185,42 @@ def collect(models, pins, reports, core):
             for key in ("target", "firmware_sha256"):
                 require(first[engine][key] == r[engine][key], f"mixed {engine} {key}: {path}")
         by_model[digest].append((path, r))
+    return by_model
+
+
+def coverage(models, pins, reports, core):
+    """Audit available inputs without treating an incomplete run as a benchmark."""
+    by_model = group_reports(models, reports)
+    chips = {}
+    for model in models:
+        digest = model["model_sha256"]
+        real = pins.get(digest)
+        require(real, f"no pinned real input for {model['path']}")
+        labels = [label for label, _ in real.values()] + list(PATTERNS)
+        require(len(set(labels)) == len(labels), "duplicate input name")
+        series = by_model.get(digest)
+        seen = check_series(model, real, series, core, allow_missing=True) if series else {}
+        chip = Path(model["path"]).parent.name
+        counts = chips.setdefault(chip, {
+            "verified": 0, "expected": 0, "real_verified": 0, "real_expected": 0,
+            "exports": 0, "missing": {},
+        })
+        counts["verified"] += len(seen)
+        counts["expected"] += len(labels)
+        counts["real_verified"] += sum(is_real for _, _, is_real in seen.values())
+        counts["real_expected"] += len(real)
+        counts["exports"] += 1
+        if len(seen) < len(labels):
+            counts["missing"][model["path"]] = [label for label in labels if label not in seen]
+    return chips
+
+
+def collect(models, pins, reports, core):
+    by_model = group_reports(models, reports)
     rows = []
     problems = []
-    for digest, model in selected.items():
+    for model in models:
+        digest = model["model_sha256"]
         try:
             require(digest in by_model, "no measurements")
             series = check_series(model, pins.get(digest), by_model[digest], core)
@@ -195,7 +228,7 @@ def collect(models, pins, reports, core):
         except ValueError as error:
             problems.append(f"{model['path']}: {error}")
     require(
-        not problems, f"incomplete matrix ({len(problems)}/{len(selected)} exports)\n" + "\n".join(problems)
+        not problems, f"incomplete matrix ({len(problems)}/{len(models)} exports)\n" + "\n".join(problems)
     )
     return rows
 
@@ -578,6 +611,35 @@ def staged_target(rows, target, top):
         )
 
 
+def selected_models(args):
+    return [
+        m
+        for m in json.loads(CATALOG.read_text())["models"]
+        if (not args.chip or Path(m["path"]).parent.name == args.chip) and args.filter in m["path"]
+    ]
+
+
+def show_coverage(args):
+    by_chip = coverage(
+        selected_models(args), real_inputs(CATALOG.parent),
+        captures(args.sources, allow_empty=True), args.cores,
+    )
+    complete = not any(r["missing"] for r in by_chip.values())
+    if args.json:
+        print(json.dumps({"complete": complete, "chips": by_chip}, indent=2))
+    else:
+        for chip, r in sorted(by_chip.items()):
+            print(
+                f"{chip} {r['verified']}/{r['expected']} inputs verified, "
+                f"{r['real_verified']}/{r['real_expected']} real, "
+                f"{r['exports'] - len(r['missing'])}/{r['exports']} exports complete"
+            )
+            for model, missing in r["missing"].items():
+                print(f"  {Path(model).stem} missing {', '.join(missing)}")
+    if not complete:
+        raise SystemExit(1)
+
+
 def run_matrix(args):
     limits = {
         "arena_bytes": args.max_arena_bytes,
@@ -615,11 +677,7 @@ def run_matrix(args):
             math.isfinite(limit) and limit >= 0,
             "--max-regression-pct must be finite and nonnegative",
         )
-    models = [
-        m
-        for m in json.loads(CATALOG.read_text())["models"]
-        if (not args.chip or Path(m["path"]).parent.name == args.chip) and args.filter in m["path"]
-    ]
+    models = selected_models(args)
     pins = real_inputs(CATALOG.parent)
     rows, candidate = audit(models, pins, args.sources, args.cores)
     baseline = None

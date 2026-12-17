@@ -18,6 +18,7 @@ from profile_matrix import (
     captures,
     collect,
     compare_matrices,
+    coverage,
     estimate_categories,
     matrix_dataset,
     memory_peaks,
@@ -26,6 +27,7 @@ from profile_matrix import (
     run_matrix,
     shape_costs,
     shape_variant,
+    show_coverage,
     staged_target,
     summarize,
 )
@@ -108,6 +110,47 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(photo["delta_vs_fixed_us"], 0)
         self.assertEqual(photo["speedup"], 1)
         self.assertEqual(photo["espdl_staged_us"], 130)
+
+    def test_coverage_checks_a_partial_series_even_without_fixed(self):
+        cases = coverage([self.model], self.pins, self.series[1:], 2)["s3"]
+        self.assertEqual((cases["verified"], cases["expected"]), (4, 5))
+        self.assertEqual((cases["real_verified"], cases["real_expected"]), (1, 1))
+        self.assertEqual(cases["missing"], {self.model["path"]: ["fixed"]})
+        with self.assertRaisesRegex(ValueError, "duplicate input"):
+            coverage([self.model], self.pins, self.series[1:] + self.series[1:2], 2)
+        self.series[-1][1]["output_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "photo differs"):
+            coverage([self.model], self.pins, self.series[-1:], 2)
+
+    def test_coverage_requires_uart_and_does_not_count_an_orphan_checkpoint(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("profile_matrix.selected_models", return_value=[self.model]),
+            patch("profile_matrix.real_inputs", return_value=self.pins),
+        ):
+            root = Path(tmp)
+            args = Namespace(sources=[root], cores=2, json=True)
+            (root / "nomi.checkpoint").write_text("partial")
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as stopped:
+                show_coverage(args)
+            self.assertEqual(stopped.exception.code, 1)
+            empty = json.loads(out.getvalue())
+            self.assertFalse(empty["complete"])
+            self.assertEqual(empty["chips"]["s3"]["verified"], 0)
+            self.assertEqual(len(empty["chips"]["s3"]["missing"][self.model["path"]]), 5)
+            self.write(root)
+            with redirect_stdout(io.StringIO()) as out:
+                show_coverage(args)
+            self.assertTrue(json.loads(out.getvalue())["complete"])
+            log = root / self.photo / "espdl.log"
+            original = log.read_bytes()
+            log.write_text("incomplete")
+            with self.assertRaisesRegex(ValueError, "completion marker"):
+                show_coverage(args)
+            log.write_bytes(original)
+            (root / "failure.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "failed measurement"):
+                show_coverage(args)
 
     def test_missing_duplicate_and_unrecognized_tensors(self):
         for series, error in (
