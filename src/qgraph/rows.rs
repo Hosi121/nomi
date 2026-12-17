@@ -2183,6 +2183,9 @@ mod tests {
         struct Dots {
             score_tiles: AtomicUsize,
             wide_rows: AtomicUsize,
+            projections: AtomicUsize,
+            panel_rows: AtomicUsize,
+            decline_panels: bool,
         }
         impl BlockKernel for Dots {
             fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
@@ -2233,6 +2236,52 @@ mod tests {
                     } else {
                         sum as i32
                     };
+                }
+                true
+            }
+            fn attention_panels(&self, p: &mut crate::qgraph::attention::BytePanels<'_>) -> bool {
+                self.panel_rows.fetch_add(1, Ordering::Relaxed);
+                if self.decline_panels {
+                    p.dots.fill(i32::MAX);
+                    p.factors.fill(-128);
+                    return false;
+                }
+                for (i, k) in p.keys.iter().enumerate() {
+                    assert!(self.attention_project(p.query, k, 1024, p.dots, false));
+                    let (peak, sum) = self
+                        .attention_scores(p.dots, p.peak(), p.shift, p.scores, p.factors)
+                        .unwrap();
+                    p.advance(self, peak, sum);
+                    if sum != 0 {
+                        assert!(self.attention_project(
+                            p.factors,
+                            &p.values[i * 1024..],
+                            p.values.len() / 4,
+                            p.acc,
+                            true
+                        ));
+                    }
+                }
+                true
+            }
+            fn attention_project(
+                &self,
+                x: &[i8],
+                weights: &[i8],
+                stride: usize,
+                sums: &mut [i32],
+                add: bool,
+            ) -> bool {
+                if x.len() != 64 || sums.len() != 64 {
+                    return false;
+                }
+                if !add {
+                    assert_eq!(stride, 1024);
+                    self.projections.fetch_add(1, Ordering::Relaxed);
+                    sums.fill(0);
+                }
+                for (i, group) in sums.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    assert!(self.accumulate(group, x, &weights[i * stride..][..1024]));
                 }
                 true
             }
@@ -2313,6 +2362,8 @@ mod tests {
         let bank = bytemuck::cast_slice_mut::<_, u8>(&mut params);
         for (wide, width, peak) in [
             (false, 64, 127u8),
+            (false, 64, 126),
+            (false, 64, 125),
             (false, 24, 127),
             (false, 16, 127),
             (false, 32, 255),
@@ -2329,8 +2380,8 @@ mod tests {
                 bank[8192 + 400] = 1;
             }
             // Exercise two complete tiles and both vector and scalar tails.
-            let blank_tile = !wide && width == 16;
-            let tokens = if blank_tile {
+            let blank_tile = !wide && (width == 16 || peak == 125);
+            let tokens = if blank_tile || width == 64 {
                 129
             } else if wide && width == 24 {
                 141
@@ -2372,7 +2423,7 @@ mod tests {
             if blank_tile {
                 assert!(actual[3 * n..].iter().all(|&x| x == 3));
             }
-            let tiles = if !wide && peak == 127 {
+            let tiles = if !wide && matches!(peak, 125 | 127) {
                 tokens * 3 * (tokens / 64)
             } else {
                 0
@@ -2442,10 +2493,31 @@ mod tests {
                 }
             }
             let both = Op::BlockedKeyValueAttention(params);
+            dots.score_tiles.store(0, Ordering::Relaxed);
             actual[3 * n..].fill(-128);
             both.execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
                 .unwrap();
             assert_eq!(actual[3 * n..], expected[3 * n..]);
+            assert_eq!(dots.score_tiles.load(Ordering::Relaxed), tiles);
+            if width == 64 {
+                let panels = tokens * 3 * (tokens / 64);
+                assert_eq!(dots.projections.load(Ordering::Relaxed), panels);
+                // A nonconstant LUT tail must stay on the 512-entry path.
+                let rows = if peak == 126 { 0 } else { 3 * tokens };
+                assert_eq!(dots.panel_rows.load(Ordering::Relaxed), rows);
+                // Declining after touching scratch must leave a full replay possible.
+                if peak == 127 {
+                    let fallback = Dots {
+                        decline_panels: true,
+                        ..Default::default()
+                    };
+                    actual[3 * n..].fill(-128);
+                    both.execute_with(bank, Rounding::HalfEven, &mut actual, &fallback, &Threads)
+                        .unwrap();
+                    assert_eq!(actual[3 * n..], expected[3 * n..]);
+                    assert_eq!(fallback.score_tiles.load(Ordering::Relaxed), panels);
+                }
+            }
             actual[3 * n..].fill(-128);
             both.execute(bank, Rounding::HalfEven, &mut actual).unwrap();
             assert_eq!(actual[3 * n..], expected[3 * n..]);

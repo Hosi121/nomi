@@ -671,6 +671,13 @@ pub trait BlockKernel {
     fn attention_logits(&self, _dots: &mut [i32], _scale: f32, _previous: f32) -> Option<f32> {
         None
     }
+    /// Accumulate every full 64-key panel of a fresh query, calling
+    /// `advance` once per panel before adding its weighted values.
+    /// Return false without changing the accumulator to decline the row.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_panels(&self, _panels: &mut attention::BytePanels<'_>) -> bool {
+        false
+    }
     /// Multiply a row by consecutive groups of 16 filters. Each group
     /// starts at a byte multiple of `stride`. Replace or add to sums,
     /// or decline without modifying them.

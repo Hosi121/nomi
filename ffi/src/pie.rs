@@ -1616,6 +1616,72 @@ impl BlockKernel for Pie {
         }))
     }
 
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    #[inline(never)]
+    fn attention_panels(&self, panels: &mut nomi::qgraph::attention::BytePanels<'_>) -> bool {
+        let strip = panels.values.len() / 4;
+        if panels.keys.is_empty()
+            || panels.shift > 21
+            || panels.keys.len() > strip / 1024
+            || (panels.query.as_ptr() as usize
+                | panels.keys.as_ptr() as usize
+                | panels.values.as_ptr() as usize
+                | strip
+                | panels.acc.as_ptr() as usize
+                | panels.dots.as_ptr() as usize
+                | panels.factors.as_ptr() as usize)
+                & 15
+                != 0
+        {
+            return false;
+        }
+        let mut values = panels.values.as_ptr();
+        for k in panels.keys {
+            // The query, each key panel, both scratch buffers and the
+            // score table have fixed extents. All PIE loads are aligned.
+            let pair = unsafe {
+                nomi_attention_project64(
+                    panels.query.as_ptr(),
+                    k.as_ptr(),
+                    panels.dots.as_mut_ptr(),
+                    0,
+                    0,
+                );
+                nomi_byte_scores(
+                    panels.peak(),
+                    panels.dots.as_ptr(),
+                    panels.scores.as_ptr(),
+                    panels.factors.as_mut_ptr(),
+                    4,
+                    panels.shift.into(),
+                    panels.zero_distance,
+                )
+            };
+            let subtotal = (pair >> 32) as u32;
+            panels.advance(self, pair as i32, subtotal);
+            // Every strip contains at least 1024 bytes per panel, even
+            // after advancing past zero factors. At most one past the end
+            // of the first strip is formed after the final iteration.
+            unsafe {
+                if subtotal != 0 {
+                    nomi_attention_project64(
+                        panels.factors.as_ptr(),
+                        values,
+                        panels.acc.as_mut_ptr(),
+                        strip - 1024,
+                        1,
+                    );
+                }
+                values = values.add(1024);
+            }
+        }
+        true
+    }
+
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn attention_project(
         &self,

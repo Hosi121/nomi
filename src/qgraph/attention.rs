@@ -201,7 +201,7 @@ pub(super) enum Layout {
 }
 
 struct ByteScores<'a> {
-    table: &'a [f32],
+    table: &'a [f32; 2048],
     scores: &'a [u8; 512],
     signed: bool,
     words: Option<[u32; 256]>,
@@ -299,6 +299,60 @@ fn blocked_keys_send_only_unpacked_rows_to_the_tail_kernel() {
     assert_eq!(dots[16], -192);
 }
 
+/// Full panels at the start of one 64-channel, blocked INT8 query.
+/// Each key panel contains four matrices of 64 × 16 elements. Each
+/// value strip contains all tokens for 16 consecutive output channels.
+pub struct BytePanels<'a> {
+    pub query: &'a [i8; 64],
+    pub keys: &'a [[i8; 4096]],
+    pub values: &'a [i8],
+    pub scores: &'a [u32; 256],
+    pub shift: u8,
+    pub zero_distance: u32,
+    pub acc: &'a mut [i32; 64],
+    pub dots: &'a mut [i32; 64],
+    pub factors: &'a mut [i8; 64],
+    state: ByteState<'a>,
+}
+
+impl BytePanels<'_> {
+    #[inline(always)]
+    pub fn peak(&self) -> i32 {
+        self.state.peak
+    }
+
+    /// Apply the ordered FP32 recurrence even for an empty panel.
+    #[inline(always)]
+    pub fn advance(&mut self, backend: &impl BlockKernel, next: i32, subtotal: u32) {
+        self.state.advance(backend, self.acc, next, subtotal);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ByteState<'a> {
+    table: &'a [f32; 2048],
+    logit_scale: f32,
+    peak: i32,
+    sum: f32,
+}
+
+impl ByteState<'_> {
+    #[inline(always)]
+    fn advance(&mut self, backend: &impl BlockKernel, acc: &mut [i32], next: i32, subtotal: u32) {
+        if self.peak != i32::MIN && next > self.peak {
+            let scale = interpolated(self.table, (next - self.peak) as f32 * self.logit_scale);
+            self.sum *= scale;
+            if !backend.attention_rescale(acc, scale) {
+                for x in acc {
+                    *x = (*x as f32 * scale) as i32;
+                }
+            }
+        }
+        self.peak = next;
+        self.sum = fused(subtotal as f32, 1. / 127., self.sum);
+    }
+}
+
 fn byte_row(
     query: &[i8],
     keys: &[i8],
@@ -309,13 +363,41 @@ fn byte_row(
     backend: &impl BlockKernel,
 ) {
     let width = query.len();
-    let mut peak = i32::MIN;
-    let mut sum = 0.;
+    let mut state = ByteState {
+        table: lookup.table,
+        logit_scale: a.logit_scale,
+        peak: i32::MIN,
+        sum: 0.,
+    };
     let mut acc = Aligned([0i32; 64]);
-    let acc = &mut acc.0[..width];
     let mut dots = Aligned([0i32; 64]);
     let mut factors = Aligned([0i8; 64]);
-    for (tile, k) in keys.chunks(width * 64).enumerate() {
+    let mut done = 0;
+    if lookup.layout == Layout::KeysAndValues
+        && let Some(scores) = &lookup.words
+        && let Ok(query) = query.try_into()
+        && keys.len() >= 4096
+    {
+        let mut panels = BytePanels {
+            query,
+            keys: keys.as_chunks::<4096>().0,
+            values,
+            scores,
+            shift: a.index_shift,
+            zero_distance: lookup.zero_distance,
+            acc: &mut acc.0,
+            dots: &mut dots.0,
+            factors: &mut factors.0,
+            state,
+        };
+        if backend.attention_panels(&mut panels) {
+            done = keys.len() / 4096;
+            state.peak = panels.state.peak;
+            state.sum = panels.state.sum;
+        }
+    }
+    let acc = &mut acc.0[..width];
+    for (tile, k) in keys.chunks(width * 64).enumerate().skip(done) {
         let dots = &mut dots.0[..k.len() / width];
         if lookup.layout == Layout::KeysAndValues {
             blocked_dots(backend, query, k, dots);
@@ -344,7 +426,7 @@ fn byte_row(
             .and_then(|words| {
                 backend.attention_scores_sparse(
                     dots,
-                    peak,
+                    state.peak,
                     a.index_shift,
                     words,
                     factors,
@@ -352,7 +434,7 @@ fn byte_row(
                 )
             })
             .unwrap_or_else(|| {
-                let next = dots.iter().copied().fold(peak, i32::max);
+                let next = dots.iter().copied().fold(state.peak, i32::max);
                 let mut subtotal = 0u32;
                 for (&dot, factor) in dots.iter().zip(factors.iter_mut()) {
                     let idx = (((next - dot) as u32) >> a.index_shift).min(511) as usize;
@@ -361,19 +443,9 @@ fn byte_row(
                 }
                 (next, subtotal)
             });
-        if peak != i32::MIN && next > peak {
-            let scale = interpolated(lookup.table, (next - peak) as f32 * a.logit_scale);
-            sum *= scale;
-            if !backend.attention_rescale(acc, scale) {
-                for x in acc.iter_mut() {
-                    *x = (*x as f32 * scale) as i32;
-                }
-            }
-        }
-        peak = next;
+        state.advance(backend, acc, next, subtotal);
         // The subtotal uses unsigned magnitudes. A zero subtotal proves
-        // every factor vanished, even for unsigned tables. Keep the peak
-        // update above and the floating-point recurrence below unchanged.
+        // every factor vanished, even for unsigned tables.
         if subtotal != 0 {
             if lookup.layout != Layout::Rows {
                 // Each strip holds 16 adjacent channels for all keys. This
@@ -403,9 +475,8 @@ fn byte_row(
                 }
             }
         }
-        sum = fused(subtotal as f32, 1. / 127., sum);
     }
-    let inv = (a.value_scale * (1. / 127.)) / sum;
+    let inv = (a.value_scale * (1. / 127.)) / state.sum;
     for (o, &v) in out.iter_mut().zip(acc.iter()) {
         *o = Rounding::HalfEven.to_i8(v as f32 * inv * a.output_scale);
     }
