@@ -516,6 +516,14 @@ impl BlockKernel for Pie {
         unsafe { nomi_lut16(bank, p, p, values.len() / 16, column) };
         true
     }
+    fn prefer_band_lookup(&self, table: Lookup<'_>, values: &[i8]) -> bool {
+        // Amortize a second pass over at least eight vectors. Keep ReLU
+        // and legacy byte tables in the existing per-block path.
+        values.len() >= 128
+            && (values.as_ptr().addr() | values.len()) & 15 == 0
+            && table.word_bank().is_some()
+            && native_lookup(table).is_some()
+    }
     fn lookup16(
         &self,
         bank: &[u8],

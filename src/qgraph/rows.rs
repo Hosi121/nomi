@@ -1439,6 +1439,101 @@ mod tests {
         assert_eq!(parallel, serial);
     }
     #[test]
+    fn deferred_lookup_runs_once_per_band_after_saturation() {
+        use crate::qgraph::{BlockKernel, Lookup};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Deferred {
+            accept: bool,
+            calls: AtomicUsize,
+        }
+        impl BlockKernel for Deferred {
+            fn accumulate(&self, _: &mut [i32; 16], _: &[i8], _: &[i8]) -> bool {
+                false
+            }
+            fn prefer_band_lookup(&self, _: Lookup<'_>, _: &[i8]) -> bool {
+                true
+            }
+            fn lookup_in_place(&self, table: Lookup<'_>, values: &mut [i8]) -> bool {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.accept {
+                    for x in values {
+                        *x = table.apply(*x);
+                    }
+                }
+                self.accept
+            }
+        }
+        for oc in [17, 32] {
+            let (h, w, ic) = (7, 4, 19);
+            let input = h * w * ic;
+            let n = ic * oc;
+            let src = span(0, input);
+            let dst = span(input, h * w * oc);
+            let weights = span(4 * oc, n);
+            let bias = span(0, 4 * oc);
+            let shifts = span(4 * oc + n, oc);
+            let offset = (5 * oc + n).next_multiple_of(4);
+            let lut = Some(span(offset + 3, 1021));
+            let mut bank = vec![0u32; offset / 4 + 256];
+            let data = bytemuck::cast_slice_mut::<_, u8>(&mut bank);
+            for (i, b) in data[4 * oc..4 * oc + n].iter_mut().enumerate() {
+                *b = (i * 17) as u8;
+            }
+            data[4 * oc + n..][..oc].fill(7);
+            for (i, word) in data[offset..].chunks_exact_mut(4).enumerate() {
+                word[3] = (3 * i + 17) as u8;
+            }
+            for op in [
+                Op::Conv {
+                    src,
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    hwc: [h as u32, w as u32, ic as u32],
+                    kernel: [1; 2],
+                    stride: [1; 2],
+                    pad: [0; 2],
+                    groups: 1,
+                    lut,
+                },
+                Op::JoinedPointwise {
+                    sources: [
+                        span(0, 3 * h * w),
+                        span(3 * h * w, 16 * h * w),
+                        span(0, 0),
+                        span(0, 0),
+                    ],
+                    channels: [3, 16, 0, 0],
+                    upsample: 0,
+                    spatial: [h as u32, w as u32],
+                    dst,
+                    weights,
+                    bias,
+                    shifts,
+                    lut,
+                },
+            ] {
+                let initial: Vec<i8> = (0..input + h * w * oc).map(|i| (i * 13) as i8).collect();
+                let mut expected = initial.clone();
+                op.execute(data, Rounding::HalfUp, &mut expected).unwrap();
+                for accept in [false, true] {
+                    let kernel = Deferred {
+                        accept,
+                        calls: AtomicUsize::new(0),
+                    };
+                    let mut actual = initial.clone();
+                    op.execute_with(data, Rounding::HalfUp, &mut actual, &kernel, &Threads)
+                        .unwrap();
+                    assert_eq!(kernel.calls.load(Ordering::Relaxed), 2);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn global_average_indexes_the_full_input_from_each_channel_band() {
         for channels in [7, 17, 32, 64] {
             let pixels = 5;

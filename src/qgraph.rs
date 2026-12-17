@@ -525,6 +525,12 @@ pub trait BlockKernel {
     fn lookup_in_place(&self, _table: Lookup<'_>, _values: &mut [i8]) -> bool {
         false
     }
+    /// Request a single contiguous lookup after all channel blocks are written.
+    /// Blocks then receive no table. If `lookup_in_place` declines, the
+    /// executor applies the table to the saturated bytes itself.
+    fn prefer_band_lookup(&self, _table: Lookup<'_>, _values: &[i8]) -> bool {
+        false
+    }
     /// Apply a signed halfword lookup to a band. The parameter bank and
     /// table extent let vector backends validate complete gather loads.
     fn lookup16(
@@ -1007,6 +1013,17 @@ fn dot_lanes<const N: usize>(sums: &mut [i32; 16], input: &[i8], weights: &[i8])
     for (&value, row) in input.iter().zip(weights.as_chunks::<N>().0) {
         for j in 0..N {
             sums[j] += i32::from(value) * i32::from(row[j]);
+        }
+    }
+}
+
+#[inline]
+fn activate_band(backend: &impl BlockKernel, table: Option<Lookup<'_>>, out: &mut [i8]) {
+    if let Some(t) = table
+        && !backend.lookup_in_place(t, out)
+    {
+        for v in out {
+            *v = t.apply(*v);
         }
     }
 }
@@ -1522,15 +1539,11 @@ impl Op {
                         // The filter writes all channels of this worker's
                         // band. Apply non-linear tables once in address
                         // order, after requantization and saturation.
-                        if let Some(table) = lut.filter(|t| !t.is_relu())
-                            && !backend.lookup_in_place(table, out)
-                        {
-                            for v in out {
-                                *v = table.apply(*v);
-                            }
-                        }
+                        activate_band(backend, lut.filter(|t| !t.is_relu()), out);
                         return Ok(());
                     }
+                    let mut lut = lut;
+                    let deferred = lut.take_if(|t| backend.prefer_band_lookup(*t, out));
                     if (rounding == Rounding::HalfEven || has_limits)
                         && !aligned
                         && groups == 1
@@ -1559,6 +1572,7 @@ impl Op {
                             lut,
                         };
                         if backend.pointwise_layer(&layer, out) {
+                            activate_band(backend, deferred, out);
                             return Ok(());
                         }
                     }
@@ -1597,6 +1611,7 @@ impl Op {
                                 });
                             }
                         }
+                        activate_band(backend, deferred, out);
                         return Ok(());
                     }
                     let ig = ic / groups;
@@ -1716,6 +1731,7 @@ impl Op {
                             }
                         }
                     }
+                    activate_band(backend, deferred, out);
                     Ok(())
                 })?;
             }
@@ -1776,6 +1792,8 @@ impl Op {
                 };
                 executor.run(backend, out, work, |backend, first_row, out| {
                     let h = out.len() / row_bytes;
+                    let mut lut = lut;
+                    let deferred = lut.take_if(|t| backend.prefer_band_lookup(*t, out));
                     let mut views = views;
                     for i in 0..count {
                         let divisor = if upsample & (1 << i) != 0 { 4 } else { 1 };
@@ -1903,6 +1921,7 @@ impl Op {
                             }
                         }
                     }
+                    activate_band(backend, deferred, out);
                     Ok(())
                 })?;
             }
