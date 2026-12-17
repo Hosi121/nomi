@@ -698,7 +698,7 @@ nomi_project nomi_depth_strip8, 1, 1, 8
 
 #include "depth3.inc"
 
-.macro nomi_depth3_kernel name, partial
+.macro nomi_depth3_kernel name, partial, wide=0, rows=3
     .section .text.\name, "ax", @progbits
     .p2align 2
     .global \name
@@ -746,13 +746,23 @@ nomi_project nomi_depth_strip8, 1, 1, 8
         nomi_repeat_bias
         .if \partial
             nomi_depth3_partial esp, \partial, a1, a4, a5, t4, a2, t3
+        .elseif \wide
+            nomi_depth3_taps esp, a1, a4, a5, t4, a2, t3, s16, \rows
         .else
             nomi_depth3_taps esp, a1, a4, a5, t4, a2, t3
         .endif
-        esp.srcmb.s8.q.qacc q0, q3, 1
+        .if \wide
+            esp.srcmb.s16.q.qacc q0, q3, 1
+        .else
+            esp.srcmb.s8.q.qacc q0, q3, 1
+        .endif
         .if \relu
             esp.zero.q q1
-            esp.vmax.s8 q0, q0, q1
+            .if \wide
+                esp.vmax.s16 q0, q0, q1
+            .else
+                esp.vmax.s8 q0, q0, q1
+            .endif
         .endif
         nomi_depth3_store esp, \partial, a3, t6
         add a1, a1, a7
@@ -771,6 +781,8 @@ nomi_project nomi_depth_strip8, 1, 1, 8
 nomi_depth3_kernel nomi_depth3_strip16, 0
 nomi_depth3_kernel nomi_depth3_partial16, 16
 nomi_depth3_kernel nomi_depth3_partial8, 8
+nomi_depth3_kernel nomi_depth3_s16, 0, 1, 3
+nomi_depth3_kernel nomi_depth2_s16, 0, 1, 2
 
 // Enter with lanes 0 and 1 accumulated and weights for lanes 2 and 3
 // in q1/q2. Leave the final two MACs to the caller at the row boundary.

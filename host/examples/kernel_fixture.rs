@@ -696,6 +696,58 @@ impl Cases {
         }
     }
 
+    fn depthwise16(&mut self, even: bool) {
+        // Full and clipped three-column strips, one-pixel runs, independent
+        // horizontal and vertical strides, and unaligned fallback.
+        for (h, w, c, sy, sx, pad, skew) in [
+            (3usize, 3usize, 8usize, 1, 1, 0, 0),
+            (3, 9, 24, 1, 1, 1, 0),
+            (5, 3, 48, 2, 1, 1, 0),
+            (7, 17, 16, 2, 2, 1, 0),
+            (8, 10, 16, 1, 3, 1, 0),
+            (6, 11, 32, 1, 1, 2, 0),
+            (3, 8, 16, 1, 1, 1, 1),
+        ] {
+            let oh = (h + 2 * pad - 3) / sy + 1;
+            let ow = (w + 2 * pad - 3) / sx + 1;
+            let src = self.region(h * w * c * 2, skew);
+            let filter = self.constant(
+                &(0..c * 9)
+                    .flat_map(|i| ((i * 7349 + 19) as i16).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let bias = self.constant(
+                &(0..c as i64)
+                    .flat_map(|i| ((i - 5) << 29).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let shifts = self.constant(
+                &(0..c)
+                    .map(|i| 15 + (if even { i } else { i / 8 } % 6) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            for relu in [false, true] {
+                let dst = self.region(oh * ow * c * 2, skew);
+                self.push(Op::Wide(WideOp::Conv {
+                    src,
+                    dst,
+                    filter,
+                    bias,
+                    shifts,
+                    hwc: [h as u32, w as u32, c as u32],
+                    kernel: [3; 2],
+                    stride: [sy as u32, sx as u32],
+                    pad: [pad as u32; 2],
+                    groups: c as u32,
+                    relu,
+                    weight8: false,
+                    activation8: false,
+                    dilation: 1,
+                }));
+            }
+        }
+    }
+
     fn projections(&mut self) {
         // Half and full vectors, overlapping windows, word-pitched outputs,
         // and single-position layers that split by channel instead of pixel.
@@ -867,6 +919,7 @@ fn cases(even: bool) -> Cases {
     cases.joined();
     cases.windows(even);
     cases.depthwise(even);
+    cases.depthwise16(even);
     cases.temporal_depthwise(even);
     cases.projections();
     cases.projection_strips(even);

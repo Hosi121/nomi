@@ -184,6 +184,24 @@ unsafe extern "C" {
     fn nomi_strip16(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
     #[cfg(target_arch = "riscv32")]
     fn nomi_single_2x2(param: &Projection, x: *const i8, w: *const i8, out: *mut i8);
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_depth3_s16(
+        param: &Projection,
+        x: *const i8,
+        w: *const i8,
+        out: *mut i8,
+        pixels: usize,
+        row_steps: *const usize,
+    );
+    #[cfg(target_arch = "riscv32")]
+    fn nomi_depth2_s16(
+        param: &Projection,
+        x: *const i8,
+        w: *const i8,
+        out: *mut i8,
+        pixels: usize,
+        row_steps: *const usize,
+    );
     fn nomi_depth3_strip16(
         param: &Projection,
         x: *const i8,
@@ -1282,6 +1300,28 @@ impl BlockKernel for Pie {
                 // The caller checked the entire band and the strip keeps
                 // all image, weight, and output pitches 16-byte aligned.
                 unsafe {
+                    #[cfg(target_arch = "riscv32")]
+                    if strip.columns == 3
+                        && strip.weight_row_stride == 48
+                        && matches!(strip.rows, 2 | 3)
+                    {
+                        let kernel = if strip.rows == 3 {
+                            nomi_depth3_s16
+                        } else {
+                            nomi_depth2_s16
+                        };
+                        // The visitor emits a single strip per callback.
+                        // The final row corrections are never dereferenced.
+                        kernel(
+                            &params,
+                            strip.input.as_ptr(),
+                            strip.weights.as_ptr(),
+                            dest.as_mut_ptr(),
+                            strip.pixels,
+                            [1, 0, 0].as_ptr(),
+                        );
+                        return;
+                    }
                     nomi_depth_s16(
                         &params,
                         strip.input.as_ptr(),
