@@ -21,3 +21,52 @@ ESP-DL 3.3.16 の[既存52件](../tests/fixtures/espdl_catalog.json)を使って
 5. 量子化不能、ESP-DL の実行不能、変換器の未対応、メモリ不足、出力の不一致、未測定を区別する。いずれも分母に残す。特定の失敗を修正した後も、元のファイルに対して4入力を再確認する。
 
 配布元ごとのモデルの利用条件に従うこと。重みはリポジトリに含めていない。
+
+## 再試験で S3 は 8/10、P4 は 9/10
+
+初回の `d1ad587` で4入力すべてを確認できたのは、両チップとも YuNet、Alphabet、Alexa の3件だった。
+汎用演算を追加した `1f75d60` で同じ10件を再試験した。量子化ファイルをそのまま使えたのは S3 で7件、P4 で8件。各チップで下記の互換変換を1件ずつ含めると、どちらも当初の目標に届いた。再試験ではすでに各モデルの失敗原因を調べている。
+
+表は再試験の `fixed` 入力での **Nomi / ESP-DL** の推論時間（µs）。ESP-EMU、2コア、`full`、ウォームアップ後3回の中央値。入力コピーと演算別の計測は除外した。表の17件はすべて Nomi が速かった。実データや実機の速度は未評価。
+
+| モデル | S3 | P4 |
+|---|---:|---:|
+| YuNet | 226,038 / 325,678 | 90,782 / 110,370 |
+| NanoDet | 252,333 / 1,315,219 | 98,678 / 217,441 |
+| SqueezeNet | 91,680 / 147,744 | 34,933 / 56,114 |
+| ShuffleNet V2 | 29,658 / 152,550 | 10,621 / 35,528 |
+| PP-HumanSeg | 254,033 / 428,103 | 87,664 / 104,503 |
+| U²-NetP | ESP-DL がメモリ不足 | 2,095,785 / 2,527,729 |
+| MNIST-8 | 1,893 / 18,685 | 738 / 6,448 |
+| Alphabet | 2,632 / 12,515 | 973 / 4,391 |
+| Alexa | 233 / 294 | 59 / 135 |
+
+* S3 の ShuffleNet は `split-shifts` で線形畳み込みの左シフトを分離した。P4 の U²-NetP は `earlier-add` で同じ形状、同じ量子化指数の加算に限り、先に確保した入力を第1引数にした。[変換ツール](../tools/espdl_compat.py)は変更前後のホスト出力を4入力で照合し、親ファイルのハッシュを記録する。両ファームには同じ変換後ファイルを渡した。
+* S3 の U²-NetP では ESP-DL が 32,700 KiB を要求し、確保できる最大のブロックは 8,064 KiB だった。別途 Nomi の `small` と `--cooperative` で作業領域を 27,136,000 から 7,828,020 バイトに削減した。7出力の計 716,800 バイトは4入力ともホストの `full` と一致し、1,591演算の出力もホストの `small` と一致した。`fixed` の入力コピーと待機を含めた3回中央値は 8.049 秒。比較の合格数には含めていない。
+* Hey Jarvis は `If` の両側を実行して結果を選ぶ `static-choice` を別枠で試した。4入力に加え、分岐の両側を通る `high`、`low` も両チップで一致した。元の制御フローを持つ量子化ファイルとの比較がないため、両チップとも合格数から除外した。
+
+## 同じ条件で検査する
+
+[変換結果と期待する出力のハッシュ](../tests/fixtures/espdl_holdout_exports.json)も固定している。
+[計測手順](verify-profile.ja.md)の両ファームを使い、Nomi は両チップで `CONFIG_NOMI_ESPDL_TRANSFORMER=y` を有効にする。変換には ESP-PPQ が入った Python 環境を使う。
+
+以下は S3 の ShuffleNet の例。`$src` に配布元から取得したファイルを置き、`$b` に新しい作業ディレクトリを指定する。
+
+```sh
+mkdir -p "$b/original/s3" "$b/compatible/s3"
+python3 tools/prepare_profile_holdout.py s3 "$src/shuffle.pth" "$b/original/s3/shuffle.espdl"
+python3 tools/espdl_compat.py split-shifts "$b/original/s3/shuffle.espdl" "$b/compatible/s3/shuffle.espdl"
+for pattern in fixed random edges zeros
+do
+  python3 tools/verify_profile.py run s3 "$b/compatible/s3/shuffle.espdl" "$nomi" \
+    "$b/run/s3/shuffle/$pattern" --reference-image "$ref" --reference-ops \
+    --cores 2 --rounds 3 --check-ops --pattern "$pattern"
+done
+```
+
+他のモデルも `run/チップ/ファイル名の拡張子を除いた部分/入力名` に保存する。Hey Jarvis は変換時に `--static-choice` を付け、`python3 tools/espdl_choice.py "$b/probes"` が書き出した2入力を `--input` で追加する。集計では未測定も分母に残し、ファームや変換器が途中で変わっていないか、変換元と全出力が一致するかを検査する。
+
+```sh
+python3 tools/profile_holdout.py "$b/run" --original "$b/original" --compatible "$b/compatible" \
+  --min-rounds 3 --require-per-chip 8 --csv "$b/holdout.csv"
+```
