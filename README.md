@@ -83,18 +83,18 @@ FMA rounds each pointwise multiply-add once. Both modes matched their respective
 
 The December 2026 benchmarks report **guest seconds per request** on two cores in ESP-EMU 1.5.0. Timing includes SD reads and writes and excludes card mounting and file close. Physical-board latency remains unmeasured.
 
-The first three rows show medians over three boots per chip with I/O profiling enabled. All 18 outputs matched the host byte for byte. The last three rows each report one earlier run per chip.
+The first four rows show medians over three boots per chip with I/O profiling enabled. All 24 outputs matched the host byte for byte. The last two rows each report one earlier run per chip.
 
 | Workload | S3 | P4 rev3 |
 | --- | ---: | ---: |
 | FastSAM-s, 640×640 RGB to two masks | 265.84 s | 75.82 s |
 | EfficientSAM-Ti, three queries on a cached 256-side embedding | 5.99 s | 3.21 s |
 | Depth Anything V2 Small, 512×512 RGB to 512×512 relative depth (518×518 network input) | 538.78 s | 209.69 s |
-| ViLT-B/32, two questions on one 192×128 image | 84.72 s | 53.88 s |
+| ViLT-B/32, two questions on one 192×128 image | 84.72 s | 53.61 s |
 | Whisper tiny, Japanese JSUT clip through end of text | 288.36 s | 149.28 s |
 | SmolVLM-256M, caption from cached 512-side features | 391.72 s | 203.49 s |
 
-FastSAM (FS8) used local changes on top of `c2adb4f`. EfficientSAM used `0e0e2d7`. Depth Anything used `fa8ab99`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md)
+FastSAM (FS8) used local changes on top of `c2adb4f`. EfficientSAM and ViLT used `0e0e2d7`. Depth Anything used `fa8ab99`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md)
 
 Depth Anything streamed the 98,847,436-byte FP32 model once per request. Attention and feed-forward layers took 62.6% of guest time on S3 and 64.1% on P4. File I/O across all phases took 5.1% on S3 and 3.9% on P4.
 
