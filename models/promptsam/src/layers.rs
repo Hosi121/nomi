@@ -211,8 +211,15 @@ impl<'a, I: ModelIo> Model<'a, I> {
     fn linear_tokens(&mut self, inputs: &[Features], width: usize) -> Result<Vec<Features>> {
         let first = &inputs[0];
         let n = first.positions;
-        let stride =
-            (inputs.len() * n).next_multiple_of(if cfg!(target_arch = "xtensa") { 8 } else { 14 });
+        let positions = inputs.len() * n;
+        // The four-row P4 kernel consumes six positions at a time. It
+        // can project three prompts in 36 lanes and a single one in 12.
+        let compact = positions.next_multiple_of(6);
+        let stride = if nomi::conv::pointwise_row_group(first.channels, compact) == 4 {
+            compact
+        } else {
+            positions.next_multiple_of(if cfg!(target_arch = "xtensa") { 8 } else { 14 })
+        };
         let mut packed = Features::zeros(first.channels, stride)?;
         for (i, input) in inputs.iter().enumerate() {
             if input.channels != first.channels || input.positions != n {
