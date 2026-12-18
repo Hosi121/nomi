@@ -94,6 +94,22 @@ impl Map {
         })
     }
 
+    /// Copy spatial planes into aligned token rows. The embedding pass
+    /// leaves a leading slot for the class token. Other projections only
+    /// need trailing padding.
+    fn token_rows(&self, pitch: usize, first: usize) -> Result<Self> {
+        let n = self.image.height * self.image.width;
+        let mut out = Map::new(self.image.channels, 1, pitch)?;
+        for (dst, src) in out
+            .data
+            .chunks_exact_mut(pitch)
+            .zip(self.data.chunks_exact(n))
+        {
+            dst[first..first + n].copy_from_slice(src);
+        }
+        Ok(out)
+    }
+
     fn relu(&mut self) {
         for v in self.data.iter_mut() {
             *v = v.max(0.0);
@@ -182,11 +198,11 @@ impl<I: ModelIo> Model<'_, I> {
             return Ok(y);
         }
         let plane = target.height * target.width;
-        // Keep complete output channels in ~64 KiB. Each P4 projection
-        // worker consumes four rows, so give both a full group when possible.
+        // Keep complete output channels in ~64 KiB. Give both workers a
+        // full row group whenever possible (four filters on P4, one on S3).
         let limit = (16 * 1024 / row).clamp(1, out);
         let rows = conv::pointwise_row_group(row, plane);
-        let count = if k == 1 && rows > 1 {
+        let count = if k == 1 {
             let workers = self
                 .io
                 .planes()
@@ -219,6 +235,30 @@ impl<I: ModelIo> Model<'_, I> {
         self.conv(x, channels, 1, 1, 0, true)
     }
 
+    /// Compact patch grids have an odd plane stride at 37x37. Pad only
+    /// while projecting so S3 can load four adjacent FP32 values at once.
+    /// Release the original input before allocating the projected map.
+    fn project_grid(&mut self, x: Map, channels: usize) -> Result<Map> {
+        let Image { height, width, .. } = x.image;
+        let n = height * width;
+        let pitch = attention::stride(self.io, n);
+        if !s3_layout(self.io) || pitch == n {
+            return self.point(&x, channels);
+        }
+        let Ok(aligned) = x.token_rows(pitch, 0) else {
+            return self.point(&x, channels);
+        };
+        drop(x);
+        let mut out = self.point(&aligned, channels)?;
+        for c in 1..channels {
+            out.data.copy_within(c * pitch..c * pitch + n, c * n);
+        }
+        out.data.truncate(n * channels);
+        out.image.height = height;
+        out.image.width = width;
+        Ok(out)
+    }
+
     fn norm_params(&mut self) -> Result<Norm> {
         Ok(Norm {
             bias: self.vector(EMBED)?,
@@ -227,15 +267,31 @@ impl<I: ModelIo> Model<'_, I> {
     }
 
     fn embeddings(&mut self, image: Map) -> Result<Map> {
-        let patches = self.conv(&image, EMBED, PATCH_KERNEL, PATCH_KERNEL, 0, true)?;
-        drop(image);
-        let (h, w) = (patches.image.height, patches.image.width);
+        let h = image.image.height / PATCH_KERNEL;
+        let w = image.image.width / PATCH_KERNEL;
         let n = attention::stride(self.io, h * w + 1);
+        // Put the patch projection directly in the final token buffer.
+        // The short-lived padded input can then be freed above it, leaving
+        // one large span available for the encoder on S3.
+        let mut tokens = if PATCH_KERNEL == 1
+            && s3_layout(self.io)
+            && let Ok(packed) = image.token_rows(n, 1)
+        {
+            drop(image);
+            let mut y = self.point(&packed, EMBED)?;
+            for row in y.data.chunks_exact_mut(n) {
+                row[h * w + 1..].fill(0.);
+            }
+            y
+        } else {
+            let patches = self.conv(&image, EMBED, PATCH_KERNEL, PATCH_KERNEL, 0, true)?;
+            drop(image);
+            patches.token_rows(n, 1)?
+        };
         let cls = self.vector(EMBED)?;
         let cls_pos = self.vector(EMBED)?;
         let pos_grid = 37;
         let at = self.take(pos_grid * pos_grid * EMBED)?;
-        let mut tokens = Map::new(EMBED, 1, n)?;
         for c in 0..EMBED {
             tokens.data[c * n] = cls[c] + cls_pos[c];
         }
@@ -273,8 +329,7 @@ impl<I: ModelIo> Model<'_, I> {
             for x in 0..w {
                 let patch = y * w + x;
                 for c in 0..EMBED {
-                    tokens.data[c * n + 1 + patch] =
-                        patches.data[c * (h * w) + patch] + positions[x * EMBED + c];
+                    tokens.data[c * n + 1 + patch] += positions[x * EMBED + c];
                 }
             }
         }
@@ -534,6 +589,16 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
     let (rows, cols) = (nh / PACK_SIDE, nw / PACK_SIDE);
     let mut x = Map::new(3 * PACK_SIDE * PACK_SIDE, rows, cols)?;
     let columns = resize::axes(nw, |j| Axis::new(sw, nw, j, false))?;
+    // These are the exact FP32 quotients used by the four bilinear taps.
+    static UNIT: [f32; 256] = {
+        let mut values = [0.; 256];
+        let mut i = 0;
+        while i < values.len() {
+            values[i] = i as f32 / 255.;
+            i += 1;
+        }
+        values
+    };
     let mean = [0.485, 0.456, 0.406];
     let std = [0.229, 0.224, 0.225];
     for y in 0..nh {
@@ -558,8 +623,8 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
             for c in 0..3 {
                 let sample = |row: &[u8]| {
                     ax.mix(
-                        f32::from(row[ax.lo * 3 + c]) / 255.0,
-                        f32::from(row[ax.hi * 3 + c]) / 255.0,
+                        UNIT[row[ax.lo * 3 + c] as usize],
+                        UNIT[row[ax.hi * 3 + c] as usize],
                     )
                 };
                 let v = ay.mix(sample(top), sample(bottom));
@@ -573,7 +638,8 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
 /// Read file 0 (FP32 model) and file 1 (RGB8 image). Write file 2 as a
 /// little-endian FP32 relative or metric depth at the source image's resolution.
 pub fn run(io: &mut impl ModelIo) -> Result<()> {
-    let (x, h, w) = input(io)?;
+    // Open the weight stream before allocating the large RGB tensor.
+    // Its file buffer lives for the request and could split the free space.
     let mut magic = [0; 8];
     io.read(0, 0, &mut magic)?;
     let (pos, max_depth) = match &magic {
@@ -590,6 +656,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
         _ => return Err(Error::Format),
     };
     let end = io.len(0)?;
+    let (x, h, w) = input(io)?;
     let mut model = Model { io, pos, end };
     let mut depth = model.depth(x)?;
     if model.pos != end {
@@ -714,5 +781,23 @@ fn channel_sweeps_match_per_token_normalization_and_scaled_residuals() {
                 .zip(&expected)
                 .all(|(a, b)| a.to_bits() == b.to_bits())
         );
+    }
+}
+
+#[test]
+fn token_rows_keep_leading_and_trailing_padding_out_of_the_grid() {
+    let mut x = Map::new(3, 37, 37).unwrap();
+    for (i, v) in x.data.iter_mut().enumerate() {
+        *v = i as f32 - 145.;
+    }
+    let n = x.image.height * x.image.width;
+    for first in 0..=1 {
+        let pitch = (first + n).next_multiple_of(8);
+        let y = x.token_rows(pitch, first).unwrap();
+        for (src, dst) in x.data.chunks_exact(n).zip(y.data.chunks_exact(pitch)) {
+            assert!(dst[..first].iter().all(|&v| v == 0.));
+            assert_eq!(&dst[first..][..n], src);
+            assert!(dst[first + n..].iter().all(|&v| v == 0.));
+        }
     }
 }

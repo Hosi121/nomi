@@ -68,8 +68,7 @@ impl Pyramid {
             pos: block.start,
             end: block.end,
         };
-        let projected = reader.point(&x, CHANNELS[i])?;
-        drop(x);
+        let projected = reader.project_grid(x, CHANNELS[i])?;
         let value = if i < 2 {
             projected
         } else {
