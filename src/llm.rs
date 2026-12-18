@@ -255,6 +255,18 @@ pub trait Weights {
     fn split_rope(&self) -> bool;
     fn embedding(&mut self, token: usize, out: &mut [f32]) -> Result<(), Error>;
     fn rms(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
+    /// Normalize complete token rows using the same scale vector.
+    /// Streaming readers can fetch that vector once per prompt tile.
+    fn rms_many(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        let dim = self.config().dim;
+        if dim == 0 || x.is_empty() || x.len() != out.len() || !x.len().is_multiple_of(dim) {
+            return Err(Error::InvalidShape);
+        }
+        for (row, dest) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+            self.rms(tensor, row, dest)?;
+        }
+        Ok(())
+    }
     fn project(&mut self, tensor: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error>;
     fn classifier_rows(&mut self, x: &[f32], first: usize, out: &mut [f32]) -> Result<(), Error> {
         if first != 0 || out.len() != self.config().vocab {
@@ -766,9 +778,7 @@ impl History<'_> {
             }
         }
         for l in 0..c.layers {
-            for (x, n) in w.x.chunks_exact(c.dim).zip(w.norm.chunks_exact_mut(c.dim)) {
-                model.rms(Tensor::AttentionNorm(l), x, n)?;
-            }
+            model.rms_many(Tensor::AttentionNorm(l), w.x, w.norm)?;
             model.project_many(Tensor::Query(l), w.norm, w.q, batch)?;
             let base = l * self.capacity * kv;
             let range = base..base + limit * kv;
@@ -809,9 +819,7 @@ impl History<'_> {
             }
             model.project_many(Tensor::AttentionOut(l), w.context_vec, w.norm, batch)?;
             add(w.x, w.norm);
-            for (x, n) in w.x.chunks_exact(c.dim).zip(w.norm.chunks_exact_mut(c.dim)) {
-                model.rms(Tensor::FfnNorm(l), x, n)?;
-            }
+            model.rms_many(Tensor::FfnNorm(l), w.x, w.norm)?;
             model.project_many(Tensor::Gate(l), w.norm, w.gate, batch)?;
             model.project_many(Tensor::Up(l), w.norm, w.up, batch)?;
             for (g, &u) in w.gate.iter_mut().zip(w.up.iter()) {

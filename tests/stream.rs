@@ -126,7 +126,31 @@ fn nonaligned_reads_match_mapped_decoder_and_io_failure_can_be_retried() {
             countdown: &count,
         };
         let mut buffer = [0; 13];
-        let w = StreamWeights::open(source, raw.len() as u64, &mut buffer).unwrap();
+        let mut w = StreamWeights::open(source, raw.len() as u64, &mut buffer).unwrap();
+        {
+            use nomi::llm::Weights;
+            let t = Tensor::FfnNorm(0);
+            let x = [0., -0., 1., -4., 0.125, -3., 0.1, 0.9, 1., -1., 3., 1.];
+            let mut expected = [f32::NAN; 12];
+            for (row, dst) in x.chunks_exact(4).zip(expected.chunks_exact_mut(4)) {
+                w.rms(t, row, dst).unwrap();
+            }
+            let mut actual = [f32::NAN; 12];
+            count.set(Some(0));
+            assert_eq!(w.rms_many(t, &x, &mut actual), Err(Error::ReadFailed));
+            // A 13-byte reader takes two chunks for FP32 or one for BF16.
+            count.set(Some(if precision == Precision::F32 { 2 } else { 1 }));
+            w.rms_many(t, &x, &mut actual).unwrap();
+            assert_eq!(count.get(), Some(0));
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            for (n, m) in [(0, 0), (5, 5), (12, 8), (8, 12)] {
+                assert_eq!(
+                    w.rms_many(t, &x[..n], &mut actual[..m]),
+                    Err(Error::InvalidShape)
+                );
+            }
+            assert_eq!(count.replace(None), Some(0));
+        }
         let model = Llama::load_v0(bytemuck::cast_slice(&v0)).unwrap();
         let mut arena = vec![f32::NAN; c.arena_elements(4).unwrap()];
         let mut other = arena.clone();
@@ -417,7 +441,7 @@ fn qkv_bias_is_layer_local_and_added_once_per_batch_position() {
 }
 
 #[test]
-fn decode_traffic_matches_reader_for_each_packing_and_embedding_layout() {
+fn decode_and_prompt_traffic_match_each_packing_and_embedding_layout() {
     struct Count<'a>(&'a [u8], &'a Cell<u64>);
     impl ReadAt for Count<'_> {
         fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
@@ -466,6 +490,17 @@ fn decode_traffic_matches_reader_for_each_packing_and_embedding_layout() {
                     decoder.step(token).unwrap();
                     assert_eq!(traffic.get() - start, layout.decode_read_bytes().unwrap());
                 }
+                decoder.reset();
+                let start = traffic.get();
+                let mut batch = vec![0.; config.batch_elements(2).unwrap()];
+                decoder.prefill_batched(&[0, 10], 2, &mut batch).unwrap();
+                // A second prompt token in this tile adds only its embedding.
+                let (lanes, bytes) = precision.block();
+                let extra = config.dim.div_ceil(lanes) * bytes;
+                assert_eq!(
+                    traffic.get() - start,
+                    layout.decode_read_bytes().unwrap() + extra as u64
+                );
             }
         }
     }

@@ -985,17 +985,39 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
         self.vector(Tensor::Embedding, token, out)
     }
     fn rms(&mut self, t: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        if x.len() != self.config().dim {
+            return Err(Error::Length);
+        }
+        self.rms_many(t, x, out)
+    }
+    fn rms_many(&mut self, t: Tensor, x: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        let dim = self.config().dim;
         if !matches!(
             t,
             Tensor::AttentionNorm(_) | Tensor::FfnNorm(_) | Tensor::FinalNorm
-        ) || x.len() != out.len()
+        ) || x.is_empty()
+            || x.len() != out.len()
+            || !x.len().is_multiple_of(dim)
         {
             return Err(Error::InvalidShape);
         }
-        self.vector(t, 0, out)?;
-        let sum = x.iter().fold(0., |sum, &a| sum + a * a);
-        let rs = 1. / libm::sqrtf(sum / x.len() as f32 + self.layout.header.epsilon);
-        for (v, &a) in out.iter_mut().zip(x) {
+        // The last output row holds the unmodified weights until all other
+        // rows are complete. Single-token decode goes straight to that row.
+        let (xs, last) = x.split_at(x.len() - dim);
+        let (prefix, weights) = out.split_at_mut(xs.len());
+        self.vector(t, 0, weights)?;
+        let scale = |row: &[f32]| {
+            let sum = row.iter().fold(0., |sum, &a| sum + a * a);
+            1. / libm::sqrtf(sum / dim as f32 + self.layout.header.epsilon)
+        };
+        for (row, dest) in xs.chunks_exact(dim).zip(prefix.chunks_exact_mut(dim)) {
+            let rs = scale(row);
+            for ((v, &a), &w) in dest.iter_mut().zip(row).zip(weights.iter()) {
+                *v = w * (rs * a);
+            }
+        }
+        let rs = scale(last);
+        for (v, &a) in weights.iter_mut().zip(last) {
             *v *= rs * a;
         }
         Ok(())
