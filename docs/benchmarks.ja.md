@@ -176,6 +176,8 @@ ESPDet-Pico 224 の猫検出では、固定入力で [150,528 B 以下の候補�
 | `input.bin` | `fd179af4d50b553a7b581972de2d4662186d2213855ee14d7b2c2219adc0af71` |
 | `output.bin` | `ba3be4f0604383c504ef76e025a27462acc2f20ceced904664cdb3395b76015b` |
 
+P4 の配置予算を 8 MiB に制限した[別の比較](profile-sd.ja.md#p4-で-ffn-の処理幅を変えた例)では、FFN の処理幅を変えて全体が 216.247 秒から 194.529 秒になった。変更前後各 1 起動で、標準設定の集計からは除外した。
+
 ### FastSAM-s
 
 [640×640 の画像と 2 点の座標](../models/README.md#fastsam-s) から 2 枚のマスクを生成した。`0e0e2d7` の `NOMI_MODELS=sam,promptsam` で各チップを 3 回起動し、6 回とも 819,200 B がホストと一致した。
