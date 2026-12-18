@@ -3,11 +3,12 @@ use super::{Error, FeatureValues, Image, ModelIo, Result, conv};
 use core::ops::Range;
 
 pub(super) fn eligible(image: Image) -> bool {
-    !conv::POINTWISE_FMA
+    // The P4 direct 3x3 kernel reuses each sample across two filters
+    // without materializing im2col. S3 still benefits from aligned strips.
+    !cfg!(target_arch = "riscv32")
+        && !conv::POINTWISE_FMA
         && image.width >= 32
         && image.channels <= 64
-        && (!cfg!(target_arch = "riscv32")
-            || conv::pointwise_row_group(image.channels * 9, 108) == 4)
 }
 
 pub(super) fn band(

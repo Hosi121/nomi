@@ -782,6 +782,53 @@ impl<'a> Layer<'a, Fp32<'a>> {
         {
             return Ok(());
         }
+        // A pair uses a single stream of input loads for two independent
+        // accumulators. Keep whole groups together and both workers busy.
+        #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+        if s.kernel == [3; 2]
+            && s.padding == [1; 2]
+            && s.stride[0] == s.stride[1]
+            && matches!(s.stride[0], 1 | 2)
+            && s.output.width >= 8
+            && input_rows.len() >= 2
+            && oc.is_multiple_of(2)
+            && (s.output.channels.is_multiple_of(4)
+                || schedule.executor.parallelism(s.output.channels, cost) == 1)
+        {
+            schedule.executor.for_each(
+                output,
+                2 * op,
+                cost.saturating_mul(2),
+                schedule.checkpoint,
+                &|pair, out| {
+                    let first = 2 * pair;
+                    let filters = &self.weights[first * ic * 9..][..2 * ic * 9];
+                    let group = &input[(first / oc) * ic * ip..][..ic * ip];
+                    out[..op].fill(self.math.bias[first]);
+                    out[op..].fill(self.math.bias[first + 1]);
+                    let kernel = nomi_esp_kernels::Spatial3 {
+                        input: group,
+                        weights: filters,
+                        width: s.input.width,
+                        height: input_rows.len(),
+                        step: s.stride[0],
+                    };
+                    // run_window checked lengths and derived these input
+                    // bounds from the padded convolution geometry.
+                    if !kernel.add_pair(out, rows.start == 0) {
+                        for (dst, w) in out.chunks_exact_mut(op).zip(filters.chunks_exact(ic * 9)) {
+                            add_spatial(s, w, group, input_rows.clone(), dst, rows.start);
+                        }
+                    }
+                    if self.math.use_silu {
+                        for v in out {
+                            *v = silu(*v);
+                        }
+                    }
+                },
+            );
+            return Ok(());
+        }
         // A channel-tiled plan can project just one channel across a large
         // image. Each core can reduce distinct pixels using the full input stride.
         if pointwise && s.output.channels == 1 {

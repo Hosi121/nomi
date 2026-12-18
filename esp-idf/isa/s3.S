@@ -2069,8 +2069,8 @@ nomi_point8in nomi_point8in_partial8, 8
     lsi f13, a10, \offset
 .endm
 .macro tap3 acc, weight
-    mul.s f14, \weight, f13
-    add.s \acc, \acc, f14
+    mul.s f14, f1\weight, f13
+    add.s f\acc, f\acc, f14
 .endm
 
 .macro skip_right3 label

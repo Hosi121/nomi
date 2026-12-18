@@ -76,7 +76,7 @@ pub(super) fn run() -> usize {
     }
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     rejected();
-    cases
+    cases + grouped()
 }
 
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
@@ -100,6 +100,50 @@ fn rejected() {
             step,
         };
         assert!(!layer.add(&mut out, false));
+        #[cfg(target_arch = "riscv32")]
+        assert!(!layer.add_pair(&mut out, false));
         assert_eq!(out, [17.; 32]);
     }
+}
+
+// A pair starting in a later group must see that group's input planes.
+// Odd output counts within a group exercise the independent-plane fallback.
+#[inline(never)]
+fn grouped() -> usize {
+    let data: [f32; 4 * 3 * 40] = core::array::from_fn(|i| ((i * 117 % 607) as f32 - 303.) / 187.);
+    let weights: [f32; 8 * 2 * 9] = core::array::from_fn(|i| ((i * 37 % 241) as f32 - 148.) / 113.);
+    let bias: [f32; 8] = core::array::from_fn(|i| (i as f32 - 3.5) / 7.);
+    let mut reference = [0.; 8 * 3 * 40];
+    let mut actual = [0.; 8 * 3 * 40];
+    let mut count = 0;
+    for width in [16, 17, 23, 24, 31, 32, 35, 36, 37, 38, 39, 40] {
+        let input = Image {
+            channels: 4,
+            height: 3,
+            width,
+        };
+        for step in [1, 2] {
+            for channels in [4, 6, 8] {
+                let shape = Conv2d::new(input, channels, [3; 2], [step; 2], [1; 2], 2).unwrap();
+                let layer = Layer::fp32(
+                    shape,
+                    &weights[..shape.weight_elements()],
+                    &bias[..channels],
+                    channels == 4,
+                )
+                .unwrap();
+                let n = shape.output().elements().unwrap();
+                let src = &data[..input.elements().unwrap()];
+                layer.run_reference(src, &mut reference[..n]).unwrap();
+                layer
+                    .run_scheduled(src, &mut actual[..n], &SerialPlanes)
+                    .unwrap();
+                for i in 0..n {
+                    check(c"grouped", count, i, reference[i], actual[i]);
+                }
+                count += 1;
+            }
+        }
+    }
+    count
 }
