@@ -78,6 +78,11 @@ def validate_sample(sample):
             or phase["read_us"] + phase["write_us"] > phase["elapsed_us"]
         ):
             raise ValueError(f"inconsistent counters in phase {name}")
+    if any("peak_rust_heap" in p for p in stages.values()):
+        for phase in stages.values():
+            require(phase, "peak_rust_heap")
+        if max(p["peak_rust_heap"] for p in stages.values()) != sample["peak_rust_heap"]:
+            raise ValueError("phase heap peaks disagree with the inference peak")
     covered = sum(p["elapsed_us"] for p in stages.values())
     if covered > total:
         raise ValueError("named phases exceed the inference interval")
@@ -141,6 +146,8 @@ def measurement(log, name, cores):
             if phase in stages:
                 raise ValueError(f"duplicate phase {phase}")
             stages[phase] = counters(line)
+            if line.count("peak_rust_heap=") != int("peak_rust_heap" in stages[phase]):
+                raise ValueError(f"malformed heap counter in phase {phase}")
     if stages:
         counts["stages"] = stages
     validate_sample(counts)

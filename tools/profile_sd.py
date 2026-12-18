@@ -188,10 +188,11 @@ def phase_rows(sample, other):
             row[prefix + "wall_us"] = wall
             row[prefix + "file_us"] = io
             row[prefix + "outside_us"] = wall - io if phase else None
-        for key in ("wall_us", "file_us", "outside_us"):
+            row[prefix + "peak_rust_heap"] = phase.get("peak_rust_heap") if phase else None
+        for key in ("wall_us", "file_us", "outside_us", "peak_rust_heap"):
             row["delta_" + key] = (
                 row[key] - row["baseline_" + key]
-                if name in current and name in old
+                if row[key] is not None and row["baseline_" + key] is not None
                 else None
             )
         yield row
@@ -375,6 +376,12 @@ def display(report, cores, baseline):
         print("Enable NOMI_MODEL_IO_PROFILE to collect named phase timings.")
         return rows, change
     header = "Phase                      Wall ms    File ms   Outside ms   Overall at 2x outside"
+    heap = any(r["peak_rust_heap"] is not None for r in rows)
+    compare_heap = any(r["delta_peak_rust_heap"] is not None for r in rows)
+    if heap:
+        header += "       Peak B"
+    if compare_heap:
+        header += "      Δpeak B"
     if other:
         header += "    Δwall ms    Δfile ms  Δoutside ms"
     print(header)
@@ -388,6 +395,11 @@ def display(report, cores, baseline):
             f"{name:<24} {wall / 1000:9.2f} {io / 1000:10.2f} {outside / 1000:12.2f} "
             f"{speedup(total, outside):19.3f}x"
         )
+        if heap:
+            text += f"{row['peak_rust_heap']:13,}"
+        if compare_heap:
+            delta = row["delta_peak_rust_heap"]
+            text += f"{delta:+13,}" if delta is not None else f"{'-':>13}"
         if other:
             if row["delta_wall_us"] is None:
                 text += "   absent in baseline"
@@ -701,13 +713,20 @@ def main():
                     )
             rows.extend(phases)
             sources = (report, *session[:2]) if session else (report,)
-            peak = max(
-                s["peak_rust_heap"]
+            boots = (
+                (src["model"], s)
                 for src in sources
                 for s in src["samples"]
                 if s["cores"] == mode
             )
+            model, largest = max(boots, key=lambda pair: pair[1]["peak_rust_heap"])
+            peak = largest["peak_rust_heap"]
             print(f"Maximum live Rust heap across boots {peak:,} B")
+            names = [
+                k for k, v in largest.get("stages", {}).items() if v.get("peak_rust_heap") == peak
+            ]
+            if names:
+                print(f"Reached in round {largest['round']} during {', '.join(names)} ({model})")
             if args.max_heap_bytes is not None and peak > args.max_heap_bytes:
                 failures.append(
                     f"{mode} cores need {peak} B of Rust heap (limit {args.max_heap_bytes} B)"

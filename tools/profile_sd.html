@@ -277,9 +277,15 @@ function chart(reset) {
   const uncovered = total - sum(current, row => row.wall_us);
   show("coverage", "棒の長さは最も長い工程を基準に表示。割合は代表回全体に対する比率です。工程外の時間は " + time(uncovered) + "。");
   const headers = ["工程", "回数", "所要時間", "I/O", "I/O 以外"];
+  const heap = rows.some(row => row.peak_rust_heap != null);
+  const deltaHeap = rows.some(row => row.delta_peak_rust_heap != null);
+  if (heap) headers.push("最大ヒープ B");
+  if (deltaHeap) headers.push("差・ヒープ B");
   if (profile.baseline) headers.push("変更前", "差・全体", "差・I/O", "差・I/O 以外");
   table("phases", headers, rows.map(row => {
     const values = [row.phase, format(row.visits), ms(row.wall_us), ms(row.file_us), ms(row.outside_us)];
+    if (heap) values.push(format(row.peak_rust_heap));
+    if (deltaHeap) values.push(signed(row.delta_peak_rust_heap, format));
     if (profile.baseline) values.push(ms(row.baseline_wall_us), signed(row.delta_wall_us),
       signed(row.delta_file_us), signed(row.delta_outside_us));
     return {values};

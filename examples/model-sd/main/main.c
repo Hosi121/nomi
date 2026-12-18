@@ -37,9 +37,11 @@ static uint64_t written_extent[FILE_COUNT];
 #ifdef NOMI_MODEL_IO_PROFILE
 // Aggregate stage timings on the caller. Printing at phase boundaries would
 // include UART latency in the next stage. Extra labels share the overflow slot.
+extern size_t nomi_model_phase_peak(void);
 typedef struct {
     const char *name;
     uint32_t visits;
+    size_t peak;
     int64_t elapsed, reading, writing;
 } phase_stats_t;
 static phase_stats_t phases[16], *current;
@@ -52,6 +54,8 @@ static void end_phase(int64_t now) {
         write += write_us[i];
     }
     if (current) {
+        size_t peak = nomi_model_phase_peak();
+        if (peak > current->peak) current->peak = peak;
         current->elapsed += now - phase_start;
         current->reading += read - phase_reads;
         current->writing += write - phase_writes;
@@ -267,8 +271,8 @@ void app_main(void) {
     for (size_t i = 0; i < sizeof(phases) / sizeof(*phases) && phases[i].name; i++) {
         const phase_stats_t *p = &phases[i];
         ESP_LOGI(tag, "phase=%s visits=%" PRIu32 " elapsed_us=%" PRId64
-                 " read_us=%" PRId64 " write_us=%" PRId64,
-                 p->name, p->visits, p->elapsed, p->reading, p->writing);
+                 " read_us=%" PRId64 " write_us=%" PRId64 " peak_rust_heap=%zu",
+                 p->name, p->visits, p->elapsed, p->reading, p->writing, p->peak);
     }
 #endif
     uint32_t jobs = 0;

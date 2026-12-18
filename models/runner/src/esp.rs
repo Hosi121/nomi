@@ -20,6 +20,16 @@ unsafe extern "C" {
 struct EspHeap;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static COMPLETED_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+// Only the profiling build calls this, at a phase boundary with workers joined.
+// Count retained buffers in the next phase without instrumenting each allocation twice.
+#[unsafe(no_mangle)]
+pub extern "C" fn nomi_model_phase_peak() -> usize {
+    let peak = PEAK.swap(LIVE.load(Relaxed), Relaxed);
+    COMPLETED_PEAK.fetch_max(peak, Relaxed);
+    peak
+}
 
 unsafe impl GlobalAlloc for EspHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -87,8 +97,10 @@ pub unsafe extern "C" fn nomi_model_run(
     };
     // app_main owns the worker until this synchronous call returns.
     let mut sd = Sd(unsafe { nomi_esp_dispatch::DeviceRows::from_raw(worker) });
+    COMPLETED_PEAK.store(0, Relaxed);
+    PEAK.store(LIVE.load(Relaxed), Relaxed);
     let res = super::run(name, &mut sd);
-    unsafe { *peak = PEAK.load(Relaxed) };
+    unsafe { *peak = PEAK.load(Relaxed).max(COMPLETED_PEAK.load(Relaxed)) };
     match res {
         Ok(()) => 0,
         Err(Error::Io) => 1,

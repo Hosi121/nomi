@@ -532,6 +532,62 @@ class Captures(unittest.TestCase):
             profile.main()
         self.assertIn("42 B of Rust heap", stderr.getvalue())
 
+    def test_phase_heap_requires_complete_consistent_counters(self):
+        def with_peaks(a, b):
+            return UART.replace("visits=2 elapsed_us=600", f"visits=2 {a} elapsed_us=600").replace(
+                "visits=2 elapsed_us=380", f"visits=2 {b} elapsed_us=380"
+            )
+
+        peak = "peak_rust_heap=32"
+        log = with_peaks(peak, "peak_rust_heap=0")
+        sample = bench.measurement(log, "depth", 2)
+        self.assertEqual(sample["stages"]["attention"]["peak_rust_heap"], 32)
+        self.assertEqual(sample["stages"]["feed_forward"]["peak_rust_heap"], 0)
+        for a, b in [
+            (peak, ""), (peak, "peak_rust_heap=-1"), (peak, "peak_rust_heap=33"),
+            ("peak_rust_heap=31", "peak_rust_heap=27"), ("peak_rust_heap=x", ""),
+            (peak + " peak_rust_heap=?", peak),
+        ]:
+            with self.subTest(a=a, b=b), self.assertRaises(ValueError):
+                bench.measurement(with_peaks(a, b), "depth", 2)
+
+    def test_phase_heap_keeps_zero_and_missing_distinct_and_finds_peak_boot(self):
+        report = self.run_bench()
+        old = deepcopy(report)
+        for source in (report, old):
+            for s in source["samples"]:
+                s["stages"]["attention"]["peak_rust_heap"] = 0 if source is report else 17
+                s["stages"]["feed_forward"]["peak_rust_heap"] = 32
+        last = report["samples"][-1]
+        last["stages"]["attention"]["peak_rust_heap"] = last["peak_rust_heap"] = 68
+        mode = last["cores"]
+        current = self.root / "current.json"
+        previous = self.root / "previous.json"
+        sheet = self.root / "phase.csv"
+        html = self.root / "phase.html"
+        current.write_text(json.dumps(report))
+        previous.write_text(json.dumps(old))
+        cmd = ["profile_sd.py", current, "--baseline", previous, "--cores", mode,
+               "--csv", sheet, "--html", html]
+        out = io.StringIO()
+        with patch.object(sys, "argv", list(map(str, cmd))), redirect_stdout(out):
+            profile.main()
+        self.assertIn(f"Reached in round {last['round']} during attention", out.getvalue())
+        with sheet.open() as stream:
+            table = {r["phase"]: r for r in csv.DictReader(stream)}
+        self.assertEqual(table["attention"]["peak_rust_heap"], "0")
+        self.assertEqual(table["attention"]["delta_peak_rust_heap"], "-17")
+        self.assertEqual(table["feed_forward"]["delta_peak_rust_heap"], "0")
+        data = json.loads(html.read_text().split('type="application/json">')[1].split("</script>")[0])
+        rows = {r["phase"]: r for r in data["profiles"][0]["phases"]}
+        self.assertEqual(rows["attention"]["delta_peak_rust_heap"], -17)
+        legacy = deepcopy(last)
+        for phase in legacy["stages"].values():
+            del phase["peak_rust_heap"]
+        for row in profile.phase_rows(last, legacy):
+            self.assertIsNone(row["baseline_peak_rust_heap"])
+            self.assertIsNone(row["delta_peak_rust_heap"])
+
     def test_missing_phases_are_not_timed_as_zero(self):
         sample = self.run_bench()["samples"][0]
         old = deepcopy(sample)
