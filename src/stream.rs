@@ -568,18 +568,17 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
             if capacity == 0 {
                 return Ok(false);
             }
+            // Use the slack after the last whole row to align the tile.
+            // Never trade away a row or increase the number of reads.
+            let bytes = capacity * row_bytes;
+            let pad = buffer.as_ptr().align_offset(16);
+            let start = if pad <= buffer.len() - bytes { pad } else { 0 };
             for (tile, dst) in out.chunks_mut(capacity).enumerate() {
-                let raw = &mut buffer[..dst.len() * row_bytes];
+                let raw = &mut buffer[start..][..dst.len() * row_bytes];
                 let offset = add(r.offset, mul((tile * capacity) as u64, row_bytes as u64)?)?;
                 reader.read_at(offset, raw)?;
-                let rows = raw.as_chunks::<2>().0;
-                reader
-                    .projection_executor()
-                    .unwrap_or(&SerialPlanes)
-                    .for_each(dst, 1, r.cols, &mut || {}, &|row, y| {
-                        let w = &rows[row * r.cols..][..r.cols];
-                        y[0] = w.iter().zip(x).fold(0., |s, (&b, &v)| s + bf16(b) * v);
-                    });
+                let executor = reader.projection_executor().unwrap_or(&SerialPlanes);
+                decode_bf16(raw, x, dst, executor);
             }
             return Ok(true);
         }
@@ -840,6 +839,57 @@ fn unpack_quantized(out: &mut [f32], bytes: &[u8], dtype: Precision, scale: impl
 #[inline]
 fn bf16(b: [u8; 2]) -> f32 {
     f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
+}
+
+fn decode_bf16(raw: &[u8], x: &[f32], out: &mut [f32], executor: &dyn PlaneExecutor) {
+    let cols = x.len();
+    let single = |row: usize| {
+        raw.as_chunks::<2>().0[row * cols..][..cols]
+            .iter()
+            .zip(x)
+            .fold(0., |s, (&b, &v)| s + bf16(b) * v)
+    };
+    // One aligned 32-bit load holds two consecutive BF16 weights. Share
+    // each activation load between rows, retaining both sums in order.
+    if out.len() >= 2
+        && cols.is_multiple_of(8)
+        && let Ok(words) = bytemuck::try_cast_slice::<u8, u32>(raw)
+    {
+        let (pairs, tail) = out.split_at_mut(out.len() & !1);
+        executor.for_each(pairs, 2, 2 * cols, &mut || {}, &|i, dst| {
+            let w = &words[i * cols..][..cols];
+            #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+            if w.as_ptr().align_offset(16) == 0 {
+                nomi_esp_kernels::bf16_pair(dst, x, w);
+                return;
+            }
+            let (u, v) = w.split_at(cols / 2);
+            let (mut a, mut b) = (0., 0.);
+            for ((lo, hi), inputs) in u
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(v.as_chunks::<4>().0)
+                .zip(x.as_chunks::<8>().0)
+            {
+                for j in 0..4 {
+                    let p = u32::from_le(lo[j]);
+                    let q = u32::from_le(hi[j]);
+                    a += f32::from_bits(p << 16) * inputs[2 * j];
+                    b += f32::from_bits(q << 16) * inputs[2 * j];
+                    a += f32::from_bits(p & 0xffff_0000) * inputs[2 * j + 1];
+                    b += f32::from_bits(q & 0xffff_0000) * inputs[2 * j + 1];
+                }
+            }
+            dst[0] = a;
+            dst[1] = b;
+        });
+        if let [last] = tail {
+            *last = single(pairs.len());
+        }
+    } else {
+        executor.for_each(out, 1, cols, &mut || {}, &|i, dst| dst[0] = single(i));
+    }
 }
 
 // A read can end part way through a row. Save each token's partial sum only

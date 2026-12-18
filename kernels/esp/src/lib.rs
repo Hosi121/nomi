@@ -10,6 +10,25 @@ pub mod softmax;
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]
 core::arch::global_asm!(include_str!("project_p4.S"), fused = const cfg!(feature = "fma") as u8);
 
+/// Dot two consecutive, 16-byte aligned BF16 rows with the same FP32 vector.
+/// Each little-endian word holds two weights, low halfword first.
+#[cfg(target_arch = "xtensa")]
+pub fn bf16_pair(out: &mut [f32], x: &[f32], packed: &[u32]) {
+    assert_eq!(out.len(), 2);
+    assert!(!x.is_empty() && x.len().is_multiple_of(8));
+    assert_eq!(packed.len(), x.len());
+    assert_eq!(packed.as_ptr().align_offset(16), 0);
+    unsafe extern "C" {
+        fn nomi_bf16_pair(out: *mut f32, x: *const f32, packed: *const u32, groups: usize);
+    }
+    // Each iteration consumes 8 activations and 4 words from each row.
+    // The two rows start on 16-byte boundaries. The kernel checks x
+    // alignment separately and writes just the two final sums.
+    unsafe {
+        nomi_bf16_pair(out.as_mut_ptr(), x.as_ptr(), packed.as_ptr(), x.len() / 8);
+    }
+}
+
 /// Write depth-64 dot products in [key, query] order, in groups of four
 /// queries. S3 reads aligned CHW Q and K with the same plane stride. P4
 /// reads Q packed as [group, depth, 4] and appends column maxima excluding

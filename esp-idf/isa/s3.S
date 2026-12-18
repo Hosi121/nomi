@@ -2377,3 +2377,68 @@ nomi_qk64:
     .size nomi_qk64, .-nomi_qk64
 .purgem qk_pair
 .purgem qk_mul
+
+// Interleave eight zero halfwords before the BF16 lanes to expand them
+// exactly. Transfer the two vectors to FP registers via an aligned local
+// slot. Use independent, ordered products and additions for each row.
+    .section .text.nomi_bf16_pair, "ax", @progbits
+    .p2align 2
+    .global nomi_bf16_pair
+    .type nomi_bf16_pair, @function
+    .macro ziprow source, sum
+    ee.zero.q q0
+    ee.vld.128.ip q1, \source, 16
+    ee.vzip.16 q0, q1
+    ee.vst.128.ip q0, a7, 16
+    ee.vst.128.ip q1, a7, -16
+    ee.ldf.128.ip f13, f12, f11, f10, a7, 16
+    mul.s f10, f10, f2
+    mul.s f11, f11, f3
+    mul.s f12, f12, f4
+    mul.s f13, f13, f5
+    add.s \sum, \sum, f10
+    add.s \sum, \sum, f11
+    add.s \sum, \sum, f12
+    add.s \sum, \sum, f13
+    ee.ldf.128.ip f13, f12, f11, f10, a7, -16
+    mul.s f10, f10, f6
+    mul.s f11, f11, f7
+    mul.s f12, f12, f8
+    mul.s f13, f13, f9
+    add.s \sum, \sum, f10
+    add.s \sum, \sum, f11
+    add.s \sum, \sum, f12
+    add.s \sum, \sum, f13
+    .endm
+nomi_bf16_pair:
+    entry sp, 48
+    slli a6, a5, 4
+    add.n a6, a4, a6
+    mov.n a7, sp
+    const.s f0, 0
+    const.s f1, 0
+    extui a8, a3, 0, 4
+    loop a5, .Lbf_end
+    bnez a8, .Lbf_scalar
+    ee.ldf.128.ip f5, f4, f3, f2, a3, 16
+    ee.ldf.128.ip f9, f8, f7, f6, a3, 16
+    j .Lbf_dot
+.Lbf_scalar:
+    lsi f2, a3, 0
+    lsi f3, a3, 4
+    lsi f4, a3, 8
+    lsi f5, a3, 12
+    lsi f6, a3, 16
+    lsi f7, a3, 20
+    lsi f8, a3, 24
+    lsi f9, a3, 28
+    addi a3, a3, 32
+.Lbf_dot:
+    ziprow a4, f0
+    ziprow a6, f1
+.Lbf_end:
+    ssi f0, a2, 0
+    ssi f1, a2, 4
+    retw
+    .size nomi_bf16_pair, .-nomi_bf16_pair
+.purgem ziprow

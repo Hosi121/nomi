@@ -7,6 +7,7 @@ use nomi::{
     conv::SerialPlanes,
 };
 
+mod bf16;
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 mod projections;
 #[cfg(target_arch = "xtensa")]
@@ -273,9 +274,15 @@ pub extern "C" fn run_fp32_checks() {
     projections::run();
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
     unsafe { fp32_checked(c"sparse".as_ptr(), spatial::sparse()) };
+    unsafe { fp32_checked(c"bf16".as_ptr(), bf16::run()) };
     unsafe { fp32_checked(c"attention".as_ptr(), attention()) };
     unsafe { fp32_checked(c"in_place".as_ptr(), in_place()) };
     unsafe { fp32_checked(c"direct".as_ptr(), direct_scores()) };
+}
+
+#[test]
+fn host_bf16_reference() {
+    assert_eq!(bf16::run(), 80);
 }
 
 #[test]
