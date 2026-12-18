@@ -156,6 +156,14 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
             return classifier::benchmark(io, &embedding, &mask);
         }
     }
+    // The two cross-attention files each hold one full projection per
+    // decoder layer. File 5 changes from encoder values to self-attention
+    // history. Leave the original 8 MiB plan available for live tensors.
+    const CROSS: usize = LAYERS * POSITIONS * D * 4;
+    const HISTORY: usize = LAYERS * 2 * MAX_STEPS * D * 4;
+    let mut scratch =
+        nomi_model_io::Scratch::new(io, 8 << 20, [CROSS, CROSS, HISTORY.max(POSITIONS * D * 4)]);
+    let io = &mut scratch;
     io.phase(c"frontend");
     let input = audio::frontend(&archive, io)?;
     io.phase(c"encoder");

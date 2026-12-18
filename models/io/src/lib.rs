@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 
 pub mod bands;
 pub mod binary16;
+mod scratch;
+pub use scratch::Scratch;
 
 /// Optional read-only features produced by an earlier image encode.
 pub const CACHE_FILE: u32 = 8;
