@@ -2073,19 +2073,15 @@ nomi_point8in nomi_point8in_partial8, 8
     add.s \acc, \acc, f14
 .endm
 
+.macro skip_right3 label
+    bbsi a7, 2, \label
+.endm
 .macro s3_strip3 step, size, left, right
-    lsi f0, a2, 0
-    lsi f1, a2, 4
-    lsi f2, a2, 8
-    lsi f3, a2, 12
-    .if \size >= 6
-        lsi f4, a2, 16
-        lsi f5, a2, 20
-    .endif
-    .if \size == 8
-        lsi f6, a2, 24
-        lsi f7, a2, 28
-    .endif
+    .irp i,0,1,2,3,4,5,6,7
+        .if \i < \size
+            lsi f\i, a2, (4*\i)
+        .endif
+    .endr
     mov a10, a3
     mov a11, a4
     mov a12, a6
@@ -2102,18 +2098,11 @@ nomi_point8in nomi_point8in_partial8, 8
     add a11, a11, a5
     addi a12, a12, -1
     bnez a12, .Lchannel3\@
-    ssi f0, a2, 0
-    ssi f1, a2, 4
-    ssi f2, a2, 8
-    ssi f3, a2, 12
-    .if \size >= 6
-        ssi f4, a2, 16
-        ssi f5, a2, 20
-    .endif
-    .if \size == 8
-        ssi f6, a2, 24
-        ssi f7, a2, 28
-    .endif
+    .irp i,0,1,2,3,4,5,6,7
+        .if \i < \size
+            ssi f\i, a2, (4*\i)
+        .endif
+    .endr
     .if !\right
         addi a2, a2, (4*\size)
         addi a3, a3, (4*\size*\step-4*\left)
@@ -2122,8 +2111,8 @@ nomi_point8in nomi_point8in_partial8, 8
 
 // a2 = output row, a3 = first input tap, a4 = first filter tap.
 // a5 points to [channels, row bytes, plane gap, tap rows, filter gap].
-// After removing the two four-pixel edges, an extra pair of pixels goes
-// on the left and a remaining group of four goes on the right.
+// Put the output width modulo four on the left strip. The right strip
+// takes four or eight outputs after all full interior strips.
 .macro s3_window3 name, step
     .section .text.\name, "ax", @progbits
     .p2align 2
@@ -2136,12 +2125,21 @@ nomi_point8in nomi_point8in_partial8, 8
     l32i a8, a5, 8
     l32i a9, a5, 12
     l32i a5, a5, 16
-    srli a13, a7, (3+\step)
+    srli a13, a7, 2
+    .if \step == 2
+        addi a13, a13, 1
+        srli a13, a13, 1
+    .endif
+    extui a14, a13, 0, 2
+    srli a13, a13, 2
     addi a13, a13, -2
-    bbsi a7, (2+\step), 1f
-    s3_strip3 \step, 4, 1, 0
-    j 2f
-1:  s3_strip3 \step, 6, 1, 0
+    .irp size,4,5,6
+        bnez a14, 1f
+        s3_strip3 \step, \size, 1, 0
+        j 2f
+1:      addi a14, a14, -1
+    .endr
+    s3_strip3 \step, 7, 1, 0
 2:  srli a14, a13, 1
     beqz a14, 4f
 3:  s3_strip3 \step, 8, 0, 0

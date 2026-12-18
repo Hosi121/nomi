@@ -16,10 +16,11 @@ pub(super) fn run() -> usize {
     let mut expected = [0.; LEN];
     let mut actual = Aligned([f32::NAN; LEN]);
     let mut cases = 0;
-    for step in 1..=2 {
+    for step in 1usize..=2 {
         // Include every strip remainder, the minimum size, and scalar fallbacks.
-        for pixels in [7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 24, 32, 40] {
-            let width = pixels * step;
+        // The last stride-two window is clipped only on odd input widths.
+        for width in (7 * step..=24 * step).chain([37, 38, 63, 64, 79, 80]) {
+            let pixels = width.div_ceil(step);
             for (height, groups) in [(1, 1), (2, 1), (5, 1), (5, 2)] {
                 let shape = Conv2d::new(
                     Image {

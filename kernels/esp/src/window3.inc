@@ -26,27 +26,30 @@
     next3 f0,f1,0,\step,\left
     next3 f1,f2,1,\step,\left
     next3 f2,f3,2,\step,\left
-    .if \size >= 6
+    .if \size > 4
         next3 f3,f4,3,\step,\left
+    .endif
+    .if \size > 5
         next3 f4,f5,4,\step,\left
     .endif
-    .if \size == 8
+    .if \size > 6
         next3 f5,f6,5,\step,\left
+    .endif
+    .if \size > 7
         next3 f6,f7,6,\step,\left
-        tap3 f7, f11
-    .elseif \size == 6
-        tap3 f5, f11
-    .else
-        tap3 f3, f11
     .endif
-    .if (\step == 2) || (!\right)
-        sample3 (4*(2+(\size-1)*\step-\left))
-        .if \size == 8
-            tap3 f7, f12
-        .elseif \size == 6
-            tap3 f5, f12
-        .else
-            tap3 f3, f12
+    .irp i,3,4,5,6,7
+        .if \i+1 == \size
+            tap3 f\i, f11
+            .if !\right || (\step == 2)
+                .if \right
+                    // With stride two only an odd input width needs right padding.
+                    skip_right3 .Lend3\@
+                .endif
+                sample3 (4*(2+\i*\step-\left))
+                tap3 f\i, f12
+            .endif
         .endif
-    .endif
+    .endr
+.Lend3\@:
 .endm

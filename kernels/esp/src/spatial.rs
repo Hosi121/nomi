@@ -26,20 +26,20 @@ impl Spatial3<'_> {
             step,
         } = *self;
         if !matches!(step, 1 | 2)
-            || width < 8 * step
-            || !width.is_multiple_of(2 * step)
+            || width.div_ceil(step) < 8
             || height < 2
             || input.len() / width < height
             || out.is_empty()
-            || !out.len().is_multiple_of(width / step)
+            || !out.len().is_multiple_of(width.div_ceil(step))
         {
             return false;
         }
+        let columns = width.div_ceil(step);
         let plane = height * width;
         let channels = input.len() / plane;
         // There are at least two real input rows for every output row,
         // including clipped windows at the top and bottom.
-        let rows = out.len() / (width / step);
+        let rows = out.len() / columns;
         if !input.len().is_multiple_of(plane)
             || channels.checked_mul(9) != Some(weights.len())
             || rows - 1 > (height - 2 + usize::from(top)) / step
@@ -65,7 +65,7 @@ impl Spatial3<'_> {
         } else {
             nomi_window3_s2
         };
-        for (y, dst) in out.chunks_exact_mut(width / step).enumerate() {
+        for (y, dst) in out.chunks_exact_mut(columns).enumerate() {
             let from = (y * step).saturating_sub(usize::from(top));
             let skip = usize::from(y == 0 && top);
             let taps = (height - from).min(3 - skip);
@@ -78,7 +78,7 @@ impl Spatial3<'_> {
                 taps,
                 (3 - taps) * 12,
             ];
-            // The even output width decomposes into a left strip of 4 or 6,
+            // The output width decomposes into a left strip of 4 to 7,
             // zero or more full strips of 8, and a right strip of 4 or 8.
             // Column -1 and the right padding tap are never read. The input
             // and weight bounds above cover every row and channel. All byte
