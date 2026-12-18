@@ -110,7 +110,15 @@ SmolVLM also produced the same caption directly from 512×512 RGB on S3 in 1,409
 
 ### Language model decoding
 
-On a five-token TinyStories 15M W4 prompt from SD, sharing weight expansion across the prompt cut median time to the first token from 2.668 to 2.018 s on S3 and from 1.221 to 0.961 s on P4. The median time per subsequent token changed by at most 22 µs. Each of the three boots per build matched all 160,000 host logits. [W4 and W8 measurements (日本語)](docs/llm-profile.ja.md#tinystories-15m-の短いプロンプト)
+TinyStories 15M used a five-token prompt, two cores, FP32 KV and no weight cache. Sharing weight expansion across the prompt and tuning SD buffering cut median inference time for five generated tokens by **30.4–30.8%** across W4 and W8. All 24 ESP-EMU boots matched all 160,000 host logits per boot.
+
+| TinyStories W4 from SD | S3 | P4 rev3 |
+| --- | ---: | ---: |
+| Time to first token, including setup | 2.668 → 1.716 s | 1.221 → 0.755 s |
+| Median per subsequent token | 1.504 → 1.080 s | 0.848 → 0.613 s |
+| Inference for all five tokens, excluding setup and verification | 8.674 → 6.025 s | 4.592 → 3.197 s |
+
+[W4 and W8 timings, memory cost and separate decoder attention measurements (日本語)](docs/llm-profile.ja.md#tinystories-15m-の短いプロンプト)
 
 SmolLM2-135M W8 ran from SD with one inference task and FP32 KV. Caching 4 MiB of weights on S3 reduced median time per token after the first from 33.64 to 32.96 s. On P4 a 16 MiB cache reduced it from 16.29 to 14.85 s. All logits matched the host. For Qwen2.5-0.5B W4 on P4, batching prompt projections reduced time to the first token on the Japanese capital question from 302.16 to 228.36 s. [Qwen benchmark and expected tokens](tools/bench_llm_qa.py) · [Test prompts](tests/fixtures/qwen_qa.json)
 

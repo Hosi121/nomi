@@ -18,23 +18,27 @@
 
 ## TinyStories 15M の短いプロンプト
 
-ESP-EMU 1.5.0、ESP-IDF 5.5.2 で `59ab880` と `90082e2` を交互に各 3 回起動した。
-両方とも 2 コア、FP32 KV、8 KiB 読み出し、重みキャッシュなし。入力 5 トークンを一括で処理し、5 トークン生成した。
-各起動で生成 ID と 160,000 個の FP32 ロジットがホストにビット単位で一致した。
+ESP-EMU 1.5.0、ESP-IDF 5.5.2 で [`59ab880`](https://github.com/Hosi121/nomi/tree/59ab880ac46ab4c2d1ba0147cbf1f4132503b051) と [`d4ee632`](https://github.com/Hosi121/nomi/tree/d4ee632e1d505f5321752104b504ae49e9dab0c6) のコードを交互に各 3 回起動し、各指標の中央値を比較した。
+両方とも 2 コア、FP32 KV、アプリ側の読み出しバッファ 8 KiB、重みキャッシュなし。入力 5 トークンを一括で処理し、5 トークン生成した。
+全 24 起動で生成 ID と各回 160,000 個の FP32 ロジットがホストにビット単位で一致した。
 
 | チップ | 重み | first 秒 | decode 秒 | inference 秒 |
 | --- | --- | ---: | ---: | ---: |
-| S3 | W4 | 2.668470 → 2.018381 | 1.503748 → 1.503770 | 8.673512 → 8.023710 |
-| S3 | W8 | 3.596206 → 3.016145 | 2.769977 → 2.7699965 | 14.669691 → 14.089440 |
-| P4 | W4 | 1.221089 → 0.961085 | 0.8477575 → 0.8477575 | 4.592219 → 4.332223 |
-| P4 | W8 | 1.730439 → 1.670346 | 1.5365335 → 1.536468 | 7.871929 → 7.811769 |
+| S3 | W4 | 2.668470 → 1.716377 | 1.503748 → 1.079941 | 8.673512 → 6.025491 |
+| S3 | W8 | 3.596206 → 2.300327 | 2.769977 → 1.968026 | 14.669691 → 10.167748 |
+| P4 | W4 | 1.221089 → 0.755063 | 0.8477575 → 0.6130745 | 4.592219 → 3.197386 |
+| P4 | W8 | 1.730439 → 1.147676 | 1.5365335 → 1.075515 | 7.871929 → 5.445354 |
 
-短いプロンプトでは、W4・W8 の重みを 2 個ずつ展開して複数の入力で共有する。各トークン内の FP32 加算順と 32 重みごとのスケール適用位置は保つ。
-このモデルは Q と KV が各 6 ヘッドで、GQA の共有経路は使わない。効果は主に最初の応答に現れた。
-S3 の `decode` は W4 で 22 µs、W8 で 19.5 µs 遅くなり、どちらも `--max-regression-pct 0` では失敗する。
+TinyStories は Q と KV が各 6 ヘッドで、GQA のヘッド間共有は使わない。短い入力では SD の読み出しが大きく効いた。変更を分けた追加比較でも同じ SD イメージで各 3 回の中央値を取った。
+
+- `90082e2` までの変更で、W4・W8 の重みを 2 個ずつ展開して複数の入力で共有した。各トークンの FP32 加算順と 32 重みごとのスケール適用位置を保ち、`inference` は 0.76〜7.49% 短縮した。S3 の `decode` は W4 で 22 µs、W8 で 19.5 µs 遅くなった。
+- `36832a8` で重み用の stdio バッファを 512 B にすると、`90082e2` からさらに S3 で 24.90〜27.83%、P4 で 11.65〜19.66% 短縮した。
+- P4 ではバッファを 4 KiB に広げると、512 B からさらに 13.24〜16.46% 短縮した。S3 は 512 B を維持した。
+
+表の両端で、起動以降の内部 RAM 使用量の上限は S3 で 70,740 → 71,124 B、P4 で 70,356 → 74,316 B だった。最終構成でのワーカーの空きスタックはそれぞれ 3,064 B、3,560 B 以上。
 
 再現には llama2.c 形式の `stories15M.bin` を `pack-v0` で変換する。以下は W4 の例。
-ファームは下の手順で両リビジョンとも `pipeline` 設定を使い、`CONFIG_NOMI_PREFILL_BATCH=5` と `CONFIG_NOMI_GENERATE_TOKENS=5` を指定する。
+両リビジョンのソースを別々に展開し、どちらも 2 コアの設定でビルドする。W8 を測るときは `pack-v0` の末尾を `w8` に変え、新しい作業ディレクトリで実行する。
 
 ```bash
 set -e
@@ -57,6 +61,42 @@ b=$(mktemp -d "$PWD/target/stories.XXXXXXXX")
 | --- | --- | --- |
 | W4 | `3564512a4ca12a99126e024e76c6dcffd50b6282a326cf2162f767525650e0c3` | `2676844f30d0638f10b363a6ff6675a0d9cd3ee983ff2bfce8848c974e28b992` |
 | W8 | `82d658be2320d1058201751f8cec55d74391002f45c6f7cfbf05caa922a7573f` | `46a15da9f460c4262f4fa432b029cce69192918b80cf6de1e748b493045f134c` |
+
+```bash
+chip=esp32s3  # P4 rev3 では esp32p4
+for rev in 59ab880 d4ee632; do
+  src="$b/$chip-$rev-src"
+  build="$b/$chip-$rev"
+  mkdir "$src"
+  git archive "$rev" | tar -x -C "$src"
+  cp "$src/examples/llm-sd/sdkconfig.defaults" "$build.defaults"
+  if [ "$chip" = esp32p4 ]; then
+    echo 'CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n' >> "$build.defaults"
+  fi
+  printf '%s\n' CONFIG_NOMI_DUAL_CORE=y CONFIG_NOMI_PREFILL_BATCH=5 \
+    CONFIG_NOMI_GENERATE_TOKENS=5 CONFIG_NOMI_SD_WEIGHT_CACHE_MIB=0 >> "$build.defaults"
+  idf.py -C "$src/examples/llm-sd" -B "$build" -D IDF_TARGET="$chip" \
+    -D SDKCONFIG="$build/sdkconfig" -D SDKCONFIG_DEFAULTS="$build.defaults" build merge-bin
+done
+python3 tools/profile_llm.py run "$b/$chip-59ab880" "$b/$chip-d4ee632" "$b/$chip-result" \
+  --sd "$b/sd.img" --rounds 3 --timeout 43200 --csv "$b/$chip-steps.csv"
+python3 tools/profile_llm.py recheck "$b/$chip-result" --max-regression-pct 0
+```
+
+## デコーダーの Attention だけを比較する
+
+[`59ab880`](https://github.com/Hosi121/nomi/blob/59ab880/src/llm.rs) と [`53e663e`](https://github.com/Hosi121/nomi/blob/53e663e/src/llm.rs) の `attend_tile` を同じファームに入れ、各条件で旧→新、新→旧、旧→新の順に 3 回ずつ呼んだ。計測範囲は 1 層の Q の回転から重み付き V まで。重みの読み出し、QKV の生成、FFN、語彙への投影は含まない。
+
+合成した Q・回転係数・KV を使い、14 通りの形状と FP32・BF16 KV の組み合わせを試した。各チップで 28 条件すべての中央値が短くなり、条件別の短縮率の中央値は S3 が **50.9%**、P4 が **60.4%**。毎回、旧版・新版・ホストの出力を照合した。28 条件を 1 巡したときの出力は合計 158,208 B。
+
+例として SmolLM2 と同じ 9 Q ヘッド、3 KV ヘッド、幅 64 で 5 トークンを処理した時間を示す。隣接する Q ヘッドが KV の読み出しと展開を共有する。各ヘッドの内積、Softmax の和、V の加算は元の順序を保つ。
+
+| 直前の履歴 | KV | S3、ms | P4、ms |
+| ---: | --- | ---: | ---: |
+| 0 | FP32 | 1.455 → 0.883 | 0.606 → 0.286 |
+| 0 | BF16 | 1.671 → 0.956 | 0.735 → 0.323 |
+| 511 | FP32 | 204.906 → 98.657 | 85.882 → 30.550 |
+| 511 | BF16 | 241.933 → 110.952 | 108.094 → 36.837 |
 
 ## 同じモデルと出力を用意する
 
