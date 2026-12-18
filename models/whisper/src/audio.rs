@@ -138,7 +138,7 @@ fn convolutions(
                 layer
                     .run_scheduled(&transpose(&input, channels), &mut projected, io.planes())
                     .map_err(|_| Error::Shape)?;
-                gelu(&mut projected);
+                gelu(io, &mut projected);
                 let projected = transpose(&projected, rows);
                 if !constant.is_empty() && (first..tile_end).contains(&constant.start) {
                     let at = (constant.start - first) * D;

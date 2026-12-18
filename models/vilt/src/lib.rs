@@ -361,7 +361,7 @@ impl<I: ModelIo> Model<'_, I> {
         let norm = self.norm(&x, rows, 1e-12)?;
         let mut hidden = self.linear(&norm, rows, 4 * D)?;
         drop(norm);
-        gelu(&mut hidden);
+        gelu(self.io.planes(), &mut hidden);
         let project = self.linear(&hidden, rows, D)?;
         for (a, b) in x.iter_mut().zip(project.iter()) {
             *a += b;
@@ -432,10 +432,13 @@ fn batch_attention(
     Ok(())
 }
 
-fn gelu(x: &mut [f32]) {
-    for v in x {
-        *v = 0.5 * *v * (1. + nomi::erf(*v * core::f32::consts::FRAC_1_SQRT_2));
-    }
+fn gelu(ex: &dyn conv::PlaneExecutor, x: &mut [f32]) {
+    let cost = x.len().saturating_mul(16);
+    ex.for_ranges(x, cost, &mut || {}, &|_, chunk| {
+        for v in chunk {
+            *v = 0.5 * *v * (1. + nomi::erf(*v * core::f32::consts::FRAC_1_SQRT_2));
+        }
+    });
 }
 
 /// Input is RGB888 plus WordPiece IDs including CLS/SEP. Output contains the
@@ -470,7 +473,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
     }
     let head = m.linear(&pool, count, 2 * D)?;
     let mut head = m.norm(&head, count, 1e-5)?;
-    gelu(&mut head);
+    gelu(m.io.planes(), &mut head);
     let logits = m.linear(&head, count, LABELS)?;
     let offsets = m.take(LABELS + 1)?;
     m.io.phase(c"output");

@@ -133,10 +133,13 @@ pub fn add(out: &mut [f32], delta: &[f32]) {
     }
 }
 
-pub fn gelu(x: &mut [f32]) {
-    for v in x {
-        *v = *v * 0.5 * (1. + nomi::erf(*v * core::f32::consts::FRAC_1_SQRT_2));
-    }
+pub fn gelu(io: &impl ModelIo, x: &mut [f32]) {
+    let cost = x.len().saturating_mul(16);
+    io.planes().for_ranges(x, cost, &mut || {}, &|_, chunk| {
+        for v in chunk {
+            *v = *v * 0.5 * (1. + nomi::erf(*v * core::f32::consts::FRAC_1_SQRT_2));
+        }
+    });
 }
 
 pub fn mlp(
@@ -155,9 +158,7 @@ pub fn mlp(
             ln.apply(&mut input);
             up.run_planes(&input, io.planes())?
         };
-        let cost = activated.len() * 16;
-        io.planes()
-            .for_ranges(&mut activated, cost, &mut || {}, &|_, chunk| gelu(chunk));
+        gelu(io, &mut activated);
         let update = down.project_planes(&activated, count, io.planes())?;
         for (c, plane) in update.chunks_exact(count).enumerate() {
             for (row, &value) in residual.chunks_exact_mut(D).zip(plane) {
