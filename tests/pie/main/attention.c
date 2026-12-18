@@ -6,6 +6,8 @@
 #include <stdlib.h>
 
 extern uint32_t nomi_split_weights(const uint32_t *, int16_t *, int16_t *, size_t);
+extern void nomi_key_bounds(const int8_t *, int8_t *, size_t);
+extern int32_t nomi_key_upper(const int8_t *, const int8_t *);
 extern void nomi_weighted_sum_s16(int64_t *, const int16_t *, const int16_t *,
                                   size_t, size_t, const int16_t *);
 
@@ -19,6 +21,47 @@ static uint32_t next(void) {
     state ^= state >> 17;
     state ^= state << 5;
     return state;
+}
+
+// K is packed by 16 keys. Verify both endpoints even when only one
+// contributes to the bound for a particular signed query.
+static void check_bounds(void) {
+    static _Alignas(16) int8_t keys[3][4][64][16];
+    static _Alignas(16) int8_t boxes[3][128], query[64];
+    for (int p = 0; p < 3; ++p) {
+        for (int k = 0; k < 64; ++k) {
+            for (int d = 0; d < 64; ++d) {
+                int8_t x = p == 0 ? INT8_MIN : p == 1 ? INT8_MAX : (int8_t)next();
+                keys[p][k / 16][d][k % 16] = x;
+            }
+        }
+    }
+    nomi_key_bounds((const int8_t *)keys, (int8_t *)boxes, 3);
+    for (int p = 0; p < 3; ++p) {
+        for (int d = 0; d < 64; ++d) {
+            int high = INT8_MIN, low = INT8_MAX;
+            for (int k = 0; k < 64; ++k) {
+                int x = keys[p][k / 16][d][k % 16];
+                if (x > high) high = x;
+                if (x < low) low = x;
+            }
+            if (boxes[p][d] != high || boxes[p][d + 64] != low) abort();
+        }
+        for (int i = 0; i < 67; ++i) {
+            int32_t want = 0;
+            for (int d = 0; d < 64; ++d) {
+                int8_t x = i == 0 ? INT8_MIN : i == 1 ? INT8_MAX : i == 2 ? 0 : (int8_t)next();
+                query[d] = x;
+                want += x * boxes[p][d + (x < 0 ? 64 : 0)];
+            }
+            int32_t upper = nomi_key_upper(query, boxes[p]);
+            if (upper != want) {
+                printf("panel=%d query=%d expected=%" PRId32 " upper=%" PRId32 "\n",
+                       p, i, want, upper);
+                abort();
+            }
+        }
+    }
 }
 
 static void check(unsigned rows, unsigned width, unsigned pattern) {
@@ -75,6 +118,7 @@ static void check_left(void) {
 }
 
 void app_main(void) {
+    check_bounds();
     check_left();
     for (unsigned rows = 8; rows <= 64; rows += 4) {
         for (unsigned width = 8; width <= 64; width += 8) {

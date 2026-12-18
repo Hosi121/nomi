@@ -321,6 +321,14 @@ impl BytePanels<'_> {
         self.state.peak
     }
 
+    /// True when even this upper bound would keep the current peak and
+    /// land in the all-zero suffix of the score table.
+    #[inline(always)]
+    pub fn excludes(&self, upper: i32) -> bool {
+        let peak = self.peak();
+        peak >= upper && peak.abs_diff(upper) >= self.zero_distance
+    }
+
     /// Apply the ordered FP32 recurrence even for an empty panel.
     #[inline(always)]
     pub fn advance(&mut self, backend: &impl BlockKernel, next: i32, subtotal: u32) {
@@ -369,12 +377,30 @@ impl<'a> ByteState<'a> {
     }
 }
 
+impl ByteScores<'_> {
+    fn try_bounds(&self, pitch: usize, tokens: usize) -> bool {
+        // On the P4, probing a box pays off only for narrow score tables.
+        // This affects scheduling only. Every skipped panel still needs
+        // its own proof against the exact zero distance.
+        pitch == 64
+            && self.layout == Layout::KeysAndValues
+            && self.words.is_some()
+            && tokens >= 128
+            && tokens % 64 <= 1
+            && self.zero_distance <= 1024
+    }
+}
+
 const GROUP: usize = 4;
 
 /// Four independent queries share the current 4 KiB K and V panels.
 /// Their running sums and peaks stay separate. The temporary dot products
 /// and factors live only until the current query's V projection completes.
 pub struct ByteGroup<'a> {
+    /// Optional maxima and minima of full panels after the first.
+    pub bounds: &'a [[i8; 128]],
+    /// Count the query-panel pairs whose LUT factors are all zero.
+    pub skipped: usize,
     pub queries: &'a [[i8; 64]; GROUP],
     pub keys: &'a [[i8; 4096]],
     pub values: &'a [i8],
@@ -423,18 +449,19 @@ fn byte_group(
     a: &Attention,
     lookup: &ByteScores<'_>,
     backend: &impl BlockKernel,
-) -> bool {
-    let Some(scores) = &lookup.words else {
-        return false;
-    };
+    bounds: &[[i8; 128]],
+) -> Option<usize> {
+    let scores = lookup.words.as_ref()?;
     let (keys, tail) = keys.as_chunks::<4096>();
     if keys.is_empty() || tail.len() > 64 {
-        return false;
+        return None;
     }
     let mut acc = Aligned([[0i32; 64]; GROUP]);
     let mut dots = Aligned([0i32; 64]);
     let mut factors = Aligned([0i8; 64]);
     let mut group = ByteGroup {
+        bounds,
+        skipped: 0,
         queries,
         keys,
         values,
@@ -447,7 +474,7 @@ fn byte_group(
         states: [ByteState::new(lookup.table, a.logit_scale); GROUP],
     };
     if !backend.attention_group(&mut group) {
-        return false;
+        return None;
     }
     // A class token leaves one final contiguous key. Its peak update must
     // still follow every complete panel of this query, even at zero weight.
@@ -457,7 +484,7 @@ fn byte_group(
         if !tail.is_empty() {
             let mut dot = [0i32; 1];
             if !backend.attention_dots(&queries[i], tail, false, &mut dot) {
-                return false;
+                return None;
             }
             let peak = state.peak.max(dot[0]);
             let factor = scores[(((peak - dot[0]) as u32) >> a.index_shift).min(255) as usize];
@@ -471,14 +498,16 @@ fn byte_group(
                     true,
                 )
             {
-                return false;
+                return None;
             }
         }
         state.finish(a, sums, out);
     }
-    true
+    Some(group.skipped)
 }
 
+// Keep the panel bounds in pending outputs, then recompute that tail
+// through the ordinary grouped path. No extra arena or allocation.
 fn byte_band(
     mut q: &[i8],
     [k, v]: [&[i8]; 2],
@@ -489,10 +518,35 @@ fn byte_band(
     backend: &impl BlockKernel,
 ) {
     if pitch == 64 && lookup.layout == Layout::KeysAndValues && lookup.words.is_some() {
+        let panels = k.as_chunks::<4096>().0;
+        let mut test =
+            lookup.try_bounds(pitch, k.len() / 64) && band.len() >= (panels.len() - 1) * 512;
+        let len = panels.len().saturating_sub(1) * 128;
+        let mut saved = 0;
+        let mut seen = 0;
         while let Some((queries, rest)) = q.split_at_checked(GROUP * 64) {
             let queries = queries.as_chunks::<64>().0.try_into().unwrap();
-            if !byte_group(queries, [k, v], &mut band[..GROUP * 64], a, lookup, backend) {
+            let (out, tail) = band.split_at_mut(GROUP * 64);
+            let mut bounds: &[[i8; 128]] = &[];
+            if test && tail.len() >= len {
+                let start = tail.len() - len;
+                let boxes = tail[start..].as_chunks_mut::<128>().0;
+                if seen == 0 {
+                    test = backend.attention_bounds(&panels[1..], boxes);
+                }
+                if test {
+                    bounds = boxes;
+                }
+            }
+            let Some(skipped) = byte_group(queries, [k, v], out, a, lookup, backend, bounds) else {
                 break;
+            };
+            saved += skipped;
+            seen += GROUP;
+            // Sample 16 queries. Stop paying for upper bounds if fewer
+            // than one eighth of the eligible panels could be skipped.
+            if seen == 16 && saved < bounds.len() * 2 {
+                test = false;
             }
             q = rest;
             band = &mut band[GROUP * 64..];
@@ -502,7 +556,6 @@ fn byte_band(
         byte_row(query, k, v, out, a, lookup, backend);
     }
 }
-
 #[inline(never)]
 fn byte_row(
     query: &[i8],
@@ -856,40 +909,51 @@ impl Attention {
         };
         // Split only independent queries. The online softmax always visits keys
         // in the original order, including the final incomplete tile.
-        executor.run(
-            backend,
-            out,
-            RowWork::new(pitch, tokens),
-            |backend, first, band| {
-                let mut row = first;
-                let mut remaining = band;
-                while !remaining.is_empty() {
-                    let head = row / tokens;
-                    let rows = (tokens - row % tokens).min(remaining.len() / pitch);
-                    let (part, next) = remaining.split_at_mut(rows * pitch);
-                    let span = head * tokens * pitch..(head + 1) * tokens * pitch;
-                    let (k, v) = (&k[span.clone()], &v[span]);
-                    let queries = &q[row * pitch..][..part.len()];
-                    if let Some(lookup) = &bytes {
-                        byte_band(queries, [k, v], part, pitch, self, lookup, backend);
-                    } else if let Some(lookup) = &words {
-                        let values = if layout == Layout::Values {
-                            WordValues::Blocks(v, tokens * 16)
-                        } else {
-                            WordValues::Rows(v)
-                        };
-                        for (query, out) in queries
-                            .chunks_exact(pitch)
-                            .zip(part.chunks_exact_mut(pitch))
-                        {
-                            word_row(query, k, values, out, self, lookup, backend);
+        // With sparse scores, work per head varies. Share each long
+        // head across workers so both cores see the same mix of panels.
+        let rows = if tokens >= 512 && bytes.as_ref().is_some_and(|b| b.try_bounds(pitch, tokens)) {
+            tokens
+        } else {
+            tokens * heads
+        };
+        for (group, output) in out.chunks_exact_mut(rows * pitch).enumerate() {
+            executor.run(
+                backend,
+                output,
+                RowWork::new(pitch, tokens),
+                |backend, first, band| {
+                    let first = first + group * rows;
+                    let mut row = first;
+                    let mut remaining = band;
+                    while !remaining.is_empty() {
+                        let head = row / tokens;
+                        let rows = (tokens - row % tokens).min(remaining.len() / pitch);
+                        let (part, next) = remaining.split_at_mut(rows * pitch);
+                        let span = head * tokens * pitch..(head + 1) * tokens * pitch;
+                        let (k, v) = (&k[span.clone()], &v[span]);
+                        let queries = &q[row * pitch..][..part.len()];
+                        if let Some(lookup) = &bytes {
+                            byte_band(queries, [k, v], part, pitch, self, lookup, backend);
+                        } else if let Some(lookup) = &words {
+                            let values = if layout == Layout::Values {
+                                WordValues::Blocks(v, tokens * 16)
+                            } else {
+                                WordValues::Rows(v)
+                            };
+                            for (query, out) in queries
+                                .chunks_exact(pitch)
+                                .zip(part.chunks_exact_mut(pitch))
+                            {
+                                word_row(query, k, values, out, self, lookup, backend);
+                            }
                         }
+                        row += rows;
+                        remaining = next;
                     }
-                    row += rows;
-                    remaining = next;
-                }
-                Ok(())
-            },
-        )
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
     }
 }

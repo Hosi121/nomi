@@ -2664,3 +2664,77 @@ nomi_byte_scores:
     esp.movx.w.cfg t5
     ret
     .size nomi_byte_scores, .-nomi_byte_scores
+
+// a0 points to a2 full [4][64][16] panels. For each channel, reduce
+// the four 16-key vectors into one signed maximum and minimum in a1.
+    .section .text.nomi_key_bounds, "ax", @progbits
+    .p2align 2
+    .global nomi_key_bounds
+    .type nomi_key_bounds, @function
+nomi_key_bounds:
+    addi a3, a0, 1024
+    addi a4, a3, 1024
+    addi a5, a4, 1024
+    li t3, 64
+.Lbox_panel:
+    .option push
+    .option norvc
+    esp.lp.setup 0, t3, 1f
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q1, a3, 16
+    esp.vld.128.ip q2, a4, 16
+    esp.vld.128.ip q3, a5, 16
+    esp.vmax.s8 q4, q0, q1
+    esp.vmin.s8 q0, q0, q1
+    esp.vmax.s8 q5, q2, q3
+    esp.vmin.s8 q2, q2, q3
+    esp.vmax.s8 q4, q4, q5
+    esp.vmin.s8 q0, q0, q2
+    esp.max.s8.a q4, t4
+    esp.min.s8.a q0, t5
+    sb t4, 0(a1)
+    sb t5, 64(a1)
+1:  addi a1, a1, 1
+    .option pop
+    mv a0, a5
+    addi a3, a0, 1024
+    addi a4, a3, 1024
+    addi a5, a4, 1024
+    addi a1, a1, 64
+    addi a2, a2, -1
+    bnez a2, .Lbox_panel
+    ret
+    .size nomi_key_bounds, .-nomi_key_bounds
+
+// a0 is one 64-byte query. a1 holds the 64 highs then 64 lows.
+// Sum positive query lanes against highs and negative ones against lows.
+// Only one term per lane is nonzero, so the result is within +/-2^20.
+    .section .text.nomi_key_upper, "ax", @progbits
+    .p2align 2
+    .global nomi_key_upper
+    .type nomi_key_upper, @function
+nomi_key_upper:
+    esp.zero.q q7
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q1, a0, 16
+    esp.vld.128.ip q2, a0, 16
+    esp.vld.128.ip q3, a0, 16
+    esp.zero.xacc
+    esp.vld.128.ip q4, a1, 16
+    .irp op,esp.vmax.s8,esp.vmin.s8
+        \op q6, q0, q7
+        esp.vmulas.s8.xacc.ld.ip q5, a1, 16, q6, q4
+        \op q6, q1, q7
+        esp.vmulas.s8.xacc.ld.ip q4, a1, 16, q6, q5
+        \op q6, q2, q7
+        esp.vmulas.s8.xacc.ld.ip q5, a1, 16, q6, q4
+        \op q6, q3, q7
+        .ifc \op,esp.vmax.s8
+            esp.vmulas.s8.xacc.ld.ip q4, a1, 16, q6, q5
+        .else
+            esp.vmulas.s8.xacc q6, q5
+        .endif
+    .endr
+    esp.movx.r.xacc.l a0
+    ret
+    .size nomi_key_upper, .-nomi_key_upper

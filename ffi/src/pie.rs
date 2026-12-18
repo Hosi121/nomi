@@ -348,6 +348,10 @@ unsafe extern "C" {
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_dots_24_s16(query: *const i8, keys: *const i8, dots: *mut i32, count: usize);
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_key_upper(q: *const i8, bounds: *const i8) -> i32;
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
+    fn nomi_key_bounds(keys: *const i8, bounds: *mut i8, panels: usize);
+    #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_attention_project64(
         x: *const i8,
         weights: *const i8,
@@ -532,6 +536,39 @@ impl Pie {
             .then_some(strip)
     }
 
+    #[inline(always)]
+    unsafe fn group_panels<const BOUNDED: bool>(
+        &self,
+        group: &mut nomi::qgraph::attention::ByteGroup<'_>,
+        strip: usize,
+    ) {
+        let mut values = group.values.as_ptr();
+        let mut skipped = 0;
+        for (i, k) in group.keys.iter().enumerate() {
+            let bounds = group.bounds.get(i.wrapping_sub(1));
+            group.for_each(|row| {
+                if BOUNDED && let Some(b) = bounds {
+                    // q+·max(K) + q-·min(K) bounds every signed dot.
+                    // No new peak and a gap beyond the last nonzero LUT
+                    // entry imply a zero subtotal and a zero V contribution.
+                    let before = row.peak();
+                    let bound = unsafe { nomi_key_upper(row.query.as_ptr(), b.as_ptr()) };
+                    if row.excludes(bound) {
+                        row.advance(self, before, 0);
+                        skipped += 1;
+                        return;
+                    }
+                }
+                // Each query and sum row advances by a multiple of 16.
+                unsafe {
+                    self.attention_panel(row, k, values, strip);
+                }
+            });
+            // Each full panel covers 1,024 bytes in every value strip.
+            values = unsafe { values.add(1024) };
+        }
+        group.skipped = skipped;
+    }
     // The caller validates PIE alignment, shift and full value strips.
     #[inline(always)]
     unsafe fn attention_panel(
@@ -1968,16 +2005,38 @@ impl BlockKernel for Pie {
         let Some(strip) = Self::panel_strip(group.keys, group.values, group.shift, buffers) else {
             return false;
         };
-        let mut values = group.values.as_ptr();
-        for k in group.keys {
-            group.for_each(|row| {
-                // Each query and sum row advances by a multiple of 16.
-                unsafe {
-                    self.attention_panel(row, k, values, strip);
-                }
-            });
-            // Each full panel covers 1,024 bytes in every value strip.
-            values = unsafe { values.add(1024) };
+        if group.bounds.is_empty() {
+            // The strip covers every panel and all vector bases are aligned.
+            unsafe {
+                self.group_panels::<false>(group, strip);
+            }
+        } else if group.bounds.len() + 1 == group.keys.len()
+            && group.bounds.as_ptr().addr() & 15 == 0
+        {
+            // Each entry adds two aligned 64-channel rows after panel 0.
+            unsafe {
+                self.group_panels::<true>(group, strip);
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn attention_bounds(&self, keys: &[[i8; 4096]], bounds: &mut [[i8; 128]]) -> bool {
+        if keys.is_empty()
+            || keys.len() != bounds.len()
+            || (keys.as_ptr().addr() | bounds.as_ptr().addr()) & 15 != 0
+        {
+            return false;
+        }
+        // One 4096-byte source and one aligned 128-byte destination per panel.
+        unsafe {
+            nomi_key_bounds(keys.as_ptr().cast(), bounds.as_mut_ptr().cast(), keys.len());
         }
         true
     }

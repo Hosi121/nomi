@@ -774,6 +774,14 @@ pub trait BlockKernel {
     fn attention_group(&self, _group: &mut attention::ByteGroup<'_>) -> bool {
         false
     }
+
+    /// Write each blocked key panel's 64 signed maxima followed by the
+    /// 64 minima. The first panel has no previous peak, so it is excluded.
+    /// Return false to run without skipping dot products.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_bounds(&self, _keys: &[[i8; 4096]], _boxes: &mut [[i8; 128]]) -> bool {
+        false
+    }
     /// Accumulate every full 64-key panel of a fresh query, calling
     /// `advance` once per panel before adding its weighted values.
     /// Return false without changing the accumulator to decline the row.

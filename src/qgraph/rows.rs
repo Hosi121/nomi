@@ -2592,6 +2592,8 @@ mod tests {
             projections: AtomicUsize,
             panel_rows: AtomicUsize,
             group_rows: AtomicUsize,
+            probes: AtomicUsize,
+            skipped: AtomicUsize,
             decline_panels: bool,
             decline_tail: bool,
         }
@@ -2687,11 +2689,47 @@ mod tests {
                     g.factors.fill(-128);
                     return false;
                 }
+                let mut skipped = 0;
                 for i in 0..g.keys.len() {
-                    g.for_each(|row| self.panel(row, i));
+                    let bounds = g.bounds.get(i.wrapping_sub(1));
+                    g.for_each(|row| {
+                        if let Some(b) = bounds {
+                            self.probes.fetch_add(1, Ordering::Relaxed);
+                            let upper: i32 = row
+                                .query
+                                .iter()
+                                .enumerate()
+                                .map(|(d, &q)| {
+                                    i32::from(q) * i32::from(b[d + 64 * usize::from(q < 0)])
+                                })
+                                .sum();
+                            let boundary = row.peak() - row.zero_distance as i32;
+                            assert!(!row.excludes(row.peak() + 1));
+                            assert!(!row.excludes(boundary + 1));
+                            assert!(row.excludes(boundary));
+                            if row.excludes(upper) {
+                                row.advance(self, row.peak(), 0);
+                                skipped += 1;
+                                return;
+                            }
+                        }
+                        self.panel(row, i);
+                    });
                 }
+                g.skipped = skipped;
+                self.skipped.fetch_add(skipped, Ordering::Relaxed);
                 true
             }
+
+            fn attention_bounds(&self, keys: &[[i8; 4096]], bounds: &mut [[i8; 128]]) -> bool {
+                // Both test panels have a constant key. These writes alias the
+                // last few unused output rows, which must be recomputed later.
+                assert_eq!(keys.len(), 1);
+                assert!(keys[0].iter().all(|&v| v == keys[0][0]));
+                bounds[0].fill(keys[0][0]);
+                true
+            }
+
             fn attention_project(
                 &self,
                 x: &[i8],
@@ -2805,6 +2843,7 @@ mod tests {
             (false, 64, 127, Some(130)),
             (false, 64, 126, None),
             (false, 64, 125, None),
+            (false, 64, 124, None),
             (false, 24, 127, None),
             (false, 16, 127, None),
             (false, 32, 255, None),
@@ -2838,12 +2877,17 @@ mod tests {
                 wide,
                 exp_table: span(0, 8192),
                 score_table: span(8192, 512),
-                index_shift: if blank_tile { 0 } else { 10 },
+                index_shift: if blank_tile || peak == 124 { 0 } else { 10 },
                 logit_scale: if wide { 1e-9 } else { 1e-5 },
                 value_scale: 0.25,
                 output_scale: 2.,
             });
             let mut actual: Vec<i8> = (0..n * 4).map(|i| (i * 13 + i / 17) as i8).collect();
+            if peak == 124 {
+                // The upper bound always ties the existing peak. The
+                // sampling rule should disable further probes.
+                actual[..2 * n].fill(1);
+            }
             if blank_tile {
                 // Give the middle tile a much lower score than the running
                 // peak. Its values must not affect the final partial tile.
@@ -2864,7 +2908,7 @@ mod tests {
             if blank_tile {
                 assert!(actual[3 * n..].iter().all(|&x| x == 3));
             }
-            let tiles = if !wide && matches!(peak, 125 | 127) {
+            let tiles = if !wide && matches!(peak, 124 | 125 | 127) {
                 tokens * 3 * (tokens / 64)
             } else {
                 0
@@ -2939,10 +2983,23 @@ mod tests {
             both.execute_with(bank, Rounding::HalfEven, &mut actual, &dots, &Threads)
                 .unwrap();
             assert_eq!(actual[3 * n..], expected[3 * n..]);
-            assert_eq!(dots.score_tiles.load(Ordering::Relaxed), tiles);
+            let skipped = dots.skipped.load(Ordering::Relaxed);
+            let probes = dots.probes.load(Ordering::Relaxed);
+            match peak {
+                125 => {
+                    assert!(skipped > 3 * tokens - 24);
+                    assert_eq!(probes, skipped);
+                }
+                124 => {
+                    assert_eq!(skipped, 0);
+                    assert!((16..=4 * 16).contains(&probes));
+                }
+                _ => assert_eq!(probes, 0),
+            }
+            assert_eq!(dots.score_tiles.load(Ordering::Relaxed) + skipped, tiles);
             if width == 64 {
                 let panels = tokens * 3 * (tokens / 64);
-                assert_eq!(dots.projections.load(Ordering::Relaxed), panels);
+                assert_eq!(dots.projections.load(Ordering::Relaxed) + skipped, panels);
                 // A nonconstant LUT tail must stay on the 512-entry path.
                 let rows = if peak == 126 { 0 } else { 3 * tokens };
                 let grouped = dots.group_rows.load(Ordering::Relaxed);
