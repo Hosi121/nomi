@@ -11,6 +11,7 @@ from itertools import combinations
 from pathlib import Path
 
 import attention_plan
+import depth_profile
 import image_reuse
 from bench_model_sd import (
     completed,
@@ -455,6 +456,10 @@ def main():
     )
     parser.add_argument("--cores", type=int, choices=(1, 2))
     parser.add_argument(
+        "--depth-input", type=Path, metavar="INPUT_BIN",
+        help="check the Depth input and compare nominal MACs with guest phase time",
+    )
+    parser.add_argument(
         "--scratch-bytes", type=int,
         help="rank temporary files by timed I/O within this extra RAM budget",
     )
@@ -526,6 +531,7 @@ def main():
         )
     try:
         report = load(args.report)
+        geometry = depth_profile.geometry(report, args.depth_input) if args.depth_input else None
         baseline = load(args.baseline) if args.baseline else None
         session = (
             load_session(args.image_reuse, report, args.cores)
@@ -546,6 +552,12 @@ def main():
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if geometry:
+                depth_profile.display(
+                    geometry,
+                    representative(report, mode)[0],
+                    representative(baseline, mode)[0] if baseline else None,
+                )
             if args.scratch_bytes is not None:
                 display_scratch(report, mode, args.scratch_bytes)
             if args.max_scratch_io_bytes is not None:

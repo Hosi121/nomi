@@ -27,10 +27,15 @@ idf.py -C examples/model-sd -B "$build" -D IDF_TARGET="$chip" \
   -D SDKCONFIG="$build/sdkconfig" -D NOMI_MODELS=depth -D NOMI_MODEL_IO_PROFILE=ON build merge-bin
 python3 tools/bench_model_sd.py depth target/depth "$chip" "$build" \
   --cores 2 --rounds 3 --timeout 43200 --capture "$before" > "$before.json"
-python3 tools/profile_sd.py "$before" --cores 2
+python3 tools/profile_sd.py "$before" --cores 2 --depth-input target/depth/input.bin
 ```
 
 3 回の起動で出力を毎回 `output.bin` と照合する。まず全体の中央値と `All timed file callbacks` の割合を見る。工程ごとの `Wall ms` は `File ms` を含む。`Outside ms` はその差で、演算のほかに待ち時間や転置も含む。
+
+`--depth-input` は入力の SHA-256 と出力サイズを照合し、テンソル形状から計算した積和回数を工程別に表示する。
+518×518 ではクラスを含めて 1,370 トークン、全体で約 576 億 MAC。QK と PV が 30.0%、FFN の 2 行列が 33.6% を占める。
+積和回数は畳み込みと行列積の論理値。パディングや補間、正規化、活性化を含めていない。`MMAC/s outside` はこの回数をファイル I/O 以外の経過時間で割った値で、待ち時間や活性化も分母に入る。
+旧版ではスキップ接続の保存時間を FFN に含めたため、`skip` 工程がない記録との比較では FFN とデコーダーをまとめて表示する。
 
 `--timeout` は各回で待つホスト側の秒数。入力ディレクトリ内の `.nomi-bench-*` を作業場所にして、各起動で一時 SD イメージを用意する。論理サイズはモデルと入力、任意のキャッシュの合計に 32 MiB を足し、2 のべき乗に切り上げた値。並行して起動する数に応じてディスクの空きを確保する。
 
