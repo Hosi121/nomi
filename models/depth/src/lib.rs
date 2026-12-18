@@ -401,6 +401,13 @@ impl<I: ModelIo> Model<'_, I> {
         let mut x = self.embeddings(input)?;
         let norm = self.norm_params()?;
         let mut pyramid = Pyramid::plan(self)?;
+        if spill && budget >= 8 << 20 {
+            let workspace = encoder::workspace_bytes(x.image.width);
+            match pyramid.reserve_taps(self.io, h, w, workspace) {
+                Ok(()) | Err(Error::Memory) => {}
+                Err(e) => return Err(e),
+            }
+        }
         for layer in 1..=LAYERS {
             if spill {
                 self.transformer_bounded(&mut x, h * w + 1)?;

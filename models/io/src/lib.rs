@@ -116,6 +116,12 @@ pub trait ModelIo {
         usize::MAX
     }
 
+    /// Current largest free span for deciding whether to keep optional
+    /// intermediates. Hosts without a device heap use the plan budget.
+    fn largest_external_block(&self) -> usize {
+        self.external_ram_bytes()
+    }
+
     /// Compute workers only access borrowed memory. File I/O stays on the caller.
     fn planes(&self) -> &dyn nomi::conv::PlaneExecutor {
         &nomi::conv::SerialPlanes

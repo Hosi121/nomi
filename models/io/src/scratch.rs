@@ -56,6 +56,10 @@ impl<I: ModelIo, const N: usize> ModelIo for Scratch<'_, I, N> {
         self.remaining
     }
 
+    fn largest_external_block(&self) -> usize {
+        self.remaining.min(self.io.largest_external_block())
+    }
+
     fn len(&mut self, file: u32) -> Result<u64, Error> {
         match self.resident(file) {
             Some((bytes, _)) => Ok(bytes.len() as u64),

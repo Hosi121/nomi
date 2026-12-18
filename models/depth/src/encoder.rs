@@ -6,6 +6,17 @@ use super::{
 
 const HEAD: usize = 64;
 const MLP_TOKENS: usize = 448;
+const RESIDENT_TILE: usize = 32;
+
+// Keep one contiguous workspace above the residual and the three saved
+// taps. The same region alternates between attention and both MLP matrices.
+// The attention scores reuse the unfilled output heads or the last norm.
+pub(super) fn workspace_bytes(stride: usize) -> usize {
+    let attention = 2 * (EMBED + HEAD) * stride + (HEAD / 2) * EMBED;
+    // Both matrices, narrow and wide activations, two biases, norm and scale.
+    let mlp = EMBED * (8 * EMBED + 5 * RESIDENT_TILE + 8);
+    attention.max(mlp) * size_of::<f32>()
+}
 
 struct Projection {
     bias: u64,
@@ -170,20 +181,19 @@ impl<I: ModelIo> Model<'_, I> {
     }
 
     /// Keep both FP32 matrices while visiting token tiles. Together they occupy
-    /// 4.5 MiB. With the largest 384×1376 residual, a 64-token tile needs at
-    /// most 384+1536 activation channels concurrently, fitting within 8 MiB.
+    /// 4.5 MiB. A 32-token pair of narrow and expanded tiles leaves room for
+    /// the residual and 208 saved channels at the largest 37×37 grid.
     fn resident_mlp(&mut self, x: &mut Map, norm: &Norm) -> Result<()> {
-        const TOKENS: usize = 64;
         // Allocate activation tiles first, then take the remaining space in
         // 192 KiB weight segments. The projection loop performs no allocations.
-        let mut narrow = FeatureValues::zeros(EMBED * TOKENS)?;
-        let mut wide = FeatureValues::zeros(4 * EMBED * TOKENS)?;
+        let mut narrow = FeatureValues::zeros(EMBED * RESIDENT_TILE)?;
+        let mut wide = FeatureValues::zeros(4 * EMBED * RESIDENT_TILE)?;
         let expand = MatrixRows::read(self, EMBED, 4 * EMBED)?;
         let contract = MatrixRows::read(self, 4 * EMBED, EMBED)?;
         let scales = self.vector(EMBED)?;
         let n = x.image.width;
-        for first in (0..n).step_by(TOKENS) {
-            let len = (n - first).min(TOKENS);
+        for first in (0..n).step_by(RESIDENT_TILE) {
+            let len = (n - first).min(RESIDENT_TILE);
             let narrow = &mut narrow[..EMBED * len];
             let wide = &mut wide[..4 * EMBED * len];
             norm.fill(self.io, x, first..first + len, narrow);

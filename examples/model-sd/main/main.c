@@ -84,6 +84,10 @@ size_t model_external_ram_bytes(void) {
     return available;
 }
 
+size_t model_largest_external_block(void) {
+    return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+}
+
 void *model_alloc(size_t align, size_t size) {
     align = align < sizeof(void *) ? sizeof(void *) : align;
     unsigned caps = MALLOC_CAP_8BIT | (size >= 4096 ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);

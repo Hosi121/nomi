@@ -53,6 +53,29 @@ impl Pyramid {
         })
     }
 
+    /// Pack the three persistent skips below the first layer's workspace.
+    /// If any allocation fails or splits the remaining span, drop the whole
+    /// reservation. Capture will then use the SD path for these taps.
+    pub(super) fn reserve_taps(
+        &mut self,
+        io: &impl ModelIo,
+        h: usize,
+        w: usize,
+        workspace: usize,
+    ) -> Result<()> {
+        let maps = [
+            Map::new(CHANNELS[0], h, w)?,
+            Map::new(CHANNELS[1], h, w)?,
+            Map::new(64, h, w)?,
+        ];
+        if io.largest_external_block() >= workspace {
+            for (slot, map) in self.taps.iter_mut().zip(maps) {
+                *slot = Some(Tap::Memory(map));
+            }
+        }
+        Ok(())
+    }
+
     /// Run the 384-channel projection exactly once. At the two coarse
     /// scales the complete 64-channel skip is smaller still.
     pub(super) fn capture(
@@ -91,6 +114,13 @@ impl Pyramid {
             reader.reassemble_projected(&projected, i)?
         };
         block.start = reader.pos;
+        if let Some(Tap::Memory(reserved)) = &mut self.taps[i] {
+            if reserved.image != value.image {
+                return Err(Error::Shape);
+            }
+            reserved.data.copy_from_slice(&value.data);
+            return Ok(());
+        }
         self.taps[i] = Some(if spill && i < 3 {
             let offset = self.written;
             let bytes = bytemuck::cast_slice(&value.data);

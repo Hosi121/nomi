@@ -107,6 +107,18 @@ impl Residual {
         })
     }
 
+    /// Past rows can be replaced immediately. The source window has
+    /// already saved the two rows still needed by future convolutions.
+    fn apply(mut self, io: &impl ModelIo, x: &mut Map, step: usize) -> Result<()> {
+        let h = x.image.height;
+        for first in (0..h).step_by(step) {
+            let rows = first..(first + step).min(h);
+            let out = self.band(io, x.image, rows, |r| x.rows(r))?;
+            out.copy_rows(0..out.image.height, x, first);
+        }
+        Ok(())
+    }
+
     fn band(
         &mut self,
         io: &impl ModelIo,
@@ -196,6 +208,31 @@ impl<I: ModelIo> Model<'_, I> {
                     return Err(Error::Format);
                 }
                 return self.finish_rows(prev.ok_or(Error::Shape)?, up, step);
+            }
+            if i == 1
+                && let Some(step) = step
+            {
+                // The 74x74 residual maps would need several consecutive
+                // 1.4 MB allocations. Reuse each one in row order instead.
+                let mut skip = block.reassemble_projected(projected, i)?;
+                if block.pos != block.end {
+                    return Err(Error::Format);
+                }
+                let fuse = Filter::read(self, 64, 64, 1)?;
+                Residual::read(self)?.apply(self.io, &mut skip, step)?;
+                let raw = bilinear(
+                    self.io,
+                    &prev.take().ok_or(Error::Shape)?,
+                    skip.image.height,
+                    skip.image.width,
+                )?;
+                let mut y = fuse.point(self.io, &raw)?;
+                drop(raw);
+                y.add(&skip)?;
+                drop(skip);
+                Residual::read(self)?.apply(self.io, &mut y, step)?;
+                prev = Some(y);
+                continue;
             }
             let expanded_skip;
             let skip = if i < 2 {
@@ -419,15 +456,23 @@ mod tests {
         assert!(expected.data.windows(2).any(|p| p[0] != p[1]));
         model.io.check_read_once(end);
         // Compare both backing stores and the low-memory disk fallback.
-        for (spill, step) in [
-            (false, Some(28)),
-            (true, Some(8)),
-            (true, Some(1)),
-            (false, None),
-            (true, None),
+        let needed = crate::encoder::workspace_bytes(h * w + 3);
+        for (spill, step, free) in [
+            (false, Some(28), None),
+            (true, Some(8), Some(needed)),
+            (true, Some(8), Some(needed - 1)),
+            (true, Some(1), None),
+            (false, None, None),
+            (true, None, None),
+            (true, None, Some(needed)),
         ] {
             model.pos = 0;
             let mut pyramid = Pyramid::read_layout(&mut model).unwrap();
+            if let Some(bytes) = free {
+                pyramid
+                    .reserve_taps(&crate::TestIo(bytes), h, w, needed)
+                    .unwrap();
+            }
             for (i, tap) in taps().into_iter().enumerate() {
                 let mut padded = tap.token_rows(h * w + 3, 1).unwrap();
                 for row in padded.data.chunks_exact_mut(h * w + 3) {
@@ -440,7 +485,11 @@ mod tests {
             }
             assert_eq!(
                 model.io.scratch[0].len(),
-                if spill { 208 * h * w * 4 } else { 0 }
+                if spill && free.unwrap_or(0) < needed {
+                    208 * h * w * 4
+                } else {
+                    0
+                }
             );
             let actual = if spill && step.is_none() {
                 model.disk_head(h, w, &pyramid)

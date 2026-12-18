@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn free(ptr: *mut c_void);
     fn abort() -> !;
     fn model_external_ram_bytes() -> usize;
+    fn model_largest_external_block() -> usize;
     fn model_phase(name: *const core::ffi::c_char);
     fn model_len(file: u32, len: *mut u64) -> i32;
     fn model_read(file: u32, offset: u64, data: *mut u8, len: usize) -> i32;
@@ -52,6 +53,10 @@ impl ModelIo for Sd {
 
     fn external_ram_bytes(&self) -> usize {
         unsafe { model_external_ram_bytes() }
+    }
+
+    fn largest_external_block(&self) -> usize {
+        unsafe { model_largest_external_block() }
     }
 
     fn planes(&self) -> &dyn nomi::conv::PlaneExecutor {
