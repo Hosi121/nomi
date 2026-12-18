@@ -9,7 +9,7 @@ mod vision;
 use alloc::vec::Vec;
 use core::{cell::Cell, ffi::CStr};
 use nomi::{
-    llm::{Decoder, KvPrecision, Weights},
+    llm::{Config, Decoder, KvPrecision, Weights},
     stream::{ReadAt, StreamWeights},
 };
 use nomi_model_io::{Error, ModelIo};
@@ -20,6 +20,15 @@ const EOS: u32 = 49279;
 const IMAGE: u32 = 49190;
 const DIM: usize = 576;
 const DECODER_WORDS: usize = 7 * 1024 * 1024 / 4;
+const TEXT: Config = Config {
+    dim: DIM,
+    hidden: 1536,
+    heads: 9,
+    kv_heads: 3,
+    layers: 30,
+    vocab: VOCAB,
+    max_context: 8192,
+};
 
 fn zeros<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
@@ -133,6 +142,45 @@ struct Prediction {
     second: f32,
 }
 
+fn decoder_sizes(
+    prompt: usize,
+    limit: usize,
+    images: usize,
+    parallel: bool,
+) -> Result<(usize, usize, usize)> {
+    let work = TEXT
+        .workspace(prompt + limit, KvPrecision::F32, 1024)
+        .map_err(|_| Error::Shape)?;
+    let scratch = TEXT.batch_elements(prompt).map_err(|_| Error::Shape)?;
+    // Fit every prompt row before spending spare space on a larger BF16
+    // read buffer. Even one overflow token would read all 30 layers again.
+    let used = work + scratch + images + prompt + limit * size_of::<Prediction>() / 4;
+    let reads = if parallel && used + 65536 <= DECODER_WORDS {
+        65536
+    } else {
+        16384
+    };
+    if used + reads > DECODER_WORDS {
+        return Err(Error::Memory);
+    }
+    Ok((work, scratch, reads))
+}
+
+#[test]
+fn complete_prompts_fit_the_decoder_budget() {
+    for parallel in [true, false] {
+        for limit in 1..=32 {
+            for n in 1..=112 - limit {
+                let (work, scratch, reads) = decoder_sizes(n, limit, 64 * DIM, parallel).unwrap();
+                assert_eq!(scratch, TEXT.batch_elements(n).unwrap());
+                assert!(work + scratch + reads + 64 * DIM + n + limit * 3 <= DECODER_WORDS);
+            }
+        }
+    }
+    assert_eq!(decoder_sizes(84, 28, 64 * DIM, true).unwrap().2, 65536);
+    assert_eq!(decoder_sizes(111, 1, 64 * DIM, true).unwrap().2, 16384);
+}
+
 fn generate(
     io: &mut impl ModelIo,
     start: u64,
@@ -145,9 +193,9 @@ fn generate(
     // of the next generated token without exposing its model or KV state.
     let pending_phase = Cell::new(None);
     let parallel = io.planes().parallelism(2, DIM * 128) > 1;
-    // Batched prompt projections reuse expanded rows. Two-core decoding can
-    // reuse the same buffer for a larger tile of packed BF16 weights.
-    let read_words = if parallel { 65536 } else { 16384 };
+    let batch = input.ids.len();
+    let (work, scratch_words, read_words) =
+        decoder_sizes(batch, input.limit, images.len(), parallel)?;
     let section = Section {
         io,
         start,
@@ -159,38 +207,19 @@ fn generate(
     let mut buffer: Vec<f32> = zeros(read_words)?;
     let model = StreamWeights::open(section, length, bytemuck::cast_slice_mut(&mut buffer))
         .map_err(|_| Error::Format)?;
-    let c = model.config();
-    if (
-        c.dim,
-        c.hidden,
-        c.heads,
-        c.kv_heads,
-        c.layers,
-        c.vocab,
-        c.max_context,
-    ) != (DIM, 1536, 9, 3, 30, VOCAB, 8192)
-    {
+    if model.config() != TEXT {
         return Err(Error::Format);
     }
-    let context = input.ids.len() + input.limit;
-    let precision = KvPrecision::F32;
-    let work = c
-        .workspace(context, precision, 1024)
-        .map_err(|_| Error::Shape)?;
-    // Fit the largest prompt tile in the decoder budget. A short final tile
-    // would stream all thirty layers again for its remaining tokens.
-    let available = DECODER_WORDS
-        .checked_sub(work + images.len() + read_words + input.ids.len())
-        .ok_or(Error::Memory)?;
-    let per_token = c.batch_elements(1).map_err(|_| Error::Shape)?;
-    let batch = input.ids.len().min(available / per_token);
-    if batch == 0 {
-        return Err(Error::Memory);
-    }
     let mut arena = zeros(work)?;
-    let mut decoder = Decoder::with_logit_rows(model, context, &mut arena, precision, 1024)
-        .map_err(|_| Error::Shape)?;
-    let mut scratch = zeros(c.batch_elements(batch).map_err(|_| Error::Shape)?)?;
+    let mut decoder = Decoder::with_logit_rows(
+        model,
+        batch + input.limit,
+        &mut arena,
+        KvPrecision::F32,
+        1024,
+    )
+    .map_err(|_| Error::Shape)?;
+    let mut scratch = zeros(scratch_words)?;
     let mut result = Vec::new();
     result
         .try_reserve_exact(input.limit)
