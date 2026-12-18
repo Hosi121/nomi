@@ -72,7 +72,7 @@ fn gelu(io: &impl ModelIo, data: &mut [f32]) {
     let cost = data.len().saturating_mul(16);
     io.planes().for_ranges(data, cost, &mut || {}, &|_, chunk| {
         for v in chunk {
-            *v *= 0.5 * (1.0 + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
+            *v *= 0.5 * (1.0 + nomi::erf(*v * core::f32::consts::FRAC_1_SQRT_2));
         }
     });
 }

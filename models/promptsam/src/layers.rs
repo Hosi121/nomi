@@ -50,7 +50,7 @@ impl Features {
         let cost = self.values.len().saturating_mul(16);
         executor.for_ranges(&mut self.values, cost, &mut || {}, &|_, data| {
             for x in data {
-                *x = 0.5 * *x * (1. + libm::erff(*x * core::f32::consts::FRAC_1_SQRT_2));
+                *x = 0.5 * *x * (1. + nomi::erf(*x * core::f32::consts::FRAC_1_SQRT_2));
             }
         });
     }

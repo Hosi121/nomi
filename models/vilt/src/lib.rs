@@ -434,7 +434,7 @@ fn batch_attention(
 
 fn gelu(x: &mut [f32]) {
     for v in x {
-        *v = 0.5 * *v * (1. + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
+        *v = 0.5 * *v * (1. + nomi::erf(*v * core::f32::consts::FRAC_1_SQRT_2));
     }
 }
 

@@ -135,7 +135,7 @@ pub fn add(out: &mut [f32], delta: &[f32]) {
 
 pub fn gelu(x: &mut [f32]) {
     for v in x {
-        *v = *v * 0.5 * (1. + libm::erff(*v * core::f32::consts::FRAC_1_SQRT_2));
+        *v = *v * 0.5 * (1. + nomi::erf(*v * core::f32::consts::FRAC_1_SQRT_2));
     }
 }
 
