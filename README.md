@@ -112,14 +112,14 @@ With 512×512 RGB input, SmolVLM produced the same 121-byte result on both chips
 
 ### Language model decoding
 
-TinyStories 15M used a five-token prompt, two cores, FP32 KV and no weight cache. Sharing weight expansion across the prompt and tuning SD buffering cut median inference time for five generated tokens by **30.4–30.8%** across W4 and W8. All 24 ESP-EMU boots matched all 160,000 host logits per boot.
+TinyStories 15M used a five-token prompt, two cores, FP32 KV and no weight cache. Sharing weight expansion and normalization reads across the prompt, tuning SD buffering and reusing projection buffers cut median inference time for five generated tokens by **30.67–32.04%** across W4 and W8. All 24 ESP-EMU boots in the comparison matched all 160,000 host logits per boot.
 
-On SmolLM2-135M-Instruct W4 the same changes cut inference time by **29.8% on S3 and 31.8% on P4**. All 12 boots matched all 245,760 host logits per boot. Both comparisons used `59ab880` and `d4ee632` with the same SD image for each model.
+On SmolLM2-135M-Instruct W4 the earlier changes to weight expansion, attention and SD buffering cut inference time by **29.8% on S3 and 31.8% on P4**. All 12 boots matched all 245,760 host logits per boot. Both comparisons started at `59ab880` with a fixed SD image per model. TinyStories ended at `b2ff441` and SmolLM2 at `d4ee632`.
 
 | W4 from SD | Chip | First token | Per later token | Five tokens |
 | --- | --- | ---: | ---: | ---: |
-| TinyStories 15M | S3 | 2.668 → 1.716 s | 1.504 → 1.080 s | 8.674 → 6.025 s |
-| TinyStories 15M | P4 rev3 | 1.221 → 0.755 s | 0.848 → 0.613 s | 4.592 → 3.197 s |
+| TinyStories 15M | S3 | 2.668 → 1.611 s | 1.504 → 1.075 s | 8.674 → 5.910 s |
+| TinyStories 15M | P4 rev3 | 1.221 → 0.742 s | 0.848 → 0.613 s | 4.592 → 3.184 s |
 | SmolLM2-135M | S3 | 33.224 → 20.446 s | 13.093 → 9.905 s | 85.570 → 60.051 s |
 | SmolLM2-135M | P4 rev3 | 13.693 → 7.604 s | 7.503 → 5.582 s | 43.853 → 29.916 s |
 
