@@ -52,6 +52,7 @@ All **264 outputs** matched ESP-DL byte for byte. The table uses the 56 real inp
 ### Example latencies
 
 Median **guest milliseconds including input transfer** from a quantized tensor in flash. Image preprocessing, WAV feature extraction, postprocessing and output checks are outside the timed interval.
+The two [LT-DETRv2 measurements](docs/benchmarks.ja.md#lt-detrv2-の追加計測) use `1c64a1b`. The other rows and the full catalog summary above use `266e643`.
 
 | Model | Target | Nomi | ESP-DL | Speedup |
 | --- | --- | ---: | ---: | ---: |
@@ -61,8 +62,8 @@ Median **guest milliseconds including input transfer** from a quantized tensor i
 | YOLO11n 320 | P4 | 87.583 | 121.512 | 1.387× |
 | YOLO26n 640 | S3 | 1,065.681 | 1,626.549 | 1.526× |
 | YOLO26n 640 | P4 | 370.287 | 542.199 | 1.464× |
-| LT-DETRv2 S 512 | P4 | 2,297.475 | 2,816.540 | 1.226× |
-| LT-DETRv2 S 640 | P4 | 3,687.518 | 4,593.040 | 1.246× |
+| LT-DETRv2 S 512 | P4 | 2,249.719 | 2,816.540 | 1.252× |
+| LT-DETRv2 S 640 | P4 | 3,606.526 | 4,593.040 | 1.274× |
 | Speaker verification, 3 s | P4 | 23.523 | 28.340 | 1.205× |
 | Speaker verification, 6 s | P4 | 46.713 | 56.791 | 1.216× |
 
