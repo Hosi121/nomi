@@ -32,15 +32,14 @@ pub(super) fn stride(io: &impl ModelIo, tokens: usize) -> usize {
 
 pub(super) fn run(
     io: &impl ModelIo,
-    q: &Map,
     k: &Map,
     v: &mut Map,
     out: &mut [f32],
     n: usize,
     spare: &mut [f32],
 ) -> Result<()> {
-    let stride = q.image.width;
-    let heads = q.image.channels / HEAD;
+    let stride = k.image.width;
+    let heads = k.image.channels / HEAD;
     if n < 128 || conv::POINTWISE_FMA {
         let shape = nomi::attention::Shape {
             heads,
@@ -52,9 +51,11 @@ pub(super) fn run(
         let size = shape
             .scratch_elements(io.planes())
             .map_err(|_| Error::Shape)?;
+        let mut q = FeatureValues::zeros(out.len())?;
+        q.copy_from_slice(out);
         return shape
             .run_scheduled(
-                [&q.data, &k.data, &v.data],
+                [&q, &k.data, &v.data],
                 out,
                 &mut super::zeros(size)?,
                 0.125,
@@ -85,7 +86,6 @@ pub(super) fn run(
     };
     for i in 0..heads {
         let offset = i * HEAD * stride;
-        let q = &q.data[offset..][..HEAD * stride];
         let k = &k.data[offset..][..HEAD * stride];
         let v = &mut v.data[offset..][..HEAD * stride];
         let out = &mut out[offset..][..HEAD * stride];
@@ -95,7 +95,7 @@ pub(super) fn run(
                 v.copy_within(channel * stride..channel * stride + n, channel * n);
             }
         }
-        head.run([q, k, &v[..HEAD * n]], out, scratch, 0.125, io.planes())
+        head.run_in_place([k, &v[..HEAD * n]], out, scratch, 0.125, io.planes())
             .map_err(|_| Error::Shape)?;
         if stride != n {
             for row in out.chunks_exact_mut(stride) {
@@ -149,10 +149,9 @@ mod tests {
             let (q, cq) = make();
             let (k, ck) = make();
             let (mut v, cv) = make();
-            let mut actual = alloc::vec![0.; channels * pitch];
+            let mut actual = q.data.to_vec();
             run(
                 &super::super::TestIo(mib << 20),
-                &q,
                 &k,
                 &mut v,
                 &mut actual,

@@ -81,8 +81,13 @@ impl<I: ModelIo> Model<'_, I> {
         })
     }
 
-    fn project_head(&mut self, input: &Map, table: &Projection, head: usize) -> Result<Map> {
-        let mut result = Map::new(HEAD, 1, input.image.width)?;
+    fn project_head(
+        &mut self,
+        input: &Map,
+        table: &Projection,
+        head: usize,
+        result: &mut [f32],
+    ) -> Result<()> {
         let mut bias = [0.; HEAD];
         self.read(table.bias + (head * HEAD * 4) as u64, &mut bias)?;
         // Two aligned 48 KiB reads cover one full head.
@@ -91,7 +96,6 @@ impl<I: ModelIo> Model<'_, I> {
         let shape = conv::Conv2d::new(input.image, count, [1; 2], [1; 2], [0; 2], 1)
             .map_err(|_| Error::Shape)?;
         for (j, out) in result
-            .data
             .chunks_exact_mut(count * input.image.width)
             .enumerate()
         {
@@ -101,29 +105,35 @@ impl<I: ModelIo> Model<'_, I> {
                 .and_then(|layer| layer.run_scheduled(&input.data, out, self.io.planes()))
                 .map_err(|_| Error::Shape)?;
         }
-        Ok(result)
+        Ok(())
     }
 
     pub(super) fn transformer_bounded(&mut self, x: &mut Map, tokens: usize) -> Result<()> {
         let n = x.image.width;
         self.io.phase(c"projection");
         let attended = {
+            // This is the surviving allocation. Keep short-lived maps
+            // together above it for the following output projection.
+            let mut result = Map::new(EMBED, 1, n)?;
             let mut norm = self.norm_params()?.apply(self.io, x)?;
             let tables = [self.projection()?, self.projection()?, self.projection()?];
-            let mut result = Map::new(EMBED, 1, n)?;
+            let mut k = Map::new(HEAD, 1, n)?;
+            let mut v = Map::new(HEAD, 1, n)?;
             for head in 0..EMBED / HEAD {
                 let (out, spare) = result.data[head * HEAD * n..].split_at_mut(HEAD * n);
                 self.io.phase(c"projection");
-                let q = self.project_head(&norm, &tables[0], head)?;
-                let k = self.project_head(&norm, &tables[1], head)?;
-                let mut v = self.project_head(&norm, &tables[2], head)?;
+                self.project_head(&norm, &tables[0], head, out)?;
+                self.project_head(&norm, &tables[1], head, &mut k.data)?;
+                self.project_head(&norm, &tables[2], head, &mut v.data)?;
                 self.io.phase(c"attention");
-                // Future heads have no output yet, so their slots can hold the
-                // score tile. For the last head, release the normalization map.
-                if spare.is_empty() {
-                    norm.data = Default::default();
-                }
-                attention::run(self.io, &q, &k, &mut v, out, tokens, spare)?;
+                // Future heads have no result yet. The last head can
+                // reuse the input normalization buffer after K and V.
+                let spare = if spare.is_empty() {
+                    &mut norm.data[..]
+                } else {
+                    spare
+                };
+                attention::run(self.io, &k, &mut v, out, tokens, spare)?;
             }
             result
         };

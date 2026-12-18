@@ -195,3 +195,42 @@ fn strided_projection_matches_true_rectangular_attention_and_preserves_output_pa
         );
     }
 }
+
+#[test]
+fn in_place_attention_validates_layout_and_capacity_before_writing_queries() {
+    let head = ProjectedHead {
+        queries: 5,
+        keys: 7,
+        depth: 3,
+        channels: 3,
+        q_stride: 8,
+        k_stride: 7,
+        out_stride: 8,
+        tile: 2,
+    };
+    let mut q = [4.25; 24];
+    let keys = [1.; 21];
+    let required = head.scratch_elements().unwrap();
+    let mut scratch = vec![0.; required];
+    for h in [
+        ProjectedHead { depth: 2, ..head },
+        ProjectedHead {
+            out_stride: 7,
+            ..head
+        },
+    ] {
+        assert_eq!(
+            h.run_in_place([&keys; 2], &mut q, &mut scratch, 1., &Reversed),
+            Err(Error::InvalidShape)
+        );
+    }
+    assert_eq!(
+        head.run_in_place([&keys; 2], &mut q[1..], &mut scratch, 1., &Reversed),
+        Err(Error::Length)
+    );
+    assert_eq!(
+        head.run_in_place([&keys; 2], &mut q, &mut scratch[1..], 1., &Reversed),
+        Err(Error::ScratchTooSmall { required })
+    );
+    assert_eq!(q, [4.25; 24]);
+}

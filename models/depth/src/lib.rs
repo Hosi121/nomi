@@ -344,15 +344,14 @@ impl<I: ModelIo> Model<'_, I> {
 
     fn transformer(&mut self, x: &mut Map, tokens: usize) -> Result<()> {
         self.io.phase(c"projection");
-        let n = x.image.width;
         let norm = self.norm_params()?.apply(self.io, x)?;
-        let q = self.point(&norm, EMBED)?;
+        let mut attended = self.point(&norm, EMBED)?;
         let k = self.point(&norm, EMBED)?;
         let mut v = self.point(&norm, EMBED)?;
-        let mut attended = Map::new(EMBED, 1, n)?;
+        drop(norm);
         self.io.phase(c"attention");
-        attention::run(self.io, &q, &k, &mut v, &mut attended.data, tokens, &mut [])?;
-        drop((q, k, v, norm));
+        attention::run(self.io, &k, &mut v, &mut attended.data, tokens, &mut [])?;
+        drop((k, v));
         self.io.phase(c"projection");
         let projected = self.point(&attended, EMBED)?;
         drop(attended);

@@ -66,8 +66,37 @@ impl ProjectedHead {
         scale: f32,
         executor: &dyn PlaneExecutor,
     ) -> Result<(), Error> {
+        self.run_inner(Some(q), [k, v], output, scratch, scale, executor)
+    }
+
+    /// Replace each query with its attention output. A tile gathers all
+    /// of its query vectors before overwriting any of their positions.
+    /// Keys and values remain independent and valid for every tile.
+    pub fn run_in_place(
+        self,
+        [k, v]: [&[f32]; 2],
+        queries: &mut [f32],
+        scratch: &mut [f32],
+        scale: f32,
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
+        if self.depth != self.channels || self.q_stride != self.out_stride {
+            return Err(Error::InvalidShape);
+        }
+        self.run_inner(None, [k, v], queries, scratch, scale, executor)
+    }
+
+    fn run_inner(
+        self,
+        queries: Option<&[f32]>,
+        [k, v]: [&[f32]; 2],
+        output: &mut [f32],
+        scratch: &mut [f32],
+        scale: f32,
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
         let required = self.scratch_elements()?;
-        if q.len() != self.depth * self.q_stride
+        if queries.is_some_and(|q| q.len() != self.depth * self.q_stride)
             || k.len() != self.depth * self.k_stride
             || v.len() != self.channels * self.keys
             || output.len() != self.channels * self.out_stride
@@ -83,6 +112,7 @@ impl ProjectedHead {
         let normalize_on_read = self.k_stride > self.keys && !S3_DIVISION;
         for first in (0..self.queries).step_by(self.tile) {
             let count = (self.queries - first).min(self.tile);
+            let q = queries.unwrap_or(output);
             for (channel, from) in q.chunks_exact(self.q_stride).enumerate() {
                 for (j, &value) in from[first..][..count].iter().enumerate() {
                     coefficients[j * self.depth + channel] = value;

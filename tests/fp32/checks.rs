@@ -118,6 +118,57 @@ fn attention() -> usize {
     cases
 }
 
+// A short last tile must not overwrite query columns that have not yet
+// been gathered. Check padded query and key strides independently.
+#[inline(never)]
+fn in_place() -> usize {
+    const D: usize = 8;
+    const STRIDE: usize = 24;
+    const KEYS: usize = 19;
+    let make = |i: usize| (i * 29 % 71) as f32 / 11. - 1.75;
+    let k = Aligned(core::array::from_fn::<_, { D * STRIDE }, _>(make));
+    let v: [f32; D * KEYS] = core::array::from_fn(|i| make(i + 7));
+    let mut scratch = Aligned([f32::NAN; 16 * (D * 2 + STRIDE + KEYS)]);
+    let mut cases = 0;
+    for queries in 1..=STRIDE {
+        for tile in [1, 6, 8, 16] {
+            for k_stride in [KEYS, STRIDE] {
+                let head = ProjectedHead {
+                    queries,
+                    keys: KEYS,
+                    depth: D,
+                    channels: D,
+                    tile,
+                    q_stride: STRIDE,
+                    k_stride,
+                    out_stride: STRIDE,
+                };
+                let mut q = Aligned(core::array::from_fn::<_, { D * STRIDE }, _>(|i| {
+                    make(i + 3)
+                }));
+                let mut expected = q.0;
+                let keys = &k.0[..D * k_stride];
+                head.run(
+                    [&q.0, keys, &v],
+                    &mut expected,
+                    &mut scratch.0,
+                    0.125,
+                    &SerialPlanes,
+                )
+                .unwrap();
+                scratch.0.fill(f32::NAN);
+                head.run_in_place([keys, &v], &mut q.0, &mut scratch.0, 0.125, &SerialPlanes)
+                    .unwrap();
+                for (i, (&x, &y)) in expected.iter().zip(&q.0).enumerate() {
+                    check(c"in_place", cases, i, x, y);
+                }
+                cases += 1;
+            }
+        }
+    }
+    cases
+}
+
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn run_fp32_checks() {
@@ -127,11 +178,13 @@ pub extern "C" fn run_fp32_checks() {
     projections::run();
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
     unsafe { fp32_checked(c"attention".as_ptr(), attention()) };
+    unsafe { fp32_checked(c"in_place".as_ptr(), in_place()) };
 }
 
 #[test]
 fn host_attention_reference() {
     assert_eq!(attention(), 350);
+    assert_eq!(in_place(), 192);
 }
 
 #[test]
