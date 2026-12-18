@@ -28,7 +28,9 @@ h2 { font-size: 22px }
 h3 { font-size: 16px }
 button, input, select { color: inherit; font: inherit; min-width: 0; accent-color: var(--accent) }
 button, select, summary, input[type=range] { cursor: pointer }
-button, select { background: white; border: 1px solid #94a3b8; border-radius: 6px; padding: 6px 10px; max-width: 100% }
+button, select, input[type=number] { background: white; border: 1px solid #94a3b8; border-radius: 6px; padding: 6px 10px; max-width: 100% }
+#scratchBytes { width: 15ch }
+#scratchResult { color: var(--accent); margin-top: 10px; font-weight: 650 }
 :focus-visible { outline: 3px solid #0369a1; outline-offset: 2px }
 button:hover, button[aria-pressed=true] { color: var(--accent); background: var(--tint); border-color: var(--accent) }
 button[aria-pressed=true] { font-weight: 700 }
@@ -152,6 +154,16 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
   <p id="rounds" class="note"></p>
   <p class="note">I/O 以外には計算、データの並べ替え、同期の待ち時間が含まれます。差は変更後から変更前を引いた値です。</p>
 </section>
+<section id="scratchSection" hidden>
+  <div class="line">
+    <h3>一時ファイルを RAM に置く候補</h3>
+    <select id="scratchRun" aria-label="候補を選ぶ計測"></select>
+    <label class="end">追加で使える容量 <input type="number" id="scratchBytes" min="0" step="1" required> B</label>
+  </div>
+  <p id="scratchResult" role="status"></p>
+  <div id="scratchOptions" class="scroll" tabindex="0" role="region" aria-label="容量と対象ファイルの組み合わせ"></div>
+  <p class="note">各ファイルの書き込み終端の最大値を全起動から取り、代表回の I/O 時間が最も長い組み合わせを選びます。同じ入力の観測値です。別の入力に必要な容量や、RAM へのコピーを含めた短縮時間は再計測してください。</p>
+</section>
 <details id="filesSection"><summary>ファイル別の読み書き</summary>
   <div><div id="files" class="scroll" tabindex="0" role="region" aria-label="ファイル別の入出力"></div></div>
 </details>
@@ -273,13 +285,37 @@ function chart(reset) {
     return {values};
   }));
 }
+function chooseScratch() {
+  const source = byId("scratchRun").value;
+  if (!source) return;
+  const options = profile[source].scratch;
+  const input = byId("scratchBytes");
+  const limit = input.valueAsNumber;
+  const selected = input.validity.valid && Number.isSafeInteger(limit)
+    ? options.filter(opt => opt.bytes <= limit).at(-1) : null;
+  const names = opt => opt.files.map(i => "TMP" + i).join("、") || "なし";
+  show("scratchResult", !selected ? "0 以上の整数を入力してください。" :
+    selected.bytes ? names(selected) + " に " + format(selected.bytes) + " B 使用。対象の I/O は " + time(selected.file_us) + "。" :
+    "指定した容量に収まる候補はありません。");
+  table("scratchOptions", ["対象", "観測した容量 B", "対象の I/O 時間 ms"], options.slice(1).map(opt => ({
+    values: [names(opt), format(opt.bytes), ms(opt.file_us)], active: selected === opt
+  })));
+}
+byId("scratchRun").addEventListener("change", chooseScratch);
+byId("scratchBytes").addEventListener("input", chooseScratch);
 function counters() {
   const files = [], boots = [];
+  const picker = byId("scratchRun");
+  picker.replaceChildren();
   for (const [title, record] of [["今回", profile.current], ["変更前", profile.baseline]]) {
     if (!record) continue;
+    if (record.scratch?.length > 1) {
+      const key = record === profile.current ? "current" : "baseline";
+      picker.add(new Option(title + "の代表回", key));
+    }
     for (const f of record.files) {
       const name = ({0:"model.bin", 1:"input.bin", 2:"output.bin", 8:"cache.bin"})[f.file] ?? "作業用 " + f.file;
-      files.push({values: [title, name, format(f.read_bytes), format(f.write_bytes), ms(f.read_us), ms(f.write_us),
+      files.push({values: [title, name, format(f.read_bytes), format(f.write_bytes), format(f.written_extent), ms(f.read_us), ms(f.write_us),
         format(f.calls), format(f.seeks)]});
     }
     for (const r of record.boots) {
@@ -288,7 +324,13 @@ function counters() {
         format(r.model_read), format(r.parallel_jobs)], active});
     }
   }
-  table("files", ["計測", "ファイル", "読込 B", "書込 B", "読込 ms", "書込 ms", "呼び出し", "シーク"], files);
+  byId("scratchSection").hidden = !picker.length;
+  if (picker.length) {
+    const input = byId("scratchBytes");
+    if (!input.value) input.value = profile[picker.value].scratch.at(-1).bytes;
+    chooseScratch();
+  }
+  table("files", ["計測", "ファイル", "読込 B", "書込 B", "書込終端 B", "読込 ms", "書込 ms", "呼び出し", "シーク"], files);
   byId("filesSection").hidden = !files.length;
   table("boots", ["計測", "起動番号", "所要時間 ms", "Rust ヒープ B", "モデル読込 B", "並列ジョブ"], boots);
 }

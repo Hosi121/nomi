@@ -154,6 +154,10 @@ for d in target/whisper-en target/whisper-ja; do
 done
 ```
 
+Whisper reserves 8 MiB of the planning budget for live tensors. It tries to keep each complete temporary file in the remaining RAM, starting with the cross-attention keys and values. Each requires 9,216,000 bytes. The third file holds encoder values and then the decoder history, with a maximum of 2,801,664 bytes. Files that exceed the budget or fail allocation stay on SD.
+
+Use `--psram-mib 8` or `--psram-mib 32` with `--profile-io` before the directory argument in the host command to compare file traffic. The [SD verifier](../docs/profile-sd.ja.md#一時ファイルを-ram-に置く候補を調べる) also measures time spent on each temporary file in ESP-EMU.
+
 ## ViLT-B/32
 
 The two questions share one image and one pass over the weights. Compare all 6,258 answer scores against Transformers. The example answers are “cats” and “outdoors”.

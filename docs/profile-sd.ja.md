@@ -5,6 +5,7 @@ ESP-EMU 1.5.0 のゲスト時間を測る。ファームの計時は SD のマ�
 | 調べたいこと | 手順 |
 | --- | --- |
 | 推論のどの工程に時間がかかるか | [Depth Anything の実行を記録する](#depth-anything-の実行を記録する) |
+| 追加の RAM にどの一時ファイルを置くか | [ファイル別の容量と時間を比べる](#一時ファイルを-ram-に置く候補を調べる) |
 | 同じ画像の特徴量を使い回すと何回目から得か | [FastSAM のマスクと EfficientSAM の埋め込み](#画像の保存にかかる時間と再利用の効果) |
 | 最初の指示と次の指示で応答時間がどう変わるか | [EfficientSAM の逐次処理](#同じ画像に続けて指示したときの応答時間) |
 | 画像からの回答と保存済み特徴量からの回答を分けて測るには | [SmolVLM の直接入力と保存済み特徴量](#smolvlm-の直接入力と保存済み特徴量を測る) |
@@ -55,6 +56,31 @@ python3 tools/profile_sd.py "$after" --baseline "$before" --cores 2 \
 - `Δwall` は工程全体、`Δfile` はファイルの読み書き、`Δoutside` は残り時間の増減を示す。正の値は時間の増加。表の単位は ms、CSV は µs。片方だけにある工程の差分は空欄になる。CSV と HTML の出力先には新しいファイル名を指定する。
 - 速度の判定には起動ごとの経過時間の中央値を使う。工程の内訳は、変更前後それぞれで中央値に最も近い 1 回を選ぶ。`--max-heap-bytes` は比較対象のコア数で計測した変更版の全回を検査する。対象は Rust の生存中の割り当てで、RTOS スタックは含まない。
 - 入力、キャッシュ、ホスト出力、チップ、エミュレータ、SDK 設定、モデルのビルドオプションを揃える。モデルの格納形式を変えた比較だけは `--allow-model-change` でアーカイブの違いを明示する。JSON 単体を指定した場合は集計値を検査できる。ログと出力まで再検証するには記録ディレクトリを指定する。
+
+## 一時ファイルを RAM に置く候補を調べる
+
+一時ファイルの書き込み総量から必要な RAM は決められない。同じ領域を何度も上書きする場合や、離れた位置に書き込む場合がある。
+新しいファームで `NOMI_MODEL_IO_PROFILE=ON` を指定すると、各ファイルに書いた最後のバイトの次の位置を `written_extent` として記録する。
+
+次は [Whisper の日本語入力](../models/README.md#whisper-tiny-and-tinyen) を使う例。P4 のモデル配置に使える容量を 8 MiB に固定し、一時ファイルを SD に置いて測る。その記録から、あと 10 MiB 使えた場合の候補を調べる。
+
+```sh
+chip=esp32p4
+build="$PWD/target/models/whisper-$chip"
+capture="target/whisper-$chip-scratch"
+idf.py -C examples/model-sd -B "$build" -D IDF_TARGET="$chip" \
+  -D SDKCONFIG="$build/sdkconfig" -D NOMI_MODELS=whisper \
+  -D NOMI_MODEL_PLAN_MIB=8 -D NOMI_MODEL_IO_PROFILE=ON build merge-bin
+python3 tools/bench_model_sd.py whisper target/whisper-ja "$chip" "$build" \
+  --cores 2 --rounds 3 --timeout 43200 --capture "$capture" > "$capture.json"
+python3 tools/profile_sd.py "$capture" --cores 2 --scratch-bytes 10485760 --html "$capture.html"
+```
+
+対象は作業用の `TMP3`～`TMP7`。コア数ごとに全起動で観測したファイル別の最大容量を取り、指定バイト数に収まる組み合わせのうち、代表回で読み書きに最も多くの時間を使ったものを表示する。
+HTML では追加容量を変えられる。以前のログに書き込み終端がない場合は容量の試算を省く。
+
+対象の I/O 時間は、その部分を丸ごと省けたときの短縮幅の上限。RAM 内のコピーにも時間がかかる。入力が変われば必要な容量も変わるので、実装ではモデルが要求し得る最大サイズを使う。
+Whisper では `NOMI_MODEL_PLAN_MIB=0` で検出した PSRAM 容量に合わせて配置する。予算を変更した試行は別の記録先に保存し、出力、Rust ヒープのピークと全体時間を再確認する。
 
 ## FastSAM と EfficientSAM 用のファームを用意する
 

@@ -31,6 +31,7 @@ static struct {
 #ifdef NOMI_MODEL_IO_PROFILE
 static int64_t read_us[FILE_COUNT], write_us[FILE_COUNT];
 static uint32_t seeks[FILE_COUNT], calls[FILE_COUNT];
+static uint64_t written_extent[FILE_COUNT];
 #endif
 
 #ifdef NOMI_MODEL_IO_PROFILE
@@ -209,6 +210,9 @@ int32_t model_write(uint32_t id, uint64_t offset, const uint8_t *src, size_t siz
     cursor[id].mode = WRITING;
 #ifdef NOMI_MODEL_IO_PROFILE
     write_us[id] += esp_timer_get_time() - start;
+    // Rewrites add traffic without growing the file. A sparse write can
+    // grow a temporary file by much more than the number of bytes sent.
+    if (size && cursor[id].next > written_extent[id]) written_extent[id] = cursor[id].next;
 #endif
     writes[id] += size;
     return 0;
@@ -275,8 +279,10 @@ void app_main(void) {
         // the zero counters so the verifier can check every summary field.
         if (!files[i] && i >= 3) continue;
         ESP_LOGI(tag, "file=%u read_bytes=%" PRIu64 " write_bytes=%" PRIu64
-                 " read_us=%" PRId64 " write_us=%" PRId64 " seeks=%" PRIu32 " calls=%" PRIu32,
-                 i, reads[i], writes[i], read_us[i], write_us[i], seeks[i], calls[i]);
+                 " read_us=%" PRId64 " write_us=%" PRId64 " seeks=%" PRIu32 " calls=%" PRIu32
+                 " written_extent=%" PRIu64,
+                 i, reads[i], writes[i], read_us[i], write_us[i], seeks[i], calls[i],
+                 written_extent[i]);
 #endif
         if (!files[i]) continue;
         if (fclose(files[i])) rc = -1;

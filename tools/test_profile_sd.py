@@ -398,12 +398,53 @@ class Captures(unittest.TestCase):
         self.assertIsNone(rows["attention"]["delta_wall_us"])
         self.assertEqual(rows["feed_forward"]["delta_wall_us"], 0)
 
+    def test_scratch_pricing_uses_every_boot_but_times_one_real_run(self):
+        def run(cores, total, size, cost):
+            return {
+                "cores": cores, "elapsed_us": total,
+                "files": [
+                    dict(file=i, written_extent=n, read_us=t, write_us=0)
+                    for i, n, t in [(3, 6, cost), (4, size, 8), (5, 3, 8), (8, 1, 40)]
+                ],
+            }
+
+        report = {"samples": [
+            run(1, 101, 95, 72), run(2, 101, 3, 9), run(2, 99, 3, 52), run(2, 104, 4, 12)
+        ]}
+        options = profile.scratch_choices(report, 2)
+        self.assertEqual(
+            [(o["bytes"], o["files"], o["file_us"]) for o in options],
+            [(0, (), 0), (3, (5,), 8), (6, (3,), 9), (7, (4, 5), 16),
+             (9, (3, 5), 17), (13, (3, 4, 5), 25)],
+        )
+        with redirect_stdout(io.StringIO()) as log:
+            profile.display_scratch(report, 2, 7)
+        self.assertIn("TMP4, TMP5", log.getvalue())
+        del report["samples"][-1]["files"][0]["written_extent"]
+        self.assertIsNone(profile.scratch_choices(report, 2))
+        with self.assertRaisesRegex(ValueError, "written_extent"):
+            profile.display_scratch(report, 2, 7)
+
+    def test_scratch_capacity_uses_the_end_of_writes_even_for_rewrites_or_gaps(self):
+        for size in [5, 950]:
+            line = f"file=3 read_bytes=0 write_bytes=10 read_us=0 write_us=1 written_extent={size}"
+            sample = bench.measurement(
+                UART.replace("nomi: model=depth", f"nomi: {line}\nI (20) nomi: model=depth"),
+                "depth", 2,
+            )
+            report = {"samples": [dict(sample, cores=2)]}
+            self.assertEqual(profile.scratch_choices(report, 2)[-1]["bytes"], size)
+
     def test_reject_inconsistent_profiles(self):
         for change in (
             ("starting model=depth", "starting model=other"),
             ("starting model=depth", "ready"),
             ("file=1", "file=1 calls=-1"),
             ("file=1", "file=1 seeks=-2"),
+            ("file=1", "file=1 seeks=2 calls=1"),
+            ("file=1", "file=1 written_extent=-1"),
+            ("file=1", "file=1 written_extent=30"),
+            ("file=2", "file=2 written_extent=0"),
             ("read_us=32", "read_us=53"),
             ("parallel_jobs=3", "parallel_jobs=-1"),
             ("cores=2", "cores=1"),

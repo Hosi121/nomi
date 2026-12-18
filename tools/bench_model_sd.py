@@ -49,9 +49,13 @@ def validate_sample(sample):
     traffic = {}
     for f in files:
         require(f, "file read_bytes write_bytes read_us write_us")
-        for key in ("calls", "seeks"):
+        for key in ("calls", "seeks", "written_extent"):
             if key in f:
                 require(f, key)
+        if "written_extent" in f and bool(f["written_extent"]) != bool(f["write_bytes"]):
+            raise ValueError("file write extent disagrees with write traffic")
+        if "calls" in f and f.get("seeks", 0) > f["calls"]:
+            raise ValueError("file seeks exceed file calls")
         if f["file"] in traffic:
             raise ValueError("duplicate file counters")
         traffic[f["file"]] = f

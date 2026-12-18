@@ -7,6 +7,7 @@ import json
 import math
 import re
 import statistics
+from itertools import combinations
 from pathlib import Path
 
 import image_reuse
@@ -191,6 +192,58 @@ def phase_rows(sample, other):
         yield row
 
 
+def scratch_choices(report, cores):
+    """Whole temporary files, priced by their largest observed end offset.
+
+    Only the representative boot supplies elapsed times. Do not combine
+    savings from different boots or infer capacity from cumulative traffic.
+    """
+    sample = representative(report, cores)[0]
+    sizes = {}
+    for run in report["samples"]:
+        if run["cores"] != cores:
+            continue
+        if not run.get("files"):
+            return None
+        for f in run["files"]:
+            index = f["file"]
+            if 3 <= index < 8:
+                if "written_extent" not in f:
+                    return None
+                sizes[index] = max(sizes.get(index, 0), f["written_extent"])
+    times = {
+        f["file"]: f["read_us"] + f["write_us"]
+        for f in sample["files"]
+        if sizes.get(f["file"])
+    }
+    # At most five temporary files. Keep a point only if all cheaper
+    # combinations account for less I/O time, breaking ties by file ID.
+    candidates = []
+    for n in range(len(times) + 1):
+        for ids in combinations(sorted(times), n):
+            size = sum(sizes[i] for i in ids)
+            time = sum(times[i] for i in ids)
+            candidates.append((size, -time, ids))
+    choices = []
+    for size, negative_time, ids in sorted(candidates):
+        if not choices or -negative_time > choices[-1]["file_us"]:
+            choices.append({"bytes": size, "file_us": -negative_time, "files": ids})
+    return choices
+
+
+def display_scratch(report, cores, budget):
+    options = scratch_choices(report, cores)
+    if options is None:
+        raise ValueError("scratch analysis needs file profiles with written_extent")
+    choice = next(row for row in reversed(options) if row["bytes"] <= budget)
+    names = ", ".join(f"TMP{i}" for i in choice["files"]) or "none"
+    print(
+        f"Scratch candidates {names} | observed capacity {choice['bytes']:,} / {budget:,} B "
+        f"| measured file callbacks {choice['file_us'] / 1000:.3f} ms "
+        "(upper bound on savings before RAM copies)"
+    )
+
+
 def overview(report, cores):
     """Keep the median, a complete representative boot and the observed range distinct."""
     sample, middle, _ = representative(report, cores)
@@ -200,6 +253,7 @@ def overview(report, cores):
         "median_us": middle,
         "round": sample["round"],
         "files": sample.get("files", []),
+        "scratch": scratch_choices(report, cores),
         "boots": [{k: r[k] for k in fields} for r in runs],
     }
 
@@ -378,6 +432,10 @@ def main():
     )
     parser.add_argument("--cores", type=int, choices=(1, 2))
     parser.add_argument(
+        "--scratch-bytes", type=int,
+        help="rank temporary files by timed I/O within this extra RAM budget",
+    )
+    parser.add_argument(
         "--html",
         type=Path,
         help="export an offline interactive phase and file I/O report",
@@ -401,6 +459,8 @@ def main():
         help="check peak live Rust heap in every selected boot",
     )
     args = parser.parse_args()
+    if args.scratch_bytes is not None and args.scratch_bytes < 0:
+        parser.error("expected a nonnegative scratch budget")
     if args.max_heap_bytes is not None and args.max_heap_bytes < 0:
         parser.error("expected a nonnegative heap limit")
     if args.allow_model_change and not args.baseline:
@@ -442,6 +502,8 @@ def main():
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if args.scratch_bytes is not None:
+                display_scratch(report, mode, args.scratch_bytes)
             if session:
                 direct, encoded, count = session
                 display_session(
