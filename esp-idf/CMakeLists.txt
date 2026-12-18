@@ -43,8 +43,10 @@ set(archive "${cargo_dir}/${target_triple}/release/libnomi_ffi.a")
 file(GLOB_RECURSE rust_sources CONFIGURE_DEPENDS "${nomi_root}/src/*.rs" "${nomi_root}/ffi/src/*.rs"
      "${nomi_root}/kernels/dispatch/src/*.rs" "${nomi_root}/kernels/dispatch/Cargo.toml")
 if(CONFIG_NOMI_POINTWISE_FMA OR CONFIG_NOMI_P4_FP OR (CONFIG_NOMI_PIE AND IDF_TARGET STREQUAL "esp32s3"))
-    list(APPEND rust_sources "${nomi_root}/kernels/esp/Cargo.toml"
-         "${nomi_root}/kernels/esp/src/lib.rs" "${nomi_root}/kernels/esp/src/project_p4.S")
+    file(GLOB_RECURSE esp_sources CONFIGURE_DEPENDS
+         "${nomi_root}/kernels/esp/src/*.rs" "${nomi_root}/kernels/esp/src/*.S"
+         "${nomi_root}/kernels/esp/src/*.inc")
+    list(APPEND rust_sources "${nomi_root}/kernels/esp/Cargo.toml" ${esp_sources})
 endif()
 set(cargo_env)
 if(CONFIG_NOMI_SIZE_OPT)
