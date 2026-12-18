@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+replay = []
 attention-probe = ["nomi/attention-probe"]
 
 [dependencies]
@@ -12,3 +13,10 @@ bytemuck = { version = "1.25.2", default-features = false }
 libm = { version = "0.2", default-features = false }
 nomi = { path = "../.." }
 nomi-model-io = { path = "../io" }
+
+[dev-dependencies]
+nomi-model-io = { path = "../io", features = ["std"] }
+
+[[example]]
+name = "record_depth"
+required-features = ["replay"]

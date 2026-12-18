@@ -107,6 +107,13 @@ fn features_expose_only_the_requested_lanes() {
 }
 
 pub trait ModelIo {
+    /// Host-only observation point for replay fixtures. The slice is borrowed
+    /// until this call returns. Ordinary model runners retain no activations.
+    #[cfg(not(target_os = "none"))]
+    fn observe_f32(&self, _name: &'static str, _values: &[f32]) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Attribute subsequent model work to this stage until the next mark.
     fn phase(&mut self, _name: &'static core::ffi::CStr) {}
 

@@ -9,6 +9,8 @@ pub fn run(name: &str, io: &mut impl ModelIo) -> Result<(), Error> {
         ("sam", io) => nomi_sam::run(io),
         #[cfg(feature = "depth")]
         ("depth", io) => nomi_depth::run(io),
+        #[cfg(feature = "depth-replay")]
+        ("depth-replay", io) => nomi_depth::replay::run(io),
         #[cfg(feature = "attention")]
         ("attention", io) => nomi_depth::probe::run(io),
         #[cfg(feature = "whisper")]

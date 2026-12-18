@@ -15,6 +15,8 @@ mod head;
 #[cfg(feature = "attention-probe")]
 pub mod probe;
 mod pyramid;
+#[cfg(feature = "replay")]
+pub mod replay;
 mod resize;
 mod spatial;
 mod spool;

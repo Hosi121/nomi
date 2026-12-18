@@ -12,6 +12,12 @@ pub(super) struct Filter {
 }
 
 impl Filter {
+    #[cfg(all(feature = "replay", not(target_os = "none")))]
+    pub(super) fn observe(&self, io: &impl ModelIo) -> Result<()> {
+        io.observe_f32("bias", &self.bias)?;
+        io.observe_f32("weights", &self.weights)
+    }
+
     pub(super) fn read(
         io: &mut Model<impl ModelIo>,
         input: usize,

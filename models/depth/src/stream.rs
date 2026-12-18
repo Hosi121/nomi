@@ -283,6 +283,8 @@ impl<I: ModelIo> Model<'_, I> {
         let projection = Filter::read(self, 64, 64, 1)?;
         let reduce = Filter::read(self, 64, 32, 3)?;
         let predict = Filter::read(self, 32, 32, 3)?;
+        #[cfg(all(feature = "replay", not(target_os = "none")))]
+        predict.observe(self.io)?;
         let output = Filter::read(self, 32, 1, 1)?;
         let join = Bilinear::new(&prev, low.height, low.width)?;
         let expand = Bilinear::dimensions(low.height, low.width, mid.height, mid.width)?;
@@ -322,6 +324,10 @@ impl<I: ModelIo> Model<'_, I> {
                 resize.fill_band(io, &src, needed.start, new, &mut raw.data);
                 Ok(raw)
             })?;
+            #[cfg(all(feature = "replay", not(target_os = "none")))]
+            if super::replay::BANDS.contains(&first) {
+                io.observe_f32("predict", &input.data)?;
+            }
             let hidden = predict.relu_band(io, high, rows.clone(), &input)?;
             let dst = &mut depth.data[rows.start * high.width..rows.end * high.width];
             output

@@ -218,6 +218,10 @@ impl<I: ModelIo> Model<'_, I> {
             let wide = &mut wide[..4 * EMBED * len];
             norm.fill(self.io, x, first..first + len, narrow);
             expand.project(self.io, narrow, len, wide)?;
+            #[cfg(all(feature = "replay", not(target_os = "none")))]
+            if first == 0 {
+                self.io.observe_f32("gelu", wide)?;
+            }
             gelu(self.io, wide);
             contract.project(self.io, wide, len, narrow)?;
             x.add_scaled_tile(self.io, first, len, narrow, &scales);
