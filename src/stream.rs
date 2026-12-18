@@ -592,6 +592,36 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
             .cols
             .checked_add(r.cols.div_ceil(2))
             .ok_or(Error::SizeOverflow)?;
+        // For long prompts use X [tokens, input] as the pointwise filters
+        // and Wᵀ [input, rows] as the planes. Pack Wᵀ while expanding BF16.
+        // The reader's buffer also holds the result, so neither X nor the
+        // whole output needs to be transposed or copied to another arena.
+        let strip = if cfg!(target_arch = "riscv32") { 12 } else { 8 };
+        let capacity = (words.len() / words_per_row.saturating_add(batch)).min(r.rows);
+        let tile = capacity / strip * strip;
+        if batch >= 16 && tile >= 24 && !crate::conv::POINTWISE_FMA {
+            for first in (0..r.rows).step_by(tile) {
+                let count = (r.rows - first).min(tile);
+                let elements = count * r.cols;
+                let (weights, rest) = words.split_at_mut(elements);
+                let (result, packed) = rest.split_at_mut(batch * count);
+                let raw = &mut bytemuck::cast_slice_mut(packed)[..2 * elements];
+                let offset = add(r.offset, mul(2 * r.cols as u64, first as u64)?)?;
+                reader.read_at(offset, raw)?;
+                for (i, row) in raw.as_chunks::<2>().0.chunks_exact(r.cols).enumerate() {
+                    for (column, &bits) in weights.chunks_exact_mut(count).zip(row) {
+                        column[i] = bf16(bits);
+                    }
+                }
+                result.fill(0.);
+                let executor = reader.projection_executor().unwrap_or(&SerialPlanes);
+                crate::conv::accumulate_pointwise(weights, x, result, count, executor)?;
+                for (dst, y) in out.chunks_exact_mut(r.rows).zip(result.chunks_exact(count)) {
+                    dst[first..first + count].copy_from_slice(y);
+                }
+            }
+            return Ok(true);
+        }
         let capacity = (words.len() / words_per_row).min(r.rows);
         if capacity == 0 {
             return Ok(false);

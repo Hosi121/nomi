@@ -551,6 +551,61 @@ fn streamed_bf16_row_tiles_preserve_partial_logits_and_batched_projections() {
             }
         }
     }
+
+    // A 24-row pointwise tile followed by a short tail. Down has odd
+    // reduction length, Query adds per-row bias, and Classifier is tied.
+    let h = Header {
+        config: Config {
+            dim: 30,
+            hidden: 33,
+            vocab: 29,
+            max_context: 32,
+            ..h.config
+        },
+        ..h
+    };
+    let layout = Layout::new(h).unwrap();
+    let mut data = h.encode().unwrap().to_vec();
+    data.resize(layout.size() as usize, 0);
+    for t in [Tensor::Query(0), Tensor::Down(0), Tensor::Classifier] {
+        let r = layout.region(t).unwrap();
+        for i in 0..r.cols * r.rows {
+            let at = r.offset as usize + 2 * i;
+            let w = ((i * 7 % 31) as f32 - 15.) / 17.;
+            data[at..at + 2].copy_from_slice(&w.to_le_bytes()[2..]);
+        }
+        if let Some(bias) = layout.bias_region(t).unwrap() {
+            for i in 0..bias.cols {
+                let at = bias.offset as usize + 4 * i;
+                data[at..at + 4].copy_from_slice(&(i as f32 - 1.25).to_le_bytes());
+            }
+        }
+        for batch in [15, 16, 17] {
+            let words = (r.cols + r.cols.div_ceil(2) + batch) * 24;
+            let x: Vec<_> = (0..batch * r.cols)
+                .map(|i| ((i * 43 % 37) as f32 - 18.) / 13.)
+                .collect();
+            let mut serial =
+                StreamWeights::open(data.as_slice(), data.len() as u64, &mut scratch).unwrap();
+            let mut expected = vec![f32::NAN; r.rows * batch];
+            serial.project_many(t, &x, &mut expected, batch).unwrap();
+            for len in [words - 1, words] {
+                let mut tile = vec![f32::NAN; len];
+                let mut parallel = StreamWeights::open(
+                    ParallelFile(&data),
+                    data.len() as u64,
+                    bytemuck::cast_slice_mut(&mut tile),
+                )
+                .unwrap();
+                let mut y = vec![f32::NAN; r.rows * batch];
+                parallel.project_many(t, &x, &mut y, batch).unwrap();
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u32>(&y),
+                    bytemuck::cast_slice::<_, u32>(&expected)
+                );
+            }
+        }
+    }
 }
 
 #[test]
