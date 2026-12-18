@@ -30,9 +30,11 @@ const MAX_TOKENS: usize = TEXT_CTX / 2;
 const MAX_PREFIX: usize = 4;
 const MAX_STEPS: usize = MAX_TOKENS + MAX_PREFIX;
 const TILE: usize = 16;
-// The P4 pointwise kernel accumulates 14 neighboring tokens per strip. The
-// S3's 8-wide register-load kernel consumes the standard 16-token tile.
-const TRANSFORMER_TILE: usize = if cfg!(target_arch = "riscv32") {
+// Keep each projected row on the register kernel. Sixty tokens
+// divide the audio context exactly and fill ten P4 six-position strips.
+const TRANSFORMER_TILE: usize = if nomi::conv::pointwise_row_group(D, 60) == 4 {
+    60
+} else if cfg!(target_arch = "riscv32") {
     14
 } else {
     16
