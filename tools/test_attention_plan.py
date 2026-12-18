@@ -62,12 +62,31 @@ class Plans(unittest.TestCase):
         self.assertEqual(plan["selected"]["scratch_bytes"], 92160)
         self.assertIn(183936, [c["scratch_bytes"] for c in plan["candidates"]])
 
+    def test_frontier_uses_the_fastest_fitting_time_and_an_inclusive_margin(self):
+        p4 = replay()
+        for sample in p4["samples"]:
+            sample["stages"]["key72"]["elapsed_us"] = 80
+            sample["stages"]["key48"]["elapsed_us"] = 100
+        fastest = select(p4, 2)
+        self.assertEqual([r["query_tile"] for r in fastest["frontier"]], [72, 48, 24])
+        self.assertEqual(fastest["selected"]["query_tile"], 72)
+        self.assertEqual(select(p4, 2, within_pct=1)["selected"]["query_tile"], 72)
+        for margin, tile in ((0, 48), (0.99, 48), (1, 24)):
+            plan = select(p4, 2, limit=276288, within_pct=margin)
+            self.assertEqual(plan["selected"]["query_tile"], tile)
+            self.assertEqual([r["query_tile"] for r in plan["frontier"]], [48, 24])
+        for margin in (-1, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "margin"):
+                select(p4, 2, within_pct=margin)
+
     def test_every_candidate_on_every_boot_must_be_comparable(self):
         for field, value in (
             ("visits", 2),
             ("read_us", 55),
             ("write_us", 3),
             ("elapsed_us", 0),
+            ("elapsed_us", -1),
+            ("elapsed_us", True),
         ):
             p4 = replay()
             p4["samples"][-1]["stages"]["query96"][field] = value

@@ -476,6 +476,10 @@ def main():
         help="limit --attention-plans to tiles within this scratch allocation",
     )
     parser.add_argument(
+        "--attention-within-pct", type=float, metavar="PCT",
+        help="pick the smallest exact plan within PCT of the fastest fitting median (default 0)",
+    )
+    parser.add_argument(
         "--html",
         type=Path,
         help="export an offline interactive phase and file I/O report",
@@ -505,6 +509,8 @@ def main():
         parser.error("expected a nonnegative scratch I/O limit")
     if args.attention_plans and not args.report.is_dir():
         parser.error("--attention-plans needs the raw attention capture directory")
+    if args.attention_within_pct is not None and not args.attention_plans:
+        parser.error("--attention-within-pct needs --attention-plans")
     if args.max_attention_scratch_bytes is not None and (
         not args.attention_plans or args.max_attention_scratch_bytes < 0
     ):
@@ -569,7 +575,9 @@ def main():
                         f"in round {boot} (limit {args.max_scratch_io_bytes} B)"
                     )
             if args.attention_plans:
-                plan = attention_plan.select(report, mode, args.max_attention_scratch_bytes)
+                plan = attention_plan.select(
+                    report, mode, args.max_attention_scratch_bytes, args.attention_within_pct or 0.0
+                )
                 attention_plan.display(plan)
                 plans.append(plan)
             if session:
