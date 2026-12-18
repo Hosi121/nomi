@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")
+idf_component_register(SRCS "main.c" INCLUDE_DIRS "." PRIV_REQUIRES esp_timer)
 if(CMAKE_BUILD_EARLY_EXPANSION)
     return()
 endif()
@@ -12,9 +12,13 @@ else()
     message(FATAL_ERROR "FP32 checks require esp32s3 or esp32p4")
 endif()
 set(out "${CMAKE_BINARY_DIR}/cargo")
+option(NOMI_FP32_RATES "Compare a register loop with the ordered projection on one and two cores" OFF)
+if(NOMI_FP32_RATES)
+    set(rate_args --features rates)
+endif()
 set(archive "${out}/${triple}/release/libnomi_fp32_checks.a")
 add_custom_target(build_checks
-    COMMAND cargo ${toolchain} build ${build_std} --locked --release --lib --manifest-path
+    COMMAND cargo ${toolchain} build ${build_std} --locked --release --lib ${rate_args} --manifest-path
         "${CMAKE_CURRENT_LIST_DIR}/../Cargo.toml" --target ${triple} --target-dir "${out}"
     BYPRODUCTS "${archive}" VERBATIM)
 add_prebuilt_library(fp32_checks_rust "${archive}")
@@ -27,6 +31,12 @@ if(IDF_TARGET STREQUAL "esp32p4")
     target_link_libraries(${COMPONENT_LIB} INTERFACE "${libgcc}")
 endif()
 target_link_libraries(${COMPONENT_LIB} INTERFACE fp32_checks_rust)
+if(NOMI_FP32_RATES)
+    # The Rust checks reference these timing helpers.
+    add_library(fp32_rates STATIC "rates.c" "registers.S")
+    target_link_libraries(fp32_rates PRIVATE idf::esp_timer idf::freertos)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE fp32_rates)
+endif()
 if(IDF_TARGET STREQUAL "esp32s3")
     add_library(fp32_s3_kernels STATIC "../../../esp-idf/isa/s3.S")
     target_link_libraries(${COMPONENT_LIB} INTERFACE fp32_s3_kernels)

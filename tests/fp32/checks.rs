@@ -10,6 +10,8 @@ use nomi::{
 mod bf16;
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 mod projections;
+#[cfg(feature = "rates")]
+mod rates;
 #[cfg(target_arch = "xtensa")]
 mod ratios;
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
@@ -325,6 +327,8 @@ pub extern "C" fn run_fp32_checks() {
     unsafe { fp32_checked(c"attention".as_ptr(), attention()) };
     unsafe { fp32_checked(c"in_place".as_ptr(), in_place()) };
     unsafe { fp32_checked(c"direct".as_ptr(), direct_scores()) };
+    #[cfg(feature = "rates")]
+    rates::run();
 }
 
 #[test]
