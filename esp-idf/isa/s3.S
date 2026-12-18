@@ -2155,7 +2155,7 @@ nomi_point8in nomi_point8in_partial8, 8
 s3_window3 nomi_window3_s1, 1
 s3_window3 nomi_window3_s2, 2
 
-// Keep the first maximal FP32 score. The row excludes padding keys.
+// Keep the first maximal FP32 score. a5 is the byte step between keys.
     .section .text.nomi_score_max, "ax", @progbits
     .p2align 2
     .global nomi_score_max
@@ -2164,7 +2164,7 @@ nomi_score_max:
     entry sp, 16
     wfr f0, a4
     loopnez a3, 1f
-    lsip f1, a2, 4
+    lsxp f1, a2, a5
     olt.s b0, f0, f1
     movt.s f0, f1, b0
 1:  rfr a2, f0
@@ -2188,7 +2188,7 @@ nomi_score_max:
 
 
 // a2 = scores (and weights), a3 = count, a4 = scale, a5 = scaled max,
-// a6 = sum, a7 = constants. Return the number of scores processed.
+// a6 = {sum, stride bytes}, a7 = constants. Return the number of keys processed.
     .section .text.nomi_exp_prefix, "ax", @progbits
     .p2align 2
     .global nomi_exp_prefix
@@ -2207,10 +2207,11 @@ nomi_exp_prefix:
     const.s f9, 1
     l32i a11, a7, 24
     l32i a12, a7, 28
+    l32i a14, a6, 4
     mov a8, a2
     mov a9, a2
     loopnez a3, .Lexp_done
-    lsip f10, a8, 4
+    lsxp f10, a8, a14
     mul.s f10, f10, f0
     sub.s f10, f10, f1
     rfr a10, f10
@@ -2257,12 +2258,12 @@ nomi_exp_prefix:
     add a10, a13, a10
     wfr f10, a10
 .Lexp_store:
-    ssip f10, a9, 4
+    ssxp f10, a9, a14
     add.s f2, f2, f10
 .Lexp_done:
     ssi f2, a6, 0
     sub a2, a9, a2
-    srli a2, a2, 2
+    quou a2, a2, a14
     retw
 .Lexp_tiny:
     // +0 is the maximum. A positive nonzero bit pattern, including

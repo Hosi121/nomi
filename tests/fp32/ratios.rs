@@ -9,6 +9,7 @@ fn scalar(x: f32, y: f32) -> f32 {
 #[inline(never)]
 pub(super) fn run() {
     score_reduction();
+    strided_scores();
     exponentials();
     bounded_division();
     assert!(normalize(&mut [], 1.));
@@ -137,6 +138,58 @@ fn score_reduction() {
     }
     assert_eq!(exp_shift(-80.), -115);
     unsafe { fp32_checked(c"shift".as_ptr(), count + 1) };
+}
+
+// Adjacent columns, padding and values beyond the first exception must
+// survive both the partial exponential pass and a complete normalization.
+#[inline(never)]
+fn strided_scores() {
+    use nomi_esp_kernels::softmax::{divide_bounded_strided, maximum_strided, prefix_strided};
+    let mut cases = 0;
+    for step in [1, 3, 8, 16, 24] {
+        for col in 0..step {
+            for stop in 0..=7 {
+                let mut scores = [101.; 24 * 8];
+                let mut expected = scores;
+                let mut sum = 0.;
+                for (i, x) in [-64., 0., -1., -0., -3., -17., -25.]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let idx = col + i * step;
+                    scores[idx] = if i == stop { -65. } else { x };
+                    expected[idx] = scores[idx];
+                    if i < stop {
+                        expected[idx] = libm::expf(x * 0.5);
+                        sum += expected[idx];
+                    }
+                }
+                let lane = &mut scores[col..7 * step];
+                let greatest = if stop == 1 { -0. } else { 0. };
+                check(
+                    c"stride_max",
+                    cases,
+                    0,
+                    greatest,
+                    maximum_strided(lane, step),
+                );
+                let (n, got) = prefix_strided(lane, step, 0.5, greatest);
+                assert_eq!(n, stop);
+                check(c"stride_sum", cases, n, sum, got);
+                if n == 7 {
+                    divide_bounded_strided(lane, step, sum);
+                    for x in expected[col..7 * step].iter_mut().step_by(step) {
+                        *x = scalar(*x, sum);
+                    }
+                }
+                for (i, (&x, &y)) in expected.iter().zip(&scores).enumerate() {
+                    check(c"stride_weights", cases, i, x, y);
+                }
+                cases += 1;
+            }
+        }
+    }
+    unsafe { fp32_checked(c"strided".as_ptr(), cases) }
 }
 
 /// Check the instructions executed by the S3, including the two exponent

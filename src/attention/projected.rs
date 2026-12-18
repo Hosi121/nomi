@@ -222,27 +222,32 @@ impl ProjectedHead {
 // For other scales compare the scaled values just as in ordinary attention.
 #[inline(always)]
 fn softmax_weights(row: &mut [f32], scale: f32, defer_scale: bool) -> (f32, bool) {
+    softmax_strided(row, 1, scale, defer_scale)
+}
+
+#[inline(always)]
+fn softmax_strided(row: &mut [f32], step: usize, scale: f32, defer_scale: bool) -> (f32, bool) {
     let mut max = f32::NEG_INFINITY;
     if defer_scale {
         if scale > 0. && scale.is_finite() {
             #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
             {
-                max = nomi_esp_kernels::softmax::maximum(row);
+                max = nomi_esp_kernels::softmax::maximum_strided(row, step);
             }
             #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
-            for &score in row.iter() {
+            for &score in row.iter().step_by(step) {
                 if score > max {
                     max = score;
                 }
             }
             max *= scale;
         } else {
-            for &score in row.iter() {
+            for &score in row.iter().step_by(step) {
                 max = max.max(score * scale);
             }
         }
     } else {
-        for score in row.iter_mut() {
+        for score in row.iter_mut().step_by(step) {
             *score *= scale;
             max = max.max(*score);
         }
@@ -251,20 +256,20 @@ fn softmax_weights(row: &mut [f32], scale: f32, defer_scale: bool) -> (f32, bool
     // the same ordered sum there, including underflow and exceptional inputs.
     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
     let (done, mut sum) = if defer_scale {
-        nomi_esp_kernels::softmax::prefix(row, scale, max)
+        nomi_esp_kernels::softmax::prefix_strided(row, step, scale, max)
     } else {
         (0, 0.)
     };
     #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
     let (done, mut sum) = (0, 0.);
-    for score in &mut row[done..] {
+    for score in row.iter_mut().step_by(step).skip(done) {
         let scaled = if defer_scale { *score * scale } else { *score };
         *score = softmax_exp(scaled - max);
         sum += *score;
     }
     (
         sum,
-        done == row.len() && (1.0..=16_777_216.0).contains(&sum),
+        done == row.len().div_ceil(step) && (1.0..=16_777_216.0).contains(&sum),
     )
 }
 
