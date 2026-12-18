@@ -8,6 +8,9 @@ const HEAD: usize = 64;
 // (Position strip, queries per tile). QK projects over the padded key
 // stride, while the value projection runs over the query tile itself.
 fn layout(io: &impl ModelIo) -> (usize, usize) {
+    if let Some(tile) = ProjectedHead::preferred_tile_64() {
+        return (if super::s3_layout(io) { 8 } else { 6 }, tile);
+    }
     let large = io.external_ram_bytes() >= 16 << 20;
     let tile = if large { 56 } else { 16 };
     if super::s3_layout(io) {
@@ -15,7 +18,7 @@ fn layout(io: &impl ModelIo) -> (usize, usize) {
     }
     // Each P4 worker consumes 12 queries in two complete six-position
     // strips. Use the same layout when the encoder keeps only one head.
-    if !cfg!(target_arch = "riscv32") || conv::pointwise_row_group(HEAD, 12) == 4 {
+    if !cfg!(target_arch = "riscv32") {
         return (6, 24);
     }
     (14, tile)

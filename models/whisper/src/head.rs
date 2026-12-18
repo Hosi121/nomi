@@ -9,10 +9,10 @@ use nomi::{
 };
 use nomi_model_io::{Error, FeatureValues};
 
-// The full 1,500 keys already fill P4 six-position strips. The S3
-// padded keys never enter softmax. Keep the fallback path compact.
-const P4: bool = nomi::conv::pointwise_row_group(HEAD, POSITIONS) == 4;
-pub(super) const KEY_STRIDE: usize = if POINTWISE_FMA || P4 {
+// 1,500 fills complete P4 strips and is divisible by four on S3.
+// Keep matching Q and K strides so neither needs a padded copy.
+const TILE: Option<usize> = ProjectedHead::preferred_tile_64();
+pub(super) const KEY_STRIDE: usize = if POINTWISE_FMA || TILE.is_some() {
     POSITIONS
 } else if cfg!(target_arch = "xtensa") {
     POSITIONS.next_multiple_of(8)
@@ -41,13 +41,7 @@ pub(super) fn run(
         q_stride: POSITIONS,
         k_stride: KEY_STRIDE,
         out_stride: POSITIONS,
-        tile: if P4 {
-            72
-        } else if cfg!(target_arch = "xtensa") {
-            16
-        } else {
-            56
-        },
+        tile: TILE.unwrap_or(if cfg!(target_arch = "xtensa") { 16 } else { 56 }),
     };
     let mut scratch = FeatureValues::zeros(shape.scratch_elements().map_err(|_| Error::Shape)?)?;
     shape

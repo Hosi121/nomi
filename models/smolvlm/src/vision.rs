@@ -18,7 +18,8 @@ pub(super) enum DownLayout {
 }
 
 fn query_tile(n: usize) -> usize {
-    n.min(if cfg!(target_arch = "xtensa") { 16 } else { 56 })
+    let fallback = if cfg!(target_arch = "xtensa") { 16 } else { 56 };
+    n.min(attention::ProjectedHead::preferred_tile_64().unwrap_or(fallback))
 }
 
 struct Vision<'a, I> {

@@ -36,6 +36,23 @@ fn size(a: usize, b: usize) -> Result<usize, Error> {
 }
 
 impl ProjectedHead {
+    /// Preferred number of queries per two-worker wave for a 64 by 64
+    /// head on this target. S3 needs equal Q/K strides divisible by four
+    /// and aligned inputs. P4 accepts compact rows of at least six keys
+    /// or a stride padded to the next full six-key strip. Other layouts
+    /// can still use this tile with the ordinary projection path.
+    pub const fn preferred_tile_64() -> Option<usize> {
+        if conv::POINTWISE_FMA {
+            None
+        } else if cfg!(all(feature = "esp32s3-fp", target_arch = "xtensa")) {
+            Some(16)
+        } else if cfg!(all(feature = "esp32p4-fp", target_arch = "riscv32")) {
+            Some(24)
+        } else {
+            None
+        }
+    }
+
     /// Number of scratch FP32 elements for this target. Direct projections
     /// reuse one key-major matrix for both scores and probabilities.
     pub fn scratch_elements(self) -> Result<usize, Error> {
