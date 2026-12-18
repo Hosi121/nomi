@@ -190,8 +190,16 @@ ESPDet-Pico 224 の猫検出では、固定入力で [150,528 B 以下の候補�
 
 ### 保存した特徴量を使う場合
 
-[EfficientSAM-Ti の 3 件一括](../models/README.md#run-a-batch-from-a-saved-embedding) は保存済みの 256 辺の画像特徴から始める。
-`0e0e2d7` で `NOMI_MODELS=sam,promptsam` を使用。9 枚のマスクと品質スコアを含む 16,236 B が一致し、3 起動の中央値は S3 で 5.989 秒、P4 で 3.209 秒だった。初回の画像エンコード時間は含まない。
+[EfficientSAM-Ti の 3 件一括](../models/README.md#run-a-batch-from-a-saved-embedding) は、160×90 の写真を 256×256 でエンコードした保存済みの特徴から始める。初回の画像エンコード時間は含まない。
+`NOMI_MODELS=sam,promptsam` を使い、短い Attention をヘッドごとに並列化した。P4 では 33 個のトークンを 6 個単位で扱い、パディング込みの処理幅を 42 から 36 に減らした。
+
+| 3 件分の中央値 | [変更前](https://github.com/Hosi121/nomi/tree/dced40b7bcc7b4be1af0b26a7cd566183b3008d2) | [変更後](https://github.com/Hosi121/nomi/tree/bb8b0964a054643c970ea6334e450b834bcf9459) | 短縮率 |
+| --- | ---: | ---: | ---: |
+| S3 | 5.989 秒 | 5.664 秒 | 5.43% |
+| P4 | 2.965 秒 | 2.830 秒 | 4.56% |
+
+各構成で 3 回ずつ起動し、全 12 回で 9 枚のマスクと品質スコアの 16,236 B がホストと一致した。Rust ヒープのピークは 2,651,784 B、モデルの読み出しは 15,680,416 B で変わらなかった。
+追加で先頭の 1 件、先頭の 2 件、3 件に先頭の 2 件を続けた 5 件を各 1 回ずつ比較した。全条件で出力が一致し、短縮率は S3 で 3.3〜6.4%、P4 で 4.9〜9.4% だった。
 
 [SmolVLM の比較手順](../models/README.md#compare-direct-and-cached-captions) では、同じモデル、画像、質問を使い、RGB 入力の処理と保存した画像特徴からの回答を区別する。
 初回の特徴量作成を含む時間は [工程別計測](profile-sd.ja.md) で確認する。
