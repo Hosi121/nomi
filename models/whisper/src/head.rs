@@ -1,6 +1,7 @@
 //! Full 1,500-position encoder self-attention. The self-K spool supplies
 //! padding lanes for projection only; softmax sees exactly the recorded keys.
 use crate::{HEAD, POSITIONS};
+#[cfg(test)]
 use alloc::{vec, vec::Vec};
 use nomi::{
     attention::ProjectedHead,
@@ -8,23 +9,29 @@ use nomi::{
 };
 use nomi_model_io::{Error, FeatureValues};
 
-// 1,512 is divisible by both S3's 8-wide and P4's 14-wide pointwise kernel.
-pub(super) const KEY_STRIDE: usize = if POINTWISE_FMA {
+// The full 1,500 keys already fill P4 six-position strips. The S3
+// padded keys never enter softmax. Keep the fallback path compact.
+const P4: bool = nomi::conv::pointwise_row_group(HEAD, POSITIONS) == 4;
+pub(super) const KEY_STRIDE: usize = if POINTWISE_FMA || P4 {
     POSITIONS
+} else if cfg!(target_arch = "xtensa") {
+    POSITIONS.next_multiple_of(8)
 } else {
     POSITIONS.next_multiple_of(56)
 };
 
 pub(super) fn run(
-    q: &[f32],
+    q: &mut [f32],
     k: &[f32],
     v: &[f32],
     planes: &dyn PlaneExecutor,
-) -> Result<Vec<f32>, Error> {
+) -> Result<(), Error> {
     if POINTWISE_FMA {
         // The trained attention keeps its separate multiply and add when an
         // independent layer requests fused pointwise convolution.
-        return crate::transformer::attend(q, k, v, planes);
+        let out = crate::transformer::attend(q, k, v, planes)?;
+        q.copy_from_slice(&out);
+        return Ok(());
     }
     let shape = ProjectedHead {
         queries: POSITIONS,
@@ -34,14 +41,19 @@ pub(super) fn run(
         q_stride: POSITIONS,
         k_stride: KEY_STRIDE,
         out_stride: POSITIONS,
-        tile: if cfg!(target_arch = "xtensa") { 16 } else { 56 },
+        tile: if P4 {
+            72
+        } else if cfg!(target_arch = "xtensa") {
+            16
+        } else {
+            56
+        },
     };
     let mut scratch = FeatureValues::zeros(shape.scratch_elements().map_err(|_| Error::Shape)?)?;
-    let mut out = vec![0.; HEAD * POSITIONS];
     shape
-        .run([q, k, v], &mut out, &mut scratch, 0.125, planes)
+        .run_in_place([k, v], q, &mut scratch, 0.125, planes)
         .map_err(|_| Error::Shape)?;
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -81,7 +93,8 @@ mod tests {
         {
             row[..POSITIONS].copy_from_slice(values);
         }
-        let actual = run(&q, &padded_k, &v, &SerialPlanes).unwrap();
+        let mut actual = q;
+        run(&mut actual, &padded_k, &v, &SerialPlanes).unwrap();
         assert!(
             actual
                 .iter()

@@ -114,11 +114,11 @@ fn encoder_attention(
     io.phase(c"encoder_attention");
     let mut all = vec![0.; POSITIONS * D];
     for h in 0..HEADS {
-        let q = read_head(io, 3, 0, h, POSITIONS)?;
+        let mut q = read_head(io, 3, 0, h, POSITIONS)?;
         let k = read_head(io, 4, 0, h, crate::head::KEY_STRIDE)?;
         let v = read_head(io, 5, 0, h, POSITIONS)?;
-        let result = crate::head::run(&q, &k, &v, io.planes())?;
-        for (channel, plane) in result.chunks_exact(POSITIONS).enumerate() {
+        crate::head::run(&mut q, &k, &v, io.planes())?;
+        for (channel, plane) in q.chunks_exact(POSITIONS).enumerate() {
             for (row, &val) in all.chunks_exact_mut(D).zip(plane) {
                 row[h * HEAD + channel] = val;
             }
