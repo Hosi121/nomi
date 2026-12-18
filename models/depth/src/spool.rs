@@ -213,9 +213,8 @@ impl<I: ModelIo> Model<'_, I> {
         for rows in bands(shape.height) {
             let needed = predict.input_rows(shape, rows.clone())?;
             let resized = hidden.resize(self.io, &resize, needed, shape.width)?;
-            let mut band = predict.band(self.io, shape, rows.clone(), &resized)?;
+            let band = predict.relu_band(self.io, shape, rows.clone(), &resized)?;
             drop(resized);
-            band.relu();
             let result = project.point(self.io, &band)?;
             depth.data[rows.start * shape.width..rows.end * shape.width]
                 .copy_from_slice(&result.data);

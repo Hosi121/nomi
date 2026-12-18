@@ -322,8 +322,7 @@ impl<I: ModelIo> Model<'_, I> {
                 resize.fill_band(io, &src, needed.start, new, &mut raw.data);
                 Ok(raw)
             })?;
-            let mut hidden = predict.band(io, high, rows.clone(), &input)?;
-            hidden.relu();
+            let hidden = predict.relu_band(io, high, rows.clone(), &input)?;
             let dst = &mut depth.data[rows.start * high.width..rows.end * high.width];
             output
                 .layer(hidden.image)?

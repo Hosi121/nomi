@@ -93,6 +93,42 @@ impl Filter {
             .map_err(|_| Error::Shape)
     }
 
+    // Only the final 3×3 prediction is immediately rectified. In particular,
+    // a residual branch must still produce its signed convolution output.
+    pub(super) fn run_relu_band(
+        &self,
+        io: &impl ModelIo,
+        image: Image,
+        rows: Range<usize>,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        if let Some(plan) = self.layer(image)?.relu_band(input, rows.clone())
+            && let Ok(mut scratch) = super::FeatureValues::zeros(plan.scratch_elements())
+        {
+            return plan
+                .run(output, &mut scratch, io.planes())
+                .map_err(|_| Error::Shape);
+        }
+        self.run_band(io, image, rows, input, output)?;
+        for v in output {
+            *v = v.max(0.);
+        }
+        Ok(())
+    }
+
+    pub(super) fn relu_band(
+        &self,
+        io: &impl ModelIo,
+        full: Image,
+        rows: Range<usize>,
+        input: &Map,
+    ) -> Result<Map> {
+        let mut output = Map::new(self.bias.len(), rows.len(), full.width)?;
+        self.run_relu_band(io, full, rows, &input.data, &mut output.data)?;
+        Ok(output)
+    }
+
     pub(super) fn band(
         &self,
         io: &impl ModelIo,
@@ -198,10 +234,7 @@ impl<I: ModelIo> Model<'_, I> {
             let src = &mut input[..needed.len() * w * 32];
             resize.fill_band(self.io, &head, 0, needed, src);
             let band = &mut hidden[..rows.len() * w * 32];
-            predict.run_band(self.io, shape, rows.clone(), src, band)?;
-            for v in band.iter_mut() {
-                *v = v.max(0.0);
-            }
+            predict.run_relu_band(self.io, shape, rows.clone(), src, band)?;
             let dst = &mut depth.data[rows.start * w..rows.end * w];
             project
                 .layer(Image {
