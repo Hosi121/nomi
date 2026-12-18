@@ -283,24 +283,14 @@ impl<I: ModelIo> Model<'_, I> {
 
     fn scaled_residual(&mut self, x: &mut Map, increment: Map) -> Result<()> {
         let scale = self.vector(EMBED)?;
-        let n = x.image.width;
-        for ((dst, src), scale) in x
-            .data
-            .chunks_exact_mut(n)
-            .zip(increment.data.chunks_exact(n))
-            .zip(scale)
-        {
-            for (v, &delta) in dst.iter_mut().zip(src) {
-                *v += delta * scale;
-            }
-        }
+        x.add_scaled_tile(self.io, 0, x.image.width, &increment.data, &scale);
         Ok(())
     }
 
     fn transformer(&mut self, x: &mut Map, tokens: usize) -> Result<()> {
         self.io.phase(c"projection");
         let n = x.image.width;
-        let norm = self.norm_params()?.apply(x)?;
+        let norm = self.norm_params()?.apply(self.io, x)?;
         let q = self.point(&norm, EMBED)?;
         let k = self.point(&norm, EMBED)?;
         let mut v = self.point(&norm, EMBED)?;
@@ -313,7 +303,7 @@ impl<I: ModelIo> Model<'_, I> {
         drop(attended);
         self.scaled_residual(x, projected)?;
         self.io.phase(c"feed_forward");
-        let norm = self.norm_params()?.apply(x)?;
+        let norm = self.norm_params()?.apply(self.io, x)?;
         let mut mlp = self.point(&norm, EMBED * 4)?;
         drop(norm);
         gelu(self.io, &mut mlp.data);
@@ -389,7 +379,7 @@ impl<I: ModelIo> Model<'_, I> {
             }
             if layer % 3 == 0 {
                 self.io.phase(c"skip");
-                let mut patch = norm.apply_range(&x, 1..1 + h * w)?;
+                let mut patch = norm.apply_range(self.io, &x, 1..1 + h * w)?;
                 patch.image.height = h;
                 patch.image.width = w;
                 if layer == LAYERS {
@@ -447,26 +437,69 @@ struct Norm {
 }
 
 impl Norm {
-    fn apply(&self, x: &Map) -> Result<Map> {
-        self.apply_range(x, 0..x.image.width)
+    fn apply(&self, io: &impl ModelIo, x: &Map) -> Result<Map> {
+        self.apply_range(io, x, 0..x.image.width)
     }
 
-    fn apply_range(&self, x: &Map, tokens: core::ops::Range<usize>) -> Result<Map> {
+    fn apply_range(
+        &self,
+        io: &impl ModelIo,
+        x: &Map,
+        tokens: core::ops::Range<usize>,
+    ) -> Result<Map> {
         let mut y = Map::new(EMBED, 1, tokens.len())?;
-        self.fill(x, tokens, &mut y.data);
+        self.fill(io, x, tokens, &mut y.data);
         Ok(y)
     }
 
-    fn fill(&self, x: &Map, tokens: core::ops::Range<usize>, out: &mut [f32]) {
+    fn fill(&self, io: &impl ModelIo, x: &Map, tokens: core::ops::Range<usize>, out: &mut [f32]) {
         let n = tokens.len();
-        for (token, source) in tokens.enumerate() {
-            let values = || x.data[source..].iter().step_by(x.image.width).copied();
-            let mean = values().sum::<f32>() / EMBED as f32;
-            let variance = values().map(|v| (v - mean) * (v - mean)).sum::<f32>() / EMBED as f32;
-            let inv = 1.0 / libm::sqrtf(variance + 1e-6);
-            for (c, v) in values().enumerate() {
-                out[c * n + token] = (v - mean) * inv * self.weight[c] + self.bias[c];
+        let pitch = x.image.width;
+        let executor = io.planes();
+        // The first two destination channels hold the statistics until all
+        // other channels have used them. Visit adjacent tokens together and
+        // reduce across channels in their original order for each token.
+        let (means, rest) = out.split_at_mut(n);
+        let (inv, features) = rest.split_at_mut(n);
+        executor.for_ranges(means, EMBED * n, &mut || {}, &|first, mean| {
+            mean.fill(-0.);
+            let at = tokens.start + first;
+            for row in x.data.chunks_exact(pitch) {
+                for (s, &v) in mean.iter_mut().zip(&row[at..]) {
+                    *s += v;
+                }
             }
+            for s in mean {
+                *s /= EMBED as f32;
+            }
+        });
+        executor.for_ranges(inv, 2 * EMBED * n, &mut || {}, &|first, variance| {
+            variance.fill(-0.);
+            let at = tokens.start + first;
+            for row in x.data.chunks_exact(pitch) {
+                for ((s, &v), &m) in variance.iter_mut().zip(&row[at..]).zip(&means[first..]) {
+                    let d = v - m;
+                    *s += d * d;
+                }
+            }
+            for s in variance {
+                *s = 1.0 / libm::sqrtf(*s / EMBED as f32 + 1e-6);
+            }
+        });
+        let normalize = |c: usize, v: f32, mean: f32, scale: f32| {
+            (v - mean) * scale * self.weight[c] + self.bias[c]
+        };
+        executor.for_each(features, n, n * 2, &mut || {}, &|i, dst| {
+            let c = i + 2;
+            let src = &x.data[c * pitch + tokens.start..][..n];
+            for (((y, &v), &m), &s) in dst.iter_mut().zip(src).zip(means.iter()).zip(inv.iter()) {
+                *y = normalize(c, v, m, s);
+            }
+        });
+        for (i, token) in tokens.enumerate() {
+            let (m, s) = (means[i], inv[i]);
+            means[i] = normalize(0, x.data[token], m, s);
+            inv[i] = normalize(1, x.data[pitch + token], m, s);
         }
     }
 }
@@ -640,5 +673,46 @@ impl ModelIo for TestIo {
     }
     fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<()> {
         Err(Error::Io)
+    }
+}
+
+#[test]
+fn channel_sweeps_match_per_token_normalization_and_scaled_residuals() {
+    let mut x = Map::new(EMBED, 1, 1370).unwrap();
+    let pitch = x.image.width;
+    for (i, v) in x.data.iter_mut().enumerate() {
+        *v = match i % pitch {
+            0 => -0.0,
+            63 => 1.5,
+            _ => ((i * 17 + i / 29) % 743) as f32 / 113.0 - 3.0,
+        };
+    }
+    let norm = Norm {
+        weight: (0..EMBED).map(|i| i as f32 / 127. - 1.).collect(),
+        bias: (0..EMBED).map(|i| (i % 13) as f32 / 7.).collect(),
+    };
+    let io = TestIo(8);
+    let mut expected = x.data.to_vec();
+    for tokens in [0..1, 1..65, 1344..1370, 0..1370] {
+        let n = tokens.len();
+        let y = norm.apply_range(&io, &x, tokens.clone()).unwrap();
+        for (i, token) in tokens.clone().enumerate() {
+            let values = || x.data[token..].iter().step_by(pitch).copied();
+            let mean = values().sum::<f32>() / EMBED as f32;
+            let variance = values().map(|v| (v - mean) * (v - mean)).sum::<f32>() / EMBED as f32;
+            let inv = 1.0 / libm::sqrtf(variance + 1e-6);
+            for (c, v) in values().enumerate() {
+                let value = (v - mean) * inv * norm.weight[c] + norm.bias[c];
+                assert_eq!(y.data[c * n + i].to_bits(), value.to_bits());
+                expected[c * pitch + token] += value * norm.weight[c];
+            }
+        }
+        x.add_scaled_tile(&io, tokens.start, n, &y.data, &norm.weight);
+        assert!(
+            x.data
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 }

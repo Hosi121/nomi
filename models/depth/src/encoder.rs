@@ -108,7 +108,7 @@ impl<I: ModelIo> Model<'_, I> {
         let n = x.image.width;
         self.io.phase(c"projection");
         let attended = {
-            let mut norm = self.norm_params()?.apply(x)?;
+            let mut norm = self.norm_params()?.apply(self.io, x)?;
             let tables = [self.projection()?, self.projection()?, self.projection()?];
             let mut result = Map::new(EMBED, 1, n)?;
             for head in 0..EMBED / HEAD {
@@ -147,14 +147,14 @@ impl<I: ModelIo> Model<'_, I> {
             // After attention, normalization, GELU, and both residuals are token-local.
             self.pos = weights;
             let len = (n - first).min(MLP_TOKENS);
-            let inputs = norm.apply_range(x, first..first + len)?;
+            let inputs = norm.apply_range(self.io, x, first..first + len)?;
             let mut hidden = self.point(&inputs, EMBED * 4)?;
             drop(inputs);
             gelu(self.io, &mut hidden.data);
             let delta = self.point(&hidden, EMBED)?;
             drop(hidden);
             let scales = self.vector(EMBED)?;
-            x.add_scaled_tile(first, len, &delta.data, &scales);
+            x.add_scaled_tile(self.io, first, len, &delta.data, &scales);
         }
         Ok(())
     }
@@ -176,27 +176,37 @@ impl<I: ModelIo> Model<'_, I> {
             let len = (n - first).min(TOKENS);
             let narrow = &mut narrow[..EMBED * len];
             let wide = &mut wide[..4 * EMBED * len];
-            norm.fill(x, first..first + len, narrow);
+            norm.fill(self.io, x, first..first + len, narrow);
             expand.project(self.io, narrow, len, wide)?;
             gelu(self.io, wide);
             contract.project(self.io, wide, len, narrow)?;
-            x.add_scaled_tile(first, len, narrow, &scales);
+            x.add_scaled_tile(self.io, first, len, narrow, &scales);
         }
         Ok(())
     }
 }
 
 impl Map {
-    fn add_scaled_tile(&mut self, first: usize, len: usize, delta: &[f32], scales: &[f32]) {
-        for ((dst, src), &scale) in self
-            .data
-            .chunks_exact_mut(self.image.width)
-            .zip(delta.chunks_exact(len))
-            .zip(scales)
-        {
-            for (v, &d) in dst[first..][..len].iter_mut().zip(src) {
-                *v += d * scale;
-            }
-        }
+    pub(super) fn add_scaled_tile(
+        &mut self,
+        io: &impl ModelIo,
+        first: usize,
+        len: usize,
+        delta: &[f32],
+        scales: &[f32],
+    ) {
+        io.planes().for_each(
+            &mut self.data,
+            self.image.width,
+            len,
+            &mut || {},
+            &|c, dst| {
+                let src = &delta[c * len..][..len];
+                let scale = scales[c];
+                for (v, &d) in dst[first..][..len].iter_mut().zip(src) {
+                    *v += d * scale;
+                }
+            },
+        );
     }
 }
