@@ -19,12 +19,18 @@ add_custom_target(build_checks
     BYPRODUCTS "${archive}" VERBATIM)
 add_prebuilt_library(fp32_checks_rust "${archive}")
 add_dependencies(fp32_checks_rust build_checks)
+if(IDF_TARGET STREQUAL "esp32p4")
+    # Resolve integer builtins with the target ABI before scanning the
+    # soft-float fallback objects in the Rust static archive.
+    execute_process(COMMAND "${CMAKE_C_COMPILER}" -march=rv32imafc -mabi=ilp32f -print-libgcc-file-name
+        OUTPUT_VARIABLE libgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "${libgcc}")
+endif()
 target_link_libraries(${COMPONENT_LIB} INTERFACE fp32_checks_rust)
 if(IDF_TARGET STREQUAL "esp32s3")
     add_library(fp32_s3_kernels STATIC "../../../esp-idf/isa/s3.S")
     target_link_libraries(${COMPONENT_LIB} INTERFACE fp32_s3_kernels)
 else()
-    execute_process(COMMAND "${CMAKE_C_COMPILER}" -march=rv32imafc -mabi=ilp32f -print-libgcc-file-name
-        OUTPUT_VARIABLE libgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    target_link_libraries(${COMPONENT_LIB} INTERFACE "${libgcc}")
+    add_library(fp32_p4_kernels STATIC "../../../esp-idf/isa/p4.S")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE fp32_p4_kernels)
 endif()

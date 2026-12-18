@@ -12,6 +12,8 @@ mod bf16;
 mod projections;
 #[cfg(target_arch = "xtensa")]
 mod ratios;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+mod relu;
 mod spatial;
 
 #[cfg(not(test))]
@@ -272,6 +274,10 @@ pub extern "C" fn run_fp32_checks() {
     ratios::run();
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     projections::run();
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    unsafe {
+        fp32_checked(c"relu".as_ptr(), relu::run())
+    };
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
     unsafe { fp32_checked(c"sparse".as_ptr(), spatial::sparse()) };
     unsafe { fp32_checked(c"bf16".as_ptr(), bf16::run()) };

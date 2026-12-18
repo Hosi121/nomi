@@ -2755,3 +2755,79 @@ nomi_key_upper:
     esp.movx.r.xacc.l a0
     ret
     .size nomi_key_upper, .-nomi_key_upper
+
+// Max of eight signed 288-tap dots shifted once after the final MAC.
+// Use the same 36 groups of eight coefficients as the S3 kernel.
+
+    .section .text.nomi_screen8, "ax", @progbits
+    .p2align 2
+    .global nomi_screen8
+    .type nomi_screen8, @function
+nomi_screen8:
+    esp.zero.qacc
+    li a3, 35
+    esp.vld.128.ip q5, a0, 16
+    esp.vld.128.ip q6, a0, 16
+    nomi_proj16_first esp, a1, a0
+    esp.lp.setup 0, a3, 2f
+    nomi_proj16_next esp, a1, a0
+    nomi_proj16_last esp, a0
+    li a5, 24
+    esp.srcmb.s16.qacc q0, a5, 1
+    esp.max.s16.a q0, a0
+    ret
+    .size nomi_screen8, .-nomi_screen8
+
+    .option push
+    .option arch,+f
+    .section .text.nomi_pack8, "ax", @progbits
+    .p2align 2
+    .global nomi_pack8
+    .type nomi_pack8, @function
+nomi_pack8:
+    fmv.w.x f10,a3
+    li t1,288
+1:
+    .irp i,0,1,2,3,4,5,6,7
+        flw f\i,4*\i(a1)
+        fmul.s f\i,f\i,f10
+        fcvt.w.s t0,f\i,rtz
+        sh t0,2*\i(a0)
+    .endr
+    add a1,a1,a2
+    addi a0,a0,16
+    addi t1,t1,-1
+    bnez t1,1b
+    ret
+    .size nomi_pack8, .-nomi_pack8
+
+    // Uncertain strips need the original separately rounded FP32
+    // products and additions, with bias as the initial accumulator.
+    .section .text.nomi_active8, "ax", @progbits
+    .p2align 2
+    .global nomi_active8
+    .type nomi_active8, @function
+nomi_active8:
+    .irp i,0,1,2,3,4,5,6,7
+        fmv.w.x f\i,a4
+    .endr
+    li t1,72
+1:
+    .irp k,0,1,2,3
+        flw f10,4*\k(a2)
+        .irp i,0,1,2,3,4,5,6,7
+            flw f11,4*\i(a1)
+            fmul.s f11,f11,f10
+            fadd.s f\i,f\i,f11
+        .endr
+        add a1,a1,a3
+    .endr
+    addi a2,a2,16
+    addi t1,t1,-1
+    bnez t1,1b
+    .irp i,0,1,2,3,4,5,6,7
+        fsw f\i,4*\i(a0)
+    .endr
+    ret
+    .size nomi_active8, .-nomi_active8
+    .option pop

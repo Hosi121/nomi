@@ -4,6 +4,8 @@
 
 #[cfg(target_arch = "xtensa")]
 pub mod division;
+#[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
+pub mod relu;
 #[cfg(target_arch = "xtensa")]
 pub mod softmax;
 

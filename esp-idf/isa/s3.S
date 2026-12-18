@@ -2442,3 +2442,62 @@ nomi_bf16_pair:
     retw
     .size nomi_bf16_pair, .-nomi_bf16_pair
 .purgem ziprow
+
+// Evaluate the sign bound for eight adjacent 3x3 convolutions.
+// The FP32 patch and scale are already checked by ReluBand.
+
+    .section .text.nomi_pack8, "ax", @progbits
+    .p2align 2
+    .global nomi_pack8
+    .type nomi_pack8, @function
+nomi_pack8:
+    entry sp, 16
+    wfr f8, a5
+    addi a4, a4, -16
+    movi a6, 288
+    loop a6, 1f
+    ee.ldf.128.ip f3, f2, f1, f0, a3, 16
+    ee.ldf.128.xp f7, f6, f5, f4, a3, a4
+    .irp i, 0, 1, 2, 3, 4, 5, 6, 7
+        mul.s f\i, f\i, f8
+    .endr
+    .irp i, 0, 1, 2, 3
+        trunc.s a7, f\i, 0
+        s16i a7, a2, 2*\i
+    .endr
+    .irp i, 4, 5, 6, 7
+        trunc.s a8, f\i, 0
+        s16i a8, a2, 2*\i
+    .endr
+    addi a2, a2, 16
+1:  retw
+    .size nomi_pack8, .-nomi_pack8
+
+    // 36 groups of 8 taps, shifted once after the last MAC.
+    .section .text.nomi_screen8, "ax", @progbits
+    .p2align 2
+    .global nomi_screen8
+    .type nomi_screen8, @function
+nomi_screen8:
+    entry sp, 32
+    mov.n a4, a2
+    movi.n a7, 35
+    movi.n a8, 24
+    ee.zero.qacc
+    ee.vld.128.ip q5, a4, 16
+    ee.vld.128.ip q6, a4, 16
+    nomi_proj16_first ee, a3, a4
+    loop a7, .Lscreen_end
+    nomi_proj16_next ee, a3, a4
+.Lscreen_end:
+    nomi_proj16_last ee, a4
+    ee.srcmb.s16.qacc q0, a8, 0
+    mov.n a6, sp
+    ee.vst.128.ip q0, a6, 0
+    l16si a2, sp, 0
+    .irp off,2,4,6,8,10,12,14
+    l16si a5, sp, \off
+    max a2, a2, a5
+    .endr
+    retw
+    .size nomi_screen8, .-nomi_screen8
