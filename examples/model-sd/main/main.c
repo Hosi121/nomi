@@ -123,6 +123,11 @@ static FILE *open_file(unsigned id) {
         char path[32];
         file_path(id, path);
         files[id] = fopen(path, (id < 2 || id == CACHE_FILE) ? "rb" : "w+b");
+#if CONFIG_IDF_TARGET_ESP32P4
+        // Buffer the weight stream by one SD sector. If newlib declines
+        // the allocation, the normal stdio buffering is still usable.
+        if (id == 0 && files[id]) setvbuf(files[id], NULL, _IOFBF, 512);
+#endif
     }
     return files[id];
 }
