@@ -148,7 +148,12 @@ fn normalize<const PITCH: usize>(scores: &mut [f32], keys: usize, count: usize, 
 }
 
 #[cfg(target_arch = "xtensa")]
-fn normalize<const PITCH: usize>(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
+pub(in crate::attention) fn normalize<const PITCH: usize>(
+    scores: &mut [f32],
+    keys: usize,
+    count: usize,
+    scale: f32,
+) {
     for j in 0..count {
         let column = &mut scores[j..keys * PITCH];
         let (sum, bounded) = super::softmax_strided(column, PITCH, scale, true);

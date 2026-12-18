@@ -417,21 +417,15 @@ fn parallel_attention_covers_partial_query_tiles_and_odd_work_groups() {
             job: &PlaneJob<'_>,
         ) {
             checkpoint();
-            let (first, second) = dst.split_at_mut(plane);
-            std::thread::scope(|scope| {
-                if !second.is_empty() {
-                    scope.spawn(|| job(1, second));
-                }
-                job(0, first);
-            });
+            common::TwoThreads.for_each(dst, plane, 0, &mut || {}, job);
         }
     }
-    for heads in 1..=3 {
+    for (heads, keys) in [(1, 7), (2, 7), (2, 16), (2, 17), (3, 7), (8, 11)] {
         for queries in [1, 4, 5, 7, 28, 33, 37] {
             let shape = Shape {
                 heads,
                 queries,
-                keys: 7,
+                keys,
                 depth: 3,
                 channels: 5,
             };
@@ -453,23 +447,31 @@ fn parallel_attention_covers_partial_query_tiles_and_odd_work_groups() {
                 .unwrap();
             let need = shape.scratch_elements(&Two).unwrap();
             let mut storage = vec![f32::INFINITY; need + 2];
-            assert_eq!(
-                shape.run_scheduled(
-                    qkv,
-                    &mut actual,
-                    &mut storage[1..need],
-                    0.3,
-                    &Two,
-                    &mut || {}
-                ),
-                Err(Error::ScratchTooSmall { required: need })
-            );
+            assert_eq!(need == 0, heads % 2 == 0 && keys <= 16);
+            if need > 0 {
+                assert_eq!(
+                    shape.run_scheduled(
+                        qkv,
+                        &mut actual,
+                        &mut storage[1..need],
+                        0.3,
+                        &Two,
+                        &mut || {}
+                    ),
+                    Err(Error::ScratchTooSmall { required: need })
+                );
+            } else {
+                assert_eq!(
+                    shape.run_scheduled(qkv, &mut actual[1..], &mut [], 0.3, &Two, &mut || {}),
+                    Err(Error::Length)
+                );
+            }
             let caller = std::thread::current().id();
             shape
                 .run_scheduled(
                     qkv,
                     &mut actual,
-                    &mut storage[1..=need],
+                    &mut storage[1..1 + need],
                     0.3,
                     &Two,
                     &mut || {

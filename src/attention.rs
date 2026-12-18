@@ -13,6 +13,8 @@ pub const QUERY_TILE: usize = 4;
 // Each worker reuses one score tile for up to four consecutive query tiles
 // before joining. Thus a synchronization never requires all logits or outputs.
 const TILES_PER_JOB: usize = 4;
+// A worker can keep this many score rows in 256 bytes on its stack.
+const SHORT_KEYS: usize = 16;
 
 /// Q and K are [heads, depth, positions], V and output are [heads, channels, positions].
 #[derive(Clone, Copy)]
@@ -43,55 +45,103 @@ impl Head<'_> {
     ) {
         let n = (self.queries - first).min(QUERY_TILE);
         rows.fill([0.; QUERY_TILE]);
-        for (qr, kr) in self
+        // Reuse each score load for two consecutive depth terms. Each
+        // lane still accumulates in depth order, including an odd tail.
+        let query = |row: &[f32]| {
+            let mut q = [0.; QUERY_TILE];
+            q[..n].copy_from_slice(&row[first..first + n]);
+            q
+        };
+        let mut planes = self
             .q
             .chunks_exact(self.queries)
-            .zip(self.k.chunks_exact(self.keys))
-        {
-            let mut qs = [0.; QUERY_TILE];
-            qs[..n].copy_from_slice(&qr[first..first + n]);
-            for (scores, &key) in rows.iter_mut().zip(kr) {
-                for lane in 0..QUERY_TILE {
-                    scores[lane] += qs[lane] * key;
+            .zip(self.k.chunks_exact(self.keys));
+        while let Some((q0, k0)) = planes.next() {
+            let a = query(q0);
+            if let Some((q1, k1)) = planes.next() {
+                let b = query(q1);
+                for ((scores, &u), &v) in rows.iter_mut().zip(k0).zip(k1) {
+                    for lane in 0..QUERY_TILE {
+                        scores[lane] += a[lane] * u;
+                        scores[lane] += b[lane] * v;
+                    }
+                }
+            } else {
+                for (scores, &u) in rows.iter_mut().zip(k0) {
+                    for lane in 0..QUERY_TILE {
+                        scores[lane] += a[lane] * u;
+                    }
                 }
             }
         }
-        let mut maxima = [f32::NEG_INFINITY; QUERY_TILE];
-        for scores in &mut *rows {
-            for lane in 0..QUERY_TILE {
-                scores[lane] *= scale;
-                maxima[lane] = maxima[lane].max(scores[lane]);
-            }
-        }
-        let mut sums = [0.; QUERY_TILE];
-        for scores in &mut *rows {
-            for lane in 0..QUERY_TILE {
-                scores[lane] = libm::expf(scores[lane] - maxima[lane]);
-                sums[lane] += scores[lane];
-            }
-        }
-        for scores in &mut *rows {
-            for lane in 0..QUERY_TILE {
-                scores[lane] /= sums[lane];
-            }
-        }
-        for (values, dst) in self
+        #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+        projected::normalize_columns::<QUERY_TILE>(rows.as_flattened_mut(), self.keys, n, scale);
+        #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
+        normalize(rows, scale);
+
+        // Each pair of output channels shares one pass over the probabilities.
+        let mut channels = self
             .v
             .chunks_exact(self.keys)
-            .zip(output.chunks_mut(stride))
-        {
-            let mut acc = [0.; QUERY_TILE];
-            for (&value, scores) in values.iter().zip(&*rows) {
-                for lane in 0..QUERY_TILE {
-                    acc[lane] += value * scores[lane];
+            .zip(output.chunks_mut(stride));
+        while let Some((v0, d0)) = channels.next() {
+            let mut a = [0.; QUERY_TILE];
+            if let Some((v1, d1)) = channels.next() {
+                let mut b = [0.; QUERY_TILE];
+                for ((&x, &y), scores) in v0.iter().zip(v1).zip(&*rows) {
+                    for lane in 0..QUERY_TILE {
+                        a[lane] += x * scores[lane];
+                        b[lane] += y * scores[lane];
+                    }
+                }
+                d1[..n].copy_from_slice(&b[..n]);
+            } else {
+                for (&x, scores) in v0.iter().zip(&*rows) {
+                    for lane in 0..QUERY_TILE {
+                        a[lane] += x * scores[lane];
+                    }
                 }
             }
-            dst[..n].copy_from_slice(&acc[..n]);
+            d0[..n].copy_from_slice(&a[..n]);
         }
     }
 }
 
-struct Plan {
+#[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
+fn normalize(rows: &mut [[f32; QUERY_TILE]], scale: f32) {
+    let mut maxima = [f32::NEG_INFINITY; QUERY_TILE];
+    for scores in &mut *rows {
+        for lane in 0..QUERY_TILE {
+            scores[lane] *= scale;
+            maxima[lane] = maxima[lane].max(scores[lane]);
+        }
+    }
+    let mut sums = [0.; QUERY_TILE];
+    for scores in &mut *rows {
+        for lane in 0..QUERY_TILE {
+            let x = scores[lane] - maxima[lane];
+            scores[lane] = if cfg!(all(feature = "esp32p4-fp", target_arch = "riscv32")) {
+                projected::softmax_exp(x)
+            } else {
+                libm::expf(x)
+            };
+            sums[lane] += scores[lane];
+        }
+    }
+    for scores in &mut *rows {
+        for lane in 0..QUERY_TILE {
+            scores[lane] /= sums[lane];
+        }
+    }
+}
+
+enum Plan {
+    Serial { scores: usize },
+    Heads { cost: usize },
+    Tiles(Tiles),
+}
+
+struct Tiles {
     tiles: usize,
     per_job: usize,
     cost: usize,
@@ -154,6 +204,18 @@ impl Shape {
 
     fn plan(self, executor: &dyn PlaneExecutor) -> Result<Plan, Error> {
         self.validate()?;
+        // Tiling a short key sequence can leave each work item below
+        // the parallel dispatch threshold. Give workers complete heads
+        // instead, so they write directly to independent output planes.
+        if self.keys <= SHORT_KEYS && self.heads.is_multiple_of(2) {
+            let cost = self
+                .queries
+                .saturating_mul(self.keys)
+                .saturating_mul(self.depth.saturating_add(self.channels));
+            if cost <= 1 << 20 && executor.parallelism(self.heads, cost) >= 2 {
+                return Ok(Plan::Heads { cost });
+            }
+        }
         let scores = self
             .keys
             .checked_mul(QUERY_TILE)
@@ -164,14 +226,7 @@ impl Shape {
             .saturating_mul(self.depth.saturating_add(self.channels))
             .saturating_mul(per_job);
         if per_job == 0 || executor.parallelism(2, cost) < 2 {
-            return Ok(Plan {
-                tiles,
-                per_job: 0,
-                cost,
-                scores,
-                worker: scores,
-                scratch: scores,
-            });
+            return Ok(Plan::Serial { scores });
         }
         let worker = self
             .channels
@@ -179,20 +234,25 @@ impl Shape {
             .and_then(|n| scores.checked_add(n))
             .ok_or(Error::SizeOverflow)?;
         let scratch = worker.checked_mul(2).ok_or(Error::SizeOverflow)?;
-        Ok(Plan {
+        Ok(Plan::Tiles(Tiles {
             tiles,
             per_job,
             cost,
             scores,
             worker,
             scratch,
-        })
+        }))
     }
 
     /// Number of FP32 elements needed by run_scheduled. Serial execution needs
-    /// keys × QUERY_TILE elements, exactly the same arena as run.
+    /// keys × QUERY_TILE elements, exactly the same arena as run. The
+    /// short-key head schedule uses 256 stack bytes per worker and no arena.
     pub fn scratch_elements(self, executor: &dyn PlaneExecutor) -> Result<usize, Error> {
-        Ok(self.plan(executor)?.scratch)
+        Ok(match self.plan(executor)? {
+            Plan::Serial { scores } => scores,
+            Plan::Heads { .. } => 0,
+            Plan::Tiles(p) => p.scratch,
+        })
     }
 
     pub fn run(
@@ -225,8 +285,8 @@ impl Shape {
         Ok(())
     }
 
-    /// Evaluate independent query tiles concurrently. Workers own their score
-    /// and result slots. After each join the caller scatters the results to CHW.
+    /// Evaluate independent heads or query tiles concurrently. Tile workers
+    /// own result slots that the caller scatters to CHW after joining.
     /// Only the caller invokes checkpoint; workers neither allocate nor do I/O.
     pub fn run_scheduled(
         self,
@@ -237,10 +297,28 @@ impl Shape {
         executor: &dyn PlaneExecutor,
         checkpoint: &mut dyn FnMut(),
     ) -> Result<(), Error> {
-        let p = self.plan(executor)?;
-        if p.per_job == 0 {
-            return self.run(qkv, out, scratch, scale, checkpoint);
-        }
+        let p = match self.plan(executor)? {
+            Plan::Serial { .. } => return self.run(qkv, out, scratch, scale, checkpoint),
+            Plan::Heads { cost } => {
+                self.buffers(qkv, out)?;
+                let span = self.channels * self.queries;
+                executor.for_each(out, span, cost, checkpoint, &|i, dst| {
+                    let mut rows = [[0.; QUERY_TILE]; SHORT_KEYS];
+                    let head = self.head(qkv, i);
+                    for col in (0..self.queries).step_by(QUERY_TILE) {
+                        head.tile(
+                            col,
+                            &mut rows[..self.keys],
+                            scale,
+                            &mut dst[col..],
+                            self.queries,
+                        );
+                    }
+                });
+                return Ok(());
+            }
+            Plan::Tiles(p) => p,
+        };
         self.buffers(qkv, out)?;
         let scratch = scratch.get_mut(..p.scratch).ok_or(Error::ScratchTooSmall {
             required: p.scratch,
