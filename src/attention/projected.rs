@@ -133,9 +133,12 @@ impl ProjectedHead {
                 &mut || {},
                 &|_, row| {
                     let (row, padding) = row.split_at_mut(self.keys);
-                    let sum = softmax_weights(row, scale, S3_DIVISION);
+                    let (sum, _bounded) = softmax_weights(row, scale, S3_DIVISION);
                     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
-                    if nomi_esp_kernels::division::normalize(row, sum) {
+                    if _bounded {
+                        nomi_esp_kernels::softmax::divide_bounded(row, sum);
+                        return;
+                    } else if nomi_esp_kernels::division::normalize(row, sum) {
                         return;
                     }
                     // A padded row can carry its own divisor to the transpose.
@@ -218,7 +221,7 @@ impl ProjectedHead {
 // Positive finite scaling preserves order, including ties after rounding.
 // For other scales compare the scaled values just as in ordinary attention.
 #[inline(always)]
-fn softmax_weights(row: &mut [f32], scale: f32, defer_scale: bool) -> f32 {
+fn softmax_weights(row: &mut [f32], scale: f32, defer_scale: bool) -> (f32, bool) {
     let mut max = f32::NEG_INFINITY;
     if defer_scale {
         if scale > 0. && scale.is_finite() {
@@ -244,13 +247,25 @@ fn softmax_weights(row: &mut [f32], scale: f32, defer_scale: bool) -> f32 {
             max = max.max(*score);
         }
     }
-    let mut sum = 0.;
-    for score in row.iter_mut() {
+    // The S3 loop stops before the first out-of-range difference. Continue
+    // the same ordered sum there, including underflow and exceptional inputs.
+    #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+    let (done, mut sum) = if defer_scale {
+        nomi_esp_kernels::softmax::prefix(row, scale, max)
+    } else {
+        (0, 0.)
+    };
+    #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
+    let (done, mut sum) = (0, 0.);
+    for score in &mut row[done..] {
         let scaled = if defer_scale { *score * scale } else { *score };
         *score = softmax_exp(scaled - max);
         sum += *score;
     }
-    sum
+    (
+        sum,
+        done == row.len() && (1.0..=16_777_216.0).contains(&sum),
+    )
 }
 
 fn project(
@@ -359,8 +374,8 @@ mod tests {
                 [f32::INFINITY; 6],
             ] {
                 let mut deferred = ordinary;
-                let expected = softmax_weights(&mut ordinary, scale, false);
-                let sum = softmax_weights(&mut deferred, scale, true);
+                let (expected, _) = softmax_weights(&mut ordinary, scale, false);
+                let (sum, _) = softmax_weights(&mut deferred, scale, true);
                 assert!(eq(sum, expected));
                 assert!(ordinary.into_iter().zip(deferred).all(|(a, b)| eq(a, b)));
             }

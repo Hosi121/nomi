@@ -1,8 +1,14 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 extern void run_fp32_checks(void);
+
+void fp32_yield(void) {
+    vTaskDelay(1);
+}
 
 void fp32_checked(const char *name, size_t count) {
     printf("nomi: %s checks=%zu\n", name, count);

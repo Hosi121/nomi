@@ -9,6 +9,8 @@ fn scalar(x: f32, y: f32) -> f32 {
 #[inline(never)]
 pub(super) fn run() {
     score_reduction();
+    exponentials();
+    bounded_division();
     assert!(normalize(&mut [], 1.));
     let mut state = 124433u32;
     let mut next = || {
@@ -135,4 +137,153 @@ fn score_reduction() {
     }
     assert_eq!(exp_shift(-80.), -115);
     unsafe { fp32_checked(c"shift".as_ptr(), count + 1) };
+}
+
+/// Check the instructions executed by the S3, including the two exponent
+/// cutoffs at which truncating after -0.5 selects the adjacent bin.
+#[inline(never)]
+fn exponentials() {
+    use nomi_esp_kernels::softmax::prefix;
+    unsafe extern "C" {
+        fn fp32_yield();
+    }
+    let mut n = 0;
+    for stop in [
+        f32::from_bits(0xc2000001),
+        -1000.,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        0.5,
+    ] {
+        for len in 0..=13 {
+            let mut row = [
+                0.,
+                -0.,
+                -1e-30,
+                -0.125,
+                f32::from_bits(0xb9000000),
+                f32::from_bits(0xb9000001),
+                f32::from_bits(0xbeb17218),
+                f32::from_bits(0xbf851592),
+                -1.125,
+                -5.5,
+                -13.,
+                -31.,
+                -32.,
+                0.,
+                5.,
+            ];
+            row[len] = stop;
+            let before = row;
+            let (done, actual) = prefix(&mut row, 1., 0.);
+            assert_eq!(done, len);
+            let mut sum = 0.;
+            for (i, (&orig, &got)) in before.iter().zip(&row).enumerate() {
+                let expected = if i < len {
+                    let e = libm::expf(orig);
+                    sum += e;
+                    e
+                } else {
+                    orig
+                };
+                check(c"prefix", len, i, expected, got);
+            }
+            check(c"sum", len, 0, sum, actual);
+            n += 1;
+        }
+    }
+    unsafe { fp32_checked(c"prefix".as_ptr(), n) };
+    let full = option_env!("NOMI_CHECK_ALL_EXP") == Some("1");
+    let step = if full { 1 } else { 1021 };
+    let mut first = 0xb900_0001usize;
+    let mut count: usize = 0;
+    let mut row = Aligned([0.; 256]);
+    while first <= 0xc200_0000 {
+        let len = (0xc200_0001 - first).div_ceil(step).min(row.0.len());
+        let slice = &mut row.0[..len];
+        for (i, val) in slice.iter_mut().enumerate() {
+            *val = f32::from_bits((first + i * step) as u32);
+        }
+        let (done, sum) = prefix(slice, 1., 0.);
+        assert_eq!(done, len);
+        let mut reference = 0.;
+        for (i, &val) in slice.iter().enumerate() {
+            let x = f32::from_bits((first + i * step) as u32);
+            let expected = libm::expf(x);
+            check(c"exp", first, i, expected, val);
+            reference += expected;
+        }
+        check(c"sum", first, len, reference, sum);
+        count += len;
+        first += len * step;
+        if count.is_multiple_of(1 << 18) {
+            // Let IDF's idle task run during the exhaustive sweep.
+            unsafe { fp32_yield() };
+            if count.is_multiple_of(1 << 24) {
+                unsafe { fp32_checked(c"exp_progress".as_ptr(), count) };
+            }
+        }
+    }
+    unsafe { fp32_checked(c"exp".as_ptr(), count) };
+}
+
+#[inline(never)]
+fn bounded_division() {
+    use nomi_esp_kernels::softmax::divide_bounded;
+    let mut state = 4411_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1103515245).wrapping_add(12345);
+        state
+    };
+    let divisors = [
+        0x3f80_0000,
+        0x3f80_0001,
+        0x3fff_ffff,
+        0x4000_0000,
+        0x4000_0001,
+        0x44ab_4000,
+        0x4b7f_ffff,
+        0x4b80_0000,
+    ];
+    let limits = [
+        0x2800_0000,
+        0x2800_0001,
+        0x3eaa_aaab,
+        0x3eff_ffff,
+        0x3f00_0000,
+        0x3f7f_ffff,
+        0x3f80_0000,
+    ];
+    let mut n = 0;
+    for case in 0..4096 {
+        let d = f32::from_bits(
+            divisors
+                .get(case)
+                .copied()
+                .unwrap_or(0x3f80_0000 + next() % 0x0c00_0001),
+        );
+        let mut row = Aligned(core::array::from_fn::<_, 70, _>(|i| {
+            f32::from_bits(
+                limits
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0x2800_0000 + next() % 0x1780_0001),
+            )
+        }));
+        let before = row.0;
+        let range = case % 4..68 - case % 5;
+        divide_bounded(&mut row.0[range.clone()], d);
+        for (i, (&a, &got)) in before.iter().zip(&row.0).enumerate() {
+            check(
+                c"bounded",
+                case,
+                i,
+                if range.contains(&i) { scalar(a, d) } else { a },
+                got,
+            );
+        }
+        n += range.len();
+    }
+    unsafe { fp32_checked(c"bounded".as_ptr(), n) };
 }

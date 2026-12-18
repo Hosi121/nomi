@@ -2170,3 +2170,106 @@ nomi_score_max:
 1:  rfr a2, f0
     retw
     .size nomi_score_max, .-nomi_score_max
+
+/* Adapted from libm 0.2.16, origin: FreeBSD /usr/src/lib/msun/src/e_expf.c */
+/*
+ * Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+ */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+
+
+// a2 = scores (and weights), a3 = count, a4 = scale, a5 = scaled max,
+// a6 = sum, a7 = constants. Return the number of scores processed.
+    .section .text.nomi_exp_prefix, "ax", @progbits
+    .p2align 2
+    .global nomi_exp_prefix
+    .type nomi_exp_prefix, @function
+nomi_exp_prefix:
+    entry sp, 16
+    wfr f0, a4
+    wfr f1, a5
+    const.s f2, 0
+    lsi f3, a7, 0
+    lsi f4, a7, 4
+    lsi f5, a7, 8
+    lsi f6, a7, 12
+    lsi f7, a7, 16
+    lsi f8, a7, 20
+    const.s f9, 1
+    l32i a11, a7, 24
+    l32i a12, a7, 28
+    mov a8, a2
+    mov a9, a2
+    loopnez a3, .Lexp_done
+    lsip f10, a8, 4
+    mul.s f10, f10, f0
+    sub.s f10, f10, f1
+    rfr a10, f10
+    // Negative differences in [-32, -2^-13) take the main path.
+    bltu a11, a10, .Lexp_done
+    bltu a10, a12, .Lexp_tiny
+    // At 0xbeb17218 and 0xbf851592 this chooses the neighboring
+    // exponent. Both reductions give the same final FP32 value.
+    mul.s f11, f10, f3
+    add.s f11, f11, f4
+    trunc.s a10, f11, 0
+    float.s f11, a10, 0
+    // k * LN2_HI is exact over these small integer exponents.
+    madd.s f10, f11, f5
+    mul.s f13, f11, f6
+    mov.s f12, f10
+    sub.s f10, f10, f13
+    mul.s f14, f10, f10
+    mul.s f15, f14, f8
+    add.s f15, f15, f7
+    mul.s f15, f14, f15
+    sub.s f11, f10, f15
+    // a = r*c, -d = c-2. Start at y = 1-d/4.
+    mul.s f10, f10, f11
+    add.s f14, f9, f9
+    sub.s f11, f11, f14
+    mul.s f15, f4, f4
+    const.s f14, 1
+    madd.s f14, f11, f15
+    .rept 3
+    const.s f15, 1
+    madd.s f15, f11, f14
+    madd.s f14, f15, f14
+    .endr
+    // q += y*(a-d*q), including the last rounding correction.
+    mul.s f15, f10, f14
+    madd.s f10, f11, f15
+    madd.s f15, f10, f14
+    sub.s f15, f15, f13
+    add.s f15, f15, f12
+    add.s f15, f15, f9
+    rfr a13, f15
+    slli a10, a10, 23
+    add a10, a13, a10
+    wfr f10, a10
+.Lexp_store:
+    ssip f10, a9, 4
+    add.s f2, f2, f10
+.Lexp_done:
+    ssi f2, a6, 0
+    sub a2, a9, a2
+    srli a2, a2, 2
+    retw
+.Lexp_tiny:
+    // +0 is the maximum. A positive nonzero bit pattern, including
+    // a NaN, belongs to the scalar remainder.
+    beqz a10, .Lexp_zero
+    bgez a10, .Lexp_done
+.Lexp_zero:
+    add.s f10, f10, f9
+    j .Lexp_store
+    .size nomi_exp_prefix, .-nomi_exp_prefix
