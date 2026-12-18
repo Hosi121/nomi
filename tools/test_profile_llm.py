@@ -130,6 +130,67 @@ class LlmProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SDK settings"):
             profile.configuration(self.folder)
 
+    def test_compare_two_verified_captures_without_repeating_boots(self):
+        card = self.folder / "card"
+        card.write_bytes(b"same card")
+        both = SETTINGS + "CONFIG_NOMI_DUAL_CORE=y\n"
+        (self.folder / "baseline/sdkconfig").write_text(both)
+
+        def capture(name, *, reads=4200, rounds=2):
+            args = argparse.Namespace(
+                folder=self.folder / name,
+                baseline=self.folder / "baseline",
+                candidate=self.folder / "candidate",
+                sd=card, esp_emu="test-emu", timeout=10, rounds=rounds, resume_from=None,
+                expect_saved_bytes=(4200 - reads, 0, 0),
+            )
+
+            def run(cmd, check):
+                boot = Path(cmd[2])
+                text = UART
+                if boot.parent.name == "candidate":
+                    text = text.replace("model_bytes=4200", f"model_bytes={reads}")
+                (boot / "verification.log").write_text(text)
+
+            with (
+                patch.object(profile.shutil, "which", return_value=str(self.log)),
+                patch.object(profile.subprocess, "run", side_effect=run),
+            ):
+                profile.capture(args)
+            return args.folder
+
+        earlier = capture("earlier")
+        (self.folder / "candidate/merged-binary.bin").write_bytes(b"new")
+        later = capture("later", reads=4100)
+        result = profile.compare_captures(earlier, later, (100, 0, 0))
+        self.assertEqual(result["expected_savings_bytes"], [100, 0, 0])
+        for side, path in (("baseline", earlier), ("candidate", later)):
+            self.assertEqual(result["firmware"][side], profile.digest(path / side / "merged-binary.bin"))
+        with self.assertRaisesRegex(ValueError, "traffic"):
+            profile.compare_captures(earlier, later)
+        with self.assertRaisesRegex(ValueError, "rounds"):
+            profile.compare_captures(earlier, capture("short", rounds=1))
+        for variant in profile.VARIANTS:
+            (self.folder / variant / "sdkconfig").write_text(both.replace("BATCH=5", "BATCH=3"))
+        with self.assertRaisesRegex(ValueError, "SDK configurations"):
+            profile.compare_captures(earlier, capture("settings"))
+        self.log.write_bytes(b"new emulator")
+        with self.assertRaisesRegex(ValueError, "emulator_sha256"):
+            profile.compare_captures(earlier, capture("emulator"))
+        card.write_bytes(b"other card")
+        with self.assertRaisesRegex(ValueError, "sd_sha256"):
+            profile.compare_captures(earlier, capture("card2"))
+        # Check even the unused variant in each source before taking endpoints.
+        summary = later / "summary.json"
+        saved = json.loads(summary.read_text())
+        saved["medians"]["first_us"]["candidate"] += 1
+        summary.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "summary changed"):
+            profile.compare_captures(earlier, later)
+        (earlier / "candidate/boot-2/verification.log").write_text(UART + "\n")
+        with self.assertRaisesRegex(ValueError, "evidence changed"):
+            profile.compare_captures(earlier, later)
+
     def test_real_capture_and_offline_recheck_paths(self):
         card = self.folder / "card"
         card.write_bytes(b"read only test fixture")

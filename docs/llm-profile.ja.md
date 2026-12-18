@@ -185,3 +185,14 @@ SD、エミュレータ、ファーム、SDK 設定、起動回数を照合し�
 たとえば TinyStories 15M の 5 トークンをまとめて処理するとき、各層で 2 本の FP32 正規化ベクトルを 1 回ずつ読めば、重複分は `(5 − 1) × 6 層 × 2 本 × 288 要素 × 4 B = 55,296 B` になる。読み出しだけを変えたビルドを比較する場合は `--expect-saved-bytes 55296 0 0` を指定する。
 
 削減量は全起動で指定値と一致する必要がある。1 B でも多いか少ない場合、2 ステップ目以降の読み出し量、I/O バッファ、常駐させた重みの量が変わった場合は失敗する。全ロジットのビット一致も毎回検査する。指定した削減量は `summary.json` の `expected_savings_bytes` に残る。
+
+### 別々の計測から最初と最後のビルドを比べる
+
+`recheck` に `--baseline-from` を付けると、以前の計測の `baseline` と今回の `candidate` を比較できる。両方の記録の全起動と集計を再検証し、SD イメージ、ESP-EMU、起動回数と対象 2 ビルドの `sdkconfig` が一致する場合に限って、両端の中央値を表示する。両端で期待するバイト数の差を指定する。過去の記録は書き換えない。
+
+```sh
+python3 tools/profile_llm.py recheck "$latest" --baseline-from "$earlier" \
+  --expect-saved-bytes 55296 11520 2304 --max-regression-pct 0 --csv endpoints.csv
+```
+
+同じ SD イメージを使って両端を新しくビルドする場合は、[TinyStories の手順](#tinystories-15m-の短いプロンプト) の 2 番目のリビジョンを `b2ff441` に変更する。`run` と `recheck` の両方に同じ `--expect-saved-bytes` を付ける。

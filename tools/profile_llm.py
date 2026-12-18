@@ -237,6 +237,8 @@ def read_manifest(folder):
         manifest["format"] == FORMAT and type(manifest["rounds"]) is int and manifest["rounds"] > 0,
         "invalid profile manifest",
     )
+    for field in ("sd_sha256", "emulator_sha256"):
+        require(re.fullmatch("[0-9a-f]{64}", manifest[field]), f"invalid {field}")
     require(manifest["settings"] == configuration(folder), "SDK settings changed")
     for name in VARIANTS:
         for file in ("merged-binary.bin", "sdkconfig"):
@@ -259,7 +261,46 @@ def audit(folder, savings=NO_SAVINGS):
     return report
 
 
+def checked_summary(folder, savings=None):
+    saved = json.loads((folder / "summary.json").read_text())
+    require(isinstance(saved, dict), "invalid summary")
+    if savings is None:
+        savings = saved.get("expected_savings_bytes", NO_SAVINGS)
+        require(isinstance(savings, (tuple, list)), "invalid saved byte counts")
+    report = audit(folder, savings)
+    require(saved == report, "summary changed")
+    return report
+
+
+def compare_captures(earlier, later, savings=NO_SAVINGS):
+    """Compare endpoints of two complete captures, keeping each manifest intact."""
+    before, after = checked_summary(earlier), checked_summary(later)
+    left, right = before["manifest"], after["manifest"]
+    for key in ("sd_sha256", "emulator_sha256", "rounds"):
+        require(left[key] == right[key], f"captures differ in {key}")
+    require(
+        left["files"]["baseline/sdkconfig"] == right["files"]["candidate/sdkconfig"],
+        "selected boots use different SDK configurations",
+    )
+    groups = {"baseline": before["runs"]["baseline"], "candidate": after["runs"]["candidate"]}
+    report = {
+        "runs": groups,
+        "medians": compare(groups, savings),
+        "firmware": {
+            name: manifest["files"][f"{name}/merged-binary.bin"]
+            for name, manifest in zip(VARIANTS, (left, right))
+        },
+    }
+    if any(savings):
+        report["expected_savings_bytes"] = list(savings)
+    return report
+
+
 def display(report, args):
+    if "firmware" in report:
+        print("Separate captures, compared firmware SHA-256")
+        for name, sha in report["firmware"].items():
+            print(f"{name}  {sha}")
     if "expected_savings_bytes" in report:
         reads, scratch, arena = report["expected_savings_bytes"]
         print(f"Verified savings per boot, first-step reads {reads:,} B, "
@@ -319,7 +360,7 @@ def completed_boots(source, manifest, savings=NO_SAVINGS):
                     sample(log, manifest["settings"], name)
     check_workload(((key[0], record["sample"]) for key, record in records.items()), savings)
     if (source / "summary.json").exists():
-        require(json.loads((source / "summary.json").read_text()) == audit(source, savings), "summary changed")
+        checked_summary(source, savings)
     return records
 
 
@@ -408,6 +449,10 @@ def main():
     run.add_argument("--timeout", type=int, default=14400, help="wall seconds per boot")
     run.add_argument("--resume-from", type=Path, help="reuse the verified prefix of an earlier capture")
     recheck = commands.add_parser("recheck", help="reconstruct the comparison from saved UART logs")
+    recheck.add_argument(
+        "--baseline-from", type=Path, metavar="EARLIER",
+        help="compare the baseline in EARLIER to this candidate after auditing both complete captures",
+    )
     status = commands.add_parser("progress", help="verify finished boots while a capture is running")
     status.add_argument("folders", type=Path, nargs="+")
     for parser in (run, recheck, status):
@@ -436,9 +481,10 @@ def main():
         if args.action == "run":
             require(args.rounds > 0 and args.timeout > 0, "rounds and timeout must be positive")
             report = capture(args)
+        elif args.baseline_from:
+            report = compare_captures(args.baseline_from, args.folder, args.expect_saved_bytes)
         else:
-            report = audit(args.folder, args.expect_saved_bytes)
-            require(json.loads((args.folder / "summary.json").read_text()) == report, "summary changed")
+            report = checked_summary(args.folder, args.expect_saved_bytes)
         display(report, args)
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as exc:
         p.error(str(exc))
