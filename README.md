@@ -26,6 +26,7 @@ For S3, look for `s3: matched 302400 output bytes`. The [check](tools/verify_int
 | Fit an arena budget | [Choose a memory plan](docs/profile-memory.ja.md) and [check buffer lifetimes](tools/verify_arena.py). FP32 YOLO11n at 704×704 used a 7,953,088-byte arena on the 8 MiB S3 emulator. |
 | Run other models | [Check the ESP-DL catalog](tools/verify_espdl_catalog.py), [compare multiple models](docs/profile-matrix.ja.md) or [verify FP32 YOLO against ONNX Runtime](docs/guide.ja.md#fp32-の出力を-onnx-runtime-と照合する). |
 | Stream weights from SD | [Prepare a model](models/README.md), [build the SD firmware](examples/model-sd/README.md) and [measure each phase](docs/profile-sd.ja.md). For text generation, see the [language model guide](docs/llm-profile.ja.md). |
+| Choose an FP32 attention layout | [Replay eight variants on the first Depth encoder head](docs/profile-sd.ja.md#先頭ヘッドで配置を選ぶ) and rank verified timings within a scratch budget |
 | Integrate Nomi into an app | [ESP-IDF example](examples/esp-idf) · [C API](esp-idf/include/nomi.h) · [INT8 compiler](host/src/espdl) · [ESP kernels](esp-idf/isa) |
 
 The importer matched ESP-DL on a fixed input for all [22 S3 and 30 P4 catalog exports](tests/fixtures/espdl_catalog.json). A [separate test of ten models](docs/espdl-holdout.ja.md) records which exports needed compatibility changes and which failed.

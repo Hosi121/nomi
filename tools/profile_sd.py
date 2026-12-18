@@ -10,6 +10,7 @@ import statistics
 from itertools import combinations
 from pathlib import Path
 
+import attention_plan
 import image_reuse
 from bench_model_sd import (
     completed,
@@ -436,6 +437,14 @@ def main():
         help="rank temporary files by timed I/O within this extra RAM budget",
     )
     parser.add_argument(
+        "--attention-plans", type=Path, metavar="JSON",
+        help="select a layout per core count from an attention capture and save the grid",
+    )
+    parser.add_argument(
+        "--max-attention-scratch-bytes", type=int, metavar="BYTES",
+        help="limit --attention-plans to tiles within this scratch allocation",
+    )
+    parser.add_argument(
         "--html",
         type=Path,
         help="export an offline interactive phase and file I/O report",
@@ -461,6 +470,12 @@ def main():
     args = parser.parse_args()
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
+    if args.attention_plans and not args.report.is_dir():
+        parser.error("--attention-plans needs the raw attention capture directory")
+    if args.max_attention_scratch_bytes is not None and (
+        not args.attention_plans or args.max_attention_scratch_bytes < 0
+    ):
+        parser.error("an attention budget needs --attention-plans and a nonnegative byte count")
     if args.max_heap_bytes is not None and args.max_heap_bytes < 0:
         parser.error("expected a nonnegative heap limit")
     if args.allow_model_change and not args.baseline:
@@ -498,12 +513,17 @@ def main():
             if not args.cores and modes != {s["cores"] for s in baseline["samples"]}:
                 raise ValueError("core sets differ, choose a shared --cores value")
         rows = []
+        plans = []
         failures = []
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
             if args.scratch_bytes is not None:
                 display_scratch(report, mode, args.scratch_bytes)
+            if args.attention_plans:
+                plan = attention_plan.select(report, mode, args.max_attention_scratch_bytes)
+                attention_plan.display(plan)
+                plans.append(plan)
             if session:
                 direct, encoded, count = session
                 display_session(
@@ -554,6 +574,18 @@ def main():
             )
         if failures:
             raise ValueError(", ".join(failures))
+        if args.attention_plans:
+            result = {
+                "format": "nomi-attention-plan-v1",
+                "sha256": report["sha256"],
+                "firmware_sha256": report["firmware_sha256"],
+                "emulator_sha256": report["emulator_sha256"],
+                "manifest_sha256": report["samples"][0]["manifest_sha256"],
+                "plans": plans,
+            }
+            with args.attention_plans.open("x") as stream:
+                json.dump(result, stream, indent=2)
+                stream.write("\n")
     except (KeyError, OSError, ValueError, TypeError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
 

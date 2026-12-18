@@ -5,6 +5,7 @@ ESP-EMU 1.5.0 のゲスト時間を測る。ファームの計時は SD のマ�
 | 調べたいこと | 手順 |
 | --- | --- |
 | 推論のどの工程に時間がかかるか | [Depth Anything の実行を記録する](#depth-anything-の実行を記録する) |
+| Attention の転置を省くとどれだけ得か | [先頭ヘッドで配置を選ぶ](#先頭ヘッドで配置を選ぶ) |
 | 追加の RAM にどの一時ファイルを置くか | [ファイル別の容量と時間を比べる](#一時ファイルを-ram-に置く候補を調べる) |
 | 同じ画像の特徴量を使い回すと何回目から得か | [FastSAM のマスクと EfficientSAM の埋め込み](#画像の保存にかかる時間と再利用の効果) |
 | 最初の指示と次の指示で応答時間がどう変わるか | [EfficientSAM の逐次処理](#同じ画像に続けて指示したときの応答時間) |
@@ -38,6 +39,38 @@ Linux で `/proc/self/fd` が使える場合、SD イメージは匿名の一時
 中断したら同じコマンドで再開できる。`--capture` の保存先から各回の UART ログを再解析し、実際の出力ファイルをホストの期待値と照合する。一時 SD イメージは再開に使わない。
 
 タイムアウト、再起動、ウォッチドッグ警告、出力の不一致があった回は失敗として扱う。保存できた試行は `failed-round-<回>-<コア数>c-*` に残る。`failure.json` に失敗理由と保存ファイルの SHA-256、`guest.log` に UART、`runner.log` に標準エラー、`guest.bin` に出力が入る。再開時は失敗した回と未完了の回を再実行し、検証を通った `round-*` だけを集計する。
+
+## 先頭ヘッドで配置を選ぶ
+
+上の Depth 入力を使って、エンコーダー第 1 層の先頭ヘッドを比較する。
+ホストが通常の Attention で作る参照出力は 64 チャネル × 1,370 トークンの FP32。
+深度画像の `output.bin` を上書きしないように専用ディレクトリを使う。
+
+```sh
+chip=esp32p4
+request="$PWD/target/attention"
+mkdir -p "$request"
+ln -s "$PWD/target/depth/"{model,input}.bin "$request/"
+cargo run --locked --release --manifest-path models/Cargo.toml \
+  -p nomi-model-runner --features attention -- attention "$request"
+build="$PWD/target/models/attention-$chip"
+capture="target/attention-$chip-grid"
+idf.py -C examples/model-sd -B "$build" -D IDF_TARGET="$chip" \
+  -D SDKCONFIG="$build/sdkconfig" -D NOMI_MODELS=attention \
+  -D NOMI_MODEL_IO_PROFILE=ON build merge-bin
+python3 tools/bench_model_sd.py attention "$request" "$chip" "$build" \
+  --cores 2 --rounds 3 --timeout 43200 --capture "$capture" > "$capture.json"
+python3 tools/profile_sd.py "$capture" --cores 2 \
+  --attention-plans "$capture-plans.json" --max-attention-scratch-bytes 300000
+```
+
+各起動で画像から Q・K・V を一度だけ計算する。`query` はクエリごとにスコアを並べ、正規化した確率を転置する。`key` は最初からキーごとに並べ、同じ領域で正規化して V との積を取る。S3 で 16・32・48・64、P4 で 24・48・72・96 クエリを試す。
+ファームが 8 通りの出力をバイト単位で照合し、全起動の出力をホスト参照と照合する。不一致や計測漏れがあれば選択を中止する。
+
+候補の時間は QK・正規化・PV・書き戻しを合わせた各工程の中央値。`qkv`、タイルの確保と入力の復元を行う `setup`、照合する `check` は別計上する。全体の `elapsed_us` は 8 通りを合計した検証時間になる。
+上限はヘッド固有の作業領域だけに適用する。Q・K・V や検証用出力は別に必要。上限を省くと全候補から選び、同じ時間なら作業領域が小さい方を優先する。
+JSON に全起動の測定値、採用候補、入力とファームのハッシュを残す。保存先には新しい名前を指定する。
+通常の `depth` ビルドには探索用のカーネルを含めない。選択結果を全層に当てはめる前に、実際のメモリ配置と全体時間を確認する。
 
 ## ビルドの変更を比較する
 
