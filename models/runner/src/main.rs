@@ -56,11 +56,10 @@ fn main() {
         }
     };
     if let Err(e) = nomi_model_io::host::run_with_ram(Path::new(path), external_ram, |io| {
-        #[cfg(feature = "heap-profile")]
-        let baseline = host_heap::begin();
+        #[cfg(not(feature = "heap-profile"))]
         nomi_model_runner::run(model, io)?;
         #[cfg(feature = "heap-profile")]
-        println!("peak_rust_heap={}", host_heap::peak_above(baseline));
+        host_heap::run(model, io, profile)?;
         if profile {
             for (id, f) in io.stats().iter().enumerate() {
                 if f.read_calls + f.write_calls != 0 {
