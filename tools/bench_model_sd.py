@@ -204,11 +204,16 @@ def replay(folder, info, cores, number):
     return sample
 
 
-def load_capture(path):
-    """Recompute every boot from its UART and the actual output file."""
+def read_manifest(path):
     info = json.loads((path / "manifest.json").read_text())
     if info.get("format") != "nomi-sd-profile-v1":
         raise ValueError("unknown SD capture format")
+    return info
+
+
+def load_capture(path):
+    """Recompute every boot from its UART and the actual output file."""
+    info = read_manifest(path)
     samples = [replay(path / f"round-{r}-{c}c", info, c, r) for r, c in schedule(info)]
     return completed(info, samples)
 
@@ -396,6 +401,12 @@ def main():
             if args.capture:
                 save_boot(folder, base, sample)
             samples.append(sample)
+            print(
+                f"verified {len(samples)}/{args.rounds * len(args.cores)} "
+                f"round-{number}-{cores}c {sample['elapsed_us'] / 1e6:.6f} s "
+                f"heap {sample['peak_rust_heap']:,} B",
+                file=sys.stderr,
+            )
     print(json.dumps(completed(info, samples), indent=2))
 
 

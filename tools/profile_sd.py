@@ -17,6 +17,8 @@ from bench_model_sd import (
     completed,
     fingerprint,
     load_capture,
+    read_manifest,
+    replay,
     schedule,
     validate_sample,
 )
@@ -434,10 +436,37 @@ def display_session(result):
     )
 
 
+def progress(path):
+    """List committed boots, without building a benchmark from a partial run."""
+    info = read_manifest(path)
+    order = list(schedule(info))
+    samples = []
+    for number, cores in order:
+        folder = path / f"round-{number}-{cores}c"
+        if folder.exists():
+            samples.append(replay(folder, info, cores, number))
+    failed = sum(1 for _ in path.glob("failed-round-*"))
+    print(
+        f"{path}  {info['model']} on {info['chip']}  "
+        f"{len(samples)}/{len(order)} verified  {failed} failed attempts"
+    )
+    for sample in samples:
+        print(
+            f"  round-{sample['round']}-{sample['cores']}c  "
+            f"{sample['elapsed_us'] / 1e6:.6f} s  "
+            f"heap {sample['peak_rust_heap']:,} B  "
+            f"output {info['bytes']['output.bin']:,} B"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "report", type=Path, help="benchmark JSON or raw capture directory"
+        "report", type=Path, nargs="+", help="benchmark JSON or raw capture directory"
+    )
+    parser.add_argument(
+        "--progress", action="store_true",
+        help="recheck saved boots in one or more capture directories, including incomplete runs",
     )
     parser.add_argument("--baseline", type=Path, help="compare matching requests")
     parser.add_argument(
@@ -503,6 +532,22 @@ def main():
         help="check peak live Rust heap in every selected boot",
     )
     args = parser.parse_args()
+    if args.progress:
+        if any(
+            value != parser.get_default(name)
+            for name, value in vars(args).items()
+            if name not in ("report", "progress")
+        ):
+            parser.error("--progress only accepts capture directories")
+        try:
+            for path in args.report:
+                progress(path)
+        except (KeyError, OSError, ValueError, TypeError) as exc:
+            parser.exit(1, f"{parser.prog}: {exc}\n")
+        return
+    if len(args.report) != 1:
+        parser.error("choose one report or use --progress")
+    args.report = args.report[0]
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
     if args.max_scratch_io_bytes is not None and args.max_scratch_io_bytes < 0:

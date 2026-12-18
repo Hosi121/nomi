@@ -126,7 +126,17 @@ class Captures(unittest.TestCase):
             self.run_bench(fail)
         with self.assertRaises(FileNotFoundError):
             bench.load_capture(self.capture)
+        progress = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["profile_sd.py", "--progress", str(self.capture)]),
+            redirect_stdout(progress),
+        ):
+            profile.main()
+        self.assertIn("1/4 verified  1 failed attempts", progress.getvalue())
+        self.assertIn("round-1-1c  0.001000 s", progress.getvalue())
+        self.assertNotIn("median", progress.getvalue().lower())
         report = self.run_bench()
+        self.assertIn("verified 4/4 round-2-1c", self.stderr.getvalue())
         self.assertEqual(self.calls, [1, 2, 2, 1])
         self.assertEqual(bench.load_capture(self.capture), report)
         self.assertEqual(self.run_bench(), report)
@@ -146,6 +156,21 @@ class Captures(unittest.TestCase):
                 self.run_bench()
             path.write_bytes(original)
         self.assertEqual(len(self.calls), 4)
+
+    def test_progress_checks_saved_outputs_and_cannot_apply_acceptance_limits(self):
+        self.run_bench()
+        with (
+            patch.object(sys, "argv", [
+                "profile_sd.py", str(self.capture), "--progress", "--max-heap-bytes", "0",
+            ]),
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as error,
+        ):
+            profile.main()
+        self.assertEqual(error.exception.code, 2)
+        (self.capture / "round-1-2c" / "guest.bin").write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            profile.progress(self.capture)
 
     def test_replay_requires_original_uart_summary_output_and_manifest(self):
         self.run_bench()
