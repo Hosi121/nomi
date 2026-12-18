@@ -159,7 +159,13 @@ class LlmProfileTest(unittest.TestCase):
             path.write_bytes(data + b" ")
             with self.assertRaises(ValueError):
                 profile.audit(args.folder)
+            with self.assertRaises(ValueError):
+                profile.progress(args.folder)
             path.write_bytes(data)
+
+        with redirect_stdout(io.StringIO()) as output:
+            profile.progress(args.folder)
+        self.assertIn("4/4 verified boots", output.getvalue())
 
         # Only the last worker boot was interrupted. The first three must
         # be rechecked in order before launching the single missing boot.
@@ -169,6 +175,26 @@ class LlmProfileTest(unittest.TestCase):
         last = args.resume_from / "candidate/boot-2"
         (last / "boot.json").unlink()
         (last / "verification.log").write_text("booting")
+        with (
+            patch.object(profile.sys, "argv", ["profile_llm.py", "progress", str(args.resume_from)]),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            profile.main()
+        self.assertIn("3/4 verified boots", output.getvalue())
+        self.assertIn("baseline 2  9 exact logits  first 0.000950 s", output.getvalue())
+        self.assertNotIn("candidate 2", output.getvalue())
+        self.assertNotIn("speedup", output.getvalue())
+        self.assertFalse((args.resume_from / "summary.json").exists())
+        # Even a self-consistent boot must belong to the same workload.
+        first = args.resume_from / "candidate/boot-1"
+        record = (first / "boot.json").read_bytes()
+        (first / "verification.log").write_text(UART.replace("token=2", "token=1"))
+        changed = profile.boot_record(args.resume_from, "candidate", 1, report["manifest"])
+        (first / "boot.json").write_text(json.dumps(changed))
+        with self.assertRaisesRegex(ValueError, "token IDs"):
+            profile.progress(args.resume_from)
+        (first / "verification.log").write_text(UART)
+        (first / "boot.json").write_bytes(record)
         with (
             patch.object(profile.shutil, "which", return_value=str(self.log)),
             patch.object(profile.subprocess, "run", side_effect=run) as mocked,
@@ -181,6 +207,8 @@ class LlmProfileTest(unittest.TestCase):
             (last / "verification.log").write_text(invalid)
             with self.assertRaises(ValueError):
                 profile.verified_prefix(args.resume_from, report["manifest"])
+            with self.assertRaises(ValueError):
+                profile.progress(args.resume_from)
         (last / "verification.log").write_text("")
         (args.resume_from / "candidate/boot-1/boot.json").unlink()
         with self.assertRaisesRegex(ValueError, "gap"):

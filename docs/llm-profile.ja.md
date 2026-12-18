@@ -106,6 +106,9 @@ python3 tools/profile_llm.py recheck "$b/$chip-result" --max-regression-pct 0
 
 `run` は新しい出力先を使う。各起動の UART、ファーム、SDK 設定、比較条件のハッシュを残し、`summary.json` に全試行を保存する。`recheck` は保存したログから集計を再構築する。SD イメージやエミュレータ本体は保存しない。計測後に差し替わっていないか確認するときは、手元のファイルの SHA-256 を `manifest.json` と照合する。
 
+計測中に `python3 tools/profile_llm.py progress "$b/$chip-result"` を実行すると、完了した起動の UART と保存済みの記録を照合し、起動数と各回の時間を表示する。
+複数の計測先を並べて指定できる。実行中の起動は集計に含めない。中央値や回帰の判定には、全起動の完了後に `recheck` を使う。
+
 途中で中断したときは、元の出力先を `--resume-from` で指定し、再開後の結果を別のディレクトリに保存する。
 
 ```bash

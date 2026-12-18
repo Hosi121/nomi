@@ -149,20 +149,23 @@ def sample(log, settings, variant):
     }
 
 
-def compare(groups):
+def check_workload(samples):
     reference = None
-    for name in VARIANTS:
-        for boot in groups[name]:
-            identity = (
-                boot["revision"],
-                boot["logits"],
-                boot["resident_bytes"],
-                [boot["start"][k] for k in ("model", "arena", "io", "prefill")],
-                [(s["token"], s["model_bytes"]) for s in boot["steps"]],
-            )
-            if reference is None:
-                reference = identity
-            require(identity == reference, "board revision, memory, token IDs or weight traffic differ")
+    for boot in samples:
+        identity = (
+            boot["revision"],
+            boot["logits"],
+            boot["resident_bytes"],
+            [boot["start"][k] for k in ("model", "arena", "io", "prefill")],
+            [(s["token"], s["model_bytes"]) for s in boot["steps"]],
+        )
+        if reference is None:
+            reference = identity
+        require(identity == reference, "board revision, memory, token IDs or weight traffic differ")
+
+
+def compare(groups):
+    check_workload(boot for name in VARIANTS for boot in groups[name])
     result = {}
     for key in METRICS:
         before, after = [median(boot[key] for boot in groups[name]) for name in VARIANTS]
@@ -216,23 +219,28 @@ def replay_boot(folder, name, number, manifest):
     return record
 
 
-def audit(folder):
+def read_manifest(folder):
     manifest = json.loads((folder / "manifest.json").read_text())
     require(
         manifest["format"] == FORMAT and type(manifest["rounds"]) is int and manifest["rounds"] > 0,
         "invalid profile manifest",
     )
     require(manifest["settings"] == configuration(folder), "SDK settings changed")
-    groups = {}
     for name in VARIANTS:
         for file in ("merged-binary.bin", "sdkconfig"):
             require(
                 digest(folder / name / file) == manifest["files"][f"{name}/{file}"],
                 f"{name}: firmware or SDK configuration changed",
             )
-        groups[name] = []
-        for number in range(1, manifest["rounds"] + 1):
-            groups[name].append(replay_boot(folder, name, number, manifest)["sample"])
+    return manifest
+
+
+def audit(folder):
+    manifest = read_manifest(folder)
+    groups = {
+        name: [replay_boot(folder, name, i, manifest)["sample"] for i in range(1, manifest["rounds"] + 1)]
+        for name in VARIANTS
+    }
     return {"manifest": manifest, "runs": groups, "medians": compare(groups)}
 
 
@@ -269,12 +277,14 @@ def display(report, args):
 
 def verified_prefix(source, manifest):
     """Reuse only complete, consecutive boots from an interrupted capture."""
-    records = {}
     if source is None:
-        return records
-    require(json.loads((source / "manifest.json").read_text()) == manifest, "different capture inputs")
-    for path, expected in manifest["files"].items():
-        require(digest(source / path) == expected, f"{path}: original firmware or SDK settings changed")
+        return {}
+    require(read_manifest(source) == manifest, "different capture inputs")
+    return completed_boots(source, manifest)
+
+
+def completed_boots(source, manifest):
+    records = {}
     missing = False
     for i in range(1, manifest["rounds"] + 1):
         for name in VARIANTS:
@@ -288,9 +298,22 @@ def verified_prefix(source, manifest):
                 if log.is_file() and "nomi: LLM PASS" in read_uart(log):
                     # Do not silently retry a completed but inexact result.
                     sample(log, manifest["settings"], name)
+    check_workload(record["sample"] for record in records.values())
     if (source / "summary.json").exists():
         require(json.loads((source / "summary.json").read_text()) == audit(source), "summary changed")
     return records
+
+
+def progress(folder):
+    """Report individual verified boots without publishing a partial comparison."""
+    manifest = read_manifest(folder)
+    records = completed_boots(folder, manifest)
+    total = len(VARIANTS) * manifest["rounds"]
+    print(f"{folder}  {len(records)}/{total} verified boots")
+    for (name, i), record in records.items():
+        boot = record["sample"]
+        times = "  ".join(f"{key[:-3]} {boot[key] / 1e6:.6f} s" for key in METRICS)
+        print(f"  {name} {i}  {boot['logits']} exact logits  {times}")
 
 
 def capture(args):
@@ -366,18 +389,24 @@ def main():
     run.add_argument("--timeout", type=int, default=14400, help="wall seconds per boot")
     run.add_argument("--resume-from", type=Path, help="reuse the verified prefix of an earlier capture")
     recheck = commands.add_parser("recheck", help="reconstruct the comparison from saved UART logs")
+    status = commands.add_parser("progress", help="verify finished boots while a capture is running")
+    status.add_argument("folders", type=Path, nargs="+")
     for parser in (run, recheck):
         parser.add_argument("folder", type=Path)
         parser.add_argument("--csv", type=Path, help="new file for each boot's individual steps")
         parser.add_argument("--min-worker-stack-bytes", type=int, default=512)
         parser.add_argument("--max-regression-pct", type=float, help="limit for each latency median")
     args = p.parse_args()
-    if args.min_worker_stack_bytes < 0 or (
-        args.max_regression_pct is not None
-        and (not math.isfinite(args.max_regression_pct) or args.max_regression_pct < 0)
-    ):
-        p.error("limits must be finite and nonnegative")
     try:
+        if args.action == "progress":
+            for folder in args.folders:
+                progress(folder)
+            return
+        if args.min_worker_stack_bytes < 0 or (
+            args.max_regression_pct is not None
+            and (not math.isfinite(args.max_regression_pct) or args.max_regression_pct < 0)
+        ):
+            p.error("limits must be finite and nonnegative")
         if args.action == "run":
             require(args.rounds > 0 and args.timeout > 0, "rounds and timeout must be positive")
             report = capture(args)
