@@ -917,6 +917,13 @@ def main():
     diff = commands.add_parser("compare", help="compare two verified measurements or two complete catalogs")
     diff.add_argument("baseline", type=Path)
     diff.add_argument("candidate", type=Path)
+    bounds = commands.add_parser("bounds", help="check exact INT8 key bounds against captured P4 attention inputs")
+    bounds.add_argument("capture", type=Path, help="whole-model run directory with --check-ops")
+    bounds.add_argument("model", type=Path, help="the same .espdl file")
+    bounds.add_argument("--host", type=Path, default=ROOT / "target/release/nomi-host")
+    bounds.add_argument("--input", type=Path, help="original raw tensor, required for custom inputs")
+    bounds.add_argument("--op", type=int, help="limit to one zero-based blocked attention operator")
+    bounds.add_argument("--csv", type=Path, help="new per-head CSV for 16, 32 and 64 keys")
     pick = commands.add_parser("choose", help="choose the fastest measured plan and core count within budget")
     pick.add_argument("reports", nargs="+", type=Path, help="comparable reports from the same firmware and host")
     pick.add_argument("--export", type=Path, help="new directory for the verified pack, placement and selection")
@@ -1032,6 +1039,11 @@ def main():
             require(args.top >= 0, "--top must be nonnegative")
         if args.command == "sweep":
             sweep_operator(args)
+            return
+        if args.command == "bounds":
+            from profile_bounds import run_bounds
+
+            run_bounds(args, compile_pack)
             return
         if args.command == "html":
             from profile_report import export_html
