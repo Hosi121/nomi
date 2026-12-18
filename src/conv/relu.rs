@@ -35,14 +35,14 @@ mod kernel {
         }
     }
 
-    pub(super) fn screen8(x: &[i16], weights: &[i16]) -> i32 {
+    pub(super) fn screen8(x: &[i16], weights: &[i16], shift: u32) -> i32 {
         let mut dots = [0i64; STRIP];
         for (row, &w) in x.chunks_exact(STRIP).zip(weights) {
             for (acc, &v) in dots.iter_mut().zip(row) {
                 *acc += v as i64 * w as i64;
             }
         }
-        (dots.into_iter().max().unwrap() >> 24) as i32
+        (dots.into_iter().max().unwrap() >> shift) as i32
     }
 
     pub(super) fn project8(dst: &mut [f32], src: &[f32], weights: &[f32], pitch: usize, bias: f32) {
@@ -65,7 +65,8 @@ pub struct ReluBand<'a> {
     bias: &'a [f32],
     input_scale: f32,
     weight_scale: [f32; CHANNELS],
-    limit: [i32; CHANNELS],
+    maxima: [u32; CHANNELS],
+    scaled_bias: [f32; CHANNELS],
 }
 
 fn power(exponent: i32) -> f32 {
@@ -74,8 +75,14 @@ fn power(exponent: i32) -> f32 {
 
 // Cap the range so neither the scale nor the error bound can overflow.
 // A NaN or infinity has exponent 128, so no nonfinite value passes.
-fn exponent(values: &[f32]) -> Option<i32> {
-    let bits = values.iter().map(|x| x.to_bits() & 0x7fff_ffff).max()?;
+fn magnitude(values: &[f32]) -> u32 {
+    values
+        .iter()
+        .map(|x| x.to_bits() & 0x7fff_ffff)
+        .max()
+        .unwrap()
+}
+fn exponent(bits: u32) -> Option<i32> {
     let e = ((bits >> 23) as i32 - 127).max(-32);
     (e <= 32).then_some(e)
 }
@@ -100,17 +107,30 @@ impl Layer<'_, Fp32<'_>> {
         if input.len() != halo.len() * s.input.width * CHANNELS {
             return None;
         }
-        let ex = exponent(input)?;
+        // The input is scanned just once. Save the per-channel bounds
+        // in the same units as the shared integer patch.
+        let mut maxima = [0; CHANNELS];
+        for (m, channel) in maxima
+            .iter_mut()
+            .zip(input.chunks_exact(halo.len() * s.input.width))
+        {
+            *m = magnitude(channel);
+        }
+        let ex = exponent(*maxima.iter().max()?)?;
+        let input_scale = power(14 - ex);
+        for m in &mut maxima {
+            *m = (f32::from_bits(*m) * input_scale) as u32 + 1;
+        }
         let mut weight_scale = [0.; CHANNELS];
-        let mut limit = [0; CHANNELS];
+        let mut scaled_bias = [0.; CHANNELS];
         for (i, w) in self.weights.chunks_exact(TAPS).enumerate() {
-            let ew = exponent(w)?;
-            let b = self.math.bias[i] * power(4 - ex - ew);
-            if !(-16384.0..=16384.0).contains(&b) {
+            let ew = exponent(magnitude(w))?;
+            let b = self.math.bias[i] * power(28 - ex - ew);
+            if !(-power(38)..=power(38)).contains(&b) {
                 return None;
             }
             weight_scale[i] = power(14 - ew);
-            limit[i] = -6 - (b as i32);
+            scaled_bias[i] = b;
         }
         Some(ReluBand {
             image: s.input,
@@ -118,22 +138,56 @@ impl Layer<'_, Fp32<'_>> {
             input,
             weights: self.weights,
             bias: self.math.bias,
-            input_scale: power(14 - ex),
+            input_scale,
             weight_scale,
-            limit,
+            maxima,
+            scaled_bias,
         })
     }
 }
 
-// Units below are U = 2^(ex+ew-28), with 2^-92 <= U <= 2^36.
-// Both scaled operands have magnitude < 2^15. Truncation changes each
-// product by < 2^16 units. Every prefix fits the signed 40-bit QACC.
-// A separately rounded FP32 product costs <= 2^6 units. An addition
-// costs <= 2^16, since even the largest prefix including bias is below
-// 2^38 + 288*(2^30 + 2^6 + 2^16) < 2^40. Underflow is smaller still.
-// Thus total error is < 3*2^24 units. Shifting the integer dot and
-// truncating the scaled bias each lose at most one further unit of 2^24.
-// If their sum is <= -6, the dense FP32 value is strictly negative.
+#[derive(Clone, Copy, Default)]
+struct Cutoff {
+    shift: u32,
+    limit: i32,
+}
+
+impl Cutoff {
+    // Work in U = 2^(ex+ew-28), where 2^-92 <= U <= 2^36. The magnitudes
+    // of the scaled operands are < 2^15. For each tap let X bound the
+    // scaled input magnitude, and W be the truncated weight magnitude.
+    // Then X*(W+1) bounds both product magnitudes, and X+W bounds
+    // their difference, by expanding x*(w-trunc(w)) + (x-trunc(x))*trunc(w).
+    fn new(maxima: &[u32; CHANNELS], weights: &[i16], scaled_bias: f32) -> Self {
+        let mut products = 0i64;
+        let mut truncation = 0i64;
+        for (&x, taps) in maxima.iter().zip(weights.chunks_exact(9)) {
+            let w = taps
+                .iter()
+                .map(|v| u32::from(v.unsigned_abs()))
+                .sum::<u32>();
+            products += i64::from(x) * i64::from(w + 9);
+            truncation += i64::from(9 * x + w);
+        }
+        // Every integer prefix fits 40 bits. Use the smallest shift
+        // preserving every signed lane, keeping the cutoff in i32 as well.
+        let shift = (64 - products.leading_zeros()).saturating_sub(15).max(8);
+        let bias = scaled_bias as i64;
+        // Even a conservative prefix including the bias is < 2^40, so
+        // each FP32 multiply costs <= 64 U and each add <= 2^16 U.
+        // Use these coarse error bounds to bound every intermediate,
+        // then charge the additions at that smaller magnitude. A unit
+        // covers underflow, including a flushed subnormal input.
+        let prefix = bias.abs() + 1 + products + TAPS as i64 * (64 + 65536);
+        let rounding = TAPS as i64 * (64 + 1 + (prefix >> 24));
+        // For D >> shift <= limit, D < (limit+1)*2^shift. The extra
+        // unit bounds the fractional bias. This certifies strict negativity
+        // even at either side of a shift boundary, without rounding D up.
+        let limit = (((-bias - 1 - truncation - rounding) >> shift) - 1) as i32;
+        Self { shift, limit }
+    }
+}
+
 impl ReluBand<'_> {
     fn count(&self) -> usize {
         self.rows.len() * self.image.width
@@ -168,6 +222,7 @@ impl ReluBand<'_> {
         let offset = scratch.as_ptr().align_offset(16);
         let (weights, rest) = scratch[offset..].split_at_mut(WEIGHT_WORDS);
         let packed = bytemuck::cast_slice_mut::<f32, i16>(weights);
+        let mut cutoffs = [Cutoff::default(); CHANNELS];
         for (i, (filter, row)) in self
             .weights
             .chunks_exact(TAPS)
@@ -178,6 +233,7 @@ impl ReluBand<'_> {
             for (d, &v) in row.iter_mut().zip(filter) {
                 *d = kernel::truncate(v * scale);
             }
+            cutoffs[i] = Cutoff::new(&self.maxima, row, self.scaled_bias[i]);
         }
         for first in (0..n).step_by(TILE) {
             let count = (n - first).min(TILE);
@@ -210,7 +266,8 @@ impl ReluBand<'_> {
                         for (c, plane) in values.chunks_exact_mut(half).enumerate() {
                             let q = &packed[c * TAPS..][..TAPS];
                             let d = &mut plane[col - start..][..STRIP];
-                            if kernel::screen8(strip, q) <= self.limit[c] {
+                            let cutoff = cutoffs[c];
+                            if kernel::screen8(strip, q, cutoff.shift) <= cutoff.limit {
                                 d.fill(0.);
                             } else {
                                 let w = &self.weights[c * TAPS..][..TAPS];

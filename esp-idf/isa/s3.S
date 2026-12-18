@@ -2480,9 +2480,9 @@ nomi_pack8:
     .type nomi_screen8, @function
 nomi_screen8:
     entry sp, 32
+    mov.n a8, a4
     mov.n a4, a2
     movi.n a7, 35
-    movi.n a8, 24
     ee.zero.qacc
     ee.vld.128.ip q5, a4, 16
     ee.vld.128.ip q6, a4, 16

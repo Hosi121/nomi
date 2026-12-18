@@ -34,17 +34,19 @@ pub fn pack8(dst: &mut [i16], src: &[f32], stride: usize, scale: f32) {
     unsafe { nomi_pack8(dst.as_mut_ptr(), src.as_ptr(), stride * 4, scale.to_bits()) }
 }
 
-/// Return the largest of eight QACC lanes after a signed 24-bit shift.
+/// Return the largest of eight QACC lanes after a signed shift.
+/// The sign test selects a shift that keeps each result within i16.
 #[inline(always)]
-pub fn screen8(x: &[i16], w: &[i16]) -> i32 {
+pub fn screen8(x: &[i16], w: &[i16], shift: u32) -> i32 {
+    assert!((8..=24).contains(&shift));
     assert_eq!(x.len(), 8 * TAPS);
     assert_eq!(w.len(), TAPS);
     assert_eq!((x.as_ptr().addr() | w.as_ptr().addr()) & 15, 0);
     unsafe extern "C" {
-        fn nomi_screen8(x: *const i16, w: *const i16) -> i32;
+        fn nomi_screen8(x: *const i16, w: *const i16, shift: u32) -> i32;
     }
     // 36 aligned groups. The final pair of MACs does not preload another group.
-    unsafe { nomi_screen8(x.as_ptr(), w.as_ptr()) }
+    unsafe { nomi_screen8(x.as_ptr(), w.as_ptr(), shift) }
 }
 
 /// Evaluate all eight FP32 results for a strip whose sign is uncertain.

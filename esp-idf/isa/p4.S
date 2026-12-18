@@ -2772,8 +2772,7 @@ nomi_screen8:
     esp.lp.setup 0, a3, 2f
     nomi_proj16_next esp, a1, a0
     nomi_proj16_last esp, a0
-    li a5, 24
-    esp.srcmb.s16.qacc q0, a5, 1
+    esp.srcmb.s16.qacc q0, a2, 1
     esp.max.s16.a q0, a0
     ret
     .size nomi_screen8, .-nomi_screen8

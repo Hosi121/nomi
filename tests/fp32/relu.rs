@@ -14,26 +14,34 @@ pub(super) fn run() -> usize {
         x.0.fill(32767);
         for n in [0, 1, 2, 3, N] {
             x.0[..8 * n].fill(-32767);
-            check_screen(cases, &x.0, &w.0);
+            check_screen(cases, &x.0, &w.0, 24);
             cases += 1;
         }
     }
-    for winner in 0..8 {
-        for limit in [-16384i32, -6, -1, 0, 1, 6, 16384] {
-            for rem in [-1, 0, 1, 1 << 23, (1 << 24) - 1] {
-                // Write a sum within one unit of a shift boundary.
-                w.0.fill(16384);
-                w.0[287] = 1;
-                x.0.fill(-32767);
-                let target = limit as i64 * (1i64 << 24) + rem as i64;
-                let mut whole = target >> 14;
-                for term in 0..287 {
-                    let v = whole.clamp(-32767, 32767);
-                    x.0[term * 8 + winner] = v as i16;
-                    whole -= v;
+    w.0.fill(32767);
+    w.0[N - 1] = 1;
+    for shift in 8..=24 {
+        let unit = 1i64 << shift;
+        // These sums are representable even at the largest shift.
+        for (i, limit) in [-16384, -6, -1, 0, 1, 6, 16384].into_iter().enumerate() {
+            for rem in [-1, 0, 1, unit / 2, unit - 1] {
+                let winner = (i + shift as usize) % 8;
+                for lane in 0..8 {
+                    let target = if lane == winner {
+                        limit * unit + rem
+                    } else {
+                        -18000 * unit
+                    };
+                    let mut whole = target / 32767;
+                    for term in 0..N - 1 {
+                        let v = whole.clamp(-32767, 32767);
+                        x.0[term * 8 + lane] = v as i16;
+                        whole -= v;
+                    }
+                    assert_eq!(whole, 0);
+                    x.0[(N - 1) * 8 + lane] = (target % 32767) as i16;
                 }
-                x.0[287 * 8 + winner] = (target & 16383) as i16;
-                check_screen(cases, &x.0, &w.0);
+                check_screen(cases, &x.0, &w.0, shift);
                 cases += 1;
             }
         }
@@ -41,18 +49,24 @@ pub(super) fn run() -> usize {
     cases + packed()
 }
 
-fn check_screen(case: usize, x: &[i16], w: &[i16]) {
+fn check_screen(case: usize, x: &[i16], w: &[i16], shift: u32) {
     let best = (0..8)
         .map(|i| {
             w.iter()
                 .enumerate()
                 .map(|(k, &v)| v as i64 * x[8 * k + i] as i64)
                 .sum::<i64>()
-                >> 24
+                >> shift
         })
         .max()
         .unwrap();
-    check(c"relu_shift", case, 0, best as f32, screen8(x, w) as f32);
+    check(
+        c"relu_shift",
+        case,
+        0,
+        best as f32,
+        screen8(x, w, shift) as f32,
+    );
 }
 
 #[inline(never)]
