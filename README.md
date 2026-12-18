@@ -107,7 +107,7 @@ FastSAM and ViLT used `0e0e2d7`, EfficientSAM used `bb8b096` and Depth Anything 
 
 Depth Anything streamed the 98,847,436-byte FP32 model once per request. Attention and feed-forward layers took 62.6% of guest time on S3 and 64.1% on P4. File I/O across all phases took 5.1% on S3 and 3.9% on P4.
 
-SmolVLM also produced the same caption directly from 512×512 RGB on S3 in 1,409.61 s with 7.50 MB peak Rust heap. The P4 RGB run has no completed timing. [Prepare and compare model outputs](models/README.md) · [Measure a request](examples/model-sd/README.md#profile)
+With 512×512 RGB input, SmolVLM produced the same 121-byte result on both chips. One boot per chip at `0e0e2d7` took 1,392.91 s on S3 and 674.07 s on P4, including the image encoder. [Prepare and compare model outputs](models/README.md) · [Measure a request](examples/model-sd/README.md#profile)
 
 ### Language model decoding
 
