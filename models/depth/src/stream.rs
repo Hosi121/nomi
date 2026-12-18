@@ -208,7 +208,7 @@ impl<I: ModelIo> Model<'_, I> {
                 return Err(Error::Format);
             }
             prev = Some(if let Some(fused) = prev.take() {
-                let expanded = bilinear(&fused, skip.image.height, skip.image.width)?;
+                let expanded = bilinear(self.io, &fused, skip.image.height, skip.image.width)?;
                 drop(fused);
                 let mut y = self.point(&expanded, 64)?;
                 drop(expanded);
@@ -260,7 +260,7 @@ impl<I: ModelIo> Model<'_, I> {
             right.band(io, low, rows, |rows| {
                 let skip = left.band(io, low, rows.clone(), |r| up.band(io, r))?;
                 let mut raw = Map::new(64, rows.len(), low.width)?;
-                join.fill(&prev, rows, &mut raw.data);
+                join.fill_band(io, &prev, 0, rows, &mut raw.data);
                 let mut y = fuse.point(io, &raw)?;
                 y.add(&skip)?;
                 Ok(y)
@@ -271,7 +271,7 @@ impl<I: ModelIo> Model<'_, I> {
                 let needed = expand.input_rows(new.clone());
                 let src = fused.get(needed.clone(), &mut low_rows)?;
                 let mut raw = Map::new(64, new.len(), mid.width)?;
-                expand.fill_band(&src, needed.start, new, &mut raw.data);
+                expand.fill_band(io, &src, needed.start, new, &mut raw.data);
                 projection.point(io, &raw)
             })?;
             reduce.band(io, mid, rows, &input)
@@ -282,7 +282,7 @@ impl<I: ModelIo> Model<'_, I> {
                 let needed = resize.input_rows(new.clone());
                 let src = reduced.get(needed.clone(), &mut mid_rows)?;
                 let mut raw = Map::new(32, new.len(), high.width)?;
-                resize.fill_band(&src, needed.start, new, &mut raw.data);
+                resize.fill_band(io, &src, needed.start, new, &mut raw.data);
                 Ok(raw)
             })?;
             let mut hidden = predict.band(io, high, rows.clone(), &input)?;

@@ -73,7 +73,7 @@ impl DiskMap {
         let needed = plan.input_rows(rows.clone());
         let raw = self.read(io, needed.clone())?;
         let mut output = Map::new(self.image.channels, rows.len(), width)?;
-        plan.fill_band(&raw, needed.start, rows, &mut output.data);
+        plan.fill_band(io, &raw, needed.start, rows, &mut output.data);
         Ok(output)
     }
 }

@@ -430,7 +430,7 @@ impl<I: ModelIo> Model<'_, I> {
             }
             fused = self.residual_conv(&fused)?;
             if let Some(next) = taps.last() {
-                let resized = bilinear(&fused, next.image.height, next.image.width)?;
+                let resized = bilinear(self.io, &fused, next.image.height, next.image.width)?;
                 drop(fused);
                 fused = self.point(&resized, 64)?;
             } else {

@@ -141,7 +141,7 @@ impl<I: ModelIo> Model<'_, I> {
                     .input_rows(rows.clone())
                     .map_err(|_| Error::Shape)?;
                 let n = needed.len() * w * 64;
-                resize.fill(&fused, needed.clone(), &mut input[..n]);
+                resize.fill_band(self.io, &fused, 0, needed.clone(), &mut input[..n]);
                 projection
                     .layer(Image {
                         height: needed.len(),
@@ -184,7 +184,7 @@ impl<I: ModelIo> Model<'_, I> {
                 .input_rows(rows.clone())
                 .map_err(|_| Error::Shape)?;
             let src = &mut input[..needed.len() * w * 32];
-            resize.fill(&head, needed, src);
+            resize.fill_band(self.io, &head, 0, needed, src);
             let band = &mut hidden[..rows.len() * w * 32];
             predict.run_band(self.io, shape, rows.clone(), src, band)?;
             for v in band.iter_mut() {
