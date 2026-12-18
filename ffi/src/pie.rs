@@ -382,6 +382,19 @@ unsafe extern "C" {
         feature = "espdl-transformer",
         feature = "esp32p4-fp"
     ))]
+    fn nomi_scores_24_s16(
+        query: *const i8,
+        keys: *const i8,
+        scores: *mut i32,
+        count: usize,
+        scale: u32,
+        peak: u32,
+    ) -> u32;
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
     fn nomi_attention_logits(dots: *mut i32, scale: u32, peak: u32, blocks: usize) -> u32;
     #[cfg(all(target_arch = "riscv32", feature = "espdl-transformer"))]
     fn nomi_weighted_sum_24(acc: *mut i32, factors: *const i8, values: *const i8, tiles: usize);
@@ -1968,6 +1981,41 @@ impl BlockKernel for Pie {
         // Even 24 products of 2^30 fit in the signed 40-bit accumulator.
         unsafe { dot(query.as_ptr(), keys.as_ptr(), dots.as_mut_ptr(), dots.len()) };
         true
+    }
+
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    fn attention_scores16(
+        &self,
+        q: &[i8],
+        keys: &[i8],
+        scores: &mut [i32],
+        scale: f32,
+        peak: f32,
+    ) -> Option<f32> {
+        if q.len() != 48
+            || scores.is_empty()
+            || scores.len().checked_mul(48) != Some(keys.len())
+            || (q.as_ptr() as usize | keys.as_ptr() as usize) & 15 != 0
+            || !scale.is_finite()
+        {
+            return None;
+        }
+        // Each row spans three aligned vectors. The 24 signed products
+        // fit in XACC, and one FP32 score is stored per key.
+        Some(f32::from_bits(unsafe {
+            nomi_scores_24_s16(
+                q.as_ptr(),
+                keys.as_ptr(),
+                scores.as_mut_ptr(),
+                scores.len(),
+                scale.to_bits(),
+                peak.to_bits(),
+            )
+        }))
     }
 
     #[cfg(all(

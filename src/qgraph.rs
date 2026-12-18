@@ -761,6 +761,19 @@ pub trait BlockKernel {
     fn attention_dots(&self, _query: &[i8], _keys: &[i8], _wide: bool, _dots: &mut [i32]) -> bool {
         false
     }
+    /// Round the INT16 dots, scale them into FP32 score bits and return
+    /// the maximum including the previous peak. On None leave scores intact.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_scores16(
+        &self,
+        _q: &[i8],
+        _keys: &[i8],
+        _scores: &mut [i32],
+        _scale: f32,
+        _peak: f32,
+    ) -> Option<f32> {
+        None
+    }
     /// Scale rounded INT16 attention dots into FP32 score bits in place
     /// and return the maximum including the peak of previous tiles.
     /// On None leave the dots unchanged.

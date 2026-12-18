@@ -761,79 +761,107 @@ impl WordValues<'_> {
     }
 }
 
-#[inline(never)]
-fn word_row(
+// One tile holds successively the rounded dots, FP32 logits and weights.
+// A fused backend can write the logits directly and return the new peak.
+#[inline]
+fn word_logits(
     q: &[i8],
-    keys: &[i8],
-    values: WordValues<'_>,
-    out: &mut [i8],
+    k: &[i8],
+    dots: &mut [i32],
+    shift: u32,
+    logit: f32,
+    peak: f32,
+    backend: &impl BlockKernel,
+) -> f32 {
+    if let Some(next) = backend.attention_scores16(q, k, dots, logit, peak) {
+        return next;
+    }
+    // The rounded dot fits in i32 since width <= unit and |q*k| <= 2^30.
+    let unit = 1i64 << shift;
+    if !backend.attention_dots(q, k, true, dots) {
+        for (result, key) in dots.iter_mut().zip(k.chunks_exact(q.len())) {
+            let dot: i64 = backend
+                .wide_dot(bytemuck::cast_slice(q), bytemuck::cast_slice(key), [2, 2])
+                .unwrap_or_else(|| {
+                    q.chunks_exact(2)
+                        .zip(key.chunks_exact(2))
+                        .map(|(x, y)| i64::from(half(x)) * i64::from(half(y)))
+                        .sum()
+                });
+            let floor = dot >> shift;
+            let rem = dot & (unit - 1);
+            *result =
+                floor as i32 + i32::from(2 * rem > unit || (2 * rem == unit && floor & 1 != 0));
+        }
+    }
+    if let Some(next) = backend.attention_logits(dots, logit, peak) {
+        return next;
+    }
+    let mut next = peak;
+    for dot in dots {
+        let score = *dot as f32 * logit;
+        next = next.max(score);
+        *dot = score.to_bits() as i32;
+    }
+    next
+}
+
+// Keep the INT16 scratch out of the INT8 worker's stack frame. The
+// per-head keys, value layout and row pitch stay fixed across this band.
+#[inline(never)]
+fn word_band(
+    queries: &[i8],
+    (keys, values): (&[i8], WordValues<'_>),
+    output: &mut [i8],
+    pitch: usize,
     a: &Attention,
     lookup: &WordScores<'_>,
     backend: &impl BlockKernel,
 ) {
-    let width = q.len() / 2;
+    let width = pitch / 2;
     let shift = width.next_power_of_two().trailing_zeros();
     let unit = 1i64 << shift;
     let logit = a.logit_scale * unit as f32;
     let mut acc = [0f32; 64];
     let mut dots = Aligned([0i32; 64]);
     let mut totals = Aligned([0i64; 64]);
-    let mut peak = f32::NEG_INFINITY;
-    let mut sum = 0.;
-    for (tile, k) in keys.chunks(q.len() * 64).enumerate() {
-        let mut next = peak;
-        // Reuse a single tile for dots, floating scores and integer
-        // weights. The rounded dot fits in i32 since width <= unit and
-        // |q*k| <= 2^30.
-        let dots = &mut dots.0[..k.len() / q.len()];
-        if !backend.attention_dots(q, k, true, dots) {
-            for (result, key) in dots.iter_mut().zip(k.chunks_exact(q.len())) {
-                let dot: i64 = backend
-                    .wide_dot(bytemuck::cast_slice(q), bytemuck::cast_slice(key), [2, 2])
-                    .unwrap_or_else(|| {
-                        q.chunks_exact(2)
-                            .zip(key.chunks_exact(2))
-                            .map(|(x, y)| i64::from(half(x)) * i64::from(half(y)))
-                            .sum()
-                    });
-                let floor = dot >> shift;
-                let rem = dot & (unit - 1);
-                *result =
-                    floor as i32 + i32::from(2 * rem > unit || (2 * rem == unit && floor & 1 != 0));
+    let acc = &mut acc[..width];
+    let totals = &mut totals.0[..width];
+    // Both projections overwrite their whole live slice, even for a
+    // short final tile. Only the accumulated value carries between tiles.
+    for (q, out) in queries
+        .chunks_exact(pitch)
+        .zip(output.chunks_exact_mut(pitch))
+    {
+        acc.fill(0.);
+        let mut peak = f32::NEG_INFINITY;
+        let mut sum = 0.;
+        for (tile, k) in keys.chunks(pitch * 64).enumerate() {
+            let dots = &mut dots.0[..k.len() / pitch];
+            let next = word_logits(q, k, dots, shift, logit, peak, backend);
+            if peak.is_finite() && next > peak {
+                let scale = precise(lookup.table, next - peak);
+                sum *= scale;
+                for v in acc.iter_mut() {
+                    *v *= scale;
+                }
+            }
+            peak = next;
+            let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
+            let sum_scaled = tile_weights(weights, lookup, peak, sum * 536870912.);
+            values.project(tile, weights, totals, backend);
+            sum = sum_scaled * (1. / 536870912.);
+            for (v, &total) in acc.iter_mut().zip(totals.iter()) {
+                let total = weighted_value(total);
+                *v = fused(total, a.value_scale * (1. / 536870912.), *v);
             }
         }
-        if let Some(maximum) = backend.attention_logits(dots, logit, peak) {
-            next = maximum;
-        } else {
-            for dot in dots.iter_mut() {
-                let score = *dot as f32 * logit;
-                next = next.max(score);
-                *dot = score.to_bits() as i32;
-            }
+        let inv = 1. / sum;
+        for (o, &x) in out.chunks_exact_mut(2).zip(acc.iter()) {
+            o.copy_from_slice(bytemuck::cast_slice(
+                &round_f32(x * inv * a.output_scale, Rounding::HalfEven).to_le_bytes(),
+            ));
         }
-        if peak.is_finite() && next > peak {
-            let scale = precise(lookup.table, next - peak);
-            sum *= scale;
-            for v in &mut acc[..width] {
-                *v *= scale;
-            }
-        }
-        peak = next;
-        let totals = &mut totals.0[..width];
-        let weights: &mut [u32] = bytemuck::cast_slice_mut(dots);
-        let sum_scaled = tile_weights(weights, lookup, peak, sum * 536870912.);
-        values.project(tile, weights, totals, backend);
-        sum = sum_scaled * (1. / 536870912.);
-        for (v, &total) in acc[..width].iter_mut().zip(totals.iter()) {
-            let total = weighted_value(total);
-            *v = fused(total, a.value_scale * (1. / 536870912.), *v);
-        }
-    }
-    let inv = 1. / sum;
-    for (o, x) in out.chunks_exact_mut(2).zip(acc) {
-        o.copy_from_slice(bytemuck::cast_slice(
-            &round_f32(x * inv * a.output_scale, Rounding::HalfEven).to_le_bytes(),
-        ));
     }
 }
 
@@ -940,12 +968,7 @@ impl Attention {
                             } else {
                                 WordValues::Rows(v)
                             };
-                            for (query, out) in queries
-                                .chunks_exact(pitch)
-                                .zip(part.chunks_exact_mut(pitch))
-                            {
-                                word_row(query, k, values, out, self, lookup, backend);
-                            }
+                            word_band(queries, (k, values), part, pitch, self, lookup, backend);
                         }
                         row += rows;
                         remaining = next;

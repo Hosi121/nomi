@@ -1251,9 +1251,15 @@ nomi_average nomi_thirds, 3, s8
 nomi_average nomi_thirds16, 3, s16
 
 // One query stays resident across a key tile. a0=query, a1=keys,
-// a2=one signed dot per key, a3=number of keys (including short tiles).
-.macro nomi_key_tile name, width, wide
+// a2=one result per key, a3=number of keys (including short tiles).
+// With scaled=1 a4 and a5 hold the FP32 scale and previous peak bits.
+// Keep the half-even shift before the FP32 conversion and the multiply.
+.macro nomi_key_tile name, width, wide, scaled=0
 nomi_rne_begin \name
+    .if \scaled
+        fmv.w.x ft4, a4
+        fmv.w.x ft5, a5
+    .endif
     .if \width == 24 && !\wide
         esp.zero.q q1
         esp.vld.l.64.ip q0, a0, 8
@@ -1298,11 +1304,22 @@ nomi_rne_begin \name
     // The loop end must be a whole number of words from lp.setup.
     .option push
     .option norvc
-    sw a5, 0(a2)
+    .if \scaled
+        fcvt.s.w ft0, a5, rne
+        fmul.s ft0, ft0, ft4, rne
+        fmax.s ft5, ft5, ft0
+        fsw ft0, 0(a2)
+    .else
+        sw a5, 0(a2)
+    .endif
 1:  addi a2, a2, 4
     .option pop
+    .if \scaled
+        fmv.x.w a0, ft5
+    .endif
 nomi_rne_end \name
 .endm
+nomi_key_tile nomi_scores_24_s16, 24, 1, 1
 nomi_key_tile nomi_dots_64, 64, 0
 nomi_key_tile nomi_dots_24, 24, 0
 nomi_key_tile nomi_dots_24_s16, 24, 1

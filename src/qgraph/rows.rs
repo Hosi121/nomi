@@ -2668,6 +2668,25 @@ mod tests {
                 }
                 true
             }
+            fn attention_scores16(
+                &self,
+                q: &[i8],
+                keys: &[i8],
+                scores: &mut [i32],
+                scale: f32,
+                mut peak: f32,
+            ) -> Option<f32> {
+                // Mix a fused full tile with the two-step tail in one row.
+                if scores.len() != 64 || !self.attention_dots(q, keys, true, scores) {
+                    return None;
+                }
+                for dot in scores {
+                    let logit = *dot as f32 * scale;
+                    *dot = logit.to_bits() as i32;
+                    peak = peak.max(logit);
+                }
+                Some(peak)
+            }
             fn attention_panels(&self, p: &mut crate::qgraph::attention::BytePanels<'_>) -> bool {
                 self.panel_rows.fetch_add(1, Ordering::Relaxed);
                 if self.decline_panels {
