@@ -1,6 +1,7 @@
 """Keep profile evidence durable and large scratch images temporary."""
 
 import os
+import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -27,6 +28,25 @@ def disposable_card(folder, size):
             yield path
         finally:
             path.unlink(missing_ok=True)
+
+
+@contextmanager
+def model_card(work, directory, model, cores):
+    """Build the same private input card for timed boots and PC replays."""
+    files = [directory / name for name in ("model.bin", "input.bin")]
+    if (directory / "cache.bin").is_file():
+        files.append(directory / "cache.bin")
+    # Leave room for transient Q/K/V and FatFS metadata.
+    needed = sum(path.stat().st_size for path in files) + (32 << 20)
+    with disposable_card(work, 1 << (needed - 1).bit_length()) as card:
+        subprocess.run(["mkfs.fat", "-n", "NOMI", str(card)], check=True, stdout=sys.stderr)
+        (work / "model.txt").write_text(model + "\n", encoding="ascii")
+        (work / "cores.txt").write_text(str(cores) + "\n", encoding="ascii")
+        for path in [*files, work / "model.txt", work / "cores.txt"]:
+            subprocess.run(
+                ["mcopy", "-i", str(card), str(path), f"::{path.name.upper()}"], check=True
+            )
+        yield card
 
 
 def sync_directory(folder):

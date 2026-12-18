@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import bench_model_sd as bench
 import profile_sd as profile
+import profile_sd_pc as pc
 
 UART = """I (10) nomi: starting model=depth
 I (20) nomi: phase=attention visits=2 elapsed_us=600 read_us=30 write_us=0
@@ -91,7 +92,7 @@ class Captures(unittest.TestCase):
         base.with_suffix(".bin").write_bytes(b"output")
         return subprocess.CompletedProcess(args, 0)
 
-    def run_bench(self, run=None):
+    def run_bench(self, run=None, extra=()):
         cmd = [
             "bench_model_sd.py",
             "depth",
@@ -104,6 +105,7 @@ class Captures(unittest.TestCase):
             sys.executable,
             "--capture",
             self.capture,
+            *extra,
         ]
         stdout = io.StringIO()
         self.stderr = io.StringIO()
@@ -115,6 +117,68 @@ class Captures(unittest.TestCase):
         ):
             bench.main()
         return json.loads(stdout.getvalue())
+
+    def test_pc_replays_are_separate_and_require_matching_firmware_and_output(self):
+        clean = self.run_bench()
+        elf = self.root / "app.elf"
+        elf.write_bytes(b"symbols")
+        extra = ["--pc-elf", elf, "--pc-period", "11"]
+        cores = []
+        trace = b'[\n{"name":"esp_emu_pc_histogram","args":{"samples":[{"pc":"0x20","n":12}]}}\n]\n'
+
+        def emulate(cmd, **kwargs):
+            if "--trace" in cmd:
+                self.assertIn("--exit-on", cmd)
+                log = UART.replace("elapsed_us=1000", "elapsed_us=2000").replace(
+                    "cores=2", f"cores={cores[-1]}"
+                )
+                kwargs["stdout"].write((confirmation + log).encode())
+                Path(cmd[cmd.index("--trace") + 1]).write_bytes(trace)
+            elif cmd[0] == "mcopy" and cmd[-2] == "::OUTPUT.BIN":
+                Path(cmd[-1]).write_bytes(result)
+            elif cmd[0] == "mcopy" and cmd[-1] == "::CORES.TXT":
+                cores.append(int(Path(cmd[-2]).read_text()))
+            else:
+                self.assertIn(cmd[0], ("mkfs.fat", "mcopy"))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        result = b"output"
+        confirmation = ""
+        with self.assertRaisesRegex(ValueError, "unconfirmed"):
+            self.run_bench(emulate, extra)
+        confirmation = "application ELF #1 is its build\n"
+        result = b"broken"
+        with self.assertRaisesRegex(ValueError, "disagrees with host"):
+            self.run_bench(emulate, extra)
+        self.assertFalse((self.capture / "pc-1c").exists())
+        result = b"output"
+        self.assertEqual(self.run_bench(emulate, extra), clean)
+        self.assertEqual(self.run_bench(emulate, extra), clean)
+        self.assertEqual(cores, [1, 1, 1, 2])
+        self.assertEqual(bench.load_capture(self.capture), clean)
+        with (
+            patch.object(sys, "argv", ["profile_sd.py", str(self.capture), "--pc-top", "1"]),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            profile.main()
+        self.assertEqual(output.getvalue().count("Separate PC replay every 11 ticks"), 2)
+        self.assertIn("0x20", output.getvalue())
+        for name in ("guest.log", "guest.bin", "histogram.json", "pc.csv"):
+            path = self.capture / "pc-2c" / name
+            data = path.read_bytes()
+            path.write_bytes(data + b" ")
+            with self.assertRaises(ValueError):
+                self.run_bench(emulate, extra)
+            path.write_bytes(data)
+        elf.write_bytes(b"other build")
+        with self.assertRaisesRegex(ValueError, "changed SD PC evidence"):
+            self.run_bench(emulate, extra)
+
+    def test_pc_trace_must_finish_and_contain_one_histogram(self):
+        event = b'{"name":"esp_emu_pc_histogram"}\n'
+        for data in (b"[]", event, event * 2 + b"]\n"):
+            with self.assertRaises(ValueError):
+                pc.histogram(io.BytesIO(data))
 
     def test_resume_only_complete_boots(self):
         def fail(args, **kwargs):

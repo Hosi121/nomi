@@ -79,6 +79,20 @@ def sampled_functions(events):
     return sorted(rows, key=lambda r: (-r["retained_samples"], r["symbol"]))
 
 
+def ranked_functions(events):
+    rows = sampled_functions(events)
+    for row, name in zip(rows, display_names(rows), strict=True):
+        row["function"] = name
+    return rows
+
+
+def write_csv(path, rows):
+    with path.open("x", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def sample_operator(args, work, report):
     # The temporary merged image still contains the exact verified request.
     # Let ESP-EMU finish writing its trace on --exit-on, unlike the fast
@@ -152,14 +166,9 @@ def sample_operator(args, work, report):
     # Check all sample digests and operator probes. Do not use these times
     # for the report, including when an emulator version adds trace overhead.
     validate({**report, "nomi": engine})
-    rows = sampled_functions(json.loads(trace.read_text()))
-    for row, name in zip(rows, display_names(rows), strict=True):
-        row["function"] = name
+    rows = ranked_functions(json.loads(trace.read_text()))
     shutil.move(trace, args.output / trace.name)
-    with (args.output / "pc.csv").open("x", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    write_csv(args.output / "pc.csv", rows)
     metadata = {
         "format": "nomi-pc-samples-v1",
         "period_ticks": period,

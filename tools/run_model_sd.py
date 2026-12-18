@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from profile_storage import disposable_card
+from profile_storage import model_card
 
 
 def stop(signum, _frame):
@@ -38,25 +38,11 @@ args = p.parse_args()
 directory = args.directory.resolve()
 result_name = args.chip if args.cores == 1 else f"{args.chip}-2c"
 firmware = (args.build / "merged-binary.bin").resolve(strict=True)
-files = [directory / name for name in ("model.bin", "input.bin")]
-if (directory / "cache.bin").is_file():
-    files.append(directory / "cache.bin")
-# The card needs empty clusters for transient Q/K/V and for FatFS metadata.
-mib = 1 << 20
-needed = sum(path.stat().st_size for path in files) + 32 * mib
-size = 1 << (needed - 1).bit_length()
 with (
     tempfile.TemporaryDirectory(prefix=f".{args.chip}-", dir=directory) as temp,
-    disposable_card(temp, size) as card,
+    model_card(Path(temp), directory, args.model, args.cores) as card,
 ):
     work = Path(temp)
-    subprocess.run(["mkfs.fat", "-n", "NOMI", str(card)], check=True)
-    (work / "model.txt").write_text(args.model + "\n", encoding="ascii")
-    (work / "cores.txt").write_text(str(args.cores) + "\n", encoding="ascii")
-    for path in [*files, work / "model.txt", work / "cores.txt"]:
-        subprocess.run(
-            ["mcopy", "-i", str(card), str(path), f"::{path.name.upper()}"], check=True
-        )
     shutil.copyfile(firmware, work / "merged-binary.bin")
     monitor = subprocess.Popen(
         [

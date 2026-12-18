@@ -485,6 +485,9 @@ def main():
     )
     parser.add_argument("--cores", type=int, choices=(1, 2))
     parser.add_argument(
+        "--pc-top", type=int, help="recheck a separate PC replay and show its N most sampled functions"
+    )
+    parser.add_argument(
         "--depth-input", type=Path, metavar="INPUT_BIN",
         help="check the Depth input and compare nominal MACs with guest phase time",
     )
@@ -548,6 +551,8 @@ def main():
     if len(args.report) != 1:
         parser.error("choose one report or use --progress")
     args.report = args.report[0]
+    if args.pc_top is not None and (not args.report.is_dir() or args.pc_top <= 0):
+        parser.error("--pc-top needs a capture directory and a positive count")
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
     if args.max_scratch_io_bytes is not None and args.max_scratch_io_bytes < 0:
@@ -603,6 +608,19 @@ def main():
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if args.pc_top:
+                from profile_sd_pc import recheck
+
+                period, functions = recheck(
+                    args.report / f"pc-{mode}c", read_manifest(args.report), representative(report, mode)[0]
+                )
+                print(
+                    f"Separate PC replay every {period} ticks, retained samples only "
+                    "(includes startup and idle)"
+                )
+                print("Samples     Peak PC  Function")
+                for row in functions[: args.pc_top]:
+                    print(f"{row['retained_samples']:7d}  {row['peak_pc']:>10}  {row['function']}")
             if geometry:
                 depth_profile.display(
                     geometry,

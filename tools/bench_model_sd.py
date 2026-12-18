@@ -321,11 +321,20 @@ def main():
     )
     p.add_argument("--esp-emu", default="esp-emu")
     p.add_argument(
+        "--pc-elf", type=Path,
+        help="after verified timings replay once per core setting with this application ELF",
+    )
+    p.add_argument("--pc-period", type=int, help="positive PC sampling period in trace ticks (default 97)")
+    p.add_argument(
         "--capture",
         type=Path,
         help="retain logs and outputs, isolating failed boots and reusing verified ones",
     )
     args = p.parse_args()
+    if args.pc_elf and (not args.capture or not args.pc_elf.is_file()):
+        p.error("--pc-elf needs an application ELF file and --capture")
+    if args.pc_period is not None and (not args.pc_elf or args.pc_period <= 0):
+        p.error("--pc-period needs --pc-elf and a positive tick count")
     if args.rounds < 1 or len(set(args.cores)) != len(args.cores) or args.timeout <= 0:
         p.error("choose positive --rounds and --timeout and distinct --cores")
     fixture = args.fixture = args.fixture.resolve()
@@ -407,6 +416,13 @@ def main():
                 f"heap {sample['peak_rust_heap']:,} B",
                 file=sys.stderr,
             )
+        if args.pc_elf:
+            from profile_sd_pc import sample_boot
+
+            for cores in args.cores:
+                reference = next(s for s in samples if s["cores"] == cores)
+                sample_boot(args, info, work, emulator, reference)
+                print(f"verified separate PC replay in pc-{cores}c", file=sys.stderr)
     print(json.dumps(completed(info, samples), indent=2))
 
 
