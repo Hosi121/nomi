@@ -172,11 +172,19 @@ fn in_place() -> usize {
 // Compare key-major QK to the conventional projection with identical
 // inputs. Exercise partial query groups, padding, unaligned S3 sources,
 // exceptional softmax differences and the smallest advertised allocation.
-#[inline(never)]
 fn direct_scores() -> usize {
+    if cfg!(target_arch = "xtensa") {
+        direct_tile(16)
+    } else {
+        direct_tile(24) + direct_tile(48)
+    }
+}
+
+#[inline(never)]
+fn direct_tile(tile: usize) -> usize {
     const D: usize = 64;
     const N: usize = 12;
-    const TILE: usize = if cfg!(target_arch = "xtensa") { 16 } else { 48 };
+    const MAX_TILE: usize = if cfg!(target_arch = "xtensa") { 16 } else { 48 };
     const ROWS: usize = if cfg!(target_arch = "xtensa") {
         D + N
     } else if cfg!(target_arch = "riscv32") {
@@ -186,7 +194,7 @@ fn direct_scores() -> usize {
     };
     let make = |i: usize| (i * 107 % 241) as f32 / 53. - 2.;
     let v: [f32; D * N] = core::array::from_fn(|i| make(i + 53));
-    let mut scratch = Aligned([0.; TILE * ROWS + 1]);
+    let mut scratch = Aligned([0.; MAX_TILE * ROWS + 1]);
     let mut q = Aligned([0.; D * N + 1]);
     let mut k = Aligned([0.; D * N + 1]);
     let mut expected = [0.; D * N];
@@ -207,7 +215,7 @@ fn direct_scores() -> usize {
                     keys,
                     depth: D,
                     channels: D,
-                    tile: TILE,
+                    tile,
                     q_stride: N,
                     k_stride: N,
                     out_stride: N,
@@ -224,7 +232,7 @@ fn direct_scores() -> usize {
                     .unwrap();
                 let required = head.scratch_elements().unwrap();
                 #[cfg(not(test))]
-                assert_eq!(required, TILE * ROWS);
+                assert_eq!(required, tile * ROWS);
                 scratch.0.fill(f32::NAN);
                 assert_eq!(
                     head.run_in_place(
@@ -266,7 +274,7 @@ pub extern "C" fn run_fp32_checks() {
 fn host_attention_reference() {
     assert_eq!(attention(), 350);
     assert_eq!(in_place(), 192);
-    assert_eq!(direct_scores(), 216);
+    assert_eq!(direct_scores(), 432);
 }
 
 #[test]

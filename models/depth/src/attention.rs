@@ -13,10 +13,10 @@ fn layout(io: &impl ModelIo) -> (usize, usize) {
     if super::s3_layout(io) {
         return (8, tile);
     }
-    // Two P4 workers handle eight rows per wave and six positions per
-    // strip. Native comparisons use the same layout at the P4 RAM budget.
-    if large && (!cfg!(target_arch = "riscv32") || conv::pointwise_row_group(HEAD, 48) == 4) {
-        return (6, 48);
+    // Each P4 worker consumes 12 queries in two complete six-position
+    // strips. Use the same layout when the encoder keeps only one head.
+    if !cfg!(target_arch = "riscv32") || conv::pointwise_row_group(HEAD, 12) == 4 {
+        return (6, 24);
     }
     (14, tile)
 }
@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn native_layouts_cover_the_224_and_518_grids() {
-        for (mib, tile, padded) in [(8, 16, [264, 1376]), (32, 48, [258, 1374])] {
+        for (mib, tile, padded) in [(8, 16, [264, 1376]), (32, 24, [258, 1374])] {
             let io = super::super::TestIo(mib << 20);
             let (strip, queries) = layout(&io);
             assert_eq!(queries, tile);

@@ -4,14 +4,9 @@ use super::{PlaneExecutor, ProjectedHead, conv, project};
 
 const DEPTH: usize = 64;
 const S3: bool = cfg!(target_arch = "xtensa");
-pub(super) const PITCH: usize = if S3 { 8 } else { 24 };
 // The Q packing area becomes the PV result. P4 also carries one maximum
 // per query from the dot-product kernel to softmax.
 pub(super) const EXTRA: usize = if S3 { DEPTH } else { DEPTH + 1 };
-
-pub(super) fn supports(h: ProjectedHead) -> bool {
-    h.tile == 2 * PITCH && supports_layout(h)
-}
 
 fn supports_layout(h: ProjectedHead) -> bool {
     !conv::POINTWISE_FMA
@@ -24,11 +19,9 @@ fn supports_layout(h: ProjectedHead) -> bool {
         }
 }
 
-#[cfg(feature = "attention-probe")]
 type Candidate =
     fn(ProjectedHead, Option<&[f32]>, [&[f32]; 2], &mut [f32], &mut [f32], f32, &dyn PlaneExecutor);
 
-#[cfg(feature = "attention-probe")]
 pub(super) fn candidate(h: ProjectedHead) -> Option<Candidate> {
     if !supports_layout(h) {
         return None;
@@ -36,16 +29,17 @@ pub(super) fn candidate(h: ProjectedHead) -> Option<Candidate> {
     match h.tile {
         #[cfg(target_arch = "xtensa")]
         16 => Some(run::<8>),
-        #[cfg(target_arch = "xtensa")]
+        #[cfg(all(feature = "attention-probe", target_arch = "xtensa"))]
         32 => Some(run::<16>),
-        #[cfg(target_arch = "xtensa")]
+        #[cfg(all(feature = "attention-probe", target_arch = "xtensa"))]
         64 => Some(run::<32>),
+        #[cfg(any(feature = "attention-probe", target_arch = "riscv32"))]
         48 => Some(run::<24>),
         #[cfg(target_arch = "riscv32")]
         24 => Some(run::<12>),
-        #[cfg(target_arch = "riscv32")]
+        #[cfg(all(feature = "attention-probe", target_arch = "riscv32"))]
         72 => Some(run::<36>),
-        #[cfg(target_arch = "riscv32")]
+        #[cfg(all(feature = "attention-probe", target_arch = "riscv32"))]
         96 => Some(run::<48>),
         _ => None,
     }
@@ -55,7 +49,7 @@ pub(super) fn aligned(q: &[f32], k: &[f32]) -> bool {
     !S3 || (q.as_ptr().addr() | k.as_ptr().addr()) & 15 == 0
 }
 
-pub(super) fn run<const PITCH: usize>(
+fn run<const PITCH: usize>(
     h: ProjectedHead,
     queries: Option<&[f32]>,
     [k, v]: [&[f32]; 2],

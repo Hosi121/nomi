@@ -61,7 +61,7 @@ impl ProjectedHead {
             all(feature = "esp32s3-fp", target_arch = "xtensa"),
             all(feature = "esp32p4-fp", target_arch = "riscv32")
         ))]
-        if direct::supports(self) {
+        if direct::candidate(self).is_some() {
             return size(self.tile, self.k_stride + direct::EXTRA);
         }
         self.transposed_elements()
@@ -139,17 +139,9 @@ impl ProjectedHead {
             all(feature = "esp32s3-fp", target_arch = "xtensa"),
             all(feature = "esp32p4-fp", target_arch = "riscv32")
         ))]
-        if direct::supports(self) {
+        if let Some(kernel) = direct::candidate(self) {
             if direct::aligned(queries.unwrap_or(output), k) {
-                direct::run::<{ direct::PITCH }>(
-                    self,
-                    queries,
-                    [k, v],
-                    output,
-                    scratch,
-                    scale,
-                    executor,
-                );
+                kernel(self, queries, [k, v], output, scratch, scale, executor);
                 return Ok(());
             }
             // Unaligned S3 callers can run a conventional half tile in the
