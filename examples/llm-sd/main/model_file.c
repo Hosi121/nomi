@@ -9,6 +9,14 @@ static bool make_path(char *path, size_t capacity, const char *directory, int pa
     return n >= 0 && (size_t)n < capacity;
 }
 
+static FILE *open_weights(const char *path) {
+    FILE *file = fopen(path, "rb");
+    // One SD sector for stdio. The projection pipeline still issues its
+    // usual multi-sector reads. Keep the default buffer if setup fails.
+    if (file) (void)setvbuf(file, NULL, _IOFBF, 512);
+    return file;
+}
+
 bool model_file_open(struct model_file *s, const char *directory) {
     char path[128];
     struct stat statbuf;
@@ -17,7 +25,7 @@ bool model_file_open(struct model_file *s, const char *directory) {
     if (!stat(path, &statbuf)) {
         if (statbuf.st_size <= 0) return false;
         s->size = (uint64_t)statbuf.st_size;
-        s->file = fopen(path, "rb");
+        s->file = open_weights(path);
         return s->file != NULL;
     }
     if (errno != ENOENT) return false;
@@ -49,7 +57,7 @@ bool model_file_read(struct model_file *s, uint64_t offset, uint8_t *dest, size_
                 char path[128];
                 if (!make_path(path, sizeof(path), s->directory, (int)index)) return false;
                 if (s->file) fclose(s->file);
-                s->file = fopen(path, "rb");
+                s->file = open_weights(path);
                 if (!s->file) return false;
                 s->current = index;
                 s->local_pos = 0;

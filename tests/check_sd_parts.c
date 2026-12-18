@@ -37,5 +37,26 @@ int main(void) {
         snprintf(path, sizeof(path), "%s/MODEL.%03u", dir, i);
         assert(unlink(path) == 0);
     }
+    // The unsplit file uses the same stream setup. Exercise non-sector
+    // offsets, consecutive reads, a backwards seek and the final byte.
+    snprintf(path, sizeof(path), "%s/MODEL.LM", dir);
+    FILE *file = fopen(path, "wb");
+    assert(file);
+    for (unsigned i = 0; i <= 8192; ++i) assert(fputc(i & 255, file) != EOF);
+    assert(fclose(file) == 0);
+    assert(model_file_open(&input, dir));
+    assert(input.size == 8193 && !input.part_size);
+    uint8_t block[4096];
+    assert(model_file_read(&input, 511, block, sizeof(block)));
+    for (unsigned i = 0; i < sizeof(block); ++i) assert(block[i] == ((511 + i) & 255));
+    assert(model_file_read(&input, 4607, pair, 2));
+    assert(pair[0] == 255 && pair[1] == 0);
+    assert(model_file_read(&input, 3, pair, 2));
+    assert(pair[0] == 3 && pair[1] == 4);
+    assert(model_file_read(&input, 8191, pair, 2));
+    assert(pair[0] == 255 && pair[1] == 0);
+    assert(!model_file_read(&input, 8192, pair, 2));
+    assert(fclose(input.file) == 0);
+    assert(unlink(path) == 0);
     assert(rmdir(dir) == 0);
 }
