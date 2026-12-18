@@ -1,5 +1,30 @@
 use nomi::{Error, llm::Llama};
 
+#[test]
+fn projection_buffers_fit_the_larger_live_pair_and_preserve_gqa_rows() {
+    use nomi::llm::Config;
+
+    let mut config = Config {
+        dim: 576,
+        hidden: 1536,
+        layers: 30,
+        heads: 9,
+        kv_heads: 3,
+        vocab: 49280,
+        max_context: 8192,
+    };
+    assert_eq!(config.batch_elements(84), Ok(360_192));
+    // A single GQA query can still use both extra rows up to the full
+    // hidden width. For longer prefixes the same one-row fallback applies.
+    assert_eq!(config.batch_elements(1), Ok(5440));
+    config.kv_heads = config.heads;
+    assert_eq!(config.batch_elements(1), Ok(4288));
+    config.hidden = 32;
+    assert_eq!(config.batch_elements(1), Ok(4 * 576 + 64));
+    config.hidden = usize::MAX;
+    assert_eq!(config.batch_elements(1), Err(Error::SizeOverflow));
+}
+
 fn fixture(shared: bool) -> Vec<u32> {
     // D=4, FF=6, one layer, two Q heads sharing one KV head, 5 vocab rows.
     let mut words = vec![4, 6, 1, 2, 1, if shared { 5 } else { (-5i32) as u32 }, 8];

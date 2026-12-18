@@ -17,7 +17,7 @@ impl KvPrecision {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub dim: usize,
     pub hidden: usize,
@@ -67,16 +67,29 @@ impl Config {
         product(&[2, self.layers, context, self.kv()])
     }
     /// Extra scratch for a layer-major prefill tile, in FP32 elements.
+    /// Use the full tile length here. GQA score rows are shared across tokens.
     pub fn batch_elements(self, batch: usize) -> Result<usize, Error> {
         self.validate()?;
         if batch == 0 || batch > self.max_context {
             return Err(Error::InvalidShape);
         }
-        let per = product(&[4, self.dim])?
-            .checked_add(product(&[2, self.hidden])?)
-            .and_then(|v| v.checked_add(self.head()))
-            .ok_or(Error::SizeOverflow)?;
-        product(&[batch, per])
+        // Q and context die before gate and up are projected. During GQA
+        // the spare part of each projection holds one additional score row.
+        // Retain the same grouped path for every prefix that fitted before.
+        let dim = product(&[batch, self.dim])?;
+        let hidden = product(&[batch, self.hidden])?;
+        let group = self.heads / self.kv_heads;
+        let scores = if group.is_multiple_of(2) || group.is_multiple_of(3) {
+            self.max_context.min(hidden)
+        } else {
+            0
+        };
+        let width = hidden.max(dim.checked_add(scores).ok_or(Error::SizeOverflow)?);
+        let trig = product(&[batch, self.head()])?;
+        dim.checked_add(width)
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_add(trig))
+            .ok_or(Error::SizeOverflow)
     }
     pub fn arena_elements(self, context: usize) -> Result<usize, Error> {
         self.arena_elements_with_kv(context, KvPrecision::F32)
@@ -100,16 +113,9 @@ impl Config {
             return Err(Error::InvalidShape);
         }
         let cache = precision.words(self.kv_elements(context)?);
-        [
-            cache,
-            product(&[4, self.dim])?,
-            product(&[2, self.hidden])?,
-            self.head(),
-            context,
-            logit_rows,
-        ]
-        .iter()
-        .try_fold(0usize, |s, &v| s.checked_add(v).ok_or(Error::SizeOverflow))
+        [cache, self.batch_elements(1)?, context, logit_rows]
+            .iter()
+            .try_fold(0usize, |s, &v| s.checked_add(v).ok_or(Error::SizeOverflow))
     }
 }
 
@@ -384,10 +390,8 @@ pub struct Decoder<'s, W> {
 struct Work<'a> {
     x: &'a mut [f32],
     norm: &'a mut [f32],
-    q: &'a mut [f32],
-    context_vec: &'a mut [f32],
-    gate: &'a mut [f32],
-    up: &'a mut [f32],
+    q_gate: &'a mut [f32],
+    context_up: &'a mut [f32],
     trig: &'a mut [f32],
 }
 impl<'a> Work<'a> {
@@ -396,21 +400,17 @@ impl<'a> Work<'a> {
         if arena.len() < required {
             return Err(Error::ScratchTooSmall { required });
         }
-        let (x, rest) = arena.split_at_mut(c.dim * batch);
-        let (norm, rest) = rest.split_at_mut(x.len());
-        let (q, rest) = rest.split_at_mut(x.len());
-        let (context_vec, rest) = rest.split_at_mut(x.len());
-        let (gate, rest) = rest.split_at_mut(c.hidden * batch);
-        let (up, rest) = rest.split_at_mut(gate.len());
-        let (trig, rest) = rest.split_at_mut(c.head() * batch);
+        let (tile, rest) = arena.split_at_mut(required);
+        let (x, tile) = tile.split_at_mut(c.dim * batch);
+        let (norm, tile) = tile.split_at_mut(x.len());
+        let (trig, tile) = tile.split_at_mut(c.head() * batch);
+        let (q_gate, context_up) = tile.split_at_mut(tile.len() / 2);
         Ok((
             Self {
                 x,
                 norm,
-                q,
-                context_vec,
-                gate,
-                up,
+                q_gate,
+                context_up,
                 trig,
             },
             rest,
@@ -779,7 +779,7 @@ impl History<'_> {
         }
         for l in 0..c.layers {
             model.rms_many(Tensor::AttentionNorm(l), w.x, w.norm)?;
-            model.project_many(Tensor::Query(l), w.norm, w.q, batch)?;
+            model.project_many(Tensor::Query(l), w.norm, &mut w.q_gate[..w.x.len()], batch)?;
             let base = l * self.capacity * kv;
             let range = base..base + limit * kv;
             match &mut self.cache {
@@ -804,7 +804,7 @@ impl History<'_> {
                 Cache::Bf16 { keys, values } => {
                     let (keys, values) = (&mut keys[range.clone()], &mut values[range]);
                     // No additional scratch: the attention output is still dead.
-                    let tmp = &mut w.context_vec[..batch * kv];
+                    let tmp = &mut w.context_up[..batch * kv];
                     model.project_many(Tensor::Key(l), w.norm, tmp, batch)?;
                     rotate_rows(tmp, kv, w.trig, head, model.split_rope());
                     for (dst, &v) in keys[start * kv..].iter_mut().zip(tmp.iter()) {
@@ -817,15 +817,22 @@ impl History<'_> {
                     attend_tile(c, w, keys, values, self.scores, start, model.split_rope());
                 }
             }
-            model.project_many(Tensor::AttentionOut(l), w.context_vec, w.norm, batch)?;
+            model.project_many(
+                Tensor::AttentionOut(l),
+                &w.context_up[..w.x.len()],
+                w.norm,
+                batch,
+            )?;
             add(w.x, w.norm);
             model.rms_many(Tensor::FfnNorm(l), w.x, w.norm)?;
-            model.project_many(Tensor::Gate(l), w.norm, w.gate, batch)?;
-            model.project_many(Tensor::Up(l), w.norm, w.up, batch)?;
-            for (g, &u) in w.gate.iter_mut().zip(w.up.iter()) {
+            let gate = &mut w.q_gate[..batch * c.hidden];
+            let up = &mut w.context_up[..batch * c.hidden];
+            model.project_many(Tensor::Gate(l), w.norm, gate, batch)?;
+            model.project_many(Tensor::Up(l), w.norm, up, batch)?;
+            for (g, &u) in gate.iter_mut().zip(up.iter()) {
                 *g = silu(*g) * u;
             }
-            model.project_many(Tensor::Down(l), w.gate, w.norm, batch)?;
+            model.project_many(Tensor::Down(l), gate, w.norm, batch)?;
             add(w.x, w.norm);
         }
         Ok(())
@@ -848,28 +855,28 @@ fn attend_tile<T: CacheValue>(
     split: bool,
 ) {
     let group = c.heads / c.kv_heads;
-    rotate_rows(w.q, c.dim, w.trig, c.head(), split);
-    for (j, (q, ctx)) in
-        w.q.chunks_exact(c.dim)
-            .zip(w.context_vec.chunks_exact_mut(c.dim))
-            .enumerate()
+    let (queries, extra1) = w.q_gate.split_at_mut(w.x.len());
+    let (contexts, extra2) = w.context_up.split_at_mut(w.x.len());
+    rotate_rows(queries, c.dim, w.trig, c.head(), split);
+    for (j, (q, ctx)) in queries
+        .chunks_exact(c.dim)
+        .zip(contexts.chunks_exact_mut(c.dim))
+        .enumerate()
     {
         let n = start + j + 1;
         let (keys, values) = (&keys[..n * c.kv()], &values[..n * c.kv()]);
-        // Gate and up are overwritten by the FFN below. Borrow their storage
-        // for additional score rows only when the entire causal prefix fits.
         let scores = &mut scores[..n];
-        if n <= w.gate.len() && group.is_multiple_of(3) {
+        if n <= extra1.len() && group.is_multiple_of(3) {
             attention(
                 c,
                 q,
                 ctx,
                 keys,
                 values,
-                [scores, &mut w.gate[..n], &mut w.up[..n]],
+                [scores, &mut extra1[..n], &mut extra2[..n]],
             );
-        } else if n <= w.gate.len() && group.is_multiple_of(2) {
-            attention(c, q, ctx, keys, values, [scores, &mut w.gate[..n]]);
+        } else if n <= extra1.len() && group.is_multiple_of(2) {
+            attention(c, q, ctx, keys, values, [scores, &mut extra1[..n]]);
         } else {
             attention(c, q, ctx, keys, values, [scores]);
         }
