@@ -83,6 +83,24 @@ python3 tools/profile_llm.py run "$b/$chip-59ab880" "$b/$chip-d4ee632" "$b/$chip
 python3 tools/profile_llm.py recheck "$b/$chip-result" --max-regression-pct 0
 ```
 
+## SmolLM2-135M-Instruct の短いプロンプト
+
+TinyStories と同じ `59ab880` と `d4ee632` の 2 コア版を、同じ W4 の SD イメージで各 3 回ずつ交互に起動した。入力は `The capital of France is` の 5 トークン、生成も 5 トークン、FP32 KV、重みキャッシュなし。全 12 起動で生成 ID と各回 245,760 個のロジットがホストとビット単位で一致した。
+
+| チップ | 重み | first 秒 | decode 秒 | inference 秒 | inference 短縮率 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| S3 | W4 | 33.224154 → 20.446402 | 13.092777 → 9.904970 | 85.570206 → 60.051113 | 29.82% |
+| P4 | W4 | 13.693239 → 7.604078 | 7.503084 → 5.582447 | 43.852523 → 29.916120 | 31.78% |
+
+この差は重み展開、Attention、SD バッファ変更を含む。初回の短縮率は S3 で 38.46%、P4 で 44.47% だった。内部 RAM の使用量の上限は S3 で 70,740 → 71,124 B、P4 で 70,356 → 74,316 B。変更後のワーカーの空きスタックはそれぞれ 3,064 B、3,560 B 以上だった。
+
+再現するには[同じモデルと出力を用意する](#同じモデルと出力を用意する)の `pack-llm` の末尾を `w4` に変更し、SHA-256 の照合には下の値を使う。用意した `$b/sd.img` に対し、[TinyStories の比較](#tinystories-15m-の短いプロンプト)の `chip=esp32s3` で始まる手順を実行する。
+
+```text
+1a0dd8872ce7454e65ec36bc85c3febe84d1e18a46a2528faae58ff42d997554  MODEL.LM
+6e7a1257eaa43dc2539324ecd0f3c5c72e35069869be63206932ef5045038e24  LOGITS.F32
+```
+
 ## デコーダーの Attention だけを比較する
 
 [`59ab880`](https://github.com/Hosi121/nomi/blob/59ab880/src/llm.rs) と [`53e663e`](https://github.com/Hosi121/nomi/blob/53e663e/src/llm.rs) の `attend_tile` を同じファームに入れ、各条件で旧→新、新→旧、旧→新の順に 3 回ずつ呼んだ。計測範囲は 1 層の Q の回転から重み付き V まで。重みの読み出し、QKV の生成、FFN、語彙への投影は含まない。
