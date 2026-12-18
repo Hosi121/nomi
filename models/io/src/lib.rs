@@ -20,56 +20,90 @@ pub enum Error {
     Memory,
 }
 
-/// CHW activation storage aligned for the S3 four-float loads. At most three
-/// unused prefix or suffix elements are reserved on Xtensa.
+// Request aligned storage directly on Xtensa. Advancing into a larger
+// FP32 allocation can put an exact multiple into the next heap size class.
+// A u128 holds four floats and accepts all bit patterns in both views.
+#[cfg(target_arch = "xtensa")]
+type Block = u128;
+#[cfg(target_arch = "xtensa")]
+const _: () = assert!(align_of::<Block>() == 16);
+#[cfg(not(target_arch = "xtensa"))]
+type Block = f32;
+const LANES: usize = size_of::<Block>() / size_of::<f32>();
+
+/// Aligned CHW storage. Only the requested number of elements are exposed.
 #[derive(Default)]
 pub struct FeatureValues {
-    buffer: Vec<f32>,
-    first: usize,
+    buffer: Vec<Block>,
+    len: usize,
 }
 
 impl FeatureValues {
     /// Discard trailing values while retaining the aligned allocation.
     pub fn truncate(&mut self, len: usize) {
-        self.buffer.truncate(self.first.saturating_add(len));
+        self.len = self.len.min(len);
+        self.buffer.truncate(self.len.div_ceil(LANES));
     }
 
     /// Requested allocation including alignment slack, before allocator overhead.
     pub fn allocation_bytes(len: usize) -> Result<usize, Error> {
-        let extra = if cfg!(target_arch = "xtensa") { 3 } else { 0 };
-        len.checked_add(extra)
-            .and_then(|n| n.checked_mul(size_of::<f32>()))
+        len.div_ceil(LANES)
+            .checked_mul(size_of::<Block>())
             .ok_or(Error::Shape)
     }
 
     pub fn zeros(len: usize) -> Result<Self, Error> {
-        let capacity = Self::allocation_bytes(len)? / size_of::<f32>();
-        let mut buffer: Vec<f32> = Vec::new();
+        let capacity = Self::allocation_bytes(len)? / size_of::<Block>();
+        let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(capacity)
             .map_err(|_| Error::Memory)?;
-        buffer.resize(capacity, 0.);
-        let first = if capacity == len || len == 0 {
-            0
-        } else {
-            buffer.as_ptr().align_offset(16)
-        };
-        buffer.truncate(first + len);
-        Ok(Self { buffer, first })
+        buffer.resize(capacity, Block::default());
+        Ok(Self { buffer, len })
     }
 }
 
 impl core::ops::Deref for FeatureValues {
     type Target = [f32];
     fn deref(&self) -> &[f32] {
-        &self.buffer[self.first..]
+        &bytemuck::cast_slice(&self.buffer)[..self.len]
     }
 }
 
 impl core::ops::DerefMut for FeatureValues {
     fn deref_mut(&mut self) -> &mut [f32] {
-        &mut self.buffer[self.first..]
+        &mut bytemuck::cast_slice_mut(&mut self.buffer)[..self.len]
     }
+}
+
+#[test]
+fn features_expose_only_the_requested_lanes() {
+    for n in 0..=17 {
+        let mut a = FeatureValues::zeros(n).unwrap();
+        assert_eq!(a.as_ptr().align_offset(align_of::<Block>()), 0);
+        assert_eq!(a.len(), n);
+        assert!(a.iter().all(|v| v.to_bits() == 0));
+        assert_eq!(
+            FeatureValues::allocation_bytes(n),
+            Ok(n.next_multiple_of(LANES) * 4)
+        );
+        for (i, v) in a.iter_mut().enumerate() {
+            *v = f32::from_bits(0xff80_0000 + i as u32);
+        }
+        a.truncate(n + 1);
+        assert_eq!(a.len(), n);
+        for len in (0..n).rev() {
+            a.truncate(len);
+            assert_eq!(a.len(), len);
+            for (i, v) in a.iter().enumerate() {
+                assert_eq!(v.to_bits(), 0xff80_0000 + i as u32);
+            }
+        }
+    }
+    assert_eq!(
+        FeatureValues::allocation_bytes(usize::MAX),
+        Err(Error::Shape)
+    );
 }
 
 pub trait ModelIo {
