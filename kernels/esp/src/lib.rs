@@ -10,6 +10,53 @@ pub mod softmax;
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]
 core::arch::global_asm!(include_str!("project_p4.S"), fused = const cfg!(feature = "fma") as u8);
 
+/// Write depth-64 dot products in [key, query] order, in groups of four
+/// queries. S3 reads aligned CHW Q and K with the same plane stride. P4
+/// reads Q packed as [group, depth, 4] and appends column maxima excluding
+/// the last six keys, which may include padding.
+#[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
+pub fn scores64(scores: &mut [f32], k: &[f32], q: &[f32], pitch: usize, count: usize) {
+    let stride = k.len() / 64;
+    let groups = count.div_ceil(4);
+    assert!(stride > 0 && stride * 64 == k.len());
+    assert!(count > 0 && count <= pitch && pitch.is_multiple_of(4));
+    #[cfg(target_arch = "xtensa")]
+    {
+        assert!(stride.is_multiple_of(4) && groups <= stride / 4);
+        assert!(q.len() >= 63 * stride + groups * 4);
+        assert_eq!((k.as_ptr().addr() | q.as_ptr().addr()) & 15, 0);
+        assert_eq!(stride.checked_mul(pitch), Some(scores.len()));
+    }
+    #[cfg(target_arch = "riscv32")]
+    {
+        assert!(stride.is_multiple_of(6) && groups <= q.len() / (4 * 64));
+        assert_eq!((stride + 1).checked_mul(pitch), Some(scores.len()));
+    }
+    unsafe extern "C" {
+        fn nomi_qk64(
+            scores: *mut f32,
+            k: *const f32,
+            q: *const f32,
+            stride_bytes: usize,
+            pitch_bytes: usize,
+            groups: usize,
+        );
+    }
+    // SAFETY: Each strip reads 64 complete rows of K and four lanes of Q
+    // per group. The checked output includes all rounded lanes and, on
+    // P4, the extra row. The two source slices cannot alias the destination.
+    unsafe {
+        nomi_qk64(
+            scores.as_mut_ptr(),
+            k.as_ptr(),
+            q.as_ptr(),
+            stride * 4,
+            pitch * 4,
+            groups,
+        );
+    }
+}
+
 /// Accumulate the full six-position strips of four adjacent CHW output rows.
 /// Returns the number of positions written in each plane.
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]

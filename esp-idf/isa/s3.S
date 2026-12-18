@@ -2274,3 +2274,65 @@ nomi_exp_prefix:
     add.s f10, f10, f9
     j .Lexp_store
     .size nomi_exp_prefix, .-nomi_exp_prefix
+
+// QK for depth 64. a2 = scores [keys, pitch], a3 = K, a4 = Q,
+// a5 = shared K/Q plane stride in bytes, a6 = pitch in bytes,
+// a7 = active groups of four queries. Both matrices are 16-byte aligned.
+// Reduce two queries against four keys. The unused half of the Q load
+// holds the two products, leaving eight separate sums in f0..f7.
+.macro qk_mul key, q0, q1, m0, m1, s0, s1
+    mul.s \m0, \q0, \key
+    mul.s \m1, \q1, \key
+    add.s \s0, \s0, \m0
+    add.s \s1, \s1, \m1
+.endm
+
+.macro qk_pair q0, q1, m0, m1
+    mov a12, a3
+    mov a10, a2
+.Lqk_keys\@:
+    mov a8, a12
+    mov a9, a4
+    .irp reg, f0,f1,f2,f3,f4,f5,f6,f7
+        const.s \reg, 0
+    .endr
+    loopnez a11, .Lqk_save\@
+    ee.ldf.128.xp f11, f10, f9, f8, a8, a5
+    ee.ldf.128.xp f15, f14, f13, f12, a9, a5
+    qk_mul f8,  \q0, \q1, \m0, \m1, f0, f1
+    qk_mul f9,  \q0, \q1, \m0, \m1, f2, f3
+    qk_mul f10, \q0, \q1, \m0, \m1, f4, f5
+    qk_mul f11, \q0, \q1, \m0, \m1, f6, f7
+.Lqk_save\@:
+    ssip f0, a10, 4
+    ssxp f1, a10, a6
+    ssip f2, a10, 4
+    ssxp f3, a10, a6
+    ssip f4, a10, 4
+    ssxp f5, a10, a6
+    ssip f6, a10, 4
+    ssxp f7, a10, a6
+    addi a12, a12, 16
+    bne a12, a13, .Lqk_keys\@
+    addi a2, a2, 8
+.endm
+
+    .section .text.nomi_qk64, "ax", @progbits
+    .p2align 2
+    .global nomi_qk64
+    .type nomi_qk64, @function
+nomi_qk64:
+    entry sp, 16
+    addi a6, a6, -4
+    movi a11, 64
+    add a13, a3, a5
+.Lqk_queries:
+    qk_pair f12, f13, f14, f15
+    qk_pair f14, f15, f12, f13
+    addi a4, a4, 16
+    addi a7, a7, -1
+    bnez a7, .Lqk_queries
+    retw
+    .size nomi_qk64, .-nomi_qk64
+.purgem qk_pair
+.purgem qk_mul

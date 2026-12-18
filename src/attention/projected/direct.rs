@@ -1,0 +1,134 @@
+//! Two independent query groups per wave. Each worker writes scores in
+//! the order needed by PV, then normalizes and consumes them in place.
+use super::{PlaneExecutor, ProjectedHead, conv, project};
+
+const DEPTH: usize = 64;
+const S3: bool = cfg!(target_arch = "xtensa");
+const PITCH: usize = if S3 { 8 } else { 24 };
+// The Q packing area becomes the PV result. P4 also carries one maximum
+// per query from the dot-product kernel to softmax.
+pub(super) const EXTRA: usize = if S3 { DEPTH } else { DEPTH + 1 };
+
+pub(super) fn supports(h: ProjectedHead) -> bool {
+    !conv::POINTWISE_FMA
+        && h.depth == DEPTH
+        && h.channels == DEPTH
+        && h.tile == 2 * PITCH
+        && if S3 {
+            h.q_stride == h.k_stride && h.k_stride.is_multiple_of(4)
+        } else {
+            h.k_stride.is_multiple_of(6) && h.k_stride - h.keys < 6
+        }
+}
+
+pub(super) fn aligned(q: &[f32], k: &[f32]) -> bool {
+    !S3 || (q.as_ptr().addr() | k.as_ptr().addr()) & 15 == 0
+}
+
+pub(super) fn run(
+    h: ProjectedHead,
+    queries: Option<&[f32]>,
+    [k, v]: [&[f32]; 2],
+    output: &mut [f32],
+    scratch: &mut [f32],
+    scale: f32,
+    executor: &dyn PlaneExecutor,
+) {
+    let slab = scratch.len() / 2;
+    let cost = h.keys.saturating_mul(2 * DEPTH * PITCH);
+    for first in (0..h.queries).step_by(h.tile) {
+        let active = (h.queries - first).min(h.tile);
+        let work = &mut scratch[..slab * active.div_ceil(PITCH)];
+        let q = queries.unwrap_or(output);
+        executor.for_each(work, slab, cost, &mut || {}, &|group, tile| {
+            let start = first + group * PITCH;
+            let count = (h.queries - start).min(PITCH);
+            let (values, scores) = tile.split_at_mut(DEPTH * PITCH);
+            #[cfg(target_arch = "riscv32")]
+            let query = pack(q, h.q_stride, start, count, values);
+            #[cfg(target_arch = "xtensa")]
+            let query = &q[start..];
+            nomi_esp_kernels::scores64(scores, k, query, PITCH, count);
+            normalize(scores, h.keys, count, scale);
+            // The outer dispatch already owns both workers. The validated
+            // matrices have shapes [keys, PITCH], [64, keys], [64, PITCH].
+            project(
+                &scores[..h.keys * PITCH],
+                v,
+                values,
+                PITCH,
+                &conv::SerialPlanes,
+            )
+            .expect("complete attention value projection");
+        });
+        // Join before overwriting any live Q positions, including the two
+        // workers' rounded groups of four at the end of a short wave.
+        for (group, tile) in work.chunks_exact(slab).enumerate() {
+            let start = first + group * PITCH;
+            let count = (h.queries - start).min(PITCH);
+            for (dst, values) in output
+                .chunks_exact_mut(h.out_stride)
+                .zip(tile.chunks_exact(PITCH))
+            {
+                dst[start..][..count].copy_from_slice(&values[..count]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+fn pack<'a>(q: &[f32], stride: usize, first: usize, count: usize, dst: &'a mut [f32]) -> &'a [f32] {
+    for (i, group) in dst
+        .chunks_exact_mut(4 * DEPTH)
+        .take(count.div_ceil(4))
+        .enumerate()
+    {
+        let n = (count - i * 4).min(4);
+        for (lanes, row) in group.chunks_exact_mut(4).zip(q.chunks_exact(stride)) {
+            lanes[..n].copy_from_slice(&row[first + i * 4..][..n]);
+        }
+    }
+    dst
+}
+
+#[cfg(target_arch = "riscv32")]
+fn normalize(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
+    let (data, maxima) = scores.split_at_mut(scores.len() - PITCH);
+    let (rows, rest) = data.as_chunks_mut::<PITCH>();
+    debug_assert!(rest.is_empty());
+    let last = rows.len() - 6;
+    let rows = &mut rows[..keys];
+    for (j, &largest) in maxima[..count].iter().enumerate() {
+        let max = if scale > 0. && scale.is_finite() {
+            // The kernel skips the final strip to keep padding out of max.
+            rows[last..].iter().fold(largest, |m, r| m.max(r[j])) * scale
+        } else {
+            rows.iter()
+                .fold(f32::NEG_INFINITY, |m, r| m.max(r[j] * scale))
+        };
+        let mut sum = 0.;
+        for row in rows.iter_mut() {
+            let weight = super::softmax_exp(row[j] * scale - max);
+            row[j] = weight;
+            sum += weight;
+        }
+        for row in rows.iter_mut() {
+            row[j] /= sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+fn normalize(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
+    for j in 0..count {
+        let column = &mut scores[j..keys * PITCH];
+        let (sum, bounded) = super::softmax_strided(column, PITCH, scale, true);
+        if bounded {
+            nomi_esp_kernels::softmax::divide_bounded_strided(column, PITCH, sum);
+        } else {
+            for score in column.iter_mut().step_by(PITCH) {
+                *score /= sum;
+            }
+        }
+    }
+}

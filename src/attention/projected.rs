@@ -4,6 +4,12 @@ use crate::{
     conv::{self, PlaneExecutor},
 };
 
+#[cfg(any(
+    all(feature = "esp32s3-fp", target_arch = "xtensa"),
+    all(feature = "esp32p4-fp", target_arch = "riscv32")
+))]
+mod direct;
+
 /// One unmasked attention head. Q, K, V and output are feature-major FP32.
 /// Q, K and output have explicit physical strides. V is compact with `keys`
 /// positions per channel. Only the first `queries` and `keys` positions are
@@ -28,8 +34,8 @@ fn size(a: usize, b: usize) -> Result<usize, Error> {
 }
 
 impl ProjectedHead {
-    /// Number of scratch FP32 elements. Each tile stores query coefficients,
-    /// QK scores, transposed probabilities and the resulting value channels.
+    /// Number of scratch FP32 elements for this target. Direct projections
+    /// reuse one key-major matrix for both scores and probabilities.
     pub fn scratch_elements(self) -> Result<usize, Error> {
         if [
             self.queries,
@@ -49,6 +55,13 @@ impl ProjectedHead {
         size(self.depth, self.k_stride)?;
         size(self.channels, self.keys)?;
         size(self.channels, self.out_stride)?;
+        #[cfg(any(
+            all(feature = "esp32s3-fp", target_arch = "xtensa"),
+            all(feature = "esp32p4-fp", target_arch = "riscv32")
+        ))]
+        if direct::supports(self) {
+            return size(self.tile, self.k_stride + direct::EXTRA);
+        }
         let rows = [self.depth, self.k_stride, self.keys, self.channels]
             .into_iter()
             .try_fold(0usize, |sum, n| sum.checked_add(n))
@@ -69,8 +82,8 @@ impl ProjectedHead {
         self.run_inner(Some(q), [k, v], output, scratch, scale, executor)
     }
 
-    /// Replace each query with its attention output. A tile gathers all
-    /// of its query vectors before overwriting any of their positions.
+    /// Replace each query with its attention output. A tile finishes reading
+    /// all its query vectors before overwriting any of their positions.
     /// Keys and values remain independent and valid for every tile.
     pub fn run_in_place(
         self,
@@ -106,9 +119,39 @@ impl ProjectedHead {
         let scratch = scratch
             .get_mut(..required)
             .ok_or(Error::ScratchTooSmall { required })?;
+        #[cfg(any(
+            all(feature = "esp32s3-fp", target_arch = "xtensa"),
+            all(feature = "esp32p4-fp", target_arch = "riscv32")
+        ))]
+        if direct::supports(self) {
+            if direct::aligned(queries.unwrap_or(output), k) {
+                direct::run(self, queries, [k, v], output, scratch, scale, executor);
+                return Ok(());
+            }
+            // Unaligned S3 callers can run a conventional half tile in the
+            // same allocation, since keys <= k_stride and depth == channels.
+            let half = Self {
+                tile: self.tile / 2,
+                ..self
+            };
+            return half.run_transposed(queries, [k, v], output, scratch, scale, executor);
+        }
+        self.run_transposed(queries, [k, v], output, scratch, scale, executor)
+    }
+
+    fn run_transposed(
+        self,
+        queries: Option<&[f32]>,
+        [k, v]: [&[f32]; 2],
+        output: &mut [f32],
+        scratch: &mut [f32],
+        scale: f32,
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
         let (coefficients, rest) = scratch.split_at_mut(self.tile * self.depth);
         let (scores, rest) = rest.split_at_mut(self.tile * self.k_stride);
         let (probabilities, values) = rest.split_at_mut(self.tile * self.keys);
+        let values = &mut values[..self.tile * self.channels];
         let normalize_on_read = self.k_stride > self.keys && !S3_DIVISION;
         for first in (0..self.queries).step_by(self.tile) {
             let count = (self.queries - first).min(self.tile);

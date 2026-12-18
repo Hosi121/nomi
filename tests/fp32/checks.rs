@@ -169,6 +169,86 @@ fn in_place() -> usize {
     cases
 }
 
+// Compare key-major QK to the conventional projection with identical
+// inputs. Exercise partial query groups, padding, unaligned S3 sources,
+// exceptional softmax differences and the smallest advertised allocation.
+#[inline(never)]
+fn direct_scores() -> usize {
+    const D: usize = 64;
+    const N: usize = 12;
+    const TILE: usize = if cfg!(target_arch = "xtensa") { 16 } else { 48 };
+    const ROWS: usize = if cfg!(target_arch = "xtensa") {
+        D + N
+    } else if cfg!(target_arch = "riscv32") {
+        D + N + 1
+    } else {
+        2 * (D + N)
+    };
+    let make = |i: usize| (i * 107 % 241) as f32 / 53. - 2.;
+    let v: [f32; D * N] = core::array::from_fn(|i| make(i + 53));
+    let mut scratch = Aligned([0.; TILE * ROWS + 1]);
+    let mut q = Aligned([0.; D * N + 1]);
+    let mut k = Aligned([0.; D * N + 1]);
+    let mut expected = [0.; D * N];
+    let mut cases = 0;
+    for keys in 7..=N {
+        for queries in [1, 3, 4, 7, 8, 9, 10, 11, 12] {
+            for scale in [0.125, 0., -0.25, 4.] {
+                let offset = usize::from(queries == 7);
+                let q = &mut q.0[offset..][..D * N];
+                let k = &mut k.0[offset..][..D * N];
+                for i in 0..D * N {
+                    q[i] = make(i + 1);
+                    k[i] = if i % N < keys { make(i + 37) } else { 1024. };
+                }
+                let v = &v[..D * keys];
+                let head = ProjectedHead {
+                    queries,
+                    keys,
+                    depth: D,
+                    channels: D,
+                    tile: TILE,
+                    q_stride: N,
+                    k_stride: N,
+                    out_stride: N,
+                };
+                expected.copy_from_slice(q);
+                ProjectedHead { tile: 4, ..head }
+                    .run(
+                        [q, k, v],
+                        &mut expected,
+                        &mut scratch.0,
+                        scale,
+                        &SerialPlanes,
+                    )
+                    .unwrap();
+                let required = head.scratch_elements().unwrap();
+                #[cfg(not(test))]
+                assert_eq!(required, TILE * ROWS);
+                scratch.0.fill(f32::NAN);
+                assert_eq!(
+                    head.run_in_place(
+                        [k, v],
+                        q,
+                        &mut scratch.0[..required - 1],
+                        scale,
+                        &SerialPlanes
+                    ),
+                    Err(nomi::Error::ScratchTooSmall { required })
+                );
+                head.run_in_place([k, v], q, &mut scratch.0[..required], scale, &SerialPlanes)
+                    .unwrap();
+                for (i, (&x, &y)) in expected.iter().zip(q.iter()).enumerate() {
+                    check(c"direct", cases, i, x, y);
+                }
+                assert!(scratch.0[required].is_nan());
+                cases += 1;
+            }
+        }
+    }
+    cases
+}
+
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn run_fp32_checks() {
@@ -179,12 +259,14 @@ pub extern "C" fn run_fp32_checks() {
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
     unsafe { fp32_checked(c"attention".as_ptr(), attention()) };
     unsafe { fp32_checked(c"in_place".as_ptr(), in_place()) };
+    unsafe { fp32_checked(c"direct".as_ptr(), direct_scores()) };
 }
 
 #[test]
 fn host_attention_reference() {
     assert_eq!(attention(), 350);
     assert_eq!(in_place(), 192);
+    assert_eq!(direct_scores(), 216);
 }
 
 #[test]

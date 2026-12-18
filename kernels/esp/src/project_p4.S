@@ -29,8 +29,8 @@
     plane \op, f18, f19, f20, f21, f22, f23
 .endm
 
-.macro mac acc, weight
-    .if {fused}
+.macro mac acc, weight, fused
+    .if \fused
         fmadd.s \acc, \weight, f28, \acc
     .else
         fmul.s f29, \weight, f28
@@ -38,12 +38,12 @@
     .endif
 .endm
 
-.macro pixel at, r0, r1, r2, r3
+.macro pixel at, r0, r1, r2, r3, fused={fused}
     flw f28, \at(t0)
-    mac \r0, f24
-    mac \r1, f25
-    mac \r2, f26
-    mac \r3, f27
+    mac \r0, f24, \fused
+    mac \r1, f25, \fused
+    mac \r2, f26, \fused
+    mac \r3, f27, \fused
 .endm
 
 .macro reduce at
@@ -125,6 +125,104 @@ nomi_fp32_project4x6:
     addi sp, sp, 48
     ret
 .size nomi_fp32_project4x6,.-nomi_fp32_project4x6
+
+// a0 = scores [padded keys, pitch], a1 = K [64, padded keys],
+// a2 = packed Q [groups, 64, 4], a3 = key stride bytes, a4 = pitch bytes,
+// a5 = active query groups. Store a 4x6 QK block in PV order.
+.section .text.nomi_qk64, "ax", @progbits
+.balign 4
+.global nomi_qk64
+.type nomi_qk64, @function
+
+.macro dot_step offset
+    flw f24, (\offset+0)(t1)
+    flw f25, (\offset+4)(t1)
+    flw f26, (\offset+8)(t1)
+    flw f27, (\offset+12)(t1)
+    pixel 0, f0, f1, f2, f3, 0
+    pixel 4, f4, f5, f6, f7, 0
+    pixel 8, f8, f9, f10, f11, 0
+    pixel 12, f12, f13, f14, f15, 0
+    pixel 16, f16, f17, f18, f19, 0
+    pixel 20, f20, f21, f22, f23, 0
+    add t0, t0, a3
+.endm
+.macro write_scores s0, s1, s2, s3
+    fsw \s0, 0(t4)
+    fsw \s1, 4(t4)
+    fsw \s2, 8(t4)
+    fsw \s3, 12(t4)
+    add t4, t4, a4
+.endm
+nomi_qk64:
+    addi sp, sp, -48
+    saved fsw
+    add a6, a1, a3
+1:
+    mv t4, a0
+    mv t3, a1
+    // Two running maxima stay in f30/f31, the other two in t5/t6.
+    lui t5, 0xff800
+    mv t6, t5
+    fmv.w.x f30, t5
+    fmv.w.x f31, t5
+2:
+    mv t0, t3
+    mv t1, a2
+    .irp reg, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23
+        fmv.w.x \reg, zero
+    .endr
+    li t2, 4
+3:
+    .irp at, 0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240
+        dot_step \at
+    .endr
+    addi t1, t1, 256
+    addi t2, t2, -1
+    bnez t2, 3b
+    addi t3, t3, 24
+    // The last strip may contain padding. Leave it to the caller,
+    // which knows the exact key count and inspects only valid scores.
+    beq t3, a6, 4f
+    fmv.w.x f24, t5
+    fmv.w.x f25, t6
+    .irp idx, 0, 4, 8, 12, 16, 20
+        fmax.s f30, f30, f\idx
+    .endr
+    .irp idx, 1, 5, 9, 13, 17, 21
+        fmax.s f31, f31, f\idx
+    .endr
+    .irp idx, 2, 6, 10, 14, 18, 22
+        fmax.s f24, f24, f\idx
+    .endr
+    .irp idx, 3, 7, 11, 15, 19, 23
+        fmax.s f25, f25, f\idx
+    .endr
+    fmv.x.w t5, f24
+    fmv.x.w t6, f25
+4:
+    write_scores f0, f1, f2, f3
+    write_scores f4, f5, f6, f7
+    write_scores f8, f9, f10, f11
+    write_scores f12, f13, f14, f15
+    write_scores f16, f17, f18, f19
+    write_scores f20, f21, f22, f23
+    bne t3, a6, 2b
+    fsw f30, 0(t4)
+    fsw f31, 4(t4)
+    sw t5, 8(t4)
+    sw t6, 12(t4)
+    addi a0, a0, 16
+    addi a2, a2, 1024
+    addi a5, a5, -1
+    bnez a5, 1b
+    saved flw
+    addi sp, sp, 48
+    ret
+.size nomi_qk64, .-nomi_qk64
+.purgem write_scores
+.purgem dot_step
+
 .purgem plane
 .purgem planes
 .purgem mac
