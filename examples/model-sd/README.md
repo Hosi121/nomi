@@ -53,6 +53,8 @@ python3 tools/profile_sd.py "$after" --baseline "$before" --cores 2 \
 
 The example fails if median guest time regresses by more than 2%. Phase deltas compare the boot nearest each median. Positive deltas mean more time. CSV times are in microseconds. The optional `--max-heap-bytes` limit covers each measured peak of live Rust allocations and excludes RTOS stacks. For a repacked model, `--allow-model-change` permits a different archive while retaining the input, cache and host output checks.
 
+With `NOMI_MODEL_IO_PROFILE=ON`, each phase also records its maximum live Rust heap in bytes, including allocations carried over from earlier phases. The verifier checks the largest phase peak against the whole inference peak on every boot. Older captures leave the phase heap columns blank in CSV. The [Depth example](../../docs/profile-sd.ja.md#工程別にヒープのピークを調べる) shows how to check the same allocation plan on the host.
+
 ## Select another request
 
 Use the same adapter name in `-D NOMI_MODELS=...` and the first argument to the runner. A fresh build defaults to all six adapters. To include several, separate their names with commas. Follow the [model recipes](../../models/README.md) to produce each directory.
