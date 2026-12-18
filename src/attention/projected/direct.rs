@@ -15,7 +15,11 @@ fn supports_layout(h: ProjectedHead) -> bool {
         && if S3 {
             h.q_stride == h.k_stride && h.k_stride.is_multiple_of(4)
         } else {
-            h.k_stride.is_multiple_of(6) && h.k_stride - h.keys < 6
+            // Only compact rows may use the overlapping last strip.
+            // Otherwise a preceding strip could include a padded key in max.
+            h.k_stride >= 6
+                && (h.k_stride == h.keys
+                    || (h.k_stride.is_multiple_of(6) && h.k_stride - h.keys < 6))
         }
 }
 

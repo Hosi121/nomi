@@ -29,7 +29,7 @@ pub fn scores64(scores: &mut [f32], k: &[f32], q: &[f32], pitch: usize, count: u
     }
     #[cfg(target_arch = "riscv32")]
     {
-        assert!(stride.is_multiple_of(6) && groups <= q.len() / (4 * 64));
+        assert!(stride >= 6 && groups <= q.len() / (4 * 64));
         assert_eq!((stride + 1).checked_mul(pitch), Some(scores.len()));
     }
     unsafe extern "C" {

@@ -158,6 +158,7 @@ nomi_qk64:
     addi sp, sp, -48
     saved fsw
     add a6, a1, a3
+    addi a7, a6, -24
 1:
     mv t4, a0
     mv t3, a1
@@ -207,7 +208,17 @@ nomi_qk64:
     write_scores f12, f13, f14, f15
     write_scores f16, f17, f18, f19
     write_scores f20, f21, f22, f23
-    bne t3, a6, 2b
+    bleu t3, a7, 2b
+    beq t3, a6, 5f
+    // A compact key row may have one to five positions left. Recompute
+    // the last six in the same channel order, moving both pointers back
+    // by the overlap. Every load and store stays inside that row. The
+    // maximum may see an identical dot twice. Softmax still sees it once.
+6:  addi t3, t3, -4
+    sub t4, t4, a4
+    bne t3, a7, 6b
+    j 2b
+5:
     fsw f30, 0(t4)
     fsw f31, 4(t4)
     sw t5, 8(t4)
