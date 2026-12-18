@@ -227,11 +227,14 @@ idf.py -C examples/model-sd -B "$build" build merge-bin
 python3 tools/bench_model_sd.py depth target/depth "$chip" "$build" \
   --cores 2 --rounds 3 --timeout 43200 --capture "$after" > "$after.json"
 python3 tools/profile_sd.py "$after" --baseline "$before" --cores 2 \
-  --max-regression-pct 2 --csv "$after.csv" --html "$after.html"
+  --max-regression-pct 2 --max-model-read-bytes "$(wc -c < target/depth/model.bin)" \
+  --csv "$after.csv" --files-csv "$after-files.csv" --html "$after.html"
 ```
 
 - HTML はオフラインで開ける。工程を押して I/O 以外、工程内の I/O、工程全体、全工程のファイル I/O のいずれかを選ぶと、仮定した倍率での全体の短縮見込みを試算できる。たとえば FFN の計算を速くした場合と、SD の転送を速くした場合の効果を比べられる。起動ごとの実測値、読み書きしたバイト数、ファイルの SHA-256 も表示する。
 - `Δwall` は工程全体、`Δfile` はファイルの読み書き、`Δoutside` は残り時間の増減を示す。正の値は時間の増加。表の単位は ms、CSV は µs。片方だけにある工程の差分は空欄になる。CSV と HTML の出力先には新しいファイル名を指定する。
+- `--files-csv` は代表回どうしでファイル ID をそろえ、バイト数、書き込み終端、時間、呼び出し回数、シーク回数とその差を出力する。ID は 0 がモデル、1 が入力、2 が出力、3〜7 が一時ファイル、8 が保存済み特徴量。片方にないファイルや古いログで計測していない項目の差は空欄になる。
+- `--max-model-read-bytes` は指定したコア数の変更版の全起動で `model.bin` の読み出し総量を検査する。上の例ではモデルと同じバイト数まで許す。重複した読み出しも毎回数える。オフセットの網羅性や SD カードの物理転送量は判定できない。
 - 速度の判定には起動ごとの経過時間の中央値を使う。工程の内訳は、変更前後それぞれで中央値に最も近い 1 回を選ぶ。`--max-heap-bytes` は比較対象のコア数で計測した変更版の全回を検査する。対象は Rust の生存中の割り当てで、RTOS スタックは含まない。
 - 入力、キャッシュ、ホスト出力、チップ、エミュレータ、SDK 設定、モデルのビルドオプションを揃える。モデルの格納形式を変えた比較だけは `--allow-model-change` でアーカイブの違いを明示する。JSON 単体を指定した場合は集計値を検査できる。ログと出力まで再検証するには記録ディレクトリを指定する。
 

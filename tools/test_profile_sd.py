@@ -408,6 +408,80 @@ class Captures(unittest.TestCase):
                 profile.main()
             self.assertEqual(invalid.exception.code, 2)
 
+    def test_read_budget_checks_every_selected_boot_and_keeps_the_comparison(self):
+        report = self.run_bench()
+        candidate = self.root / "candidate.json"
+        for s in report["samples"]:
+            # Round one is representative. Only round two exceeds its budget.
+            reads = 200 if s["cores"] == 1 else 99 + s["round"]
+            s["model_read"] = reads
+            s["files"][0].update(read_bytes=reads, calls=7, seeks=2)
+            s["files"].reverse()
+        candidate.write_text(json.dumps(report))
+        sheet = self.root / "files.csv"
+        cmd = [
+            "profile_sd", str(candidate), "--baseline", str(self.capture), "--cores", "2",
+            "--max-model-read-bytes", "101",
+        ]
+        err = io.StringIO()
+        with patch.object(sys, "argv", cmd), redirect_stderr(err), redirect_stdout(io.StringIO()):
+            profile.main()
+            cmd[-1] = "100"
+            cmd.extend(["--files-csv", str(sheet)])
+            with self.assertRaises(SystemExit) as failed:
+                profile.main()
+            self.assertEqual(failed.exception.code, 1)
+            self.assertIn("2 cores read 101 B from model.bin in round 2", err.getvalue())
+            self.assertNotIn("200 B", err.getvalue())
+            cmd[-3] = "-1"
+            with self.assertRaises(SystemExit) as invalid:
+                profile.main()
+            self.assertEqual(invalid.exception.code, 2)
+        with sheet.open() as stream:
+            model, source, output = list(csv.DictReader(stream))
+        self.assertEqual([r["file"] for r in (model, source, output)], ["0", "1", "2"])
+        self.assertEqual(model["round"], "1")
+        self.assertEqual(model["calls"], "7")
+        self.assertEqual(model["delta_calls"], "")
+        self.assertEqual(model["delta_read_bytes"], "0")
+        self.assertEqual(output["baseline_write_bytes"], "6")
+
+    def test_files_csv_requires_counters_in_every_selected_representative(self):
+        report = self.run_bench()
+        for s in report["samples"]:
+            if s["cores"] == 2:
+                del s["files"], s["stages"]
+        source = self.root / "without-files.json"
+        source.write_text(json.dumps(report))
+        sheet = self.root / "files.csv"
+        cmd = ["profile_sd", str(source), "--files-csv", str(sheet)]
+        err = io.StringIO()
+        with patch.object(sys, "argv", cmd), redirect_stderr(err), redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as failed:
+                profile.main()
+            self.assertEqual(failed.exception.code, 1)
+            self.assertIn("missing per-file counters for 2 cores", err.getvalue())
+            self.assertFalse(sheet.exists())
+            cmd.extend(["--cores", "1"])
+            profile.main()
+            self.assertTrue(sheet.exists())
+
+    def test_file_rows_keep_missing_files_distinct_from_zero_bytes(self):
+        def boot(index, count):
+            return {"cores": 2, "round": index, "files": [
+                {"file": 0, "read_bytes": count, "calls": index},
+                {"file": index + 3, "write_bytes": 0},
+            ]}
+
+        model, old, new = profile.file_rows(boot(2, 0), boot(1, 10))
+        self.assertEqual(model["delta_read_bytes"], -10)
+        self.assertEqual(model["delta_calls"], 1)
+        self.assertIsNone(old["write_bytes"])
+        self.assertEqual(old["baseline_write_bytes"], 0)
+        self.assertEqual(new["write_bytes"], 0)
+        self.assertIsNone(new["delta_write_bytes"])
+        self.assertFalse(list(profile.file_rows({"files": []}, None)))
+
     def test_csv_uses_the_boot_nearest_each_median(self):
         current = self.run_bench()
         previous = self.root / "previous.json"

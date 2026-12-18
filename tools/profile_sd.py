@@ -198,6 +198,39 @@ def phase_rows(sample, other):
         yield row
 
 
+def file_rows(sample, other):
+    """Match by file ID. Older logs may omit calls, seeks or write extents."""
+    current = {f["file"]: f for f in sample.get("files", [])}
+    old = {f["file"]: f for f in other.get("files", [])} if other else {}
+    for index in sorted(current.keys() | old.keys()):
+        row = {
+            "cores": sample["cores"],
+            "file": index,
+            "round": sample["round"],
+            "baseline_round": other["round"] if other else None,
+        }
+        for key in (
+            "read_bytes", "write_bytes", "written_extent", "read_us", "write_us", "calls", "seeks",
+        ):
+            after = current.get(index, {}).get(key)
+            before = old.get(index, {}).get(key)
+            row[key] = after
+            row["baseline_" + key] = before
+            row["delta_" + key] = (
+                after - before if after is not None and before is not None else None
+            )
+        yield row
+
+
+def export_csv(path, rows, kind):
+    if not rows:
+        raise ValueError(f"no {kind} to export")
+    with path.open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def scratch_traffic(report, cores):
     """Read plus write bytes in temporary files on the busiest selected boot."""
     peak = None
@@ -517,6 +550,10 @@ def main():
         help="check total TMP3 to TMP7 read and write traffic in every selected boot",
     )
     parser.add_argument(
+        "--max-model-read-bytes", type=int,
+        help="limit model.bin bytes read including repeated reads in every selected boot",
+    )
+    parser.add_argument(
         "--attention-plans", type=Path, metavar="JSON",
         help="select a layout per core count from an attention capture and save the grid",
     )
@@ -535,6 +572,10 @@ def main():
     )
     parser.add_argument(
         "--csv", type=Path, help="export phase times and differences in microseconds"
+    )
+    parser.add_argument(
+        "--files-csv", type=Path,
+        help="export per-file bytes, times, calls, seeks and differences for representative boots",
     )
     parser.add_argument(
         "--max-regression-pct",
@@ -579,6 +620,8 @@ def main():
         parser.error("--fp32-rates needs --depth-input")
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
+    if args.max_model_read_bytes is not None and args.max_model_read_bytes < 0:
+        parser.error("expected a nonnegative model read budget")
     if args.max_scratch_io_bytes is not None and args.max_scratch_io_bytes < 0:
         parser.error("expected a nonnegative scratch I/O limit")
     if args.attention_plans and not args.report.is_dir():
@@ -638,11 +681,30 @@ def main():
             if not args.cores and modes != {s["cores"] for s in baseline["samples"]}:
                 raise ValueError("core sets differ, choose a shared --cores value")
         rows = []
+        files = []
         plans = []
         failures = []
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if args.files_csv:
+                sample = representative(report, mode)[0]
+                other = representative(baseline, mode)[0] if baseline else None
+                if not sample.get("files") or (other and not other.get("files")):
+                    raise ValueError(f"missing per-file counters for {mode} cores")
+                files.extend(file_rows(sample, other))
+            if args.max_model_read_bytes is not None:
+                busiest = max(
+                    (s for s in report["samples"] if s["cores"] == mode),
+                    key=lambda s: s["model_read"],
+                )
+                traffic, boot = busiest["model_read"], busiest["round"]
+                print(f"Maximum model.bin read traffic {traffic:,} B in round {boot}")
+                if traffic > args.max_model_read_bytes:
+                    failures.append(
+                        f"{mode} cores read {traffic} B from model.bin "
+                        f"in round {boot} (limit {args.max_model_read_bytes} B)"
+                    )
             if args.max_median_us is not None and (
                 failure := profile_latency.display(report, mode, args.max_median_us)
             ):
@@ -736,12 +798,9 @@ def main():
                     f"{mode} cores slowed by {change:.3f}% (limit {limit:g}%)"
                 )
         if args.csv:
-            if not rows:
-                raise ValueError("no named phases to export")
-            with args.csv.open("x", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-                writer.writeheader()
-                writer.writerows(rows)
+            export_csv(args.csv, rows, "named phases")
+        if args.files_csv:
+            export_csv(args.files_csv, files, "per-file counters")
         if args.html:
             export_html(
                 args.html,
