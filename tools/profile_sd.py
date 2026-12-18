@@ -13,6 +13,7 @@ from pathlib import Path
 import attention_plan
 import depth_profile
 import image_reuse
+import profile_latency
 from bench_model_sd import (
     completed,
     fingerprint,
@@ -530,6 +531,11 @@ def main():
         help="compare repacked archives with the same request and host output",
     )
     parser.add_argument(
+        "--max-median-us",
+        type=int,
+        help="limit median guest latency and estimate the phase speedups needed to meet it",
+    )
+    parser.add_argument(
         "--max-heap-bytes",
         type=int,
         help="check peak live Rust heap in every selected boot",
@@ -567,6 +573,8 @@ def main():
         parser.error("an attention budget needs --attention-plans and a nonnegative byte count")
     if args.max_heap_bytes is not None and args.max_heap_bytes < 0:
         parser.error("expected a nonnegative heap limit")
+    if args.max_median_us is not None and args.max_median_us <= 0:
+        parser.error("expected a positive median budget in microseconds")
     if args.allow_model_change and not args.baseline:
         parser.error("--allow-model-change needs --baseline")
     if args.prompt_inputs and not args.baseline:
@@ -617,6 +625,10 @@ def main():
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if args.max_median_us is not None and (
+                failure := profile_latency.display(report, mode, args.max_median_us)
+            ):
+                failures.append(failure)
             if replay:
                 pairs = depth_profile.replay_pairs(report, mode)
                 print("Depth replay phase medians, reference -> candidate (same boots)")

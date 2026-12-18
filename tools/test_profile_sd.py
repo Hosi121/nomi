@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bench_model_sd as bench
+import profile_latency as latency
 import profile_sd as profile
 import profile_sd_pc as pc
 
@@ -27,6 +28,37 @@ I (20) nomi: file=2 read_bytes=0 write_bytes=6 read_us=0 write_us=5
 I (20) nomi: model=depth rc=0 elapsed_us=1000 peak_rust_heap=32 model_read=100 input_read=12 output_written=6
 I (20) nomi: model output ready
 """
+
+
+class LatencyBudget(unittest.TestCase):
+    def test_rate_rounds_up_and_allows_a_fixed_boot_on_the_boundary(self):
+        self.assertEqual(latency.required_factor([100], [70], 60), 2.334)
+        self.assertIsNone(latency.required_factor([100], [40], 60))
+        self.assertEqual(latency.required_factor([200, 100, 300], [200, 0, 0], 100), 2)
+        self.assertEqual(latency.required_factor([100, 201], [0, 101], 101), 50.5)
+        self.assertIsNone(latency.required_factor([100, 201], [0, 100], 100))
+
+    def test_reorder_boots_after_scaling_and_count_each_callback_once(self):
+        def boot(total, time):
+            return {
+                "elapsed_us": total,
+                "stages": {
+                    "compute": {"elapsed_us": time + 10, "read_us": 10, "write_us": 0}
+                },
+                "files": [{"read_us": 10, "write_us": 5}],
+            }
+
+        samples = [boot(100, 10), boot(120, 100), boot(130, 80)]
+        # At 2x, sort 95,70,90 anew. The original middle boot is now fastest.
+        self.assertEqual(
+            list(latency.scenarios(samples, 90)),
+            [("compute", 90, 50, 2.0), ("all file I/O", 82.5, 35, 1.667)],
+        )
+        del samples[0]["stages"]["compute"]
+        self.assertEqual(next(latency.scenarios(samples, 90)), ("compute", 90, 50, 2.0))
+        samples[1]["elapsed_us"] = 50
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            list(latency.scenarios(samples, 90))
 
 
 class Captures(unittest.TestCase):
@@ -353,6 +385,28 @@ class Captures(unittest.TestCase):
             if name == "model.bin":
                 with redirect_stdout(io.StringIO()):
                     profile.compare_inputs(report, other, allow_model_change=True)
+
+    def test_check_budget_per_selected_core_and_export_on_failure(self):
+        self.run_bench()
+        csv_file = self.root / "budget.csv"
+        cmd = ["profile_sd", str(self.capture), "--cores", "2", "--max-median-us", "1000"]
+        err = io.StringIO()
+        out = io.StringIO()
+        with patch.object(sys, "argv", cmd), redirect_stderr(err), redirect_stdout(out):
+            profile.main()
+            cmd[-1] = "999"
+            cmd.extend(["--csv", str(csv_file)])
+            with self.assertRaises(SystemExit) as failure:
+                profile.main()
+            self.assertEqual(failure.exception.code, 1)
+            self.assertIn("2 cores exceeded the 999 us median budget by 1 us", err.getvalue())
+            self.assertNotIn("1 cores", err.getvalue())
+            self.assertIn("+ attention", out.getvalue())
+            self.assertTrue(csv_file.read_text().startswith("cores,"))
+            cmd[-3] = "0"
+            with self.assertRaises(SystemExit) as invalid:
+                profile.main()
+            self.assertEqual(invalid.exception.code, 2)
 
     def test_csv_uses_the_boot_nearest_each_median(self):
         current = self.run_bench()
