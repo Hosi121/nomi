@@ -6,6 +6,51 @@ use nomi::{
 
 struct Reversed;
 
+#[cfg(feature = "attention-probe")]
+#[test]
+fn replay_uses_the_requested_layout_or_fails_before_writing() {
+    use nomi::attention::{AttentionPlan, ScoreOrder};
+    let head = ProjectedHead {
+        queries: 2,
+        keys: 3,
+        depth: 1,
+        channels: 1,
+        tile: 2,
+        q_stride: 3,
+        k_stride: 4,
+        out_stride: 3,
+    };
+    let mut plan = AttentionPlan {
+        head,
+        order: ScoreOrder::QueryMajor,
+    };
+    let mut q = [-1., 2., 99.];
+    let kv: [&[f32]; 2] = [&[0., 0., 0., 123.], &[3., 6., 9.]];
+    let mut scratch = [0.; 19];
+    assert_eq!(plan.scratch_elements(), Ok(18));
+    assert_eq!(
+        plan.run_in_place(kv, &mut q, &mut scratch[..17], 1., &Reversed),
+        Err(Error::ScratchTooSmall { required: 18 }),
+    );
+    assert_eq!(
+        plan.run_in_place(kv, &mut q[..2], &mut scratch, 1., &SerialPlanes),
+        Err(Error::Length),
+    );
+    assert_eq!(q, [-1., 2., 99.]);
+    plan.run_in_place(kv, &mut q, &mut scratch, 1., &Reversed)
+        .unwrap();
+    assert_eq!(q, [6., 6., 99.]);
+    assert_eq!(scratch[18], 0.);
+    plan.order = ScoreOrder::KeyMajor;
+    assert_eq!(plan.scratch_elements(), Err(Error::InvalidShape));
+    assert_eq!(
+        plan.run_in_place(kv, &mut q, &mut scratch, 1., &Reversed),
+        Err(Error::InvalidShape),
+    );
+    plan.head.tile = usize::MAX;
+    assert_eq!(plan.scratch_elements(), Err(Error::SizeOverflow));
+}
+
 impl PlaneExecutor for Reversed {
     fn for_each(
         &self,

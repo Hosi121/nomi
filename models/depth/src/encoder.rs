@@ -85,6 +85,26 @@ impl MatrixRows {
 }
 
 impl<I: ModelIo> Model<'_, I> {
+    #[cfg(feature = "attention-probe")]
+    pub(super) fn first_head(&mut self, input: Map, tokens: usize) -> Result<[FeatureValues; 3]> {
+        let x = self.embeddings(input)?;
+        // The final encoder norm precedes the twelve layer records.
+        let _ = self.norm_params()?;
+        let norm = self.norm_params()?.apply(self.io, &x)?;
+        drop(x);
+        let stride = norm.image.width;
+        let mut projection = || {
+            let table = self.projection()?;
+            let mut data = FeatureValues::zeros(HEAD * stride)?;
+            self.project_head(&norm, &table, 0, &mut data)?;
+            for c in 1..HEAD {
+                data.copy_within(c * stride..c * stride + tokens, c * tokens);
+            }
+            Ok::<_, Error>(data)
+        };
+        Ok([projection()?, projection()?, projection()?])
+    }
+
     fn projection(&mut self) -> Result<Projection> {
         Ok(Projection {
             bias: self.take(EMBED)?,

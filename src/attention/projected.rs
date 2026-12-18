@@ -9,6 +9,8 @@ use crate::{
     all(feature = "esp32p4-fp", target_arch = "riscv32")
 ))]
 mod direct;
+#[cfg(feature = "attention-probe")]
+pub(super) mod probe;
 
 /// One unmasked attention head. Q, K, V and output are feature-major FP32.
 /// Q, K and output have explicit physical strides. V is compact with `keys`
@@ -62,6 +64,10 @@ impl ProjectedHead {
         if direct::supports(self) {
             return size(self.tile, self.k_stride + direct::EXTRA);
         }
+        self.transposed_elements()
+    }
+
+    fn transposed_elements(self) -> Result<usize, Error> {
         let rows = [self.depth, self.k_stride, self.keys, self.channels]
             .into_iter()
             .try_fold(0usize, |sum, n| sum.checked_add(n))
@@ -93,10 +99,26 @@ impl ProjectedHead {
         scale: f32,
         executor: &dyn PlaneExecutor,
     ) -> Result<(), Error> {
-        if self.depth != self.channels || self.q_stride != self.out_stride {
+        self.run_inner(None, [k, v], queries, scratch, scale, executor)
+    }
+
+    fn validate_io(
+        self,
+        queries: Option<&[f32]>,
+        [k, v]: [&[f32]; 2],
+        output: &[f32],
+    ) -> Result<(), Error> {
+        if queries.is_none() && (self.depth != self.channels || self.q_stride != self.out_stride) {
             return Err(Error::InvalidShape);
         }
-        self.run_inner(None, [k, v], queries, scratch, scale, executor)
+        if queries.is_some_and(|q| q.len() != self.depth * self.q_stride)
+            || k.len() != self.depth * self.k_stride
+            || v.len() != self.channels * self.keys
+            || output.len() != self.channels * self.out_stride
+        {
+            return Err(Error::Length);
+        }
+        Ok(())
     }
 
     fn run_inner(
@@ -109,13 +131,7 @@ impl ProjectedHead {
         executor: &dyn PlaneExecutor,
     ) -> Result<(), Error> {
         let required = self.scratch_elements()?;
-        if queries.is_some_and(|q| q.len() != self.depth * self.q_stride)
-            || k.len() != self.depth * self.k_stride
-            || v.len() != self.channels * self.keys
-            || output.len() != self.channels * self.out_stride
-        {
-            return Err(Error::Length);
-        }
+        self.validate_io(queries, [k, v], output)?;
         let scratch = scratch
             .get_mut(..required)
             .ok_or(Error::ScratchTooSmall { required })?;
@@ -125,7 +141,15 @@ impl ProjectedHead {
         ))]
         if direct::supports(self) {
             if direct::aligned(queries.unwrap_or(output), k) {
-                direct::run(self, queries, [k, v], output, scratch, scale, executor);
+                direct::run::<{ direct::PITCH }>(
+                    self,
+                    queries,
+                    [k, v],
+                    output,
+                    scratch,
+                    scale,
+                    executor,
+                );
                 return Ok(());
             }
             // Unaligned S3 callers can run a conventional half tile in the

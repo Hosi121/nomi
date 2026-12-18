@@ -4,16 +4,19 @@ use super::{PlaneExecutor, ProjectedHead, conv, project};
 
 const DEPTH: usize = 64;
 const S3: bool = cfg!(target_arch = "xtensa");
-const PITCH: usize = if S3 { 8 } else { 24 };
+pub(super) const PITCH: usize = if S3 { 8 } else { 24 };
 // The Q packing area becomes the PV result. P4 also carries one maximum
 // per query from the dot-product kernel to softmax.
 pub(super) const EXTRA: usize = if S3 { DEPTH } else { DEPTH + 1 };
 
 pub(super) fn supports(h: ProjectedHead) -> bool {
+    h.tile == 2 * PITCH && supports_layout(h)
+}
+
+fn supports_layout(h: ProjectedHead) -> bool {
     !conv::POINTWISE_FMA
         && h.depth == DEPTH
         && h.channels == DEPTH
-        && h.tile == 2 * PITCH
         && if S3 {
             h.q_stride == h.k_stride && h.k_stride.is_multiple_of(4)
         } else {
@@ -21,11 +24,38 @@ pub(super) fn supports(h: ProjectedHead) -> bool {
         }
 }
 
+#[cfg(feature = "attention-probe")]
+type Candidate =
+    fn(ProjectedHead, Option<&[f32]>, [&[f32]; 2], &mut [f32], &mut [f32], f32, &dyn PlaneExecutor);
+
+#[cfg(feature = "attention-probe")]
+pub(super) fn candidate(h: ProjectedHead) -> Option<Candidate> {
+    if !supports_layout(h) {
+        return None;
+    }
+    match h.tile {
+        #[cfg(target_arch = "xtensa")]
+        16 => Some(run::<8>),
+        #[cfg(target_arch = "xtensa")]
+        32 => Some(run::<16>),
+        #[cfg(target_arch = "xtensa")]
+        64 => Some(run::<32>),
+        48 => Some(run::<24>),
+        #[cfg(target_arch = "riscv32")]
+        24 => Some(run::<12>),
+        #[cfg(target_arch = "riscv32")]
+        72 => Some(run::<36>),
+        #[cfg(target_arch = "riscv32")]
+        96 => Some(run::<48>),
+        _ => None,
+    }
+}
+
 pub(super) fn aligned(q: &[f32], k: &[f32]) -> bool {
     !S3 || (q.as_ptr().addr() | k.as_ptr().addr()) & 15 == 0
 }
 
-pub(super) fn run(
+pub(super) fn run<const PITCH: usize>(
     h: ProjectedHead,
     queries: Option<&[f32]>,
     [k, v]: [&[f32]; 2],
@@ -34,6 +64,7 @@ pub(super) fn run(
     scale: f32,
     executor: &dyn PlaneExecutor,
 ) {
+    debug_assert_eq!(h.tile, 2 * PITCH);
     let slab = scratch.len() / 2;
     let cost = h.keys.saturating_mul(2 * DEPTH * PITCH);
     for first in (0..h.queries).step_by(h.tile) {
@@ -49,7 +80,7 @@ pub(super) fn run(
             #[cfg(target_arch = "xtensa")]
             let query = &q[start..];
             nomi_esp_kernels::scores64(scores, k, query, PITCH, count);
-            normalize(scores, h.keys, count, scale);
+            normalize::<PITCH>(scores, h.keys, count, scale);
             // The outer dispatch already owns both workers. The validated
             // matrices have shapes [keys, PITCH], [64, keys], [64, PITCH].
             project(
@@ -92,7 +123,7 @@ fn pack<'a>(q: &[f32], stride: usize, first: usize, count: usize, dst: &'a mut [
 }
 
 #[cfg(target_arch = "riscv32")]
-fn normalize(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
+fn normalize<const PITCH: usize>(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
     let (data, maxima) = scores.split_at_mut(scores.len() - PITCH);
     let (rows, rest) = data.as_chunks_mut::<PITCH>();
     debug_assert!(rest.is_empty());
@@ -119,7 +150,7 @@ fn normalize(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
 }
 
 #[cfg(target_arch = "xtensa")]
-fn normalize(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
+fn normalize<const PITCH: usize>(scores: &mut [f32], keys: usize, count: usize, scale: f32) {
     for j in 0..count {
         let column = &mut scores[j..keys * PITCH];
         let (sum, bounded) = super::softmax_strided(column, PITCH, scale, true);

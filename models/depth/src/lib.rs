@@ -12,6 +12,8 @@ use nomi_model_io::{Error, FeatureValues, ModelIo};
 mod attention;
 mod encoder;
 mod head;
+#[cfg(feature = "attention-probe")]
+pub mod probe;
 mod pyramid;
 mod resize;
 mod spatial;
@@ -615,14 +617,12 @@ fn input(io: &mut impl ModelIo) -> Result<(Map, usize, usize)> {
     Ok((x, sh, sw))
 }
 
-/// Read file 0 (FP32 model) and file 1 (RGB8 image). Write file 2 as a
-/// little-endian FP32 relative or metric depth at the source image's resolution.
-pub fn run(io: &mut impl ModelIo) -> Result<()> {
+fn header(io: &mut impl ModelIo) -> Result<(u64, Option<f32>)> {
     // Open the weight stream before allocating the large RGB tensor.
     // Its file buffer lives for the request and could split the free space.
     let mut magic = [0; 8];
     io.read(0, 0, &mut magic)?;
-    let (pos, max_depth) = match &magic {
+    Ok(match &magic {
         b"NDPTH001" => (8, None),
         b"NDPTH002" => {
             let mut raw = [0; 4];
@@ -634,7 +634,13 @@ pub fn run(io: &mut impl ModelIo) -> Result<()> {
             (12, Some(limit))
         }
         _ => return Err(Error::Format),
-    };
+    })
+}
+
+/// Read file 0 (FP32 model) and file 1 (RGB8 image). Write file 2 as a
+/// little-endian FP32 relative or metric depth at the source image's resolution.
+pub fn run(io: &mut impl ModelIo) -> Result<()> {
+    let (pos, max_depth) = header(io)?;
     let end = io.len(0)?;
     let (x, h, w) = input(io)?;
     let mut model = Model { io, pos, end };

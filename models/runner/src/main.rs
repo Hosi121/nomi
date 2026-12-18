@@ -8,6 +8,7 @@ fn main() {
     let only: Vec<_> = [
         ("sam", cfg!(feature = "sam")),
         ("depth", cfg!(feature = "depth")),
+        ("attention", cfg!(feature = "attention")),
         ("whisper", cfg!(feature = "whisper")),
         ("vilt", cfg!(feature = "vilt")),
         ("promptsam", cfg!(feature = "promptsam")),

@@ -3,6 +3,8 @@
 mod projected;
 
 pub use projected::ProjectedHead;
+#[cfg(feature = "attention-probe")]
+pub use projected::probe::{AttentionPlan, ScoreOrder};
 
 use crate::{Error, conv::PlaneExecutor};
 
