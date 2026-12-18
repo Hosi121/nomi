@@ -2,6 +2,9 @@
 #include <errno.h>
 #include <limits.h>
 #include <sys/stat.h>
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 
 static bool make_path(char *path, size_t capacity, const char *directory, int part) {
     int n = part < 0 ? snprintf(path, capacity, "%s/MODEL.LM", directory)
@@ -11,9 +14,14 @@ static bool make_path(char *path, size_t capacity, const char *directory, int pa
 
 static FILE *open_weights(const char *path) {
     FILE *file = fopen(path, "rb");
-    // One SD sector for stdio. The projection pipeline still issues its
-    // usual multi-sector reads. Keep the default buffer if setup fails.
-    if (file) (void)setvbuf(file, NULL, _IOFBF, 512);
+    // The projection reader uses two 4 KiB tiles. P4 benefits from a
+    // full tile in stdio. On S3 multi-sector buffering slows down reads.
+#ifdef CONFIG_IDF_TARGET_ESP32P4
+    const size_t buffer = 4096;
+#else
+    const size_t buffer = 512;
+#endif
+    if (file) (void)setvbuf(file, NULL, _IOFBF, buffer);
     return file;
 }
 
