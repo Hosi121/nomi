@@ -17,6 +17,7 @@ from profile_storage import publish_record
 PSRAM_MIB = {"esp32s3": 8, "esp32p4": 32}
 VARIANTS = ("baseline", "candidate")
 METRICS = ("first_us", "decode_us", "inference_us")
+NO_SAVINGS = (0, 0, 0)
 FORMAT = "nomi-llm-profile-v1"
 FAULT = re.compile(r"task_wdt:|Guru Meditation|LLM FAIL|panic'ed|abort\(\) was called")
 
@@ -149,23 +150,34 @@ def sample(log, settings, variant):
     }
 
 
-def check_workload(samples):
+def check_workload(samples, savings=NO_SAVINGS):
+    require(
+        len(savings) == 3 and all(type(n) is int and n >= 0 for n in savings),
+        "expected three nonnegative byte counts",
+    )
     reference = None
-    for boot in samples:
+    for name, boot in samples:
+        # Only the specified byte differences are allowed, on every boot.
+        # No decode-step traffic or token can change.
+        reads, scratch, arena = savings if name == "candidate" else NO_SAVINGS
+        start = boot["start"]
         identity = (
             boot["revision"],
             boot["logits"],
             boot["resident_bytes"],
-            [boot["start"][k] for k in ("model", "arena", "io", "prefill")],
-            [(s["token"], s["model_bytes"]) for s in boot["steps"]],
+            (start["model"], start["arena"] + arena, start["io"], start["prefill"] + scratch),
+            [
+                (s["token"], s["model_bytes"] + (reads if i == 0 else 0))
+                for i, s in enumerate(boot["steps"])
+            ],
         )
         if reference is None:
             reference = identity
         require(identity == reference, "board revision, memory, token IDs or weight traffic differ")
 
 
-def compare(groups):
-    check_workload(boot for name in VARIANTS for boot in groups[name])
+def compare(groups, savings=NO_SAVINGS):
+    check_workload(((name, boot) for name in VARIANTS for boot in groups[name]), savings)
     result = {}
     for key in METRICS:
         before, after = [median(boot[key] for boot in groups[name]) for name in VARIANTS]
@@ -235,16 +247,23 @@ def read_manifest(folder):
     return manifest
 
 
-def audit(folder):
+def audit(folder, savings=NO_SAVINGS):
     manifest = read_manifest(folder)
     groups = {
         name: [replay_boot(folder, name, i, manifest)["sample"] for i in range(1, manifest["rounds"] + 1)]
         for name in VARIANTS
     }
-    return {"manifest": manifest, "runs": groups, "medians": compare(groups)}
+    report = {"manifest": manifest, "runs": groups, "medians": compare(groups, savings)}
+    if any(savings):
+        report["expected_savings_bytes"] = list(savings)
+    return report
 
 
 def display(report, args):
+    if "expected_savings_bytes" in report:
+        reads, scratch, arena = report["expected_savings_bytes"]
+        print(f"Verified savings per boot, first-step reads {reads:,} B, "
+              f"prompt scratch {scratch:,} B, decoder arena {arena:,} B")
     for name, runs in report["runs"].items():
         r = runs[0]
         used = max(boot["internal_upper_bytes"] for boot in runs)
@@ -275,15 +294,15 @@ def display(report, args):
             require(result["change_pct"] <= args.max_regression_pct, f"{key}: regression exceeds limit")
 
 
-def verified_prefix(source, manifest):
+def verified_prefix(source, manifest, savings=NO_SAVINGS):
     """Reuse only complete, consecutive boots from an interrupted capture."""
     if source is None:
         return {}
     require(read_manifest(source) == manifest, "different capture inputs")
-    return completed_boots(source, manifest)
+    return completed_boots(source, manifest, savings)
 
 
-def completed_boots(source, manifest):
+def completed_boots(source, manifest, savings=NO_SAVINGS):
     records = {}
     missing = False
     for i in range(1, manifest["rounds"] + 1):
@@ -298,16 +317,16 @@ def completed_boots(source, manifest):
                 if log.is_file() and "nomi: LLM PASS" in read_uart(log):
                     # Do not silently retry a completed but inexact result.
                     sample(log, manifest["settings"], name)
-    check_workload(record["sample"] for record in records.values())
+    check_workload(((key[0], record["sample"]) for key, record in records.items()), savings)
     if (source / "summary.json").exists():
-        require(json.loads((source / "summary.json").read_text()) == audit(source), "summary changed")
+        require(json.loads((source / "summary.json").read_text()) == audit(source, savings), "summary changed")
     return records
 
 
-def progress(folder):
+def progress(folder, savings=NO_SAVINGS):
     """Report individual verified boots without publishing a partial comparison."""
     manifest = read_manifest(folder)
-    records = completed_boots(folder, manifest)
+    records = completed_boots(folder, manifest, savings)
     total = len(VARIANTS) * manifest["rounds"]
     print(f"{folder}  {len(records)}/{total} verified boots")
     for (name, i), record in records.items():
@@ -330,7 +349,7 @@ def capture(args):
         for file in ("merged-binary.bin", "sdkconfig"):
             shutil.copyfile(build / file, dest / file)
     manifest = identity(folder, card, emulator, args.rounds)
-    records = verified_prefix(args.resume_from, manifest)
+    records = verified_prefix(args.resume_from, manifest, args.expect_saved_bytes)
     publish_record(folder / "manifest.json", json.dumps(manifest, indent=2))
     chip = manifest["settings"]["chip"]
     for i in range(1, args.rounds + 1):
@@ -372,7 +391,7 @@ def capture(args):
             record = boot_record(folder, name, i, manifest)
             publish_record(boot / "boot.json", json.dumps(record, indent=2))
     require(manifest == identity(folder, card, emulator, args.rounds), "capture inputs changed")
-    report = audit(folder)
+    report = audit(folder, args.expect_saved_bytes)
     publish_record(folder / "summary.json", json.dumps(report, indent=2))
     return report
 
@@ -391,6 +410,12 @@ def main():
     recheck = commands.add_parser("recheck", help="reconstruct the comparison from saved UART logs")
     status = commands.add_parser("progress", help="verify finished boots while a capture is running")
     status.add_argument("folders", type=Path, nargs="+")
+    for parser in (run, recheck, status):
+        parser.add_argument(
+            "--expect-saved-bytes", type=int, nargs=3, default=NO_SAVINGS,
+            metavar=("FIRST_READS", "PREFILL", "ARENA"),
+            help="exact reductions in first-step weight bytes, prompt scratch and decoder arena",
+        )
     for parser in (run, recheck):
         parser.add_argument("folder", type=Path)
         parser.add_argument("--csv", type=Path, help="new file for each boot's individual steps")
@@ -398,9 +423,10 @@ def main():
         parser.add_argument("--max-regression-pct", type=float, help="limit for each latency median")
     args = p.parse_args()
     try:
+        require(min(args.expect_saved_bytes) >= 0, "byte savings must be nonnegative")
         if args.action == "progress":
             for folder in args.folders:
-                progress(folder)
+                progress(folder, args.expect_saved_bytes)
             return
         if args.min_worker_stack_bytes < 0 or (
             args.max_regression_pct is not None
@@ -411,7 +437,7 @@ def main():
             require(args.rounds > 0 and args.timeout > 0, "rounds and timeout must be positive")
             report = capture(args)
         else:
-            report = audit(args.folder)
+            report = audit(args.folder, args.expect_saved_bytes)
             require(json.loads((args.folder / "summary.json").read_text()) == report, "summary changed")
         display(report, args)
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as exc:

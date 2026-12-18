@@ -101,6 +101,30 @@ class LlmProfileTest(unittest.TestCase):
         groups = {"baseline": [result], "candidate": [changed]}
         self.assertEqual(profile.compare(groups)["decode_us"]["speedup"], 1)
 
+    def test_only_the_predicted_first_step_and_memory_savings_are_allowed(self):
+        ref = profile.sample(self.log, self.settings, "candidate")
+        new = deepcopy(ref)
+        new["steps"][0]["model_bytes"] -= 48
+        new["start"]["prefill"] -= 64
+        new["start"]["arena"] -= 16
+        groups = {"baseline": [ref] * 3, "candidate": [new] * 3}
+        expected = (48, 64, 16)
+        self.assertEqual(profile.compare(groups, expected)["first_us"]["speedup"], 1)
+        self.assertEqual(new["steps"][0]["model_bytes"], 4152)
+        for wrong in [profile.NO_SAVINGS, (49, 64, 16), (48, 63, 16), (48, 64, 17), (-1, 0, 0)]:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                profile.compare(groups, wrong)
+        for key in ("model", "io"):
+            bad = deepcopy(new)
+            bad["start"][key] -= 1
+            with self.assertRaisesRegex(ValueError, "memory"):
+                profile.compare({"baseline": [ref], "candidate": [bad]}, expected)
+        for step, key in ((1, "model_bytes"), (0, "model_bytes"), (2, "token")):
+            bad = deepcopy(new)
+            bad["steps"][step][key] += 1
+            with self.assertRaisesRegex(ValueError, "traffic"):
+                profile.compare({"baseline": [ref] * 3, "candidate": [new, bad, new]}, expected)
+
     def test_changed_sdk_options_are_not_a_worker_comparison(self):
         (self.folder / "candidate/sdkconfig").write_text(SETTINGS.replace("BATCH=5", "BATCH=3"))
         with self.assertRaisesRegex(ValueError, "SDK settings"):
@@ -118,6 +142,7 @@ class LlmProfileTest(unittest.TestCase):
             timeout=10,
             rounds=2,
             resume_from=None,
+            expect_saved_bytes=profile.NO_SAVINGS,
             csv=self.folder / "steps.csv",
             min_worker_stack_bytes=512,
             max_regression_pct=0,
