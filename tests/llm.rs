@@ -270,7 +270,18 @@ fn shared_kv_matches_explicit_head_copies_across_causal_tiles() {
     }
 
     let ids = [1, 2, 6, 0, 3, 4, 2, 5, 1, 0, 6, 4, 3, 5, 0, 2, 4];
-    for (head, group) in [(6, 3), (12, 2), (12, 3), (12, 4), (12, 6)] {
+    for (head, group) in [
+        (2, 2),
+        (6, 3),
+        (12, 2),
+        (12, 3),
+        (12, 4),
+        (12, 6),
+        (8, 2),
+        (16, 3),
+        (24, 4),
+        (64, 3),
+    ] {
         let raw = checkpoint(head, group, 1);
         let copies = checkpoint(head, group, group);
         let model = Llama::load_v0(bytemuck::cast_slice(&raw)).unwrap();

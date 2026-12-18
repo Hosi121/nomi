@@ -851,11 +851,8 @@ fn attend_tile<T: CacheValue>(
         // Gate and up are overwritten by the FFN below. Borrow their storage
         // for additional score rows only when the entire causal prefix fits.
         let scores = &mut scores[..n];
-        if !c.head().is_multiple_of(4) {
-            // Config validation guarantees an even RoPE width.
-            attention::<2, _, _>(c, q, ctx, keys, values, [scores]);
-        } else if n <= w.gate.len() && group.is_multiple_of(3) {
-            attention::<4, _, _>(
+        if n <= w.gate.len() && group.is_multiple_of(3) {
+            attention(
                 c,
                 q,
                 ctx,
@@ -864,16 +861,35 @@ fn attend_tile<T: CacheValue>(
                 [scores, &mut w.gate[..n], &mut w.up[..n]],
             );
         } else if n <= w.gate.len() && group.is_multiple_of(2) {
-            attention::<4, _, _>(c, q, ctx, keys, values, [scores, &mut w.gate[..n]]);
+            attention(c, q, ctx, keys, values, [scores, &mut w.gate[..n]]);
         } else {
-            attention::<4, _, _>(c, q, ctx, keys, values, [scores]);
+            attention(c, q, ctx, keys, values, [scores]);
         }
     }
 }
 
 // Process N adjacent queries sharing the same KV head. Each lane keeps its
 // own accumulation in the original channel and time order.
-fn attention<const WIDTH: usize, T: CacheValue, const N: usize>(
+fn attention<T: CacheValue, const N: usize>(
+    c: Config,
+    queries: &[f32],
+    context_vec: &mut [f32],
+    keys: &[T],
+    values: &[T],
+    scores: [&mut [f32]; N],
+) {
+    if !c.head().is_multiple_of(8) {
+        // Config validation guarantees an even RoPE width.
+        attention_blocks::<2, 2, _, N>(c, queries, context_vec, keys, values, scores);
+    } else if cfg!(target_arch = "riscv32") && N > 1 {
+        // Limit live PV sums when sharing a P4 value across multiple heads.
+        attention_blocks::<8, 4, _, N>(c, queries, context_vec, keys, values, scores);
+    } else {
+        attention_blocks::<8, 8, _, N>(c, queries, context_vec, keys, values, scores);
+    }
+}
+
+fn attention_blocks<const WIDTH: usize, const PV: usize, T: CacheValue, const N: usize>(
     c: Config,
     queries: &[f32],
     context_vec: &mut [f32],
@@ -941,33 +957,27 @@ fn attention<const WIDTH: usize, T: CacheValue, const N: usize>(
                 max[lane] = max[lane].max(score);
             }
         }
-        let mut sums = [0.; N];
         for lane in 0..N {
-            for s in &mut *scores[lane] {
-                *s = libm::expf(*s - max[lane]);
-                sums[lane] += *s;
-            }
+            crate::attention::normalize_scores(scores[lane], max[lane]);
         }
-        weighted.fill(0.);
-        let mut rows = weighted
-            .as_chunks_mut::<WIDTH>()
-            .0
-            .chunks_exact_mut(head / WIDTH);
+        // Keep one block of channels live across the causal prefix. Each
+        // score is normalized once and each output is written just once.
+        let mut rows = weighted.as_chunks_mut::<PV>().0.chunks_exact_mut(head / PV);
         let output: [_; N] = core::array::from_fn(|_| rows.next().unwrap());
-        for (t, v) in values.chunks_exact(kv).enumerate() {
-            let weights: [_; N] = core::array::from_fn(|lane| scores[lane][t] / sums[lane]);
-            for (i, block) in v[offset..][..head]
-                .as_chunks::<WIDTH>()
-                .0
-                .iter()
-                .enumerate()
-            {
+        for (i, start) in (offset..offset + head).step_by(PV).enumerate() {
+            let mut sums = [[0.; PV]; N];
+            for (t, v) in values.chunks_exact(kv).enumerate() {
+                let block: [T; PV] = v[start..][..PV].try_into().unwrap();
                 let values = block.map(CacheValue::expand);
                 for lane in 0..N {
-                    for (o, v) in output[lane][i].iter_mut().zip(values) {
-                        *o += weights[lane] * v;
+                    let weight = scores[lane][t];
+                    for (o, v) in sums[lane].iter_mut().zip(values) {
+                        *o += weight * v;
                     }
                 }
+            }
+            for lane in 0..N {
+                output[lane][i] = sums[lane];
             }
         }
     }

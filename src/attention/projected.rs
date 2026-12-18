@@ -211,10 +211,7 @@ impl ProjectedHead {
                     let (row, padding) = row.split_at_mut(self.keys);
                     let (sum, _bounded) = softmax_weights(row, scale, S3_DIVISION);
                     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
-                    if _bounded {
-                        nomi_esp_kernels::softmax::divide_bounded(row, sum);
-                        return;
-                    } else if nomi_esp_kernels::division::normalize(row, sum) {
+                    if divide_scores(row, sum, _bounded) {
                         return;
                     }
                     // A padded row can carry its own divisor to the transpose.
@@ -328,6 +325,42 @@ fn softmax_strided(row: &mut [f32], step: usize, scale: f32, defer_scale: bool) 
             max = max.max(*score);
         }
     }
+    weights_from_max(row, step, scale, defer_scale, max)
+}
+
+// Decoder scores have already been divided by sqrt(head). Reuse the peak
+// accumulated during QK and keep both reductions in causal key order.
+#[inline]
+pub(crate) fn normalize_scores(row: &mut [f32], max: f32) {
+    let (sum, _bounded) = weights_from_max(row, 1, 1., S3_DIVISION, max);
+    #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+    if divide_scores(row, sum, _bounded) {
+        return;
+    }
+    for x in row {
+        *x /= sum;
+    }
+}
+
+#[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+#[inline]
+fn divide_scores(row: &mut [f32], sum: f32, bounded: bool) -> bool {
+    if bounded {
+        nomi_esp_kernels::softmax::divide_bounded(row, sum);
+        true
+    } else {
+        nomi_esp_kernels::division::normalize(row, sum)
+    }
+}
+
+#[inline(always)]
+fn weights_from_max(
+    row: &mut [f32],
+    step: usize,
+    scale: f32,
+    defer_scale: bool,
+    max: f32,
+) -> (f32, bool) {
     // The S3 loop stops before the first out-of-range difference. Continue
     // the same ordered sum there, including underflow and exceptional inputs.
     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
@@ -440,6 +473,36 @@ fn softmax_exp(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_weights_keep_libm_reduction_and_division_order() {
+        let scores = [
+            0.,
+            -0.,
+            -0.01,
+            -1.,
+            -0.5,
+            -1e-8,
+            -2.,
+            -32.,
+            -32.01,
+            -80.,
+            -92.,
+            -106.,
+            f32::NEG_INFINITY,
+        ];
+        for start in 0..scores.len() - 1 {
+            let mut got = scores;
+            let row = &mut got[start..];
+            let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let raw = scores[start..].iter().map(|&x| libm::expf(x - peak));
+            let sum = raw.clone().fold(0., |sum, x| sum + x);
+            normalize_scores(row, peak);
+            for (&x, expected) in row.iter().zip(raw) {
+                assert_eq!(x.to_bits(), (expected / sum).to_bits());
+            }
+        }
+    }
 
     #[test]
     fn scaling_once_after_the_maximum_preserves_weights_and_sum() {

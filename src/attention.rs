@@ -3,6 +3,7 @@
 mod projected;
 
 pub use projected::ProjectedHead;
+pub(crate) use projected::normalize_scores;
 #[cfg(feature = "attention-probe")]
 pub use projected::probe::{AttentionPlan, ScoreOrder};
 
