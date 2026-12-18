@@ -388,9 +388,11 @@ pub(crate) fn add_pointwise(out: &mut [f32], weights: &[f32], source: &[f32]) {
 /// Number of output rows sharing each input in the selected FP32 kernel.
 /// A streamed weight reader can batch one such group per available worker.
 pub const fn pointwise_row_group(channels: usize, positions: usize) -> usize {
+    // A 24-query attention wave gives each worker two complete P4 strips.
+    // Long reductions amortize the four-row setup even on this short tile.
     if cfg!(all(feature = "esp32p4-fp", target_arch = "riscv32"))
         && channels >= 32
-        && positions >= 24
+        && (positions >= 24 || (positions == 12 && channels >= 64))
     {
         4
     } else {
