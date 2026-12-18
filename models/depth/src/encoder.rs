@@ -6,7 +6,22 @@ use super::{
 
 const HEAD: usize = 64;
 const MLP_TOKENS: usize = 448;
-const RESIDENT_TILE: usize = 32;
+// Within the 32-token budget, fill five P4 strips or four S3 strips.
+const RESIDENT_TILE: usize = if !conv::POINTWISE_FMA && conv::pointwise_row_group(EMBED, 30) == 4 {
+    30
+} else {
+    32
+};
+
+fn resident_width(remaining: usize, tile: usize) -> usize {
+    // The bounded P4 encoder pads to six positions. Shorten at most four
+    // tiles by one strip so the final tile still qualifies for the 4x6 kernel.
+    if tile == 30 && remaining > 30 && !remaining.is_multiple_of(30) {
+        24
+    } else {
+        remaining.min(tile)
+    }
+}
 
 // Keep one contiguous workspace above the residual and the three saved
 // taps. The same region alternates between attention and both MLP matrices.
@@ -201,7 +216,7 @@ impl<I: ModelIo> Model<'_, I> {
     }
 
     /// Keep both FP32 matrices while visiting token tiles. Together they occupy
-    /// 4.5 MiB. A 32-token pair of narrow and expanded tiles leaves room for
+    /// 4.5 MiB. Tiles of at most 32 tokens leave room for
     /// the residual and 208 saved channels at the largest 37×37 grid.
     fn resident_mlp(&mut self, x: &mut Map, norm: &Norm) -> Result<()> {
         // Allocate activation tiles first, then take the remaining space in
@@ -212,8 +227,9 @@ impl<I: ModelIo> Model<'_, I> {
         let contract = MatrixRows::read(self, 4 * EMBED, EMBED)?;
         let scales = self.vector(EMBED)?;
         let n = x.image.width;
-        for first in (0..n).step_by(RESIDENT_TILE) {
-            let len = (n - first).min(RESIDENT_TILE);
+        let mut first = 0;
+        while first < n {
+            let len = resident_width(n - first, RESIDENT_TILE);
             let narrow = &mut narrow[..EMBED * len];
             let wide = &mut wide[..4 * EMBED * len];
             norm.fill(self.io, x, first..first + len, narrow);
@@ -225,8 +241,27 @@ impl<I: ModelIo> Model<'_, I> {
             gelu(self.io, wide);
             contract.project(self.io, wide, len, narrow)?;
             x.add_scaled_tile(self.io, first, len, narrow, &scales);
+            first += len;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn bounded_mlp_keeps_full_strips_without_adding_tiles() {
+    for (tile, strip) in [(30, 6), (32, 8)] {
+        for n in (MLP_TOKENS + 1..=1370usize).map(|n| n.next_multiple_of(strip)) {
+            let mut remaining = n;
+            let mut visits = 0;
+            while remaining != 0 {
+                let len = resident_width(remaining, tile);
+                assert!(len > 0 && len <= tile && len.is_multiple_of(strip));
+                assert!(tile != 30 || len >= 24);
+                remaining -= len;
+                visits += 1;
+            }
+            assert_eq!(visits, n.div_ceil(tile));
+        }
     }
 }
 
