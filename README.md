@@ -100,11 +100,11 @@ Each row shows the median over three boots per chip with I/O profiling enabled. 
 | FastSAM-s, 640×640 RGB to two masks | 265.85 s | 75.82 s |
 | EfficientSAM-Ti, three queries on a cached 256-side embedding | 5.66 s | 2.83 s |
 | Depth Anything V2 Small, 512×512 RGB to 512×512 relative depth (518×518 network input) | 538.78 s | 209.69 s |
-| ViLT-B/32, two questions on one 192×128 image | 84.72 s | 47.84 s |
+| ViLT-B/32, two questions on one 192×128 image | 82.07 s | 47.14 s |
 | Whisper tiny, Japanese JSUT clip through end of text | 242.75 s | 93.03 s |
 | SmolVLM-256M, caption from cached 512-side features | 376.44 s | 217.04 s |
 
-FastSAM and SmolVLM used `0e0e2d7`, EfficientSAM used `bb8b096`, Depth Anything used `fa8ab99`, ViLT used `59ab880` and Whisper used `bd2e8c2`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md#sd-上のモデル)
+FastSAM and SmolVLM used `0e0e2d7`, EfficientSAM used `bb8b096`, Depth Anything used `fa8ab99`, ViLT used `9bac4c9` and Whisper used `bd2e8c2`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md#sd-上のモデル)
 
 Depth Anything streamed the 98,847,436-byte FP32 model once per request. Attention and feed-forward layers took 62.6% of guest time on S3 and 64.1% on P4. File I/O across all phases took 5.1% on S3 and 3.9% on P4.
 
