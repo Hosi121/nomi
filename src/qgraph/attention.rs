@@ -336,7 +336,23 @@ struct ByteState<'a> {
     sum: f32,
 }
 
-impl ByteState<'_> {
+impl<'a> ByteState<'a> {
+    fn new(table: &'a [f32; 2048], logit_scale: f32) -> Self {
+        Self {
+            table,
+            logit_scale,
+            peak: i32::MIN,
+            sum: 0.,
+        }
+    }
+    #[inline(always)]
+    fn finish(&self, a: &Attention, acc: &[i32], out: &mut [i8]) {
+        let inv = (a.value_scale * (1. / 127.)) / self.sum;
+        for (o, &v) in out.iter_mut().zip(acc.iter()) {
+            *o = Rounding::HalfEven.to_i8(v as f32 * inv * a.output_scale);
+        }
+    }
+
     #[inline(always)]
     fn advance(&mut self, backend: &impl BlockKernel, acc: &mut [i32], next: i32, subtotal: u32) {
         if self.peak != i32::MIN && next > self.peak {
@@ -353,6 +369,141 @@ impl ByteState<'_> {
     }
 }
 
+const GROUP: usize = 4;
+
+/// Four independent queries share the current 4 KiB K and V panels.
+/// Their running sums and peaks stay separate. The temporary dot products
+/// and factors live only until the current query's V projection completes.
+pub struct ByteGroup<'a> {
+    pub queries: &'a [[i8; 64]; GROUP],
+    pub keys: &'a [[i8; 4096]],
+    pub values: &'a [i8],
+    pub scores: &'a [u32; 256],
+    pub shift: u8,
+    pub zero_distance: u32,
+    pub acc: &'a mut [[i32; 64]; GROUP],
+    pub dots: &'a mut [i32; 64],
+    pub factors: &'a mut [i8; 64],
+    states: [ByteState<'a>; GROUP],
+}
+
+impl ByteGroup<'_> {
+    /// Visit all four query states for the current panel. Each visit must
+    /// call `advance` and accumulate the corresponding value contribution.
+    /// The temporary dots and factors are overwritten on the next visit.
+    #[inline(always)]
+    pub fn for_each(&mut self, mut visit: impl FnMut(&mut BytePanels<'_>)) {
+        for i in 0..GROUP {
+            let mut row = BytePanels {
+                query: &self.queries[i],
+                keys: self.keys,
+                values: self.values,
+                scores: self.scores,
+                shift: self.shift,
+                zero_distance: self.zero_distance,
+                acc: &mut self.acc[i],
+                dots: self.dots,
+                factors: self.factors,
+                state: self.states[i],
+            };
+            visit(&mut row);
+            self.states[i].peak = row.state.peak;
+            self.states[i].sum = row.state.sum;
+        }
+    }
+}
+
+// Keep the worker's four accumulators in a different frame from the single
+// query and halfword paths. Declined groups are retried from the original Q.
+#[inline(never)]
+fn byte_group(
+    queries: &[[i8; 64]; GROUP],
+    [keys, values]: [&[i8]; 2],
+    output: &mut [i8],
+    a: &Attention,
+    lookup: &ByteScores<'_>,
+    backend: &impl BlockKernel,
+) -> bool {
+    let Some(scores) = &lookup.words else {
+        return false;
+    };
+    let (keys, tail) = keys.as_chunks::<4096>();
+    if keys.is_empty() || tail.len() > 64 {
+        return false;
+    }
+    let mut acc = Aligned([[0i32; 64]; GROUP]);
+    let mut dots = Aligned([0i32; 64]);
+    let mut factors = Aligned([0i8; 64]);
+    let mut group = ByteGroup {
+        queries,
+        keys,
+        values,
+        scores,
+        shift: a.index_shift,
+        zero_distance: lookup.zero_distance,
+        acc: &mut acc.0,
+        dots: &mut dots.0,
+        factors: &mut factors.0,
+        states: [ByteState::new(lookup.table, a.logit_scale); GROUP],
+    };
+    if !backend.attention_group(&mut group) {
+        return false;
+    }
+    // A class token leaves one final contiguous key. Its peak update must
+    // still follow every complete panel of this query, even at zero weight.
+    for (i, out) in output.chunks_exact_mut(64).enumerate() {
+        let state = &mut group.states[i];
+        let sums = &mut group.acc[i];
+        if !tail.is_empty() {
+            let mut dot = [0i32; 1];
+            if !backend.attention_dots(&queries[i], tail, false, &mut dot) {
+                return false;
+            }
+            let peak = state.peak.max(dot[0]);
+            let factor = scores[(((peak - dot[0]) as u32) >> a.index_shift).min(255) as usize];
+            state.advance(backend, sums, peak, factor);
+            if factor != 0
+                && !backend.attention_project(
+                    &[factor as i8],
+                    &values[keys.len() * 1024..],
+                    values.len() / 4,
+                    sums,
+                    true,
+                )
+            {
+                return false;
+            }
+        }
+        state.finish(a, sums, out);
+    }
+    true
+}
+
+fn byte_band(
+    mut q: &[i8],
+    [k, v]: [&[i8]; 2],
+    mut band: &mut [i8],
+    pitch: usize,
+    a: &Attention,
+    lookup: &ByteScores<'_>,
+    backend: &impl BlockKernel,
+) {
+    if pitch == 64 && lookup.layout == Layout::KeysAndValues && lookup.words.is_some() {
+        while let Some((queries, rest)) = q.split_at_checked(GROUP * 64) {
+            let queries = queries.as_chunks::<64>().0.try_into().unwrap();
+            if !byte_group(queries, [k, v], &mut band[..GROUP * 64], a, lookup, backend) {
+                break;
+            }
+            q = rest;
+            band = &mut band[GROUP * 64..];
+        }
+    }
+    for (query, out) in q.chunks_exact(pitch).zip(band.chunks_exact_mut(pitch)) {
+        byte_row(query, k, v, out, a, lookup, backend);
+    }
+}
+
+#[inline(never)]
 fn byte_row(
     query: &[i8],
     keys: &[i8],
@@ -363,12 +514,7 @@ fn byte_row(
     backend: &impl BlockKernel,
 ) {
     let width = query.len();
-    let mut state = ByteState {
-        table: lookup.table,
-        logit_scale: a.logit_scale,
-        peak: i32::MIN,
-        sum: 0.,
-    };
+    let mut state = ByteState::new(lookup.table, a.logit_scale);
     let mut acc = Aligned([0i32; 64]);
     let mut dots = Aligned([0i32; 64]);
     let mut factors = Aligned([0i8; 64]);
@@ -476,10 +622,7 @@ fn byte_row(
             }
         }
     }
-    let inv = (a.value_scale * (1. / 127.)) / state.sum;
-    for (o, &v) in out.iter_mut().zip(acc.iter()) {
-        *o = Rounding::HalfEven.to_i8(v as f32 * inv * a.output_scale);
-    }
+    state.finish(a, acc, out);
 }
 fn half(bytes: &[i8]) -> i32 {
     i32::from(i16::from_le_bytes([bytes[0] as u8, bytes[1] as u8]))
@@ -509,6 +652,7 @@ fn weighted_values_round_signed_words_before_combining() {
 
 // A private transpose can already group the eight value channels used
 // by one INT16 vector. Exposed tensors retain their original row order.
+#[derive(Clone, Copy)]
 enum WordValues<'a> {
     Rows(&'a [i8]),
     Blocks(&'a [i8], usize),
@@ -564,6 +708,7 @@ impl WordValues<'_> {
     }
 }
 
+#[inline(never)]
 fn word_row(
     q: &[i8],
     keys: &[i8],
@@ -716,22 +861,32 @@ impl Attention {
             out,
             RowWork::new(pitch, tokens),
             |backend, first, band| {
-                for (index, o) in band.chunks_exact_mut(pitch).enumerate() {
-                    let row = first + index;
-                    let h = row / tokens;
-                    let span = h * tokens * pitch..(h + 1) * tokens * pitch;
+                let mut row = first;
+                let mut remaining = band;
+                while !remaining.is_empty() {
+                    let head = row / tokens;
+                    let rows = (tokens - row % tokens).min(remaining.len() / pitch);
+                    let (part, next) = remaining.split_at_mut(rows * pitch);
+                    let span = head * tokens * pitch..(head + 1) * tokens * pitch;
                     let (k, v) = (&k[span.clone()], &v[span]);
-                    let q = &q[row * pitch..][..pitch];
+                    let queries = &q[row * pitch..][..part.len()];
                     if let Some(lookup) = &bytes {
-                        byte_row(q, k, v, o, self, lookup, backend);
+                        byte_band(queries, [k, v], part, pitch, self, lookup, backend);
                     } else if let Some(lookup) = &words {
                         let values = if layout == Layout::Values {
                             WordValues::Blocks(v, tokens * 16)
                         } else {
                             WordValues::Rows(v)
                         };
-                        word_row(q, k, values, o, self, lookup, backend);
+                        for (query, out) in queries
+                            .chunks_exact(pitch)
+                            .zip(part.chunks_exact_mut(pitch))
+                        {
+                            word_row(query, k, values, out, self, lookup, backend);
+                        }
                     }
+                    row += rows;
+                    remaining = next;
                 }
                 Ok(())
             },

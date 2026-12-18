@@ -2591,7 +2591,28 @@ mod tests {
             wide_rows: AtomicUsize,
             projections: AtomicUsize,
             panel_rows: AtomicUsize,
+            group_rows: AtomicUsize,
             decline_panels: bool,
+            decline_tail: bool,
+        }
+        impl Dots {
+            fn panel(&self, p: &mut crate::qgraph::attention::BytePanels<'_>, i: usize) {
+                let k = &p.keys[i];
+                assert!(self.attention_project(p.query, k, 1024, p.dots, false));
+                let (peak, sum) = self
+                    .attention_scores(p.dots, p.peak(), p.shift, p.scores, p.factors)
+                    .unwrap();
+                p.advance(self, peak, sum);
+                if sum != 0 {
+                    assert!(self.attention_project(
+                        p.factors,
+                        &p.values[i * 1024..],
+                        p.values.len() / 4,
+                        p.acc,
+                        true
+                    ));
+                }
+            }
         }
         impl BlockKernel for Dots {
             fn accumulate(&self, sums: &mut [i32; 16], x: &[i8], weights: &[i8]) -> bool {
@@ -2626,7 +2647,7 @@ mod tests {
                 let bytes = 1 + usize::from(wide);
                 let width = q.len() / bytes;
                 assert_eq!(keys.len(), dots.len() * q.len());
-                if width != 24 {
+                if width != 24 && !(width == 64 && !wide) {
                     return false;
                 }
                 for (dot, key) in dots.iter_mut().zip(keys.chunks_exact(q.len())) {
@@ -2652,21 +2673,22 @@ mod tests {
                     p.factors.fill(-128);
                     return false;
                 }
-                for (i, k) in p.keys.iter().enumerate() {
-                    assert!(self.attention_project(p.query, k, 1024, p.dots, false));
-                    let (peak, sum) = self
-                        .attention_scores(p.dots, p.peak(), p.shift, p.scores, p.factors)
-                        .unwrap();
-                    p.advance(self, peak, sum);
-                    if sum != 0 {
-                        assert!(self.attention_project(
-                            p.factors,
-                            &p.values[i * 1024..],
-                            p.values.len() / 4,
-                            p.acc,
-                            true
-                        ));
-                    }
+                for i in 0..p.keys.len() {
+                    self.panel(p, i);
+                }
+                true
+            }
+            fn attention_group(&self, g: &mut crate::qgraph::attention::ByteGroup<'_>) -> bool {
+                self.group_rows
+                    .fetch_add(g.queries.len(), Ordering::Relaxed);
+                if self.decline_panels {
+                    g.acc.fill([i32::MAX; 64]);
+                    g.dots.fill(i32::MAX);
+                    g.factors.fill(-128);
+                    return false;
+                }
+                for i in 0..g.keys.len() {
+                    g.for_each(|row| self.panel(row, i));
                 }
                 true
             }
@@ -2678,6 +2700,17 @@ mod tests {
                 sums: &mut [i32],
                 add: bool,
             ) -> bool {
+                if add && x.len() == 1 && sums.len() == 64 {
+                    if self.decline_tail {
+                        return false;
+                    }
+                    for (i, group) in sums.chunks_exact_mut(16).enumerate() {
+                        for (sum, &v) in group.iter_mut().zip(&weights[i * stride..]) {
+                            *sum += i32::from(x[0]) * i32::from(v);
+                        }
+                    }
+                    return true;
+                }
                 if x.len() != 64 || sums.len() != 64 {
                     return false;
                 }
@@ -2766,17 +2799,19 @@ mod tests {
             *x = libm::expf(-(i as f32) / 64.);
         }
         let bank = bytemuck::cast_slice_mut::<_, u8>(&mut params);
-        for (wide, width, peak) in [
-            (false, 64, 127u8),
-            (false, 64, 126),
-            (false, 64, 125),
-            (false, 24, 127),
-            (false, 16, 127),
-            (false, 32, 255),
-            (false, 32, 126),
-            (true, 24, 127),
-            (true, 16, 127),
-            (true, 12, 127),
+        for (wide, width, peak, count) in [
+            (false, 64, 127u8, None),
+            (false, 64, 127, Some(128)),
+            (false, 64, 127, Some(130)),
+            (false, 64, 126, None),
+            (false, 64, 125, None),
+            (false, 24, 127, None),
+            (false, 16, 127, None),
+            (false, 32, 255, None),
+            (false, 32, 126, None),
+            (true, 24, 127, None),
+            (true, 16, 127, None),
+            (true, 12, 127, None),
         ] {
             for (i, x) in bank[8192..].iter_mut().enumerate() {
                 *x = peak.saturating_sub((i / 2) as u8);
@@ -2787,13 +2822,13 @@ mod tests {
             }
             // Exercise two complete tiles and both vector and scalar tails.
             let blank_tile = !wide && (width == 16 || peak == 125);
-            let tokens = if blank_tile || width == 64 {
+            let tokens = count.unwrap_or(if blank_tile || width == 64 {
                 129
             } else if wide && width == 24 {
                 141
             } else {
                 65
-            };
+            });
             let n = tokens * 3 * width * (1 + usize::from(wide));
             let op = Op::Attention(Attention {
                 qkv: [span(0, n), span(n, n), span(2 * n, n)],
@@ -2910,7 +2945,29 @@ mod tests {
                 assert_eq!(dots.projections.load(Ordering::Relaxed), panels);
                 // A nonconstant LUT tail must stay on the 512-entry path.
                 let rows = if peak == 126 { 0 } else { 3 * tokens };
-                assert_eq!(dots.panel_rows.load(Ordering::Relaxed), rows);
+                let grouped = dots.group_rows.load(Ordering::Relaxed);
+                if rows > 0 && tokens % 64 <= 1 {
+                    // Two worker bands can split a head, leaving up to three
+                    // ungrouped rows per fragment.
+                    assert!(grouped.is_multiple_of(4) && grouped >= rows - 12);
+                } else {
+                    assert_eq!(grouped, 0);
+                }
+                assert_eq!(dots.panel_rows.load(Ordering::Relaxed) + grouped, rows);
+                if peak == 127 && tokens == 129 {
+                    // A rejection even during the class-token projection
+                    // retries the remaining queries from their original Qs.
+                    let fallback = Dots {
+                        decline_tail: true,
+                        ..Default::default()
+                    };
+                    actual[3 * n..].fill(-128);
+                    both.execute_with(bank, Rounding::HalfEven, &mut actual, &fallback, &Threads)
+                        .unwrap();
+                    assert!(fallback.group_rows.load(Ordering::Relaxed) > 0);
+                    assert_eq!(fallback.panel_rows.load(Ordering::Relaxed), rows);
+                    assert_eq!(actual[3 * n..], expected[3 * n..]);
+                }
                 // Declining after touching scratch must leave a full replay possible.
                 if peak == 127 {
                     let fallback = Dots {

@@ -512,6 +512,72 @@ fn weighted_sums16(
     true
 }
 
+#[cfg(all(
+    target_arch = "riscv32",
+    feature = "espdl-transformer",
+    feature = "esp32p4-fp"
+))]
+impl Pie {
+    // Each contiguous 64-byte query and each 64-word accumulator keeps
+    // its base alignment. K has four 64x16 blocks per panel. Each of the
+    // four V strips must span the same number of complete panels.
+    #[inline(always)]
+    fn panel_strip(keys: &[[i8; 4096]], values: &[i8], shift: u8, buffers: usize) -> Option<usize> {
+        let strip = values.len() / 4;
+        let addresses = buffers | keys.as_ptr().addr() | values.as_ptr().addr();
+        (!keys.is_empty()
+            && shift <= 21
+            && keys.len() <= strip / 1024
+            && (addresses | strip) & 15 == 0)
+            .then_some(strip)
+    }
+
+    // The caller validates PIE alignment, shift and full value strips.
+    #[inline(always)]
+    unsafe fn attention_panel(
+        &self,
+        panels: &mut nomi::qgraph::attention::BytePanels<'_>,
+        k: &[i8; 4096],
+        values: *const i8,
+        strip: usize,
+    ) {
+        // The query, each key panel, both scratch buffers and the
+        // score table have fixed extents. All PIE loads are aligned.
+        let pair = unsafe {
+            nomi_attention_project64(
+                panels.query.as_ptr(),
+                k.as_ptr(),
+                panels.dots.as_mut_ptr(),
+                0,
+                0,
+            );
+            nomi_byte_scores(
+                panels.peak(),
+                panels.dots.as_ptr(),
+                panels.scores.as_ptr(),
+                panels.factors.as_mut_ptr(),
+                4,
+                panels.shift.into(),
+                panels.zero_distance,
+            )
+        };
+        let subtotal = (pair >> 32) as u32;
+        panels.advance(self, pair as i32, subtotal);
+        if subtotal != 0 {
+            // Every strip contains at least 1024 bytes per full panel.
+            unsafe {
+                nomi_attention_project64(
+                    panels.factors.as_ptr(),
+                    values,
+                    panels.acc.as_mut_ptr(),
+                    strip - 1024,
+                    1,
+                );
+            }
+        }
+    }
+}
+
 impl BlockKernel for Pie {
     fn lookup(&self, table: Lookup<'_>, x: &[i8], out: &mut [i8]) -> bool {
         let Some((bank, column)) = native_lookup(table) else {
@@ -1894,60 +1960,47 @@ impl BlockKernel for Pie {
         feature = "esp32p4-fp"
     ))]
     #[inline(never)]
-    fn attention_panels(&self, panels: &mut nomi::qgraph::attention::BytePanels<'_>) -> bool {
-        let strip = panels.values.len() / 4;
-        if panels.keys.is_empty()
-            || panels.shift > 21
-            || panels.keys.len() > strip / 1024
-            || (panels.query.as_ptr() as usize
-                | panels.keys.as_ptr() as usize
-                | panels.values.as_ptr() as usize
-                | strip
-                | panels.acc.as_ptr() as usize
-                | panels.dots.as_ptr() as usize
-                | panels.factors.as_ptr() as usize)
-                & 15
-                != 0
-        {
+    fn attention_group(&self, group: &mut nomi::qgraph::attention::ByteGroup<'_>) -> bool {
+        let buffers = group.queries.as_ptr().addr()
+            | group.acc.as_ptr().addr()
+            | group.dots.as_ptr().addr()
+            | group.factors.as_ptr().addr();
+        let Some(strip) = Self::panel_strip(group.keys, group.values, group.shift, buffers) else {
             return false;
+        };
+        let mut values = group.values.as_ptr();
+        for k in group.keys {
+            group.for_each(|row| {
+                // Each query and sum row advances by a multiple of 16.
+                unsafe {
+                    self.attention_panel(row, k, values, strip);
+                }
+            });
+            // Each full panel covers 1,024 bytes in every value strip.
+            values = unsafe { values.add(1024) };
         }
+        true
+    }
+    #[cfg(all(
+        target_arch = "riscv32",
+        feature = "espdl-transformer",
+        feature = "esp32p4-fp"
+    ))]
+    #[inline(never)]
+    fn attention_panels(&self, panels: &mut nomi::qgraph::attention::BytePanels<'_>) -> bool {
+        let buffers = panels.query.as_ptr().addr()
+            | panels.acc.as_ptr().addr()
+            | panels.dots.as_ptr().addr()
+            | panels.factors.as_ptr().addr();
+        let Some(strip) = Self::panel_strip(panels.keys, panels.values, panels.shift, buffers)
+        else {
+            return false;
+        };
         let mut values = panels.values.as_ptr();
         for k in panels.keys {
-            // The query, each key panel, both scratch buffers and the
-            // score table have fixed extents. All PIE loads are aligned.
-            let pair = unsafe {
-                nomi_attention_project64(
-                    panels.query.as_ptr(),
-                    k.as_ptr(),
-                    panels.dots.as_mut_ptr(),
-                    0,
-                    0,
-                );
-                nomi_byte_scores(
-                    panels.peak(),
-                    panels.dots.as_ptr(),
-                    panels.scores.as_ptr(),
-                    panels.factors.as_mut_ptr(),
-                    4,
-                    panels.shift.into(),
-                    panels.zero_distance,
-                )
-            };
-            let subtotal = (pair >> 32) as u32;
-            panels.advance(self, pair as i32, subtotal);
-            // Every strip contains at least 1024 bytes per panel, even
-            // after advancing past zero factors. At most one past the end
-            // of the first strip is formed after the final iteration.
+            // The strip and all panel buffers were checked above.
             unsafe {
-                if subtotal != 0 {
-                    nomi_attention_project64(
-                        panels.factors.as_ptr(),
-                        values,
-                        panels.acc.as_mut_ptr(),
-                        strip - 1024,
-                        1,
-                    );
-                }
+                self.attention_panel(panels, k, values, strip);
                 values = values.add(1024);
             }
         }

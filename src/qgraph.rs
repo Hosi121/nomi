@@ -768,6 +768,12 @@ pub trait BlockKernel {
     fn attention_logits(&self, _dots: &mut [i32], _scale: f32, _previous: f32) -> Option<f32> {
         None
     }
+    /// Process the four queries in key-panel order, sharing only the
+    /// temporary vectors. Groups that decline are replayed one row at a time.
+    #[cfg(feature = "espdl-transformer")]
+    fn attention_group(&self, _group: &mut attention::ByteGroup<'_>) -> bool {
+        false
+    }
     /// Accumulate every full 64-key panel of a fresh query, calling
     /// `advance` once per panel before adding its weighted values.
     /// Return false without changing the accumulator to decline the row.
