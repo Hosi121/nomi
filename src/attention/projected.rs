@@ -325,18 +325,24 @@ fn softmax_exp(x: f32) -> f32 {
     const P1: f32 = f32::from_bits(0x3e2a_aa8f);
     const P2: f32 = f32::from_bits(0xbb35_5215);
     let bits = x.to_bits();
-    let k = if (0xbf85_1593..=0xc2a0_0000).contains(&bits) {
+    // At 0xbeb17218 and 0xbf851592 this reduction picks the adjacent
+    // exponent. Both give the same rounded result (exhaustively checked).
+    let k = if (0xb900_0001..=0xc2a0_0000).contains(&bits) {
         #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
         {
             nomi_esp_kernels::softmax::exp_shift(x)
         }
-        #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
+        #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
+        {
+            -(nomi_esp_kernels::trunc_unsigned(0.5 - core::f32::consts::LOG2_E * x) as i32)
+        }
+        #[cfg(not(any(
+            all(feature = "esp32s3-fp", target_arch = "xtensa"),
+            all(feature = "esp32p4-fp", target_arch = "riscv32")
+        )))]
         {
             (core::f32::consts::LOG2_E * x - 0.5) as i32
         }
-    } else if (0xb900_0001..=0xbf85_1592).contains(&bits) {
-        // For |x| up to 1.5 ln 2 use libm's exact half-ln-2 cutoff.
-        -i32::from(bits > 0xbeb1_7218)
     } else {
         return libm::expf(x);
     };
