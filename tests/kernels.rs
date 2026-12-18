@@ -4,11 +4,78 @@ use nomi::{
     quant::{Requant, Rounding},
 };
 
+mod common;
+
 fn image(c: usize, h: usize, w: usize) -> Image {
     Image {
         channels: c,
         height: h,
         width: w,
+    }
+}
+
+#[test]
+fn sparse_windows_preserve_order_across_partial_worker_tiles() {
+    let shape = Conv2d::new(image(3, 5, 103), 64, [3; 2], [1; 2], [1; 2], 1).unwrap();
+    let input: Vec<_> = (0..3 * 5 * 103)
+        .map(|i| match i % 7 {
+            0 => (i % 13) as f32 / 7.,
+            2 => -0.,
+            5 => -1.25,
+            _ => 0.,
+        })
+        .collect();
+    let weights: Vec<_> = (0..shape.weight_elements())
+        .map(|i| (i % 53) as f32 / 11. - 2.)
+        .collect();
+    let layer = Layer::fp32(shape, &weights, &[0.; 64], false).unwrap();
+    let mut expected = vec![0.; 64 * 5 * 103];
+    layer.run_reference(&input, &mut expected).unwrap();
+    let plan = layer.sparse_band(&input, 0..5).unwrap();
+    let n = plan.scratch_elements();
+    let mut scratch = vec![f32::NAN; n + 1];
+    let mut out = vec![f32::NAN; expected.len()];
+    assert_eq!(
+        plan.run(&mut out, &mut scratch[..n - 1], &common::TwoThreads),
+        Err(Error::ScratchTooSmall { required: n })
+    );
+    assert_eq!(
+        plan.run(&mut out[1..], &mut scratch, &common::TwoThreads),
+        Err(Error::Length)
+    );
+    assert!(out.iter().all(|x| x.is_nan()));
+    plan.run(&mut out, &mut scratch, &common::TwoThreads)
+        .unwrap();
+    assert!(
+        out.iter()
+            .zip(&expected)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
+    assert!(scratch[n].is_nan());
+}
+
+#[test]
+fn sparse_windows_decline_dense_and_exceptional_bands() {
+    let shape = Conv2d::new(image(1, 3, 5), 64, [3; 2], [1; 2], [1; 2], 1).unwrap();
+    let mut weights = [1.; 64 * 9];
+    let layer = Layer::fp32(shape, &weights, &[0.; 64], false).unwrap();
+    assert!(layer.sparse_band(&[0.; 15], 0..3).is_some());
+    assert!(layer.sparse_band(&[1.; 15], 0..3).is_none());
+    assert!(layer.sparse_band(&[0.; 14], 0..3).is_none());
+    assert!(layer.sparse_band(&[0.; 15], 0..4).is_none());
+    let mut input = [0.; 15];
+    input[13] = f32::INFINITY;
+    assert!(layer.sparse_band(&input, 0..3).is_none());
+    for (bias, weight, silu) in [
+        (-0., 1., false),
+        (0., f32::INFINITY, false),
+        (0., f32::NAN, false),
+        (0., 1., true),
+    ] {
+        weights[9] = weight;
+        let b = [bias; 64];
+        let layer = Layer::fp32(shape, &weights, &b, silu).unwrap();
+        assert!(layer.sparse_band(&[0.; 15], 0..3).is_none());
     }
 }
 

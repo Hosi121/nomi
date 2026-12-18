@@ -57,6 +57,64 @@ pub fn scores64(scores: &mut [f32], k: &[f32], q: &[f32], pitch: usize, count: u
     }
 }
 
+/// Add one 3×3 CHW patch using filter rows in [input, tap, output]
+/// order. The caller has checked that dropping zero inputs is exact.
+/// Offsets outside a plane denote padding.
+#[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
+pub fn sparse64(
+    out: &mut [f32],
+    matrix: &[f32],
+    source: &[f32],
+    plane: usize,
+    offsets: [usize; 9],
+    scratch: &mut [f32],
+) {
+    assert_eq!(out.len(), 64);
+    let channels = source.len() / plane;
+    assert!(channels <= 64 && channels * plane == source.len());
+    let terms = channels * 9;
+    assert_eq!(matrix.len(), terms * 64);
+    assert!(scratch.len() >= terms * 2);
+    #[cfg(target_arch = "xtensa")]
+    assert_eq!(
+        (out.as_ptr().addr() | matrix.as_ptr().addr() | scratch.as_ptr().addr()) & 15,
+        0
+    );
+
+    // Keep offsets as raw bits. The assembly reads them as byte offsets,
+    // never as floats. Each nonzero term is reused for every output strip.
+    let mut used = 0;
+    let mut offset = 0;
+    for input in source.chunks_exact(plane) {
+        for index in offsets {
+            let x = input.get(index).copied().unwrap_or_default();
+            if x.to_bits() << 1 != 0 {
+                scratch[used] = f32::from_bits(offset);
+                scratch[used + 1] = x;
+                used += 2;
+            }
+            offset += 64 * 4;
+        }
+    }
+    if used == 0 {
+        return;
+    }
+    unsafe extern "C" {
+        fn nomi_sparse64(out: *mut f32, matrix: *const f32, entries: *const f32, terms: usize);
+    }
+    // SAFETY: The nonempty prefix contains only offsets we just wrote,
+    // each identifying a complete 64-float row in matrix. The final odd
+    // pair is loaded separately on S3. No input aliases the 64 outputs.
+    unsafe {
+        nomi_sparse64(
+            out.as_mut_ptr(),
+            matrix.as_ptr(),
+            scratch.as_ptr(),
+            used / 2,
+        );
+    }
+}
+
 /// Accumulate the full six-position strips of four adjacent CHW output rows.
 /// Returns the number of positions written in each plane.
 #[cfg(all(feature = "p4", target_arch = "riscv32"))]

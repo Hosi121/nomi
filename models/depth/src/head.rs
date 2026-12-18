@@ -61,6 +61,18 @@ impl Filter {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<()> {
+        // ReLU produces many zero terms in the DPT residual blocks.
+        // Keep the existing spatial paths if the workspace does not fit.
+        if self.kernel == 3
+            && self.bias.len() == 64
+            && image.width >= 32
+            && let Some(plan) = self.layer(image)?.sparse_band(input, rows.clone())
+            && let Ok(mut scratch) = super::FeatureValues::zeros(plan.scratch_elements())
+        {
+            return plan
+                .run(output, &mut scratch, io.planes())
+                .map_err(|_| Error::Shape);
+        }
         if self.kernel == 3 && super::spatial::eligible(image) {
             match super::spatial::band(
                 io,

@@ -5,6 +5,60 @@ use nomi::{
     conv::{Conv2d, Layer, SerialPlanes},
 };
 
+// All edges, odd and even term counts, patches with no terms and a
+// worker with no pixels. Keep the target test within the 32 KiB stack.
+#[inline(never)]
+pub(super) fn sparse() -> usize {
+    let image = Image {
+        channels: 2,
+        height: 3,
+        width: 5,
+    };
+    let shape = Conv2d::new(image, 64, [3; 2], [1; 2], [1; 2], 1).unwrap();
+    let weights: [f32; 64 * 18] = core::array::from_fn(|i| ((i * 17 % 59) as f32 - 28.) / 19.);
+    let bias: [f32; 64] = core::array::from_fn(|i| (i as f32 - 32.) / 13.);
+    let layer = Layer::fp32(shape, &weights, &bias, false).unwrap();
+    let mut actual = [f32::NAN; 15 * 64 + 1];
+    let mut expected = [0.; 15 * 64];
+    let mut scratch = Aligned([f32::NAN; 2249]);
+    let mut cases = 0;
+    for stride in [0, 2, 3, 5, 11, 29] {
+        let data: [f32; 30] = core::array::from_fn(|i| {
+            if stride != 0 && i.is_multiple_of(stride) {
+                (i as f32 - 14.) / 7.
+            } else if i % 3 == 0 {
+                -0.
+            } else {
+                0.
+            }
+        });
+        layer.run_reference(&data, &mut expected).unwrap();
+        for rows in [0..3, 0..1, 1..2, 2..3] {
+            let source = shape.input_rows(rows.clone()).unwrap();
+            let n = source.len() * 5;
+            let mut band = [0.; 30];
+            for (dst, src) in band.chunks_exact_mut(n).zip(data.chunks_exact(15)) {
+                dst.copy_from_slice(&src[5 * source.start..][..n]);
+            }
+            let plan = layer.sparse_band(&band[..2 * n], rows.clone()).unwrap();
+            let size = plan.scratch_elements();
+            scratch.0.fill(f32::NAN);
+            actual.fill(f32::NAN);
+            let pixels = rows.len() * 5;
+            let output = &mut actual[..64 * pixels];
+            plan.run(output, &mut scratch.0[..size], &SerialPlanes)
+                .unwrap();
+            for (i, &x) in output.iter().enumerate() {
+                let reference = expected[i / pixels * 15 + rows.start * 5 + i % pixels];
+                check(c"sparse", cases, i, reference, x);
+            }
+            assert!(actual[64 * pixels].is_nan() && scratch.0[size].is_nan());
+            cases += 1;
+        }
+    }
+    cases
+}
+
 #[inline(never)]
 pub(super) fn run() -> usize {
     const LEN: usize = 2 * 5 * 80 + 8;

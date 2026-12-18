@@ -2063,6 +2063,47 @@ nomi_point8in nomi_point8in_partial8, 8
     nomi_fp32_project nomi_project8, 0
     nomi_fp32_project nomi_project8_fma, 1
 
+// a2 = 64 accumulators, a3 = transposed filter rows, a4 = (offset,
+// activation) pairs, a5 = number of pairs. Both buffers and the rows
+// are 16-byte aligned. Advance along the filter only within a strip.
+    .section .text.nomi_sparse64, "ax", @progbits
+    .p2align 2
+    .global nomi_sparse64
+    .type nomi_sparse64, @function
+nomi_sparse64:
+    entry sp, 16
+    movi a7, 8
+    movi a6, 0
+    srli a11, a5, 1
+    extui a12, a5, 0, 1
+.Lsparse_strip:
+    mov a9, a4
+    mov a10, a2
+    ee.ldf.128.ip f3, f2, f1, f0, a10, 16
+    ee.ldf.128.ip f7, f6, f5, f4, a10, 0
+    loopnez a11, .Lsparse_tail
+    ee.ldf.128.ip f15, f14, f13, f12, a9, 16
+    rfr a8, f12
+    add.n a8, a8, a3
+    nomi_fp32_channel f13, 0
+    rfr a8, f14
+    add.n a8, a8, a3
+    nomi_fp32_channel f15, 0
+.Lsparse_tail:
+    beqz a12, .Lsparse_store
+    l32i.n a8, a9, 0
+    lsi f12, a9, 4
+    add.n a8, a8, a3
+    nomi_fp32_channel f12, 0
+.Lsparse_store:
+    ee.stf.128.ip f3, f2, f1, f0, a2, 16
+    ee.stf.128.ip f7, f6, f5, f4, a2, 16
+    addi a3, a3, 32
+    addi a7, a7, -1
+    bnez a7, .Lsparse_strip
+    retw
+    .size nomi_sparse64, .-nomi_sparse64
+
 // FP32 CHW 3x3. Keep partial sums across all input channels.
 #include "../../kernels/esp/src/window3.inc"
 .macro sample3 offset

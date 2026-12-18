@@ -126,6 +126,46 @@ nomi_fp32_project4x6:
     ret
 .size nomi_fp32_project4x6,.-nomi_fp32_project4x6
 
+// Accumulate one sparse patch into 64 channels, 16 at a time. All
+// registers are caller-saved. Each entry names one 64-float filter row.
+.section .text.nomi_sparse64, "ax", @progbits
+.balign 4
+.global nomi_sparse64
+.type nomi_sparse64, @function
+.macro sparse_strip op
+    .set .Lsoff, 0
+    .irp reg,f0,f1,f2,f3,f4,f5,f6,f7,f10,f11,f12,f13,f14,f15,f16,f17
+        .ifc \op,accumulate
+            flw f29, .Lsoff(t1)
+            mac \reg, f29, 0
+        .else
+            \op \reg, .Lsoff(a0)
+        .endif
+        .set .Lsoff, .Lsoff + 4
+    .endr
+.endm
+nomi_sparse64:
+    li t2, 4
+1:
+    sparse_strip flw
+    mv a4, a2
+    mv t0, a3
+2:
+    lw t1, 0(a4)
+    flw f28, 4(a4)
+    add t1, t1, a1
+    sparse_strip accumulate
+    addi a4, a4, 8
+    addi t0, t0, -1
+    bnez t0, 2b
+    sparse_strip fsw
+    addi a0, a0, 64
+    addi a1, a1, 64
+    addi t2, t2, -1
+    bnez t2, 1b
+    ret
+.size nomi_sparse64, .-nomi_sparse64
+
 // a0 = scores [padded keys, pitch], a1 = K [64, padded keys],
 // a2 = packed Q [groups, 64, 4], a3 = key stride bytes, a4 = pitch bytes,
 // a5 = active query groups. Store a 4x6 QK block in PV order.

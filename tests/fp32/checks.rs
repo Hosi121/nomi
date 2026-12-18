@@ -272,6 +272,7 @@ pub extern "C" fn run_fp32_checks() {
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     projections::run();
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
+    unsafe { fp32_checked(c"sparse".as_ptr(), spatial::sparse()) };
     unsafe { fp32_checked(c"attention".as_ptr(), attention()) };
     unsafe { fp32_checked(c"in_place".as_ptr(), in_place()) };
     unsafe { fp32_checked(c"direct".as_ptr(), direct_scores()) };
@@ -287,4 +288,5 @@ fn host_attention_reference() {
 #[test]
 fn host_spatial_reference() {
     assert!(spatial::run() > 100);
+    assert_eq!(spatial::sparse(), 24);
 }

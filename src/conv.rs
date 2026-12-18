@@ -2,10 +2,12 @@
 #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
 pub(crate) mod p4;
 mod planes;
+mod sparse;
 #[cfg(feature = "video")]
 pub(crate) mod video;
 pub(crate) use planes::Schedule;
 pub use planes::{PlaneExecutor, PlaneJob, SerialPlanes};
+pub use sparse::SparseBand;
 
 use crate::{Error, Image, quant::Requant, silu};
 use core::ops::Range;
