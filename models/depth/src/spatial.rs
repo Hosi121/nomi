@@ -29,9 +29,6 @@ pub(super) fn band(
     };
     let w = image.width;
     let n = rows.len() * w;
-    let first_row = rows.start.saturating_sub(1);
-    let input_height = (rows.end + 1).min(image.height) - first_row;
-    let plane = input_height * w;
     let capacity = n.min(pixels).next_multiple_of(step);
     let mut patches = FeatureValues::zeros(image.channels * 9 * capacity)?;
     let mut result = FeatureValues::zeros(bias.len() * capacity)?;
@@ -39,48 +36,8 @@ pub(super) fn band(
         let count = (n - first).min(pixels);
         let pitch = count.next_multiple_of(step);
         let patch = &mut patches[..image.channels * 9 * pitch];
-        // One independent plane per channel. Count both the load and
-        // the store per tap when estimating work for the second core.
-        io.planes().for_each(
-            patch,
-            9 * pitch,
-            18 * pitch,
-            &mut || {},
-            &|channel, taps| {
-                let src = &input[channel * plane..][..plane];
-                let mut col = 0;
-                while col < count {
-                    let pos = first + col;
-                    let x = pos % w;
-                    let top = rows.start + pos / w;
-                    let width = (count - col).min(w - x);
-                    // Clip the three neighboring spans once per scanline.
-                    for (dy, line) in taps.chunks_exact_mut(3 * pitch).enumerate() {
-                        let y = top + dy;
-                        let (left, rest) = line.split_at_mut(pitch);
-                        let (middle, right) = rest.split_at_mut(pitch);
-                        let left = &mut left[col..][..width];
-                        let middle = &mut middle[col..][..width];
-                        let right = &mut right[col..][..width];
-                        if y == 0 || y > image.height {
-                            left.fill(0.);
-                            middle.fill(0.);
-                            right.fill(0.);
-                        } else {
-                            let from = &src[(y - 1 - first_row) * w..][..w];
-                            let lo = usize::from(x == 0);
-                            let hi = width - usize::from(x + width == w);
-                            left[0] = 0.;
-                            right[width - 1] = 0.;
-                            left[lo..].copy_from_slice(&from[x + lo - 1..x + width - 1]);
-                            middle.copy_from_slice(&from[x..x + width]);
-                            right[..hi].copy_from_slice(&from[x + 1..x + 1 + hi]);
-                        }
-                    }
-                    col += width;
-                }
-            },
-        );
+        conv::pack_3x3(image, rows.clone(), input, first, pitch, patch, io.planes())
+            .map_err(|_| Error::Shape)?;
         let point = Image {
             channels: image.channels * 9,
             height: 1,

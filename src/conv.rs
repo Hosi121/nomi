@@ -1,10 +1,12 @@
 //! Direct grouped convolution and row-tiled composition. Weights use OIHW order.
 #[cfg(all(feature = "esp32p4-fp", target_arch = "riscv32"))]
 pub(crate) mod p4;
+mod patches;
 mod planes;
 mod sparse;
 #[cfg(feature = "video")]
 pub(crate) mod video;
+pub use patches::pack_3x3;
 pub(crate) use planes::Schedule;
 pub use planes::{PlaneExecutor, PlaneJob, SerialPlanes};
 pub use sparse::SparseBand;

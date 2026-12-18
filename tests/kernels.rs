@@ -15,6 +15,36 @@ fn image(c: usize, h: usize, w: usize) -> Image {
 }
 
 #[test]
+fn packed_3x3_clips_halo_and_clears_unused_lanes() {
+    use nomi::conv::{SerialPlanes, pack_3x3};
+    let shape = image(2, 4, 3);
+    let input: Vec<_> = (1..=24).map(|v| v as f32).collect();
+    let mut packed = [f32::NAN; 2 * 9 * 8];
+    pack_3x3(shape, 1..3, &input, 1, 8, &mut packed, &common::TwoThreads).unwrap();
+    for (tap, strip) in packed.chunks_exact(8).enumerate() {
+        for (i, &got) in strip.iter().enumerate() {
+            let row = (i + 1) / 3 + tap % 9 / 3;
+            let col = (i + 1) % 3 + tap % 3;
+            let expected = if i < 5 && (1..=3).contains(&col) {
+                input[12 * (tap / 9) + row * 3 + col - 1]
+            } else {
+                0.
+            };
+            assert_eq!(got.to_bits(), expected.to_bits());
+        }
+    }
+    for (rows, data, first, pitch) in [
+        (1..3, &input[1..], 0, 8),
+        (1..3, &input[..], 6, 8),
+        (1..3, &input[..], 0, 0),
+        (1..3, &input[..], 0, usize::MAX),
+        (0..5, &input[..], 0, 8),
+    ] {
+        assert!(pack_3x3(shape, rows, data, first, pitch, &mut packed, &SerialPlanes).is_err());
+    }
+}
+
+#[test]
 fn sparse_windows_preserve_order_across_partial_worker_tiles() {
     let shape = Conv2d::new(image(3, 5, 103), 64, [3; 2], [1; 2], [1; 2], 1).unwrap();
     let input: Vec<_> = (0..3 * 5 * 103)
