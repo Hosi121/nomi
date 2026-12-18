@@ -3,12 +3,15 @@
 import hashlib
 import io
 import struct
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import depth_profile as depth
+import profile_sd
 
 
 def boot(skip):
@@ -28,6 +31,102 @@ def boot(skip):
             for name, t in times.items()
         },
     }
+
+
+def replay_report():
+    visits = {
+        "input": 18,
+        "gelu_libm": 12,
+        "gelu": 12,
+        "check": 16,
+        "predict_dense": 4,
+        "predict": 4,
+        "output": 16,
+    }
+    samples = []
+    for i, t in enumerate((800, 900, 700), start=1):
+        phases = {
+            key: {"visits": n, "read_us": 0, "write_us": 0, "elapsed_us": 100}
+            for key, n in visits.items()
+        }
+        phases["gelu"]["elapsed_us"] = 60
+        phases["predict"]["elapsed_us"] = t
+        phases["predict_dense"]["elapsed_us"] = 1000
+        samples.append(
+            {
+                "round": i,
+                "cores": 2,
+                "elapsed_us": 10_000 + (i - 2),
+                "model_read": 37_000,
+                "input_read": 4_746_240,
+                "output_written": 4_348_416,
+                "peak_rust_heap": 1_950_000,
+                "stages": phases,
+            }
+        )
+    return {
+        "model": "depth-replay",
+        "chip": "esp32p4",
+        "samples": samples,
+        "bytes": {"model.bin": 37_000, "input.bin": 4_746_240, "output.bin": 4_348_416},
+    }
+
+
+class DepthReplay(unittest.TestCase):
+    def test_phase_medians_are_independent_of_the_overall_median(self):
+        report = replay_report()
+        self.assertEqual(
+            depth.replay_pairs(report, 2), {"gelu": (100, 60), "predict": (1000, 800)}
+        )
+        with self.assertRaisesRegex(ValueError, "no 1-core"):
+            depth.replay_pairs(report, 1)
+        report["bytes"]["output.bin"] -= 4
+        with self.assertRaisesRegex(ValueError, "fixture"):
+            depth.replay_pairs(report, 2)
+
+    def test_checks_every_boot_even_when_a_bad_sample_cannot_move_the_median(self):
+        for name, field in [
+            (None, "output_written"),
+            ("predict_dense", "visits"),
+            ("check", "visits"),
+            ("gelu", "read_us"),
+            ("predict", "write_us"),
+            ("gelu_libm", "elapsed_us"),
+        ]:
+            report = replay_report()
+            sample = report["samples"][-1]
+            row = sample["stages"][name] if name else sample
+            row[field] = 0 if row[field] else 1
+            with (
+                self.subTest(name=name, field=field),
+                self.assertRaisesRegex(ValueError, "round 3"),
+            ):
+                depth.replay_pairs(report, 2)
+
+    def test_one_slower_kernel_fails_the_raw_capture_gate(self):
+        report = replay_report()
+        err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(profile_sd, "load", return_value=report),
+            patch.object(
+                sys, "argv", ["profile_sd", folder, "--max-regression-pct", "2"]
+            ),
+            redirect_stderr(err),
+            redirect_stdout(io.StringIO()),
+        ):
+            for sample in report["samples"]:
+                sample["stages"]["gelu"]["elapsed_us"] = 102
+            profile_sd.main()
+            for sample in report["samples"]:
+                sample["stages"]["gelu"]["elapsed_us"] += 1
+            with self.assertRaises(SystemExit):
+                profile_sd.main()
+            self.assertIn("gelu slowed by 3.000%", err.getvalue())
+            report["model"] = "depth"
+            with self.assertRaises(SystemExit):
+                profile_sd.main()
+            self.assertIn("needs --baseline", err.getvalue())
 
 
 class DepthProfile(unittest.TestCase):

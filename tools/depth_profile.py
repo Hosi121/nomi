@@ -5,7 +5,53 @@ normalization, interpolation and padding overhead from tiled execution.
 """
 
 import hashlib
+import statistics
 import struct
+
+
+def replay_pairs(report, cores):
+    """Check the fixed NDRPLY01 workload, then compare independent phase medians."""
+    # See models/depth/src/replay.rs. A boot compares 12 GELU tiles and
+    # 4 prediction bands. The input includes the convolution halos.
+    sizes = {"model.bin": 37_000, "input.bin": 4_746_240, "output.bin": 4_348_416}
+    if report["model"] != "depth-replay" or report["bytes"] != sizes:
+        raise ValueError("expected the Depth replay fixture sizes")
+    visits = {
+        "input": 18,
+        "gelu_libm": 12,
+        "gelu": 12,
+        "check": 16,
+        "predict_dense": 4,
+        "predict": 4,
+        "output": 16,
+    }
+    samples = [s for s in report["samples"] if s["cores"] == cores]
+    if not samples:
+        raise ValueError(f"no {cores}-core replay samples")
+    for sample in samples:
+        phases = sample.get("stages", {})
+        if (
+            sample["model_read"] != sizes["model.bin"]
+            or sample["input_read"] != sizes["input.bin"]
+            or sample["output_written"] != sizes["output.bin"]
+            or {k: v["visits"] for k, v in phases.items()} != visits
+        ):
+            raise ValueError(f"incomplete Depth replay in round {sample['round']}")
+        for name, phase in phases.items():
+            if name not in ("input", "output") and (
+                not phase["elapsed_us"] or phase["read_us"] or phase["write_us"]
+            ):
+                raise ValueError(
+                    f"invalid timing for {name} in round {sample['round']}"
+                )
+
+    def median(name):
+        return statistics.median(s["stages"][name]["elapsed_us"] for s in samples)
+
+    return {
+        "gelu": (median("gelu_libm"), median("gelu")),
+        "predict": (median("predict_dense"), median("predict")),
+    }
 
 
 def geometry(report, path):

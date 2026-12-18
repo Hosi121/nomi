@@ -522,7 +522,7 @@ def main():
     parser.add_argument(
         "--max-regression-pct",
         type=float,
-        help="fail if any selected median exceeds this slowdown",
+        help="limit slowdown vs --baseline, or per kernel vs the reference in a raw depth-replay capture",
     )
     parser.add_argument(
         "--allow-model-change",
@@ -579,15 +579,24 @@ def main():
         if not all(p.is_dir() for p in [args.report, *args.image_reuse[:2]]):
             parser.error("--image-reuse needs three raw capture directories")
     limit = args.max_regression_pct
-    if limit is not None and (
-        not args.baseline or not math.isfinite(limit) or limit < 0
-    ):
-        parser.error(
-            "a regression limit needs --baseline and a finite nonnegative percentage"
-        )
+    if limit is not None and (not math.isfinite(limit) or limit < 0):
+        parser.error("a regression limit needs a finite nonnegative percentage")
     try:
         report = load(args.report)
-        geometry = depth_profile.geometry(report, args.depth_input) if args.depth_input else None
+        replay = report["model"] == "depth-replay"
+        if (
+            limit is not None
+            and not args.baseline
+            and not (replay and args.report.is_dir())
+        ):
+            parser.error(
+                "a regression limit needs --baseline or a raw depth-replay capture"
+            )
+        geometry = (
+            depth_profile.geometry(report, args.depth_input)
+            if args.depth_input
+            else None
+        )
         baseline = load(args.baseline) if args.baseline else None
         session = (
             load_session(args.image_reuse, report, args.cores)
@@ -608,6 +617,19 @@ def main():
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
             phases, change = display(report, mode, baseline)
+            if replay:
+                pairs = depth_profile.replay_pairs(report, mode)
+                print("Depth replay phase medians, reference -> candidate (same boots)")
+                for name, (before, after) in pairs.items():
+                    delta = (after - before) * 100 / before
+                    print(
+                        f"{name:<14} {before / 1000:.3f} -> {after / 1000:.3f} ms, "
+                        f"{before / after:.3f}x speedup ({delta:+.3f}%)"
+                    )
+                    if limit is not None and not baseline and delta > limit:
+                        failures.append(
+                            f"{mode} cores {name} slowed by {delta:.3f}% (limit {limit:g}%)"
+                        )
             if args.pc_top:
                 from profile_sd_pc import recheck
 
@@ -669,7 +691,7 @@ def main():
                 failures.append(
                     f"{mode} cores need {peak} B of Rust heap (limit {args.max_heap_bytes} B)"
                 )
-            if limit is not None and change > limit:
+            if limit is not None and change is not None and change > limit:
                 failures.append(
                     f"{mode} cores slowed by {change:.3f}% (limit {limit:g}%)"
                 )
