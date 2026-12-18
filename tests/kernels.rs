@@ -520,3 +520,143 @@ fn parallel_attention_covers_partial_query_tiles_and_odd_work_groups() {
         }
     }
 }
+
+#[test]
+fn rectified_bands_match_all_ordered_sums_and_keep_partial_strips_in_bounds() {
+    if nomi::conv::POINTWISE_FMA {
+        return;
+    }
+    for (width, rows) in [(1, 0..1), (8, 1..2), (17, 2..5), (113, 0..3), (518, 1..2)] {
+        let shape = Conv2d::new(image(32, 5, width), 32, [3; 2], [1; 2], [1; 2], 1).unwrap();
+        let halo = shape.input_rows(rows.clone()).unwrap();
+        let input: Vec<_> = (0..32 * halo.len() * width)
+            .map(|i| {
+                if i % 129 == 11 {
+                    -0.
+                } else {
+                    (i * 347 % 1997) as f32 / 1137. - 0.2
+                }
+            })
+            .collect();
+        let weights: Vec<_> = (0..shape.weight_elements())
+            .map(|i| {
+                let v = (i * 773 % 1229) as f32 / 647. - 0.85;
+                match i / 288 % 4 {
+                    0 => -v.abs(),
+                    1 => v.abs(),
+                    2 => v,
+                    _ => 0.,
+                }
+            })
+            .collect();
+        let bias: [f32; 32] =
+            core::array::from_fn(|i| if i % 4 == 3 { -0. } else { (i % 7) as f32 - 3. });
+        let layer = Layer::fp32(shape, &weights, &bias, false).unwrap();
+        let mut expected = vec![0.; 32 * rows.len() * width];
+        layer
+            .run_band_scheduled(
+                &input,
+                rows.clone(),
+                &mut expected,
+                &nomi::conv::SerialPlanes,
+            )
+            .unwrap();
+        let plan = layer.relu_band(&input, rows).unwrap();
+        let n = plan.scratch_elements();
+        let mut scratch = vec![f32::NAN; n + 4];
+        let mut output = vec![f32::NAN; expected.len()];
+        assert_eq!(
+            plan.run(&mut output, &mut scratch[..n - 1], &common::TwoThreads),
+            Err(Error::ScratchTooSmall { required: n })
+        );
+        assert_eq!(
+            plan.run(&mut output[1..], &mut scratch, &common::TwoThreads),
+            Err(Error::Length)
+        );
+        assert!(output.iter().all(|x| x.is_nan()));
+        for offset in 0..4 {
+            output.fill(f32::NAN);
+            scratch.fill(f32::NAN);
+            plan.run(
+                &mut output,
+                &mut scratch[offset..offset + n],
+                &common::TwoThreads,
+            )
+            .unwrap();
+            assert!(
+                scratch[..offset]
+                    .iter()
+                    .chain(&scratch[n + offset..])
+                    .all(|v| v.is_nan())
+            );
+            for (i, (&a, &b)) in output.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.max(0.).to_bits(),
+                    "width {width}, offset {offset}, element {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rectified_bands_bound_rounding_and_decline_unsupported_ranges() {
+    let shape = Conv2d::new(image(32, 1, 8), 32, [3; 2], [1; 2], [1; 2], 1).unwrap();
+    let mut weights = vec![1.; shape.weight_elements()];
+    let mut input = [1.; 32 * 8];
+    let mut bias = [0.; 32];
+    let eligible = |x: &[f32], w: &[f32], b: &[f32], silu| {
+        let l = Layer::fp32(shape, w, b, silu).unwrap();
+        l.relu_band(x, 0..1).is_some()
+    };
+    assert!(!eligible(&input, &weights, &bias, true));
+    assert!(!eligible(&input[1..], &weights, &bias, false));
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2f32.powi(33)] {
+        input[255] = v;
+        assert!(!eligible(&input, &weights, &bias, false));
+        input[255] = 1.;
+        weights[233] = v;
+        assert!(!eligible(&input, &weights, &bias, false));
+        weights[233] = 1.;
+        bias[31] = v;
+        assert!(!eligible(&input, &weights, &bias, false));
+        bias[31] = 0.;
+    }
+    if nomi::conv::POINTWISE_FMA {
+        assert!(!eligible(&input, &weights, &bias, false));
+        return;
+    }
+    bias[31] = 1024.;
+    assert!(eligible(&input, &weights, &bias, false));
+    bias[31] = f32::from_bits(1024f32.to_bits() + 1);
+    assert!(!eligible(&input, &weights, &bias, false));
+    // Each interior column is just above or below the zero crossing.
+    for e in [-32, 0, 32] {
+        let a = f32::from_bits(2f32.to_bits() - 1) * 2f32.powi(e);
+        input.fill(a);
+        weights.fill(-a);
+        let mut sum = 0.;
+        for _ in 0..96 {
+            sum += a * a;
+        }
+        for (i, v) in bias.iter_mut().enumerate() {
+            *v = f32::from_bits(sum.to_bits() + i as u32 - 16);
+        }
+        let l = Layer::fp32(shape, &weights, &bias, false).unwrap();
+        let mut expected = [0.; 256];
+        l.run_reference(&input, &mut expected).unwrap();
+        let p = l.relu_band(&input, 0..1).unwrap();
+        let mut actual = [f32::NAN; 256];
+        p.run(
+            &mut actual,
+            &mut vec![f32::NAN; p.scratch_elements()],
+            &nomi::conv::SerialPlanes,
+        )
+        .unwrap();
+        assert_eq!(
+            actual.map(f32::to_bits),
+            expected.map(|x| x.max(0.).to_bits())
+        );
+    }
+}

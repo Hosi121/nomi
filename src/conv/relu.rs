@@ -1,0 +1,241 @@
+//! Use an integer sign bound to avoid FP32 work only where ReLU is exactly zero.
+//! All remaining pixels keep their original FP32 products and summation order.
+use super::{Error, Fp32, Image, Layer, POINTWISE_FMA, PlaneExecutor, pack_3x3};
+use core::ops::Range;
+
+const CHANNELS: usize = 32;
+const TAPS: usize = CHANNELS * 9;
+const STRIP: usize = 8;
+const TILE: usize = 112;
+const WEIGHT_WORDS: usize = CHANNELS * TAPS / 2;
+const PATCH_WORDS: usize = STRIP * TAPS / 2;
+
+#[cfg(any(
+    all(feature = "esp32p4-fp", target_arch = "riscv32"),
+    all(feature = "esp32s3-fp", target_arch = "xtensa")
+))]
+use nomi_esp_kernels::relu as kernel;
+
+#[cfg(not(any(
+    all(feature = "esp32p4-fp", target_arch = "riscv32"),
+    all(feature = "esp32s3-fp", target_arch = "xtensa")
+)))]
+mod kernel {
+    use super::STRIP;
+
+    pub(super) fn truncate(x: f32) -> i16 {
+        x as i16
+    }
+
+    pub(super) fn pack8(dst: &mut [i16], src: &[f32], pitch: usize, scale: f32) {
+        for (row, values) in dst.chunks_exact_mut(STRIP).zip(src.chunks(pitch)) {
+            for (d, &v) in row.iter_mut().zip(values) {
+                *d = truncate(v * scale);
+            }
+        }
+    }
+
+    pub(super) fn screen8(x: &[i16], weights: &[i16]) -> i32 {
+        let mut dots = [0i64; STRIP];
+        for (row, &w) in x.chunks_exact(STRIP).zip(weights) {
+            for (acc, &v) in dots.iter_mut().zip(row) {
+                *acc += v as i64 * w as i64;
+            }
+        }
+        (dots.into_iter().max().unwrap() >> 24) as i32
+    }
+
+    pub(super) fn project8(dst: &mut [f32], src: &[f32], weights: &[f32], pitch: usize, bias: f32) {
+        dst.fill(bias);
+        for (row, &w) in src.chunks(pitch).zip(weights) {
+            for (acc, &v) in dst.iter_mut().zip(row) {
+                *acc += w * v;
+            }
+        }
+    }
+}
+
+/// A 32→32 stride-one, zero-padded 3×3 FP32 convolution followed by ReLU.
+/// Construct with [`Layer::relu_band`]. Only an entire negative strip can be skipped.
+pub struct ReluBand<'a> {
+    image: Image,
+    rows: Range<usize>,
+    input: &'a [f32],
+    weights: &'a [f32],
+    bias: &'a [f32],
+    input_scale: f32,
+    weight_scale: [f32; CHANNELS],
+    limit: [i32; CHANNELS],
+}
+
+fn power(exponent: i32) -> f32 {
+    f32::from_bits(((exponent + 127) as u32) << 23)
+}
+
+// Cap the range so neither the scale nor the error bound can overflow.
+// A NaN or infinity has exponent 128, so no nonfinite value passes.
+fn exponent(values: &[f32]) -> Option<i32> {
+    let bits = values.iter().map(|x| x.to_bits() & 0x7fff_ffff).max()?;
+    let e = ((bits >> 23) as i32 - 127).max(-32);
+    (e <= 32).then_some(e)
+}
+
+impl Layer<'_, Fp32<'_>> {
+    /// Prepare a sign test for this input band, including its halo. Use the
+    /// ordinary convolution and ReLU if the shape or numeric range is unsupported.
+    pub fn relu_band<'a>(&'a self, input: &'a [f32], rows: Range<usize>) -> Option<ReluBand<'a>> {
+        let s = self.shape;
+        if POINTWISE_FMA
+            || s.groups != 1
+            || s.input.channels != CHANNELS
+            || s.output.channels != CHANNELS
+            || s.kernel != [3; 2]
+            || s.padding != [1; 2]
+            || s.stride != [1; 2]
+            || self.math.use_silu
+        {
+            return None;
+        }
+        let halo = s.input_rows(rows.clone()).ok()?;
+        if input.len() != halo.len() * s.input.width * CHANNELS {
+            return None;
+        }
+        let ex = exponent(input)?;
+        let mut weight_scale = [0.; CHANNELS];
+        let mut limit = [0; CHANNELS];
+        for (i, w) in self.weights.chunks_exact(TAPS).enumerate() {
+            let ew = exponent(w)?;
+            let b = self.math.bias[i] * power(4 - ex - ew);
+            if !(-16384.0..=16384.0).contains(&b) {
+                return None;
+            }
+            weight_scale[i] = power(14 - ew);
+            limit[i] = -6 - (b as i32);
+        }
+        Some(ReluBand {
+            image: s.input,
+            rows,
+            input,
+            weights: self.weights,
+            bias: self.math.bias,
+            input_scale: power(14 - ex),
+            weight_scale,
+            limit,
+        })
+    }
+}
+
+// Units below are U = 2^(ex+ew-28), with 2^-92 <= U <= 2^36.
+// Both scaled operands have magnitude < 2^15. Truncation changes each
+// product by < 2^16 units. Every prefix fits the signed 40-bit QACC.
+// A separately rounded FP32 product costs <= 2^6 units. An addition
+// costs <= 2^16, since even the largest prefix including bias is below
+// 2^38 + 288*(2^30 + 2^6 + 2^16) < 2^40. Underflow is smaller still.
+// Thus total error is < 3*2^24 units. Shifting the integer dot and
+// truncating the scaled bias each lose at most one further unit of 2^24.
+// If their sum is <= -6, the dense FP32 value is strictly negative.
+impl ReluBand<'_> {
+    fn count(&self) -> usize {
+        self.rows.len() * self.image.width
+    }
+
+    fn worker(pitch: usize) -> usize {
+        PATCH_WORDS + pitch.div_ceil(2 * STRIP) * STRIP * CHANNELS
+    }
+
+    /// Scratch in FP32 elements, including room for alignment at any base.
+    pub fn scratch_elements(&self) -> usize {
+        let pitch = self.count().min(TILE).next_multiple_of(STRIP);
+        3 + WEIGHT_WORDS + pitch * TAPS + 2 * Self::worker(pitch)
+    }
+
+    /// Write the rectified band in CHW order. Uncertain strips always run
+    /// the full ordered FP32 convolution, including all 288 products.
+    pub fn run(
+        &self,
+        output: &mut [f32],
+        scratch: &mut [f32],
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
+        let n = self.count();
+        if output.len() != n * CHANNELS {
+            return Err(Error::Length);
+        }
+        let required = self.scratch_elements();
+        if scratch.len() < required {
+            return Err(Error::ScratchTooSmall { required });
+        }
+        let offset = scratch.as_ptr().align_offset(16);
+        let (weights, rest) = scratch[offset..].split_at_mut(WEIGHT_WORDS);
+        let packed = bytemuck::cast_slice_mut::<f32, i16>(weights);
+        for (i, (filter, row)) in self
+            .weights
+            .chunks_exact(TAPS)
+            .zip(packed.chunks_exact_mut(TAPS))
+            .enumerate()
+        {
+            let scale = self.weight_scale[i];
+            for (d, &v) in row.iter_mut().zip(filter) {
+                *d = kernel::truncate(v * scale);
+            }
+        }
+        for first in (0..n).step_by(TILE) {
+            let count = (n - first).min(TILE);
+            let pitch = count.next_multiple_of(STRIP);
+            let (patch, tmp) = rest.split_at_mut(pitch * TAPS);
+            pack_3x3(
+                self.image,
+                self.rows.clone(),
+                self.input,
+                first,
+                pitch,
+                patch,
+                executor,
+            )?;
+            let half = pitch.div_ceil(2 * STRIP) * STRIP;
+            let unit = Self::worker(pitch);
+            let workers = &mut tmp[..unit * 2];
+            executor.for_each(
+                workers,
+                unit,
+                half * CHANNELS * TAPS,
+                &mut || {},
+                &|worker, buf| {
+                    let (raw, values) = buf.split_at_mut(PATCH_WORDS);
+                    let strip = bytemuck::cast_slice_mut::<f32, i16>(raw);
+                    let start = worker * half;
+                    for col in (start..(start + half).min(pitch)).step_by(STRIP) {
+                        let src = &patch[col..];
+                        kernel::pack8(strip, src, pitch, self.input_scale);
+                        for (c, plane) in values.chunks_exact_mut(half).enumerate() {
+                            let q = &packed[c * TAPS..][..TAPS];
+                            let d = &mut plane[col - start..][..STRIP];
+                            if kernel::screen8(strip, q) <= self.limit[c] {
+                                d.fill(0.);
+                            } else {
+                                let w = &self.weights[c * TAPS..][..TAPS];
+                                kernel::project8(d, src, w, pitch, self.bias[c]);
+                            }
+                        }
+                    }
+                },
+            );
+            for (worker, buf) in workers.chunks_exact(unit).enumerate() {
+                let start = worker * half;
+                if start >= count {
+                    break;
+                }
+                let len = half.min(count - start);
+                for (dst, src) in output
+                    .chunks_exact_mut(n)
+                    .zip(buf[PATCH_WORDS..].chunks_exact(half))
+                {
+                    for (d, &v) in dst[first + start..][..len].iter_mut().zip(src) {
+                        *d = v.max(0.);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

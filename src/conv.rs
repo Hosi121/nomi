@@ -3,12 +3,14 @@
 pub(crate) mod p4;
 mod patches;
 mod planes;
+mod relu;
 mod sparse;
 #[cfg(feature = "video")]
 pub(crate) mod video;
 pub use patches::pack_3x3;
 pub(crate) use planes::Schedule;
 pub use planes::{PlaneExecutor, PlaneJob, SerialPlanes};
+pub use relu::ReluBand;
 pub use sparse::SparseBand;
 
 use crate::{Error, Image, quant::Requant, silu};
