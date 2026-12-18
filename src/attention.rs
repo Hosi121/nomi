@@ -3,9 +3,9 @@
 mod projected;
 
 pub use projected::ProjectedHead;
-pub(crate) use projected::normalize_scores;
 #[cfg(feature = "attention-probe")]
 pub use projected::probe::{AttentionPlan, ScoreOrder};
+pub(crate) use projected::{normalize_scores, softmax_exp};
 
 use crate::{Error, conv::PlaneExecutor};
 

@@ -430,7 +430,7 @@ fn project(
 // Leave tiny inputs, subnormal outputs and exceptional values to libm.
 // The exponent update is exact throughout this interval.
 #[inline(always)]
-pub(super) fn softmax_exp(x: f32) -> f32 {
+pub(crate) fn softmax_exp(x: f32) -> f32 {
     const LN2_HI: f32 = f32::from_bits(0x3f31_7200);
     const LN2_LO: f32 = f32::from_bits(0x35bf_be8e);
     const P1: f32 = f32::from_bits(0x3e2a_aa8f);

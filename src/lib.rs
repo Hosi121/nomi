@@ -5,6 +5,8 @@
 pub mod attention;
 pub mod conv;
 pub mod detect;
+mod erf;
+pub use erf::erf;
 pub mod qgraph;
 pub mod quant;
 

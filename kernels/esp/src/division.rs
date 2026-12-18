@@ -142,8 +142,8 @@ pub fn normalize(values: &mut [f32], divisor: f32) -> bool {
     true
 }
 
-/// Evaluate the reduced exponential's ratio with a nonnegative numerator
-/// below 1 and a positive denominator in [1.5, 2.5].
+/// Ratios in the reduced exponential and erf polynomials. The numerator
+/// may have either sign. The denominator is positive, finite and normal.
 #[inline(always)]
 pub fn quotient(value: f32, divisor: f32) -> f32 {
     Divisor::new(divisor).quotient(value)

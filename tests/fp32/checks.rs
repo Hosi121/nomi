@@ -267,9 +267,50 @@ fn direct_tile(tile: usize, compact: bool) -> usize {
     cases
 }
 
+// Compare every transition on both sides of the origin. Uniform bit
+// samples include the small signed ratios near the polynomial's roots.
+#[inline(never)]
+fn erf() -> usize {
+    let mut count = 0;
+    let mut verify = |bits: u32| {
+        for sign in [0, 0x8000_0000] {
+            let x = f32::from_bits(bits | sign);
+            check(c"erf", count, 0, libm::erff(x), nomi::erf(x));
+            count += 1;
+        }
+    };
+    for center in [
+        0x3180_0000,
+        0x3f58_0000,
+        0x3fa0_0000,
+        0x4036_db6d,
+        0x40c0_0000,
+    ] {
+        for bits in center - 256..=center + 256 {
+            verify(bits);
+        }
+    }
+    for bits in (0x3180_0000..0x4036_db6d).step_by(4093) {
+        verify(bits);
+    }
+    for bits in (0x3f00_0000..0x4036_db6d).step_by(257) {
+        verify(bits);
+    }
+    for bits in [0, 1, 0x7f_ffff, 0x80_0000, 0x7f7f_ffff, 0x7f80_0000] {
+        verify(bits);
+    }
+    count
+}
+
+#[test]
+fn host_erf() {
+    assert!(erf() > 250_000);
+}
+
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn run_fp32_checks() {
+    unsafe { fp32_checked(c"erf".as_ptr(), erf()) };
     #[cfg(target_arch = "xtensa")]
     ratios::run();
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
