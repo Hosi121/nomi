@@ -130,6 +130,42 @@ class DepthReplay(unittest.TestCase):
 
 
 class DepthProfile(unittest.TestCase):
+    def test_complete_matching_fp32_control_with_a_separate_timing_median(self):
+        data = [
+            f"nomi: fp32_rate chip=esp32s3 round={i} op={kind} cores={cores} "
+            f"mac={cores * 7_077_888} us={t * scale} mhz=160"
+            for i, t in enumerate((91000, 90000, 95000), 1)
+            for kind, scale in (("register", 1), ("projection", 2))
+            for cores in (1, 2)
+        ]
+        passed = "nomi: FP32 checks PASS"
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "guest.log"
+            path.write_text("\n".join([*data, passed]))
+            clock, rates = depth.control_rates(path, "esp32s3", 2)
+            self.assertEqual(clock, 160)
+            self.assertEqual(rates["projection"], 14_155_776 / 182_000)
+            self.assertEqual(rates["register"], 14_155_776 / 91_000)
+            self.assertEqual(
+                depth.control_rates(path, "esp32s3", 1)[1]["register"],
+                rates["projection"],
+            )
+            with self.assertRaisesRegex(ValueError, "esp32p4"):
+                depth.control_rates(path, "esp32p4", 2)
+            for corrupted in [
+                data,
+                [*data, passed, passed],
+                [*data, "nomi: FAIL", passed],
+                [*data[1:], passed],
+                [*data, data[0], passed],
+                [*data[:-1], data[-1].replace("160", "240"), passed],
+                [*data[:-1], data[-1].replace("14155776", "7077888"), passed],
+                [*data[:-1], data[-1].replace("190000", "0"), passed],
+            ]:
+                path.write_text("\n".join(corrupted))
+                with self.assertRaises(ValueError):
+                    depth.control_rates(path, "esp32s3", 2)
+
     def test_network_cost_includes_the_class_token_and_rounds_each_axis(self):
         work = depth.counts(518, 518)
         self.assertEqual(sum(work.values()), 57_633_767_040)

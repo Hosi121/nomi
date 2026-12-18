@@ -493,6 +493,10 @@ def main():
         help="check the Depth input and compare nominal MACs with guest phase time",
     )
     parser.add_argument(
+        "--fp32-rates", type=Path, metavar="LOG",
+        help="estimate the dense encoder work from a separate tests/fp32 rate log with --depth-input",
+    )
+    parser.add_argument(
         "--scratch-bytes", type=int,
         help="rank temporary files by timed I/O within this extra RAM budget",
     )
@@ -559,6 +563,8 @@ def main():
     args.report = args.report[0]
     if args.pc_top is not None and (not args.report.is_dir() or args.pc_top <= 0):
         parser.error("--pc-top needs a capture directory and a positive count")
+    if args.fp32_rates and not args.depth_input:
+        parser.error("--fp32-rates needs --depth-input")
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
     if args.max_scratch_io_bytes is not None and args.max_scratch_io_bytes < 0:
@@ -660,6 +666,9 @@ def main():
                     geometry,
                     representative(report, mode)[0],
                     representative(baseline, mode)[0] if baseline else None,
+                    depth_profile.control_rates(args.fp32_rates, report["chip"], mode)
+                    if args.fp32_rates
+                    else None,
                 )
             if args.scratch_bytes is not None:
                 display_scratch(report, mode, args.scratch_bytes)

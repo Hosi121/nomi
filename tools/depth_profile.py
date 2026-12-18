@@ -5,6 +5,7 @@ normalization, interpolation and padding overhead from tiled execution.
 """
 
 import hashlib
+import re
 import statistics
 import struct
 
@@ -137,7 +138,45 @@ def costs(sample, work, *, combine):
     return results
 
 
-def display(shape, sample, baseline):
+def control_rates(path, chip, cores):
+    """Read one complete tests/fp32 run. The reported MHz belongs to this control."""
+    text = path.read_text()
+    lines = [s for s in text.splitlines() if s.startswith("nomi: ")]
+    if (
+        not lines
+        or lines[-1] != "nomi: FP32 checks PASS"
+        or lines.count(lines[-1]) != 1
+        or "nomi: FAIL" in text
+    ):
+        raise ValueError("expected one successful FP32 check log")
+    timings = {}
+    clocks = set()
+    for line in lines:
+        if not line.startswith("nomi: fp32_rate"):
+            continue
+        match = re.fullmatch(
+            r"nomi: fp32_rate chip=(\w+) round=([123]) op=(register|projection) "
+            r"cores=([12]) mac=(\d+) us=([1-9]\d*) mhz=([1-9]\d*)",
+            line,
+        )
+        if not match or match[1] != chip:
+            raise ValueError(f"expected FP32 control for {chip}")
+        key = (match[3], int(match[4]), int(match[2]))
+        if key in timings or int(match[5]) != 7_077_888 * key[1]:
+            raise ValueError("duplicate or inconsistent FP32 control")
+        timings[key] = int(match[6])
+        clocks.add(int(match[7]))
+    if len(timings) != 12 or len(clocks) != 1:
+        raise ValueError("incomplete FP32 control or clock mismatch")
+    return clocks.pop(), {
+        kind: 7_077_888
+        * cores
+        / statistics.median(timings[kind, cores, i] for i in (1, 2, 3))
+        for kind in ("register", "projection")
+    }
+
+
+def display(shape, sample, baseline, control=None):
     sw, sh, w, h = shape
     tokens = (w // 14) * (h // 14) + 1
     work = counts(w, h)
@@ -149,6 +188,18 @@ def display(shape, sample, baseline):
         f"Depth RGB {sw}x{sh}, network {w}x{h}, {tokens} tokens, {total:,} nominal MACs"
     )
     print(f"Whole request {total / sample['elapsed_us']:.2f} nominal MMAC/s")
+    if control:
+        clock, rates = control
+        pairs = sum(work[k] for k in ("projection", "attention", "feed_forward"))
+        print(
+            f"Separate FP32 control at {clock} MHz, {sample['cores']} core(s). "
+            f"Projection, attention and FFN account for {pairs:,} nominal MACs."
+        )
+        for kind, rate in rates.items():
+            print(f"  {kind:<11} {rate:.3f} MMAC/s -> {pairs / rate / 1e6:.3f} s")
+        print(
+            "Estimates for dense multiply/add pairs only, excluding softmax and GELU."
+        )
     if combine:
         print(
             "Grouping FFN with the decoder because a boot lacks a separate skip phase"
