@@ -155,7 +155,9 @@ pub fn mlp(
             ln.apply(&mut input);
             up.run_planes(&input, io.planes())?
         };
-        gelu(&mut activated);
+        let cost = activated.len() * 16;
+        io.planes()
+            .for_ranges(&mut activated, cost, &mut || {}, &|_, chunk| gelu(chunk));
         let update = down.project_planes(&activated, count, io.planes())?;
         for (c, plane) in update.chunks_exact(count).enumerate() {
             for (row, &value) in residual.chunks_exact_mut(D).zip(plane) {
