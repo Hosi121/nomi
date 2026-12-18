@@ -6,6 +6,7 @@ ESP-EMU 1.5.0 のゲスト時間を測る。ファームの計時は SD のマ�
 | --- | --- |
 | 推論のどの工程に時間がかかるか | [Depth Anything の実行を記録する](#depth-anything-の実行を記録する) |
 | Attention の転置を省くとどれだけ得か | [先頭ヘッドで配置を選ぶ](#先頭ヘッドで配置を選ぶ) |
+| GELU と最終段の畳み込みで出力を保って短縮できたか | [Depth の中間値で比較する](#depth-の中間値で比較する) |
 | 追加の RAM にどの一時ファイルを置くか | [ファイル別の容量と時間を比べる](#一時ファイルを-ram-に置く候補を調べる) |
 | 同じ画像の特徴量を使い回すと何回目から得か | [FastSAM のマスクと EfficientSAM の埋め込み](#画像の保存にかかる時間と再利用の効果) |
 | 最初の指示と次の指示で応答時間がどう変わるか | [EfficientSAM の逐次処理](#同じ画像に続けて指示したときの応答時間) |
@@ -110,6 +111,37 @@ JSON に全起動の測定値、採用候補、入力とファームのハッシ
 | P4 | 48 | 915.880 ms | 867.255 ms | 551,424 B | 276,288 B |
 
 S3 の最速は `key32`。通常のビルドは 3.280 ms（0.158%）の差で 92,160 B を節約する `key16` を使う。P4 は `key24` が最速で、作業領域も最小になった。いずれも K 全体を別の行列に転置せず、QK の積を直接 PV の入力順に書き込む。S3 は 2 クエリ × 4 キー、P4 は 4 クエリ × 6 キーを一度に処理する。
+
+## Depth の中間値で比較する
+
+`depth-replay` は、同じ起動内で各入力を参照実装と候補実装の両方に渡す。GELU は全 12 層から先頭の 32 トークン × 1,536 チャネルを使う。最終段の 3×3 畳み込みと ReLU は 0、112、296、512 行目から各 8 行を使う。先頭は 0 行目で、最後の区間は 6 行になる。畳み込みの入力には前後の必要な行も含める。
+
+上の `target/depth` を使う。`record_depth` は 8 MiB 設定で 518×518 の推論をホストで実行し、元の深度画像と全バイトが一致したら新しいディレクトリに比較用のデータを作る。既存のディレクトリは上書きしない。S3 と P4 で同じデータを使える。
+
+```sh
+request="$PWD/target/depth-replay"
+cargo run --locked --release --manifest-path models/Cargo.toml \
+  -p nomi-depth --features replay --example record_depth -- target/depth "$request"
+
+chip=esp32p4
+build="$PWD/target/models/depth-replay-$chip"
+capture="target/depth-replay-$chip"
+idf.py -C examples/model-sd -B "$build" -D IDF_TARGET="$chip" \
+  -D SDKCONFIG="$build/sdkconfig" -D NOMI_MODELS=depth-replay \
+  -D NOMI_MODEL_IO_PROFILE=ON build merge-bin
+python3 tools/bench_model_sd.py depth-replay "$request" "$chip" "$build" \
+  --cores 2 --rounds 3 --timeout 10800 --capture "$capture" > "$capture.json"
+python3 tools/profile_sd.py "$capture" --cores 2 --max-regression-pct 0
+```
+
+ゲストは 16 回とも FP32 のバイト列を比較する。さらにホストが起動ごとに全 4,348,416 バイトを照合する。各工程の実行回数と読み書きの有無を検査し、参照と候補それぞれの工程別中央値を比較する。上のコマンドは片方でも遅くなると失敗する。判定には保存したログと出力を含むディレクトリが必要。別途 `--baseline` を指定した場合は、通常どおり起動ごとの合計時間の中央値をビルド間で比較する。
+
+| 対象 | GELU（libm → 専用実装） | 3×3 と ReLU（全積和 → 負値を事前判定） |
+| --- | ---: | ---: |
+| S3 | 301.501 → 218.058 ms（−27.7%） | 1,125.449 → 559.116 ms（−50.3%） |
+| P4 rev3 | 91.266 → 48.884 ms（−46.4%） | 419.871 → 275.678 ms（−34.3%） |
+
+`38823e3`、ESP-EMU 1.5.0、2 コア、各 3 回。各列は全サンプルの処理時間で、読み書きと照合を除く。畳み込みでは、丸め誤差を含めて負と証明できる範囲だけ ReLU の出力をゼロにし、それ以外は元の順で FP32 の積和を行う。P4 の通常の推論では 28 行ずつ処理するため、この 8 行の比較から画像全体の時間は求められない。全体の短縮は `depth` を使って確かめる。
 
 ## ビルドの変更を比較する
 
