@@ -839,6 +839,7 @@ fn attend_tile<T: CacheValue>(
     start: usize,
     split: bool,
 ) {
+    let group = c.heads / c.kv_heads;
     rotate_rows(w.q, c.dim, w.trig, c.head(), split);
     for (j, (q, ctx)) in
         w.q.chunks_exact(c.dim)
@@ -846,51 +847,127 @@ fn attend_tile<T: CacheValue>(
             .enumerate()
     {
         let n = start + j + 1;
-        attention(
-            c,
-            q,
-            ctx,
-            &keys[..n * c.kv()],
-            &values[..n * c.kv()],
-            &mut scores[..n],
-        );
+        let (keys, values) = (&keys[..n * c.kv()], &values[..n * c.kv()]);
+        // Gate and up are overwritten by the FFN below. Borrow their storage
+        // for additional score rows only when the entire causal prefix fits.
+        let scores = &mut scores[..n];
+        if !c.head().is_multiple_of(4) {
+            // Config validation guarantees an even RoPE width.
+            attention::<2, _, _>(c, q, ctx, keys, values, [scores]);
+        } else if n <= w.gate.len() && group.is_multiple_of(3) {
+            attention::<4, _, _>(
+                c,
+                q,
+                ctx,
+                keys,
+                values,
+                [scores, &mut w.gate[..n], &mut w.up[..n]],
+            );
+        } else if n <= w.gate.len() && group.is_multiple_of(2) {
+            attention::<4, _, _>(c, q, ctx, keys, values, [scores, &mut w.gate[..n]]);
+        } else {
+            attention::<4, _, _>(c, q, ctx, keys, values, [scores]);
+        }
     }
 }
 
-fn attention<T: CacheValue>(
+// Process N adjacent queries sharing the same KV head. Each lane keeps its
+// own accumulation in the original channel and time order.
+fn attention<const WIDTH: usize, T: CacheValue, const N: usize>(
     c: Config,
     queries: &[f32],
     context_vec: &mut [f32],
     keys: &[T],
     values: &[T],
-    scores: &mut [f32],
+    scores: [&mut [f32]; N],
 ) {
     let (kv, head) = (c.kv(), c.head());
+    let scale = libm::sqrtf(head as f32);
+    let groups_per_kv = (c.heads / c.kv_heads) / N;
     for (i, (q, weighted)) in queries
-        .chunks_exact(head)
-        .zip(context_vec.chunks_exact_mut(head))
+        .chunks_exact(N * head)
+        .zip(context_vec.chunks_exact_mut(N * head))
         .enumerate()
     {
-        let offset = i / (c.heads / c.kv_heads) * head;
-        let mut max = f32::NEG_INFINITY;
-        for (score, k) in scores.iter_mut().zip(keys.chunks_exact(kv)) {
-            *score = q
-                .iter()
-                .zip(&k[offset..][..head])
-                .fold(0., |sum, (&x, &v)| sum + x * v.expand())
-                / libm::sqrtf(head as f32);
-            max = max.max(*score);
+        let offset = i / groups_per_kv * head;
+        // For an unshared head the host can vectorize contiguous BF16
+        // expansion directly. ESP benefits from fixed-size channel blocks.
+        #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+        if N == 1 {
+            let mut max = f32::NEG_INFINITY;
+            for (score, k) in scores[0].iter_mut().zip(keys.chunks_exact(kv)) {
+                *score = q
+                    .iter()
+                    .zip(&k[offset..][..head])
+                    .fold(0., |sum, (&x, &v)| sum + x * v.expand())
+                    / scale;
+                max = max.max(*score);
+            }
+            let mut sum = 0.;
+            for s in &mut *scores[0] {
+                *s = libm::expf(*s - max);
+                sum += *s;
+            }
+            weighted.fill(0.);
+            for (&s, v) in scores[0].iter().zip(values.chunks_exact(kv)) {
+                let a = s / sum;
+                for (o, &v) in weighted.iter_mut().zip(&v[offset..][..head]) {
+                    *o += a * v.expand();
+                }
+            }
+            continue;
         }
-        let mut sum = 0.;
-        for s in &mut *scores {
-            *s = libm::expf(*s - max);
-            sum += *s;
+        let mut q = q.as_chunks::<WIDTH>().0.chunks_exact(head / WIDTH);
+        let queries: [_; N] = core::array::from_fn(|_| q.next().unwrap());
+        let mut max = [f32::NEG_INFINITY; N];
+        for (t, k) in keys.chunks_exact(kv).enumerate() {
+            let mut acc = [0.; N];
+            for (i, block) in k[offset..][..head]
+                .as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let key = block.map(CacheValue::expand);
+                for lane in 0..N {
+                    for (&x, k) in queries[lane][i].iter().zip(key) {
+                        acc[lane] += x * k;
+                    }
+                }
+            }
+            for lane in 0..N {
+                let score = acc[lane] / scale;
+                scores[lane][t] = score;
+                max[lane] = max[lane].max(score);
+            }
+        }
+        let mut sums = [0.; N];
+        for lane in 0..N {
+            for s in &mut *scores[lane] {
+                *s = libm::expf(*s - max[lane]);
+                sums[lane] += *s;
+            }
         }
         weighted.fill(0.);
-        for (&s, v) in scores.iter().zip(values.chunks_exact(kv)) {
-            let a = s / sum;
-            for (o, &v) in weighted.iter_mut().zip(&v[offset..][..head]) {
-                *o += a * v.expand();
+        let mut rows = weighted
+            .as_chunks_mut::<WIDTH>()
+            .0
+            .chunks_exact_mut(head / WIDTH);
+        let output: [_; N] = core::array::from_fn(|_| rows.next().unwrap());
+        for (t, v) in values.chunks_exact(kv).enumerate() {
+            let weights: [_; N] = core::array::from_fn(|lane| scores[lane][t] / sums[lane]);
+            for (i, block) in v[offset..][..head]
+                .as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let values = block.map(CacheValue::expand);
+                for lane in 0..N {
+                    for (o, v) in output[lane][i].iter_mut().zip(values) {
+                        *o += weights[lane] * v;
+                    }
+                }
             }
         }
     }

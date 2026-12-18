@@ -231,3 +231,77 @@ fn visual_rows_replace_token_embeddings_across_tiles_and_preserve_retry() {
     assert_eq!(out, baseline.prefill(&[1, 4, 3, 2]).unwrap());
     assert_eq!(session.step(3).unwrap(), baseline.step(3).unwrap());
 }
+
+#[test]
+fn shared_kv_matches_explicit_head_copies_across_causal_tiles() {
+    use nomi::llm::{Decoder, KvPrecision};
+
+    // Two distinct KV heads. Make the same model with each K/V matrix
+    // repeated once per query head, so scalar steps need no sharing.
+    fn checkpoint(head: usize, group: usize, copies: usize) -> Vec<u32> {
+        let (hidden, vocab, context) = (4, 7, 17);
+        let dim = 2 * group * head;
+        let mut words = vec![
+            dim as u32,
+            hidden as u32,
+            1,
+            (2 * group) as u32,
+            (2 * copies) as u32,
+            vocab as u32,
+            context as u32,
+        ];
+        let mut i = 0;
+        let mut emit = |size, copies| {
+            let start = words.len();
+            for _ in 0..size {
+                i += 1;
+                words.push((((i * 17 % 127) as f32 - 63.) / 137.).to_bits());
+            }
+            for _ in 1..copies {
+                words.extend_from_within(start..start + size);
+            }
+        };
+        emit((vocab + 1 + dim) * dim, 1); // embedding, norm and Q
+        for _ in 0..4 {
+            emit(head * dim, copies); // two K heads, followed by two V heads
+        }
+        emit((dim + 2 + 3 * hidden) * dim + context * head, 1);
+        words
+    }
+
+    let ids = [1, 2, 6, 0, 3, 4, 2, 5, 1, 0, 6, 4, 3, 5, 0, 2, 4];
+    for (head, group) in [(6, 3), (12, 2), (12, 3), (12, 4), (12, 6)] {
+        let raw = checkpoint(head, group, 1);
+        let copies = checkpoint(head, group, group);
+        let model = Llama::load_v0(bytemuck::cast_slice(&raw)).unwrap();
+        let expanded = Llama::load_v0(bytemuck::cast_slice(&copies)).unwrap();
+        for precision in [KvPrecision::F32, KvPrecision::Bf16] {
+            let arena = |m: &Llama<'_>| {
+                vec![
+                    f32::NAN;
+                    m.config()
+                        .arena_elements_with_kv(ids.len(), precision)
+                        .unwrap()
+                ]
+            };
+            let mut a = arena(&model);
+            let mut b = arena(&expanded);
+            let mut session = Decoder::with_kv(&model, ids.len(), &mut a, precision).unwrap();
+            let mut reference = Decoder::with_kv(&expanded, ids.len(), &mut b, precision).unwrap();
+            for batch in [1, 2, 3, 5] {
+                session.reset();
+                reference.reset();
+                let mut scratch = vec![f32::NAN; model.config().batch_elements(batch).unwrap()];
+                for tile in ids.chunks(batch) {
+                    let want = reference.prefill(tile).unwrap();
+                    let got = session.prefill_batched(tile, batch, &mut scratch).unwrap();
+                    assert!(want.iter().all(|x| x.is_finite()));
+                    assert_eq!(
+                        bytemuck::cast_slice::<_, u32>(got),
+                        bytemuck::cast_slice::<_, u32>(want)
+                    );
+                }
+            }
+        }
+    }
+}
