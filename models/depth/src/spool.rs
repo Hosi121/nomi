@@ -2,7 +2,8 @@
 //! row bands. Every halo uses coordinates in the complete feature map.
 use super::head::Filter;
 use super::{
-    EMBED, Error, Image, Map, Model, ModelIo, PATCH, Result, Vec, resize::Bilinear, zeros,
+    Error, Image, Map, Model, ModelIo, PATCH, Result, Vec, pyramid::Pyramid, resize::Bilinear,
+    zeros,
 };
 use core::ops::Range;
 use nomi_model_io::bands::RowFile;
@@ -78,17 +79,6 @@ impl DiskMap {
 }
 
 impl Filter {
-    fn band(&self, io: &impl ModelIo, full: Image, rows: Range<usize>, input: &Map) -> Result<Map> {
-        let layer = self.layer(full)?;
-        let mut output = Map::new(layer.shape().output().channels, rows.len(), full.width)?;
-        self.run_band(io, full, rows, &input.data, &mut output.data)?;
-        Ok(output)
-    }
-
-    fn point(&self, io: &impl ModelIo, input: &Map) -> Result<Map> {
-        self.band(io, input.image, 0..input.image.height, input)
-    }
-
     fn input_rows(&self, image: Image, rows: Range<usize>) -> Result<Range<usize>> {
         self.layer(image)?
             .shape()
@@ -98,26 +88,10 @@ impl Filter {
 }
 
 impl<I: ModelIo> Model<'_, I> {
-    /// Read a normalized CHW encoder tap from file 3. Materialize only the
-    /// 37x37 projections, including the subpixel channels before pixel shuffle.
-    fn disk_reassemble(&mut self, stage: usize, h: usize, w: usize, base: u64) -> Result<DiskMap> {
-        let channels = [48, 96, 192, 384][stage];
-        let mut tap = Map::new(EMBED, h, w)?;
-        self.io.read(
-            3,
-            (stage * tap.data.len() * 4) as u64,
-            bytemuck::cast_slice_mut(&mut tap.data),
-        )?;
-        let projected = self.point(&tap, channels)?;
-        drop(tap);
-        let (features, scale) = match stage {
-            0 | 1 => {
-                let scale = [4, 2][stage];
-                (self.point(&projected, channels * scale * scale)?, scale)
-            }
-            2 => (projected, 1),
-            _ => (self.conv(&projected, channels, 3, 2, 1, true)?, 1),
-        };
+    /// Only the two finer levels still need pixel shuffle and a spatial filter.
+    fn disk_reassemble(&mut self, projected: &Map, scale: usize, base: u64) -> Result<DiskMap> {
+        let channels = projected.image.channels;
+        let features = self.point(projected, channels * scale * scale)?;
         let sh = features.image.height;
         let sw = features.image.width;
         let (oh, ow) = (sh * scale, sw * scale);
@@ -249,15 +223,25 @@ impl<I: ModelIo> Model<'_, I> {
         Ok(depth)
     }
 
-    /// File 3 initially contains four normalized planar encoder taps. Once
-    /// reassembly completes, file 3 can hold one upsampled/final feature map.
-    /// File 4 is the skip pyramid. Files 5 and 6 alternate fusion operands.
-    pub(super) fn disk_head(&mut self, h: usize, w: usize) -> Result<Map> {
+    /// After the last tap is read, file 3 can hold an upsampled feature
+    /// map. File 4 is the skip pyramid. Files 5 and 6 alternate fusion operands.
+    pub(super) fn disk_head(&mut self, h: usize, w: usize, pyramid: &Pyramid) -> Result<Map> {
         let mut skips = Vec::new();
         skips.try_reserve_exact(4).map_err(|_| Error::Memory)?;
         let mut base = 0;
         for stage in 0..4 {
-            let skip = self.disk_reassemble(stage, h, w, base)?;
+            let mut local = None;
+            let (mut block, tap) = pyramid.block(self.io, stage, &mut local)?;
+            let skip = if stage < 2 {
+                block.disk_reassemble(tap, 4 >> stage, base)?
+            } else {
+                let map = DiskMap::new(4, base, 64, tap.image.height, tap.image.width);
+                map.write(block.io, 0, tap)?;
+                map
+            };
+            if block.pos != block.end {
+                return Err(Error::Format);
+            }
             base = skip.offset(skip.image.height);
             skips.push(skip);
         }

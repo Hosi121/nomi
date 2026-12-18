@@ -1,5 +1,6 @@
 //! Keep the two largest DPT resize/convolution stages in row bands.
 use super::{Error, Image, Map, Model, ModelIo, Result, Vec, conv, resize::Bilinear, zeros};
+use core::ops::Range;
 
 // Eight output rows amortize dispatch while bounding both 32/64-channel work buffers.
 const ROWS: usize = 8;
@@ -56,7 +57,7 @@ impl Filter {
         &self,
         io: &impl ModelIo,
         image: Image,
-        rows: core::ops::Range<usize>,
+        rows: Range<usize>,
         input: &[f32],
         output: &mut [f32],
     ) -> Result<()> {
@@ -78,6 +79,23 @@ impl Filter {
         self.layer(image)?
             .run_band_scheduled(input, rows, output, io.planes())
             .map_err(|_| Error::Shape)
+    }
+
+    pub(super) fn band(
+        &self,
+        io: &impl ModelIo,
+        full: Image,
+        rows: Range<usize>,
+        input: &Map,
+    ) -> Result<Map> {
+        let layer = self.layer(full)?;
+        let mut output = Map::new(layer.shape().output().channels, rows.len(), full.width)?;
+        self.run_band(io, full, rows, &input.data, &mut output.data)?;
+        Ok(output)
+    }
+
+    pub(super) fn point(&self, io: &impl ModelIo, input: &Map) -> Result<Map> {
+        self.band(io, input.image, 0..input.image.height, input)
     }
 
     pub(super) fn layer(&self, input: Image) -> Result<conv::Layer<'_, conv::Fp32<'_>>> {

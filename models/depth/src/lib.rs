@@ -12,9 +12,11 @@ use nomi_model_io::{Error, FeatureValues, ModelIo};
 mod attention;
 mod encoder;
 mod head;
+mod pyramid;
 mod resize;
 mod spatial;
 mod spool;
+mod stream;
 use resize::{Axis, bilinear, cubic_axis, resize_depth};
 
 const EMBED: usize = 384;
@@ -319,14 +321,20 @@ impl<I: ModelIo> Model<'_, I> {
         self.scaled_residual(x, projected)
     }
 
+    #[cfg(test)]
     fn reassemble(&mut self, x: &Map, stage: usize) -> Result<Map> {
         let c = [48, 96, 192, 384][stage];
         let projected = self.point(x, c)?;
+        self.reassemble_projected(&projected, stage)
+    }
+
+    fn reassemble_projected(&mut self, projected: &Map, stage: usize) -> Result<Map> {
+        let c = projected.image.channels;
         let resized = match stage {
             0 | 1 => {
                 let f = if stage == 0 { 4 } else { 2 };
-                let subpixels = self.point(&projected, c * f * f)?;
-                let (h, w) = (x.image.height, x.image.width);
+                let subpixels = self.point(projected, c * f * f)?;
+                let (h, w) = (projected.image.height, projected.image.width);
                 let mut out = Map::new(c, h * f, w * f)?;
                 for ch in 0..c {
                     for y in 0..h * f {
@@ -339,13 +347,13 @@ impl<I: ModelIo> Model<'_, I> {
                 }
                 out
             }
-            2 => projected,
-            _ => self.conv(&projected, c, 3, 2, 1, true)?,
+            2 => return self.conv(projected, 64, 3, 1, 1, false),
+            _ => self.conv(projected, c, 3, 2, 1, true)?,
         };
         self.conv(&resized, 64, 3, 1, 1, false)
     }
 
-    fn residual_conv(&mut self, x: Map) -> Result<Map> {
+    fn residual_conv(&mut self, x: &Map) -> Result<Map> {
         let mut preactivated = Map::new(64, x.image.height, x.image.width)?;
         for (dst, &src) in preactivated.data.iter_mut().zip(x.data.iter()) {
             *dst = src.max(0.0);
@@ -354,56 +362,73 @@ impl<I: ModelIo> Model<'_, I> {
         drop(preactivated);
         t.relu();
         let mut y = self.conv(&t, 64, 3, 1, 1, true)?;
-        y.add(&x)?;
+        y.add(x)?;
         Ok(y)
     }
 
     fn depth(&mut self, input: Map) -> Result<Map> {
+        use pyramid::{LAYERS, Pyramid};
         let h = input.image.height / PATCH_KERNEL;
         let w = input.image.width / PATCH_KERNEL;
-        // Budget for four simultaneous 64-channel maps at four pixels per
-        // patch axis, plus working bands, streamed weights and small tables.
-        let resident_estimate = h * w * 64 * 4 * 4 * 4 * 4 + w * 52 * 1024 + 512 * 1024;
-        let spill = self.io.external_ram_bytes() < resident_estimate;
+        let budget = self.io.external_ram_bytes();
+        // At 37x37 the resident encoder holds six padded 384-channel maps,
+        // 208 skip channels and at most 56 score rows (under 14 MiB).
+        // The row pipeline keeps the decoder below that peak. On smaller
+        // grids the full-map plan can also fit in less than 16 MiB.
+        let full_maps = h * w * 64 * 4 * 4 * 4 * 4 + w * 52 * 1024 + 512 * 1024;
+        let spill = budget < full_maps.min(16 << 20);
         self.io.phase(c"embedding");
         let mut x = self.embeddings(input)?;
         let norm = self.norm_params()?;
-        let mut taps = Vec::new();
-        taps.try_reserve_exact(4).map_err(|_| Error::Memory)?;
-        for layer in 1..=12 {
+        let mut pyramid = Pyramid::plan(self)?;
+        for layer in 1..=LAYERS {
             if spill {
                 self.transformer_bounded(&mut x, h * w + 1)?;
             } else {
                 self.transformer(&mut x, h * w + 1)?;
             }
             if layer % 3 == 0 {
+                self.io.phase(c"skip");
                 let mut patch = norm.apply_range(&x, 1..1 + h * w)?;
                 patch.image.height = h;
                 patch.image.width = w;
-                if spill {
-                    let offset = ((layer / 3 - 1) * patch.data.len() * 4) as u64;
-                    self.io
-                        .write(3, offset, bytemuck::cast_slice(&patch.data))?;
-                } else {
-                    taps.push(patch);
+                if layer == LAYERS {
+                    x.data = FeatureValues::default();
                 }
+                pyramid.capture(self, layer / 3 - 1, patch, spill)?;
             }
         }
-        drop(x);
         self.io.phase(c"depth_head");
-        if spill {
-            return self.disk_head(h, w);
+        if self.pos != pyramid.encoder_end {
+            return Err(Error::Format);
         }
+        self.pos = pyramid.fusion;
+        if h * w >= 512 && budget >= 8 << 20 {
+            let step = if spill { 8 } else { 28 };
+            match self.stream_head(&pyramid, Some(step)) {
+                Err(Error::Memory) => self.pos = pyramid.fusion,
+                other => return other,
+            }
+        }
+        if spill {
+            self.disk_head(h, w, &pyramid)
+        } else {
+            self.stream_head(&pyramid, None)
+        }
+    }
+
+    #[cfg(test)]
+    fn resident_head(&mut self, h: usize, w: usize, mut taps: Vec<Map>) -> Result<Map> {
         for (i, tap) in taps.iter_mut().enumerate() {
             *tap = self.reassemble(tap, i)?;
         }
         let mut fused = taps.pop().ok_or(Error::Shape)?;
         for stage in 0..4 {
             if stage > 0 {
-                let skip = self.residual_conv(taps.pop().ok_or(Error::Shape)?)?;
+                let skip = self.residual_conv(&taps.pop().ok_or(Error::Shape)?)?;
                 fused.add(&skip)?;
             }
-            fused = self.residual_conv(fused)?;
+            fused = self.residual_conv(&fused)?;
             if let Some(next) = taps.last() {
                 let resized = bilinear(&fused, next.image.height, next.image.width)?;
                 drop(fused);
