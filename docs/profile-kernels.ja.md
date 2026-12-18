@@ -107,4 +107,28 @@ python3 tools/check_qemu.py "$out" --esp-emu esp-emu --chip esp32s3 --timeout 21
 
 3×3 畳み込みは両チップで 972 条件を検査する。ストライド 1 と 2、グループ分割、上下左右の端、全体実行と 1 行ずつの実行を含む。出力の前後にも検査値を置き、スカラー参照と FP32 のビット列が一致し、書き込み範囲を越えないことを確かめる。対象外の形状は従来の経路を使う。
 
-[ESP-EMU の計測手順に戻る](verify-profile.ja.md)
+### 積和とデータ移動のコストを分ける
+
+`NOMI_FP32_RATES=ON` にすると、検査後に別々に丸める FP32 の乗算と加算を 1 コアと 2 コアで計測する。通常の検査用ビルドから分けるには、新しいビルド先を使う。
+
+```sh
+for target in esp32s3 esp32p4
+do
+  out="$PWD/target/fp32-rates-$target"
+  idf.py -C tests/fp32 -B "$out" -D IDF_TARGET="$target" \
+    -D SDKCONFIG="$out/sdkconfig" -D NOMI_FP32_RATES=ON build merge-bin || exit 1
+  python3 tools/check_qemu.py "$out" --esp-emu esp-emu --chip "$target" \
+    --fail-on-reset --timeout 1800 --marker 'nomi: FP32 checks PASS' > "$out/rates.log" || exit 1
+done
+```
+
+各ワーカーが 7,077,888 回の積和を行い、2 コアでは仕事量も 2 倍になる。`register` はレジスタに置いた 1.5 と 0.5 を掛けて 4 本の和に加える。`projection` は 384 入力チャネル、48 位置、4 出力チャネルの行列積を 96 回行う。前者は全レーンの和、後者は最終回の出力全要素をスカラー参照と照合する。計時には起動済みのワーカーへの依頼、合流、結果の検査を含む。
+
+| 対象 | レジスタ内 1 コア | レジスタ内 2 コア | 行列積 1 コア | 行列積 2 コア |
+| --- | ---: | ---: | ---: | ---: |
+| S3 160 MHz | 79.968 | 159.916 | 69.661 | 139.323 |
+| P4 rev3 400 MHz | 198.410 | 396.743 | 160.522 | 321.014 |
+
+`131e794` の検査コード、ESP-EMU 1.5.0、各 1 起動内で 3 回のゲスト時間の中央値。単位は百万積和/秒（`mac / us`）。行列積にはデータの読み書き、ループ制御、初期化なども含まれる。実機の命令の並列実行、キャッシュや PSRAM の影響、チップの使用率は未測定。
+
+[Depth の計測に当てはめる](profile-sd.ja.md#目標時間との差を測る) · [ESP-EMU の計測手順に戻る](verify-profile.ja.md)
