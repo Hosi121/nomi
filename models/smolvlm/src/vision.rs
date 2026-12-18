@@ -291,7 +291,7 @@ impl<I: ModelIo> Vision<'_, I> {
             core::mem::swap(x, attended);
         } else if self.resident {
             let mut ff = self.project(x, n, up, 0, HIDDEN)?;
-            activate(&mut ff);
+            activate(self.io.planes(), &mut ff);
             self.project_into(&ff, n, down, 0, x)?;
         } else {
             // The attention output now fits a quarter of the expanded map.
@@ -315,7 +315,7 @@ impl<I: ModelIo> Vision<'_, I> {
                     dst.copy_from_slice(&src[first..first + len]);
                 }
                 self.project_into(tile, len, up, 0, ff)?;
-                activate(ff);
+                activate(self.io.planes(), ff);
                 self.project_into(ff, len, down, 0, tile)?;
                 for (dst, src) in x.chunks_exact_mut(n).zip(tile.chunks_exact(len)) {
                     dst[first..first + len].copy_from_slice(src);
@@ -345,7 +345,7 @@ impl<I: ModelIo> Vision<'_, I> {
         let mut weights = zeros(rows * band)?;
         for first in (0..HIDDEN).step_by(band) {
             let mut ff = self.project(x, n, up, first, band)?;
-            activate(&mut ff);
+            activate(self.io.planes(), &mut ff);
             for (group, dest) in out.chunks_mut(rows * n).enumerate() {
                 let count = dest.len() / n;
                 let tile = &mut weights[..count * band];
@@ -382,10 +382,15 @@ impl<I: ModelIo> Vision<'_, I> {
     }
 }
 
-fn activate(ff: &mut [f32]) {
-    for v in ff {
-        *v *= 0.5 * (1.0 + libm::tanhf(0.797_884_6 * (*v + 0.044_715 * *v * *v * *v)));
-    }
+fn activate(ex: &dyn conv::PlaneExecutor, ff: &mut [f32]) {
+    // One split spans all channels and positions in this tile, including
+    // the narrow bands used by the 8 MiB plan. Keep SigLIP's tanh GELU.
+    let cost = ff.len().saturating_mul(16);
+    ex.for_ranges(ff, cost, &mut || {}, &|_, chunk| {
+        for v in chunk {
+            *v *= 0.5 * (1.0 + libm::tanhf(0.797_884_6 * (*v + 0.044_715 * *v * *v * *v)));
+        }
+    });
 }
 
 pub(super) fn run(
