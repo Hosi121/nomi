@@ -398,12 +398,35 @@ class Captures(unittest.TestCase):
         self.assertIsNone(rows["attention"]["delta_wall_us"])
         self.assertEqual(rows["feed_forward"]["delta_wall_us"], 0)
 
+    def test_temporary_traffic_counts_repeated_io_and_excludes_cache(self):
+        def boot(cores, number, read, write):
+            return {
+                "cores": cores, "round": number,
+                "files": [
+                    {"file": 3, "read_bytes": read, "write_bytes": 1},
+                    {"file": 7, "read_bytes": 0, "write_bytes": write},
+                    {"file": 8, "read_bytes": 4096, "write_bytes": 0},
+                ],
+            }
+
+        samples = [boot(2, 1, 0, 1), boot(1, 1, 99, 100), boot(2, 2, 9, 2)]
+        report = {"samples": samples}
+        self.assertEqual(profile.scratch_traffic(report, 2), (12, 2))
+        self.assertEqual(profile.scratch_traffic(report, 1), (200, 1))
+        samples[0]["files"][0]["file"] = 9
+        with self.assertRaisesRegex(ValueError, "unknown SD file ID"):
+            profile.scratch_traffic(report, 2)
+        del samples[0]["files"]
+        with self.assertRaisesRegex(ValueError, "every boot"):
+            profile.scratch_traffic(report, 2)
+        self.assertEqual(profile.scratch_traffic(report, 1), (200, 1))
+
     def test_scratch_pricing_uses_every_boot_but_times_one_real_run(self):
         def run(cores, total, size, cost):
             return {
                 "cores": cores, "elapsed_us": total,
                 "files": [
-                    dict(file=i, written_extent=n, read_us=t, write_us=0)
+                    {"file": i, "written_extent": n, "read_us": t, "write_us": 0}
                     for i, n, t in [(3, 6, cost), (4, size, 8), (5, 3, 8), (8, 1, 40)]
                 ],
             }

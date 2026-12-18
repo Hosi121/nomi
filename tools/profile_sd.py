@@ -193,6 +193,28 @@ def phase_rows(sample, other):
         yield row
 
 
+def scratch_traffic(report, cores):
+    """Read plus write bytes in temporary files on the busiest selected boot."""
+    peak = None
+    for run in report["samples"]:
+        if run["cores"] != cores:
+            continue
+        if not run.get("files"):
+            raise ValueError("a scratch I/O limit requires per-file counters on every boot")
+        if any(f["file"] > 8 for f in run["files"]):
+            raise ValueError("unknown SD file ID for scratch I/O accounting")
+        traffic = sum(
+            f["read_bytes"] + f["write_bytes"]
+            for f in run["files"]
+            if 3 <= f["file"] < 8
+        )
+        if peak is None or traffic > peak[0]:
+            peak = (traffic, run["round"])
+    if peak is None:
+        raise ValueError(f"no {cores}-core samples in the report")
+    return peak
+
+
 def scratch_choices(report, cores):
     """Whole temporary files, priced by their largest observed end offset.
 
@@ -437,6 +459,10 @@ def main():
         help="rank temporary files by timed I/O within this extra RAM budget",
     )
     parser.add_argument(
+        "--max-scratch-io-bytes", type=int,
+        help="check total TMP3 to TMP7 read and write traffic in every selected boot",
+    )
+    parser.add_argument(
         "--attention-plans", type=Path, metavar="JSON",
         help="select a layout per core count from an attention capture and save the grid",
     )
@@ -470,6 +496,8 @@ def main():
     args = parser.parse_args()
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
+    if args.max_scratch_io_bytes is not None and args.max_scratch_io_bytes < 0:
+        parser.error("expected a nonnegative scratch I/O limit")
     if args.attention_plans and not args.report.is_dir():
         parser.error("--attention-plans needs the raw attention capture directory")
     if args.max_attention_scratch_bytes is not None and (
@@ -520,6 +548,14 @@ def main():
             phases, change = display(report, mode, baseline)
             if args.scratch_bytes is not None:
                 display_scratch(report, mode, args.scratch_bytes)
+            if args.max_scratch_io_bytes is not None:
+                traffic, boot = scratch_traffic(report, mode)
+                print(f"Maximum temporary SD traffic {traffic:,} B in round {boot}")
+                if traffic > args.max_scratch_io_bytes:
+                    failures.append(
+                        f"{mode} cores transferred {traffic} B through temporary files "
+                        f"in round {boot} (limit {args.max_scratch_io_bytes} B)"
+                    )
             if args.attention_plans:
                 plan = attention_plan.select(report, mode, args.max_attention_scratch_bytes)
                 attention_plan.display(plan)
