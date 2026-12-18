@@ -2963,13 +2963,9 @@ fn joined_segments(
         {
             return None;
         }
-        let Some(total) = n
+        expected_weights = n
             .checked_mul(16)
-            .and_then(|len| expected_weights.checked_add(len))
-        else {
-            return None;
-        };
-        expected_weights = total;
+            .and_then(|len| expected_weights.checked_add(len))?;
         *dest = Segment {
             input: source.as_ptr(),
             tiles: (n / 16) as u32,
