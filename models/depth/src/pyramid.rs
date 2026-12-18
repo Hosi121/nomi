@@ -60,6 +60,7 @@ impl Pyramid {
         model: &mut Model<impl ModelIo>,
         i: usize,
         x: Map,
+        [height, width]: [usize; 2],
         spill: bool,
     ) -> Result<()> {
         let block = &mut self.blocks[i];
@@ -68,7 +69,22 @@ impl Pyramid {
             pos: block.start,
             end: block.end,
         };
-        let projected = reader.project_grid(x, CHANNELS[i])?;
+        // Reuse the padded encoder stride for the projection. Compact
+        // only its output, excluding the class token and trailing lanes.
+        let pitch = x.image.width;
+        let n = height * width;
+        if n >= pitch || x.image.height != 1 {
+            return Err(Error::Shape);
+        }
+        let mut projected = reader.point(&x, CHANNELS[i])?;
+        drop(x);
+        for c in 0..projected.image.channels {
+            let first = c * pitch + 1;
+            projected.data.copy_within(first..first + n, c * n);
+        }
+        projected.data.truncate(n * projected.image.channels);
+        projected.image.height = height;
+        projected.image.width = width;
         let value = if i < 2 {
             projected
         } else {

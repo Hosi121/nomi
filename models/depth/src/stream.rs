@@ -429,7 +429,14 @@ mod tests {
             model.pos = 0;
             let mut pyramid = Pyramid::read_layout(&mut model).unwrap();
             for (i, tap) in taps().into_iter().enumerate() {
-                pyramid.capture(&mut model, i, tap, spill).unwrap();
+                let mut padded = tap.token_rows(h * w + 3, 1).unwrap();
+                for row in padded.data.chunks_exact_mut(h * w + 3) {
+                    row[0] = -111.;
+                    row[h * w + 1..].fill(222.);
+                }
+                pyramid
+                    .capture(&mut model, i, padded, [h, w], spill)
+                    .unwrap();
             }
             assert_eq!(
                 model.io.scratch[0].len(),

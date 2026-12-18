@@ -235,30 +235,6 @@ impl<I: ModelIo> Model<'_, I> {
         self.conv(x, channels, 1, 1, 0, true)
     }
 
-    /// Compact patch grids have an odd plane stride at 37x37. Pad only
-    /// while projecting so S3 can load four adjacent FP32 values at once.
-    /// Release the original input before allocating the projected map.
-    fn project_grid(&mut self, x: Map, channels: usize) -> Result<Map> {
-        let Image { height, width, .. } = x.image;
-        let n = height * width;
-        let pitch = attention::stride(self.io, n);
-        if !s3_layout(self.io) || pitch == n {
-            return self.point(&x, channels);
-        }
-        let Ok(aligned) = x.token_rows(pitch, 0) else {
-            return self.point(&x, channels);
-        };
-        drop(x);
-        let mut out = self.point(&aligned, channels)?;
-        for c in 1..channels {
-            out.data.copy_within(c * pitch..c * pitch + n, c * n);
-        }
-        out.data.truncate(n * channels);
-        out.image.height = height;
-        out.image.width = width;
-        Ok(out)
-    }
-
     fn norm_params(&mut self) -> Result<Norm> {
         Ok(Norm {
             bias: self.vector(EMBED)?,
@@ -433,13 +409,11 @@ impl<I: ModelIo> Model<'_, I> {
             }
             if layer % 3 == 0 {
                 self.io.phase(c"skip");
-                let mut patch = norm.apply_range(self.io, &x, 1..1 + h * w)?;
-                patch.image.height = h;
-                patch.image.width = w;
+                let patch = norm.apply(self.io, &x)?;
                 if layer == LAYERS {
                     x.data = FeatureValues::default();
                 }
-                pyramid.capture(self, layer / 3 - 1, patch, spill)?;
+                pyramid.capture(self, layer / 3 - 1, patch, [h, w], spill)?;
             }
         }
         self.io.phase(c"depth_head");
