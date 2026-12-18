@@ -278,6 +278,93 @@ fn signed_quantized_blocks_keep_row_tails_and_bf16_scale() {
 }
 
 #[test]
+fn quantized_projection_rounds_each_block_before_scaling_and_adding_it() {
+    use nomi::llm::Weights;
+
+    for precision in [Precision::W4, Precision::W8] {
+        let unit = precision.block().1;
+        for cols in (1..=32).chain(64..=96) {
+            let h = Header {
+                config: Config {
+                    dim: 6,
+                    hidden: cols,
+                    layers: 1,
+                    heads: 1,
+                    kv_heads: 1,
+                    vocab: 3,
+                    max_context: 9,
+                },
+                precision,
+                tied: true,
+                qkv_bias: false,
+                split_rope: false,
+                theta: 10000.,
+                epsilon: 1e-5,
+            };
+            let t = Tensor::Down(0);
+            let layout = Layout::new(h).unwrap();
+            let r = layout.region(t).unwrap();
+            let mut data = h.encode().unwrap().to_vec();
+            data.resize(layout.size() as usize, 0);
+            let blocks = cols.div_ceil(32);
+            let scale = |k: usize| [1.03125f32, 0.0234375, 3.25, 0.625, 0.][k % 5];
+            let weight = |k: usize, i: usize| {
+                let code = (k * 53 + i * 113) as u8;
+                if precision == Precision::W4 {
+                    (code % 16) as i8 - 8
+                } else {
+                    code as i8
+                }
+            };
+            for k in 0..r.rows * blocks {
+                let off = r.offset as usize + k * unit;
+                data[off..off + 2].copy_from_slice(&scale(k).to_le_bytes()[2..]);
+                for i in 0..32 {
+                    let code = weight(k, i) as u8;
+                    if precision == Precision::W4 {
+                        data[off + 2 + i / 2] |= (code & 15) << (i % 2 * 4);
+                    } else {
+                        data[off + 2 + i] = code;
+                    }
+                }
+            }
+            let mut mapped = StreamWeights::mapped(&data).unwrap();
+            // The read buffer crosses row boundaries and may split a row across tiles.
+            let mut io = vec![0; 2 * unit + 1];
+            let mut streamed = StreamWeights::open(&data[..], layout.size(), &mut io).unwrap();
+            for batch in 1..=9 {
+                let x: Vec<_> = (0..batch * cols)
+                    .map(|i| ((37 * i % 127) as f32 - 63.) / (i % 17 + 1) as f32)
+                    .collect();
+                let mut expected = Vec::new();
+                for token in x.chunks_exact(cols) {
+                    for row in 0..r.rows {
+                        let mut sum = 0.;
+                        for (b, values) in token.chunks(32).enumerate() {
+                            let k = row * blocks + b;
+                            let mut dot = 0.;
+                            for (i, &v) in values.iter().enumerate() {
+                                dot += v * f32::from(weight(k, i));
+                            }
+                            sum += dot * scale(k);
+                        }
+                        expected.push(sum.to_bits());
+                    }
+                }
+                for model in [&mut mapped, &mut streamed] {
+                    let mut y = vec![f32::NAN; batch * r.rows];
+                    model.project_many(t, &x, &mut y, batch).unwrap();
+                    assert_eq!(
+                        y.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn qkv_bias_is_layer_local_and_added_once_per_batch_position() {
     use nomi::llm::Weights;
     let h = Header {

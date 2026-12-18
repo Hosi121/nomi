@@ -649,12 +649,10 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
             Precision::F32 => self.matrix(r, x, out, f32::from_le_bytes),
             Precision::Bf16 => self.matrix(r, x, out, bf16),
             Precision::W4 => self.quantized_matrix::<18>(r, x, out, dot_w4),
-            Precision::W8 => self.quantized_matrix::<34>(r, x, out, |values, bytes| {
-                values
-                    .iter()
-                    .zip(bytes)
-                    .fold(0., |sum, (&v, &b)| sum + v * f32::from(b as i8))
-            }),
+            Precision::W8 => {
+                const GROUPED: bool = cfg!(any(target_arch = "riscv32", target_arch = "xtensa"));
+                self.quantized_matrix::<34>(r, x, out, dot_w8::<GROUPED>)
+            }
         }
     }
     fn quantized_matrix<const UNIT: usize>(
@@ -730,14 +728,47 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         })
     }
 }
+
+// The ESP compilers otherwise emit a loop branch for every signed byte.
+// Keep the plain fold on hosts, where forcing eight lanes can slow decode.
+#[inline]
+fn dot_w8<const GROUPED: bool>(values: &[f32], bytes: &[u8]) -> f32 {
+    let mut dot = 0.;
+    let (values, bytes) = if GROUPED {
+        let (groups, tail) = values.as_chunks::<8>();
+        let (weights, remaining) = bytes.split_at(groups.len() * 8);
+        for (inputs, packed) in groups.iter().zip(weights.as_chunks::<8>().0) {
+            for (&a, &byte) in inputs.iter().zip(packed) {
+                dot += a * f32::from(byte as i8);
+            }
+        }
+        (tail, remaining)
+    } else {
+        (values, bytes)
+    };
+    values
+        .iter()
+        .zip(bytes)
+        .fold(dot, |sum, (&v, &b)| sum + v * f32::from(b as i8))
+}
+
 // One byte supplies a consecutive pair of signed four-bit weights.
+#[inline]
+fn w4_pair(byte: u8) -> (f32, f32) {
+    (
+        f32::from(((byte << 4) as i8) >> 4),
+        f32::from((byte as i8) >> 4),
+    )
+}
+
 // Apply the block scale only after the ordered FP32 dot product.
 #[inline]
 fn dot_w4(values: &[f32], bytes: &[u8]) -> f32 {
     #[inline]
     fn add_pair(dot: &mut f32, [a, b]: [f32; 2], byte: u8) {
-        *dot += a * f32::from(((byte << 4) as i8) >> 4);
-        *dot += b * f32::from((byte as i8) >> 4);
+        let (lo, hi) = w4_pair(byte);
+        *dot += a * lo;
+        *dot += b * hi;
     }
     let (pairs, tail) = values.as_chunks::<2>();
     let (blocks, remainder) = pairs.as_chunks::<4>();
@@ -752,7 +783,7 @@ fn dot_w4(values: &[f32], bytes: &[u8]) -> f32 {
         add_pair(&mut dot, pair, byte);
     }
     if let Some(&last) = tail.first() {
-        dot += last * f32::from(((bytes[pairs.len()] << 4) as i8) >> 4);
+        dot += last * w4_pair(bytes[pairs.len()]).0;
     }
     dot
 }
@@ -766,11 +797,12 @@ fn unpack_quantized(out: &mut [f32], bytes: &[u8], dtype: Precision, scale: impl
     } else {
         let (pairs, last) = out.as_chunks_mut::<2>();
         for (pair, &b) in pairs.iter_mut().zip(bytes) {
-            pair[0] = scale(f32::from(((b << 4) as i8) >> 4));
-            pair[1] = scale(f32::from((b as i8) >> 4));
+            let (lo, hi) = w4_pair(b);
+            pair[0] = scale(lo);
+            pair[1] = scale(hi);
         }
         if let Some(v) = last.first_mut() {
-            *v = scale(f32::from(((bytes[pairs.len()] << 4) as i8) >> 4));
+            *v = scale(w4_pair(bytes[pairs.len()]).0);
         }
     }
 }
@@ -778,6 +810,50 @@ fn unpack_quantized(out: &mut [f32], bytes: &[u8], dtype: Precision, scale: impl
 #[inline]
 fn bf16(b: [u8; 2]) -> f32 {
     f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
+}
+
+// A read can end part way through a row. Save each token's partial sum only
+// at that boundary or at the row end. The FP32 order inside and across
+// 32-weight blocks stays the same as in the single-token projection.
+fn add_packed_blocks<'a, 'b, 'c, const TOKENS: usize>(
+    blocks: impl Iterator<Item = &'a [u8]>,
+    dtype: Precision,
+    mut inputs: impl Iterator<Item = &'b [[f32; 32]]>,
+    mut outputs: impl Iterator<Item = &'c mut f32>,
+) {
+    let x: [_; TOKENS] = core::array::from_fn(|_| inputs.next().unwrap());
+    let y: [_; TOKENS] = core::array::from_fn(|_| outputs.next().unwrap());
+    let mut totals: [_; TOKENS] = core::array::from_fn(|j| *y[j]);
+    for (block, raw) in blocks.enumerate() {
+        let tile: [_; TOKENS] = core::array::from_fn(|j| &x[j][block]);
+        let mut dots = [0.; TOKENS];
+        let mut pair = |i: usize, lo: f32, hi: f32| {
+            for j in 0..TOKENS {
+                dots[j] += tile[j][2 * i] * lo;
+                dots[j] += tile[j][2 * i + 1] * hi;
+            }
+        };
+        // Both formats carry 16 pairs after the BF16 scale. Each conversion
+        // serves all the tokens in this tile.
+        let weights = &raw[2..];
+        if dtype == Precision::W4 {
+            for (i, &byte) in weights.iter().take(16).enumerate() {
+                let (lo, hi) = w4_pair(byte);
+                pair(i, lo, hi);
+            }
+        } else {
+            for (i, &[lo, hi]) in weights.as_chunks::<2>().0.iter().take(16).enumerate() {
+                pair(i, f32::from(lo as i8), f32::from(hi as i8));
+            }
+        }
+        let scale = bf16([raw[0], raw[1]]);
+        for j in 0..TOKENS {
+            totals[j] += dots[j] * scale;
+        }
+    }
+    for (dest, value) in y.into_iter().zip(totals) {
+        *dest = value;
+    }
 }
 
 // Keep four independent token sums in registers. The weights are already
@@ -890,11 +966,41 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
         }
         let (values_per_unit, unit) = dtype.block();
         let quant = values_per_unit > 1;
+        // Share packed pairs across short prompts. Larger batches reuse an
+        // expanded block across groups of four. The expanded path was also
+        // faster on x86-64 for three-token W8 prompts.
+        let packed = quant
+            && batch <= 5
+            && !(cfg!(target_arch = "x86_64") && dtype == Precision::W8 && batch == 3);
         let nbytes = r.rows as u64 * dtype.row_bytes(r.cols)?;
         let (mut row, mut col) = (0, 0);
         out.fill(0.);
         self.chunks(r.offset, nbytes, unit, |mut bytes| {
             while !bytes.is_empty() {
+                if packed && r.cols - col >= 32 {
+                    let count = ((r.cols - col) / 32).min(bytes.len() / unit);
+                    let (blocks, rest) = bytes.split_at(count * unit);
+                    let blocks = blocks.chunks_exact(unit);
+                    let end = col + count * 32;
+                    let inputs = x
+                        .chunks_exact(r.cols)
+                        .map(|a| a[col..end].as_chunks::<32>().0);
+                    let outputs = out.chunks_exact_mut(r.rows).map(|y| &mut y[row]);
+                    match batch {
+                        2 => add_packed_blocks::<2>(blocks, dtype, inputs, outputs),
+                        3 => add_packed_blocks::<3>(blocks, dtype, inputs, outputs),
+                        4 => add_packed_blocks::<4>(blocks, dtype, inputs, outputs),
+                        5 => add_packed_blocks::<5>(blocks, dtype, inputs, outputs),
+                        _ => unreachable!(),
+                    }
+                    col = end;
+                    if col == r.cols {
+                        row += 1;
+                        col = 0;
+                    }
+                    bytes = rest;
+                    continue;
+                }
                 let n = (r.cols - col)
                     .min(32)
                     .min(if quant { 32 } else { bytes.len() / unit });
@@ -948,7 +1054,21 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Precision, dot_w4, unpack_quantized};
+    use super::{Precision, dot_w4, dot_w8, unpack_quantized};
+
+    #[test]
+    fn grouped_w8_matches_the_scalar_fold_for_all_signed_bytes_and_tails() {
+        let x: [f32; 32] = core::array::from_fn(|i| ((i * 23 % 41) as f32 - 18.) / 13.);
+        for offset in 0..=255u8 {
+            let w: [u8; 32] = core::array::from_fn(|i| offset.wrapping_add((i * 29) as u8));
+            for n in 1..=32 {
+                assert_eq!(
+                    dot_w8::<true>(&x[..n], &w).to_bits(),
+                    dot_w8::<false>(&x[..n], &w).to_bits(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_packed_nibble_and_odd_row_tail_preserves_ordered_dots() {
