@@ -47,6 +47,8 @@ Compared with `a7ca1f5`, Nomi at [`266e643`](https://github.com/Hosi121/nomi/tre
 
 The [catalog](tests/fixtures/espdl_catalog.json) counts each chip and resolution separately. We used 50 photograph inputs and three WAV clips for each of two speaker models. Speedup is ESP-DL time divided by Nomi time. We take the geometric mean within each export, then across exports, giving each export equal weight.
 
+All **264 outputs** matched ESP-DL byte for byte. The table uses the 56 real inputs. In a separate check, Nomi also ran faster on all 208 synthetic inputs with four patterns per export.
+
 ### Example latencies
 
 Median **guest milliseconds including input transfer** from a quantized tensor in flash. Image preprocessing, WAV feature extraction, postprocessing and output checks are outside the timed interval.
