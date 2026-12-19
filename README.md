@@ -114,6 +114,17 @@ With 512×512 RGB input, SmolVLM produced the same 121-byte result on both chips
 
 The SD benchmarks below stream weights from `/sd/MODEL.LM` through an 8 KiB internal SRAM buffer. PSRAM holds the KV cache and working tensors. With weight caching off, SmolLM2 W4 reads about 75.8 MB per token after the prompt. [Weight placement and caching options (日本語)](docs/llm-profile.ja.md#重みを置く場所)
 
+With the weight cache enabled, both cores now use complete rows directly from PSRAM. On TinyStories 15M, five-token inference fell by **36.9% on S3 and 37.3% on P4** for W4. The two builds used the same cache limit on each chip. Only P4 held the full model. All 24 ESP-EMU boots across W4 and W8 matched all 160,000 host logits per boot.
+
+| Cached TinyStories 15M | Cache limit | W4, five tokens | W8, five tokens |
+| --- | ---: | ---: | ---: |
+| S3 | 6 MiB | 6.350 → 4.005 s | 8.910 → 7.745 s |
+| P4 rev3 | 24 MiB | 2.468 → 1.548 s | 2.866 → 2.025 s |
+
+Medians include loading the cache from SD. Both revisions used two cores, FP32 KV and a five-token prompt. [Compare `7947c43` and `1c3f57f` with the same cache (日本語)](docs/llm-profile.ja.md#psram-上の射影行を直接使う)
+
+#### SD streaming with weight caching off
+
 TinyStories 15M used a five-token prompt, two cores, FP32 KV and no weight cache. Sharing weight expansion and normalization reads across the prompt, tuning SD buffering and reusing projection buffers cut median inference time for five generated tokens by **30.67–32.04%** across W4 and W8. All 24 ESP-EMU boots in the comparison matched all 160,000 host logits per boot.
 
 On SmolLM2-135M-Instruct the earlier changes to weight expansion, attention and SD buffering cut inference time by **29.8% on S3 and 31.8% on P4** for W4 and **28.5% and 32.5%** for W8. Each of the 24 boots matched all 245,760 host logits. Both comparisons started at `59ab880` with a fixed SD image per model and weight format. TinyStories ended at `b2ff441` and SmolLM2 at `d4ee632`.
@@ -126,6 +137,8 @@ On SmolLM2-135M-Instruct the earlier changes to weight expansion, attention and 
 | SmolLM2-135M | P4 rev3 | 13.693 → 7.604 s | 7.503 → 5.582 s | 43.853 → 29.916 s |
 
 First-token latency includes setup. The later-token column gives the median for steps 2–5. Five-token inference excludes setup and verification. [W4 and W8 timings, memory cost and separate decoder attention measurements (日本語)](docs/llm-profile.ja.md#tinystories-15m-の短いプロンプト)
+
+#### Other language model configurations
 
 SmolLM2-135M W8 ran from SD with one inference task and FP32 KV. Caching 4 MiB of weights on S3 reduced median time per token after the first from 33.64 to 32.96 s. On P4 a 16 MiB cache reduced it from 16.29 to 14.85 s. All logits matched the host. For Qwen2.5-0.5B W4 on P4, batching prompt projections reduced time to the first token on the Japanese capital question from 302.16 to 228.36 s. [Qwen benchmark and expected tokens](tools/bench_llm_qa.py) · [Test prompts](tests/fixtures/qwen_qa.json)
 
