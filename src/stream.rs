@@ -907,11 +907,31 @@ fn dot_w8<const GROUPED: bool>(values: &[f32], bytes: &[u8]) -> f32 {
 
 // One byte supplies a consecutive pair of signed four-bit weights.
 #[inline]
-fn w4_pair(byte: u8) -> (f32, f32) {
+const fn signed_pair(byte: u8) -> (f32, f32) {
     (
-        f32::from(((byte << 4) as i8) >> 4),
-        f32::from((byte as i8) >> 4),
+        (((byte << 4) as i8) >> 4) as f32,
+        ((byte as i8) >> 4) as f32,
     )
+}
+
+#[inline]
+fn w4_pair(byte: u8) -> (f32, f32) {
+    if cfg!(any(target_arch = "xtensa", target_arch = "riscv32", test)) {
+        // The 2 KiB table replaces two sign extensions and conversions per
+        // byte. Both products and the block scale still round in FP32.
+        static PAIRS: [(f32, f32); 256] = {
+            let mut table = [(0., 0.); 256];
+            let mut i = 0;
+            while i < table.len() {
+                table[i] = signed_pair(i as u8);
+                i += 1;
+            }
+            table
+        };
+        PAIRS[usize::from(byte)]
+    } else {
+        signed_pair(byte)
+    }
 }
 
 // Apply the block scale only after the ordered FP32 dot product.
@@ -1059,7 +1079,13 @@ fn add_packed_blocks<'a, 'b, 'c, const TOKENS: usize>(
         let weights = &raw[2..];
         if dtype == Precision::W4 {
             for (i, &byte) in weights.iter().take(16).enumerate() {
-                let (lo, hi) = w4_pair(byte);
+                // P4 amortizes both conversions across the prompt. Keeping
+                // these values in registers avoids extra loads in this loop.
+                let (lo, hi) = if cfg!(target_arch = "riscv32") {
+                    signed_pair(byte)
+                } else {
+                    w4_pair(byte)
+                };
                 pair(i, lo, hi);
             }
         } else {
