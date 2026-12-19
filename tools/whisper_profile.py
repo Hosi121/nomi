@@ -113,6 +113,51 @@ def predictions(report, path):
     return count
 
 
+def breakdown(count, sample):
+    """Split one complete boot into disjoint intervals. Keep totals in µs."""
+    stages = sample["stages"]
+    if "ffn_verify" in stages:
+        return {
+            "verified_tiles": stages["ffn_up"]["visits"],
+            "ffn_us": {
+                name: stages[f"ffn_{name}"]["elapsed_us"]
+                for name in ("dense_up", "up", "dense_down", "down")
+            },
+        }
+    replay = "load_audio" in stages
+    audio = (
+        ("load_audio", "cross_projections")
+        if replay
+        else ("frontend", "encoder", *dense_macs())
+    )
+    audio_us = sum(stages.get(name, {}).get("elapsed_us", 0) for name in audio)
+    steps = {}
+    for name in ("decoder", "vocabulary"):
+        p = stages[name]
+        step = {"elapsed_us": p["elapsed_us"]}
+        if "model_bytes" in p:
+            step.update(
+                model_bytes=p["model_bytes"],
+                other_bytes=p["read_bytes"] - p["model_bytes"],
+                model_us=p["model_us"],
+                other_us=p["read_us"] - p["model_us"],
+                write_bytes=p["write_bytes"],
+            )
+        steps[name] = step
+    remaining = (
+        sample["elapsed_us"] - audio_us - sum(p["elapsed_us"] for p in steps.values())
+    )
+    if remaining < 0:
+        raise ValueError("Whisper phase times exceed the inference interval")
+    return {
+        "predictions": count,
+        "replay": replay,
+        "audio_us": audio_us,
+        **steps,
+        "other_us": remaining,
+    }
+
+
 def display(count, sample, baseline, control=None):
     if "ffn_verify" in sample["stages"]:
         show_ffn(sample)
@@ -158,14 +203,15 @@ def display(count, sample, baseline, control=None):
         )
         for kind, rate in rates.items():
             print(f"  {kind:<11} {rate:.3f} MMAC/s -> {pairs / rate / 1e6:.3f} s")
-    decode = phases["decoder"]["elapsed_us"] / count / 1000
-    select = phases["vocabulary"]["elapsed_us"] / count / 1000
+    costs = breakdown(count, sample)
+    decode = costs["decoder"]["elapsed_us"] / count / 1000
+    select = costs["vocabulary"]["elapsed_us"] / count / 1000
     print(
         f"{count} predictions, including any EOT. Mean per prediction "
         f"{decode:.2f} ms decoder + {select:.2f} ms vocabulary "
         "(includes prompt processing, excludes audio projections)"
     )
-    if "model_bytes" in phases["decoder"]:
+    if all("model_bytes" in costs[name] for name in ("decoder", "vocabulary")):
         print(
             "File callbacks within those times, per prediction (may overlap computation)"
         )
@@ -173,11 +219,11 @@ def display(count, sample, baseline, control=None):
             "Phase           Model B   Model ms   Other read B   Other read ms    Write B"
         )
         for name in ("decoder", "vocabulary"):
-            p = phases[name]
+            p = costs[name]
             print(
                 f"{name:<12} {p['model_bytes'] / count:>10,.0f} "
                 f"{p['model_us'] / count / 1000:>10,.2f} "
-                f"{(p['read_bytes'] - p['model_bytes']) / count:>14,.0f} "
-                f"{(p['read_us'] - p['model_us']) / count / 1000:>15,.2f} "
+                f"{p['other_bytes'] / count:>14,.0f} "
+                f"{p['other_us'] / count / 1000:>15,.2f} "
                 f"{p['write_bytes'] / count:>10,.0f}"
             )

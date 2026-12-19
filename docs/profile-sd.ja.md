@@ -318,8 +318,11 @@ RTF は処理時間の中央値をゼロ埋め前の音声長で割った値。1
 `--whisper-work` を付けると、音声長にかかわらず実行する行列積と、予測回数に応じて増える処理を分けて確認できる。`--capture` で保存したディレクトリを指定する。変更前後を交互に測った場合は両方を含む親ディレクトリを渡す。
 
 ```bash
-python3 tools/profile_sd.py target/whisper-pair --cores 2 --whisper-work
+python3 tools/profile_sd.py target/whisper-pair --cores 2 --whisper-work \
+  --html target/whisper-work.html
 ```
+
+HTML の棒グラフでは、同じ起動の時間を音声処理、デコーダー、語彙探索、その他に分ける。音声処理には前処理、エンコーダー、音声 K/V の射影を含める。下の表で予測 1 回あたりの処理時間とファイル転送量を比較できる。古い記録で転送量が不明な欄は「—」で示す。認識文やトークン列は HTML に保存しない。
 
 Whisper tiny と tiny.en では、エンコーダーの射影、Attention、MLP と、デコーダー用の音声 K/V 射影を密行列で実行すると **19,298,304,000 MAC** になる。表の MMAC/s は省略した積和も含めて各工程の計算量を換算し、その工程のゲスト時間で割った値。時間には活性化関数や読み書きも含む。同じチップで測った [FP32 の対照実験](profile-kernels.ja.md#積和とデータ移動のコストを分ける) のログを `--fp32-rates` に渡すと、同じ積和数を対照実験の速度で実行した場合の秒数も表示する。
 

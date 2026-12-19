@@ -83,6 +83,26 @@ class WhisperProfile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "encoder_mlp"):
             whisper.predictions(self.report, self.path)
 
+    def test_audio_costs_reconcile_with_one_boot_without_exposing_text(self):
+        boot = self.report["samples"][0]
+        boot["stages"]["frontend"] = {"elapsed_us": 100}
+        boot["stages"]["encoder"] = {"elapsed_us": 250}
+        costs = whisper.breakdown(2, boot)
+        self.assertEqual(
+            costs,
+            {
+                "predictions": 2,
+                "replay": False,
+                "audio_us": 4_000_350,
+                "decoder": {"elapsed_us": 3000},
+                "vocabulary": {"elapsed_us": 4000},
+                "other_us": 5_992_650,
+            },
+        )
+        boot["elapsed_us"] = 4_007_349
+        with self.assertRaisesRegex(ValueError, "inference interval"):
+            whisper.breakdown(2, boot)
+
     def test_file_reads_are_disjoint_per_prediction(self):
         sample = self.report["samples"][0]
         for name in ("decoder", "vocabulary"):
@@ -97,6 +117,8 @@ class WhisperProfile(unittest.TestCase):
         with redirect_stdout(log):
             whisper.display(2, sample, None)
         self.assertIn("decoder 175 1.00 25 0.25 5", " ".join(log.getvalue().split()))
+        step = whisper.breakdown(2, sample)["decoder"]
+        self.assertEqual((step["other_bytes"], step["other_us"]), (50, 500))
 
     def test_decoder_replay_counts_only_cross_projections(self):
         self.report.update(model="whisper-replay", bytes={"input.bin": 2_304_008})
@@ -116,6 +138,9 @@ class WhisperProfile(unittest.TestCase):
         with redirect_stdout(log):
             whisper.display(count, sample, None)
         self.assertIn("decoder replay", log.getvalue())
+        costs = whisper.breakdown(count, sample)
+        self.assertTrue(costs["replay"])
+        self.assertEqual(costs["audio_us"], 1_000_500)
         self.assertIn("1,769,472,000 nominal dense MACs", log.getvalue())
         self.assertNotIn("encoder_attention", log.getvalue())
         phases["frontend"] = {"elapsed_us": 2000}
@@ -142,6 +167,10 @@ class WhisperProfile(unittest.TestCase):
                     "elapsed_us": 200_000 if name.startswith("dense") else 150_000,
                 }
         self.assertTrue(whisper.verify_ffn(self.report))
+        costs = whisper.breakdown(2, self.report["samples"][0])
+        self.assertEqual(costs["verified_tiles"], 152)
+        self.assertEqual(costs["ffn_us"]["dense_up"], 200_000)
+        self.assertNotIn("audio_us", costs)
         log = io.StringIO()
         with redirect_stdout(log):
             whisper.display(2, self.report["samples"][0], None)

@@ -48,6 +48,15 @@ dd { font-size: clamp(18px, 2.1vw, 25px); font-weight: 650; overflow-wrap: anywh
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(270px, 30%); gap: 16px; align-items: start }
 .workspace>section { margin-top: 0; margin-bottom: 0 }
 #chart { margin: 12px 0 0; display: grid; gap: 6px }
+#speechBars>div { margin: 10px 0 }
+#speechBars .bar { margin-top: 3px; background: var(--pale) }
+#speechBars .bar span { border-right: 1px solid white }
+#speechBars .line { font-size: 13px; gap: 4px 14px }
+#speechBars i { display: inline-block; width: .75em; height: .75em; border-radius: 2px; margin-right: 5px }
+.window { background: var(--accent) }
+.decode { background: #43589c }
+.vocab { background: #b75c15 }
+.rest { background: #94a3b8 }
 #chart button {
   display: grid; grid-template-columns: minmax(108px, 26%) minmax(24px, 1fr) 90px 62px;
   align-items: center; gap: 10px; text-align: right; border-color: transparent;
@@ -111,6 +120,13 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
   <p class="muted" id="bootPairs" hidden></p>
 </article>
 <section id="setup" hidden>工程の時間を記録するには、ファームウェアを <code>NOMI_MODEL_IO_PROFILE=ON</code> でビルドして再計測してください。</section>
+<section id="speech" hidden>
+  <h3 id="speechTitle"></h3>
+  <p class="note" id="speechNote"></p>
+  <div id="speechBars"></div>
+  <div class="scroll" id="speechTable"></div>
+  <p class="note" id="speechFoot"></p>
+</section>
 <section id="imageReuse" hidden>
   <h3>同じ画像を繰り返し使う場合</h3>
   <p id="imageNote"></p>
@@ -386,6 +402,64 @@ function counters() {
   byId("streamSection").hidden = !streams.length;
   table("boots", ["計測", "起動番号", "所要時間 ms", "Rust ヒープ B", "モデル読込 B", "並列ジョブ"], boots);
 }
+function speechCosts(now, before) {
+  const work = now.whisper;
+  byId("speech").hidden = !work;
+  if (!work) return;
+  const bars = byId("speechBars");
+  bars.replaceChildren();
+  if (work.verified_tiles) {
+    show("speechTitle", "Whisper FFN のビット照合");
+    show("speechNote", "起動ごとに " + format(work.verified_tiles) +
+      " タイルで、GELU の 9,216,000 個と残差の 2,304,000 個の FP32 値が一致しました。" +
+      "全体時間には密行列での再計算と照合も含みます。");
+    const ffn = work.ffn_us;
+    const rows = [["上り射影と GELU", ffn.dense_up, ffn.up], ["下り射影と残差加算", ffn.dense_down, ffn.down]];
+    table("speechTable", ["代表回の処理", "密行列 ms", "最適化後 ms", "差 ms"],
+      rows.map(([name, dense, trial]) => ({values: [name, ms(dense), ms(trial), signed(trial - dense)]})));
+    show("speechFoot", "同じ起動の中で比較しました。表の各時間にはビット照合を含みません。");
+    return;
+  }
+  const n = work.predictions;
+  show("speechTitle", "音声ごとの処理と予測ごとの処理");
+  show("speechNote", (work.replay
+    ? "保存した 1,500 位置の読み出しと音声 K/V の射影から開始します。音声の前処理とエンコードは計測外です。"
+    : "音声処理は前処理、30 秒窓のエンコードと音声 K/V の射影です。") +
+    " 予測は " + format(n) + " 回です。終端を予測した場合はその 1 回も数えます。");
+  const series = before ? [["変更前", before], ["変更後", now]] : [["今回", now]];
+  const limit = Math.max(...series.map(([, v]) => representative(v).elapsed_us));
+  const rows = [];
+  for (const [label, sample] of series) {
+    const w = sample.whisper;
+    const line = make("div");
+    const key = make("div", null, "line");
+    key.append(make("b", label + " 第 " + sample.round + " 回"));
+    const bar = make("div", null, "bar");
+    bar.setAttribute("aria-hidden", "true");
+    for (const [kind, name, us] of [
+      ["window", w.replay ? "読み出しと射影" : "音声処理", w.audio_us],
+      ["decode", "デコーダー", w.decoder.elapsed_us],
+      ["vocab", "語彙探索", w.vocabulary.elapsed_us],
+      ["rest", "その他", w.other_us],
+    ]) {
+      const item = make("span", name + " " + time(us));
+      item.prepend(make("i", null, kind));
+      key.append(item);
+      const piece = make("span", null, kind);
+      piece.style.width = 100 * us / limit + "%";
+      bar.append(piece);
+    }
+    line.append(key, bar);
+    bars.append(line);
+    for (const [name, step] of [["デコーダー", w.decoder], ["語彙探索", w.vocabulary]]) {
+      const average = k => step[k] == null ? missing : format(step[k] / n);
+      rows.push({values: [label + " " + name, ms(step.elapsed_us / n),
+        average("model_bytes"), average("other_bytes"), average("write_bytes")]});
+    }
+  }
+  table("speechTable", ["予測 1 回あたり", "時間 ms", "モデル読込 B", "その他の読込 B", "書込 B"], rows);
+  show("speechFoot", "各構成の代表回で計算した平均です。最初のプロンプトも含みます。読込量はファイル経由の転送だけを数えます。");
+}
 function display(p) {
   profile = p;
   const before = p.baseline;
@@ -403,6 +477,7 @@ function display(p) {
       old + format(now.audio.rtf, 3) + " です。");
   }
   showPairs("bootPairs", p.paired);
+  speechCosts(now, before);
   show("medianNote", (p.image ? "保存済み画像からの応答、" : "") + now.boots.length + " 回の起動から集計");
   if (before) {
     const diff = now.median_us - before.median_us;

@@ -390,7 +390,8 @@ def overview(report, cores):
 
 
 def export_html(
-    path, report, baseline, modes, raw, raw_baseline, budgets=None, session=None, pairs=None
+    path, report, baseline, modes, raw, raw_baseline, budgets=None, session=None, pairs=None,
+    predictions=None,
 ):
     def identity(source, checked):
         return {
@@ -433,6 +434,10 @@ def export_html(
         )
         if paired:
             data["profiles"][-1]["paired"] = paired[None]
+        if predictions is not None:
+            for key, boot in (("current", sample), ("baseline", other)):
+                if boot:
+                    data["profiles"][-1][key]["whisper"] = whisper_profile.breakdown(predictions, boot)
         if budgets:
             data["profiles"][-1]["reuse"] = [
                 {"bytes": size, **query_times(source, cores)}
@@ -836,6 +841,7 @@ def main():
             else None
         )
         work = None
+        predictions = None
         if args.depth_input:
             work = depth_profile.display, depth_profile.geometry(report, args.depth_input)
         elif args.whisper_work:
@@ -1000,6 +1006,7 @@ def main():
                 budgets,
                 session,
                 pairs,
+                predictions=predictions,
             )
         if failures:
             raise ValueError(", ".join(failures))
