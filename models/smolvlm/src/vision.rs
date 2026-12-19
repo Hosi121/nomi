@@ -38,6 +38,48 @@ struct Linear {
     dim: usize,
 }
 
+// At 3,072 inputs 64 KiB holds just five outputs. Two P4 workers
+// require eight to enter the four-row kernel. Try one full wave when
+// possible and retain the smaller allocation for fragmented heaps.
+fn weight_tile(
+    dim: usize,
+    channels: usize,
+    group: usize,
+    largest: usize,
+) -> Result<(Vec<f32>, usize)> {
+    let capacity = (16384 / dim).clamp(1, channels);
+    if capacity < group
+        && group <= channels
+        && group * dim * 4 <= largest
+        && let Ok(bank) = zeros(group * dim)
+    {
+        return Ok((bank, group));
+    }
+    let chunk = if capacity >= group && capacity < channels {
+        capacity / group * group
+    } else {
+        capacity
+    };
+    Ok((zeros(dim * chunk)?, chunk))
+}
+
+#[test]
+fn weight_tiles_fit_a_complete_wave_or_the_original_buffer() {
+    for (dim, channels, group, limit, n) in [
+        (3072, D, 8, 98304, 8),
+        (3072, D, 8, 98303, 5),
+        (3072, D, 2, 65536, 4),
+        (768, 64, 8, 65536, 16),
+        (12288, TEXT, 2, 98304, 2),
+        (12288, TEXT, 8, 65536, 1),
+        (3072, 3, 8, 98304, 3),
+    ] {
+        let (v, rows) = weight_tile(dim, channels, group, limit).unwrap();
+        assert_eq!(rows, n);
+        assert_eq!(v.len(), dim * n);
+    }
+}
+
 impl<I: ModelIo> Vision<'_, I> {
     fn take(&mut self, count: usize) -> Result<u64> {
         let start = self.pos;
@@ -121,15 +163,10 @@ impl<I: ModelIo> Vision<'_, I> {
         if let Some(at) = layer.bias {
             self.read(at + 2 * start as u64, &mut bias)?;
         }
-        let capacity = (16384 / dim).clamp(1, channels);
-        let workers = self.io.planes().parallelism(capacity, dim * n).clamp(1, 2);
+        let workers = self.io.planes().parallelism(channels, dim * n).clamp(1, 2);
         let group = workers * conv::pointwise_row_group(dim, n);
-        let chunk = if capacity >= group && capacity < channels {
-            capacity / group * group
-        } else {
-            capacity
-        };
-        let mut weights = zeros(dim * chunk)?;
+        let (mut weights, chunk) =
+            weight_tile(dim, channels, group, self.io.largest_external_block())?;
         for first in (0..channels).step_by(chunk) {
             let rows = chunk.min(channels - first);
             let tile = &mut weights[..rows * dim];
