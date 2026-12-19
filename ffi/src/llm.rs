@@ -243,6 +243,20 @@ impl<const CACHED: bool> ReadAt for Pipeline<'_, CACHED> {
         true
     }
 
+    fn read_and_share(
+        &mut self,
+        offset: u64,
+        dst: &mut [u8],
+        remote: &mut (dyn FnMut() + Send),
+        local: &mut dyn FnMut(),
+    ) -> Result<(), Error> {
+        self.worker.overlap(remote, || {
+            self.source.read_at(offset, dst)?;
+            local();
+            Ok(())
+        })
+    }
+
     fn read_while(
         &mut self,
         offset: u64,

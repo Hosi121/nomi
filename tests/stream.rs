@@ -59,6 +59,8 @@ fn resident_projection_skips_only_complete_rows_above_four_gib() {
         tail: usize,
         copied: &'a Cell<usize>,
         direct: &'a Cell<usize>,
+        shared: &'a Cell<usize>,
+        fail: &'a Cell<bool>,
         caller: std::thread::ThreadId,
     }
     impl ReadAt for File<'_> {
@@ -69,6 +71,29 @@ fn resident_projection_skips_only_complete_rows_above_four_gib() {
             }
             self.copied.set(self.copied.get() + dst.len());
             self.classifier.read_at(position - self.offset, dst)
+        }
+        fn overlap_reads(&self) -> bool {
+            true
+        }
+        fn read_and_share(
+            &mut self,
+            position: u64,
+            dst: &mut [u8],
+            other: &mut (dyn FnMut() + Send),
+            here: &mut dyn FnMut(),
+        ) -> Result<(), Error> {
+            assert_eq!(self.caller, std::thread::current().id());
+            self.shared.set(self.shared.get() + 1);
+            std::thread::scope(|scope| {
+                scope.spawn(other);
+                if self.fail.replace(false) {
+                    dst.fill(0xff);
+                    return Err(Error::ReadFailed);
+                }
+                self.read_at(position, dst)?;
+                here();
+                Ok(())
+            })
         }
         fn resident_tail(&self) -> Option<(&[u8], &dyn PlaneExecutor)> {
             let start = self.classifier.len() - self.tail;
@@ -95,7 +120,11 @@ fn resident_projection_skips_only_complete_rows_above_four_gib() {
                 layers: 1_000_000,
                 heads: 1,
                 kv_heads: 1,
-                vocab: 7,
+                vocab: if dim == 64 && precision == Precision::W4 {
+                    43
+                } else {
+                    7
+                },
                 max_context: 8,
             },
             precision,
@@ -124,6 +153,7 @@ fn resident_projection_skips_only_complete_rows_above_four_gib() {
         }
         let x: Vec<_> = (0..r.cols).map(|i| (i as f32 - 10.) / 13.).collect();
         let (copied, direct) = (Cell::new(0), Cell::new(0));
+        let (shared, fail) = (Cell::new(0), Cell::new(false));
         let file = |tail| {
             copied.set(0);
             direct.set(0);
@@ -134,6 +164,8 @@ fn resident_projection_skips_only_complete_rows_above_four_gib() {
                 tail,
                 copied: &copied,
                 direct: &direct,
+                shared: &shared,
+                fail: &fail,
                 caller: std::thread::current().id(),
             }
         };
@@ -188,6 +220,33 @@ fn resident_projection_skips_only_complete_rows_above_four_gib() {
                 assert_eq!(direct.get() + copied.get(), data.len());
                 if dim == 64 && batch == 5 {
                     assert_eq!(direct.get(), tail / stride * stride);
+                }
+                if r.rows == 43 && (4..=5).contains(&batch) {
+                    let mut scratch = [0f32; 256];
+                    let mut parallel = StreamWeights::open(
+                        file(tail),
+                        layout.size(),
+                        bytemuck::cast_slice_mut(&mut scratch),
+                    )
+                    .unwrap();
+                    if tail < data.len() {
+                        fail.set(true);
+                        assert_eq!(
+                            parallel.project_many(Tensor::Classifier, &x, &mut y, batch),
+                            Err(Error::ReadFailed)
+                        );
+                    }
+                    shared.set(0);
+                    copied.set(0);
+                    direct.set(0);
+                    y.fill(f32::NAN);
+                    parallel
+                        .project_many(Tensor::Classifier, &x, &mut y, batch)
+                        .unwrap();
+                    assert_eq!(shared.get() > 0, tail < data.len());
+                    assert_eq!(direct.get(), tail / stride * stride);
+                    assert_eq!(copied.get() + direct.get(), data.len());
+                    assert_eq!(bytemuck::cast_slice::<_, u32>(&y), expected);
                 }
             }
         }

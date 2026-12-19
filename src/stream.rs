@@ -338,6 +338,21 @@ pub trait ReadAt {
 
     fn read_at(&mut self, offset: u64, dest: &mut [u8]) -> Result<(), Error>;
 
+    /// Read the new tile, then project a disjoint part of the previous
+    /// tile on the caller while the worker finishes its part. Both jobs
+    /// borrow only the preceding tile, and must join before returning.
+    fn read_and_share(
+        &mut self,
+        offset: u64,
+        dest: &mut [u8],
+        remote: &mut (dyn FnMut() + Send),
+        local: &mut dyn FnMut(),
+    ) -> Result<(), Error> {
+        self.read_while(offset, dest, remote)?;
+        local();
+        Ok(())
+    }
+
     /// Split the caller's I/O buffer into two alternating weight tiles.
     /// Leave this disabled for synchronous readers and small transfers.
     fn overlap_reads(&self) -> bool {
@@ -669,6 +684,74 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         }
         Ok(first)
     }
+    // On a long W4 prompt the arithmetic can outlast the SD read.
+    // Assign whole rows to the caller so both tasks can work after the
+    // transfer, keeping every short reduction and its scale in order.
+    fn shared_prompt(
+        &mut self,
+        r: Region,
+        x: &[f32],
+        out: &mut [f32],
+        batch: usize,
+        pending: usize,
+        row_bytes: u64,
+    ) -> Result<bool, Error> {
+        let Storage::Stream { reader, buffer } = &mut self.storage else {
+            return Ok(false);
+        };
+        if !reader.overlap_reads() || row_bytes > (buffer.len() / 8) as u64 {
+            return Ok(false);
+        }
+        let stride = row_bytes as usize;
+        let capacity = buffer.len() / (2 * stride.next_multiple_of(4) + 4 * batch);
+        if capacity < 4 || pending <= 2 * capacity {
+            return Ok(false);
+        }
+        let (space, raw) = buffer.split_at_mut(capacity * stride.next_multiple_of(4) * 2);
+        let Ok(sums) = bytemuck::try_cast_slice_mut::<u8, f32>(&mut raw[..capacity * batch * 4])
+        else {
+            return Ok(false);
+        };
+        let (mut front, mut back) = space.split_at_mut(space.len() / 2);
+        reader.read_at(r.offset, &mut front[..capacity * stride])?;
+        let run = |weights: &[u8], results: &mut [f32]| {
+            for (w, y) in weights
+                .chunks_exact(stride)
+                .zip(results.chunks_exact_mut(batch))
+            {
+                let blocks = w.chunks_exact(18);
+                let inputs = x.chunks_exact(r.cols).map(|xs| xs.as_chunks::<32>().0);
+                y.fill(0.);
+                add_prompt_blocks(batch, blocks, Precision::W4, inputs, y.iter_mut());
+            }
+        };
+        for first in (0..pending).step_by(capacity) {
+            let rows = capacity.min(pending - first);
+            let after = first + rows;
+            let count = capacity.min(pending - after);
+            if count > 0 {
+                let split = rows - (rows + 2) / 4;
+                let (heavy, rest) = sums.split_at_mut(split * batch);
+                let (left, right) = front[..stride * rows].split_at(split * stride);
+                reader.read_and_share(
+                    r.offset + after as u64 * row_bytes,
+                    &mut back[..count * stride],
+                    &mut || run(left, heavy),
+                    &mut || run(right, rest),
+                )?;
+                core::mem::swap(&mut front, &mut back);
+            } else {
+                run(&front[..stride * rows], sums);
+            }
+            for (token, dst) in out.chunks_exact_mut(r.rows).enumerate() {
+                for (v, row) in dst[first..after].iter_mut().zip(sums.chunks_exact(batch)) {
+                    *v = row[token];
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn scheduled_bf16_rows(
         &mut self,
         r: Region,
@@ -1248,7 +1331,12 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
         } else {
             r.rows
         };
-        if pending == 0 {
+        if pending == 0
+            || (dtype == Precision::W4
+                && (4..=5).contains(&batch)
+                && r.cols.is_multiple_of(32)
+                && self.shared_prompt(r, x, out, batch, pending, row_bytes)?)
+        {
             return self.add_bias(t, out);
         }
         let nbytes = mul(pending as u64, row_bytes)?;
