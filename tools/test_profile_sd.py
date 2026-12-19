@@ -31,6 +31,37 @@ I (20) nomi: model output ready
 """
 
 
+class PhaseTraffic(unittest.TestCase):
+    def test_model_traffic_is_part_of_read_traffic(self):
+        log = UART.replace(
+            "phase=attention",
+            "phase=attention read_bytes=92 write_bytes=0 model_bytes=80 model_us=22",
+        ).replace(
+            "phase=feed_forward",
+            "phase=feed_forward read_bytes=20 write_bytes=6 model_bytes=20 model_us=10",
+        )
+        run = bench.measurement(log, "depth", 2)
+        old = bench.measurement(UART, "depth", 2)
+        for sample in (old, run):
+            sample.update(cores=2, round=1)
+        phase = next(profile.phase_rows(run, old))
+        self.assertEqual(phase["model_bytes"], 80)
+        self.assertEqual(phase["read_bytes"], 92)
+        self.assertEqual(phase["file_us"], 30)
+        self.assertIsNone(phase["delta_model_bytes"])
+        for before, after in [
+            ("model_bytes=80", "model_bytes=93"),
+            ("model_bytes=20", "model_bytes=19"),
+            ("model_us=10", "model_us=11"),
+            ("model_us=22", "model_us=21"),
+            ("read_bytes=92", "read_bytes=91"),
+            ("write_bytes=6 model_bytes", "write_bytes=7 model_bytes"),
+            ("write_bytes=6 model_bytes", "model_bytes"),
+        ]:
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                bench.measurement(log.replace(before, after), "depth", 2)
+
+
 class LatencyBudget(unittest.TestCase):
     def test_rate_rounds_up_and_allows_a_fixed_boot_on_the_boundary(self):
         self.assertEqual(latency.required_factor([100], [70], 60), 2.334)

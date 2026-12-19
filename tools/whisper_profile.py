@@ -86,6 +86,10 @@ def predictions(report, path):
         stages = run.get("stages", {})
         if stages.get("vocabulary", {}).get("visits") != count:
             raise ValueError("Whisper token count differs from vocabulary visits")
+        # One visit prepares the decoder. The prompt is processed as part
+        # of the first prediction, even when it contains several tokens.
+        if stages.get("decoder", {}).get("visits") != count + 1:
+            raise ValueError("Whisper decoder needs setup and one visit per prediction")
         for name in (*dense_macs(), "decoder", "vocabulary"):
             if stages.get(name, {}).get("elapsed_us", 0) <= 0:
                 raise ValueError(f"missing Whisper phase {name}")
@@ -138,3 +142,19 @@ def display(count, sample, baseline, control=None):
         f"{decode:.2f} ms decoder + {select:.2f} ms vocabulary "
         "(includes prompt processing, excludes audio projections)"
     )
+    if "model_bytes" in phases["decoder"]:
+        print(
+            "File callbacks within those times, per prediction (may overlap computation)"
+        )
+        print(
+            "Phase           Model B   Model ms   Other read B   Other read ms    Write B"
+        )
+        for name in ("decoder", "vocabulary"):
+            p = phases[name]
+            print(
+                f"{name:<12} {p['model_bytes'] / count:>10,.0f} "
+                f"{p['model_us'] / count / 1000:>10,.2f} "
+                f"{(p['read_bytes'] - p['model_bytes']) / count:>14,.0f} "
+                f"{(p['read_us'] - p['model_us']) / count / 1000:>15,.2f} "
+                f"{p['write_bytes'] / count:>10,.0f}"
+            )

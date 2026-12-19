@@ -45,16 +45,21 @@ typedef struct {
     const char *name;
     uint32_t visits;
     size_t peak;
-    int64_t elapsed, reading, writing;
+    int64_t elapsed, reading, writing, model_us;
+    uint64_t read_bytes, write_bytes, model_bytes;
 } phase_stats_t;
 static phase_stats_t phases[16], *current;
-static int64_t phase_start, phase_reads, phase_writes;
+static int64_t phase_start, phase_reads, phase_writes, phase_model_us;
+static uint64_t phase_read_bytes, phase_write_bytes, phase_model_bytes;
 
 static void end_phase(int64_t now) {
     int64_t read = 0, write = 0;
+    uint64_t read_bytes = 0, write_bytes = 0;
     for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {
         read += read_us[i];
         write += write_us[i];
+        read_bytes += reads[i];
+        write_bytes += writes[i];
     }
     if (current) {
         size_t peak = nomi_model_phase_peak();
@@ -62,10 +67,18 @@ static void end_phase(int64_t now) {
         current->elapsed += now - phase_start;
         current->reading += read - phase_reads;
         current->writing += write - phase_writes;
+        current->read_bytes += read_bytes - phase_read_bytes;
+        current->write_bytes += write_bytes - phase_write_bytes;
+        current->model_bytes += reads[0] - phase_model_bytes;
+        current->model_us += read_us[0] - phase_model_us;
     }
     phase_start = now;
     phase_reads = read;
     phase_writes = write;
+    phase_read_bytes = read_bytes;
+    phase_write_bytes = write_bytes;
+    phase_model_bytes = reads[0];
+    phase_model_us = read_us[0];
 }
 #endif
 
@@ -285,8 +298,10 @@ void app_main(void) {
     for (size_t i = 0; i < sizeof(phases) / sizeof(*phases) && phases[i].name; i++) {
         const phase_stats_t *p = &phases[i];
         ESP_LOGI(tag, "phase=%s visits=%" PRIu32 " elapsed_us=%" PRId64
-                 " read_us=%" PRId64 " write_us=%" PRId64 " peak_rust_heap=%zu",
-                 p->name, p->visits, p->elapsed, p->reading, p->writing, p->peak);
+                 " read_us=%" PRId64 " write_us=%" PRId64 " peak_rust_heap=%zu"
+                 " read_bytes=%" PRIu64 " write_bytes=%" PRIu64 " model_bytes=%" PRIu64 " model_us=%" PRId64,
+                 p->name, p->visits, p->elapsed, p->reading, p->writing, p->peak,
+                 p->read_bytes, p->write_bytes, p->model_bytes, p->model_us);
     }
 #endif
     uint32_t jobs = 0;

@@ -16,6 +16,7 @@ import image_reuse
 import profile_latency
 import whisper_profile
 from bench_model_sd import (
+    PHASE_IO,
     completed,
     fingerprint,
     load_capture,
@@ -249,7 +250,9 @@ def phase_rows(sample, other, paired=None):
             row[prefix + "file_us"] = io
             row[prefix + "outside_us"] = wall - io if phase else None
             row[prefix + "peak_rust_heap"] = phase.get("peak_rust_heap") if phase else None
-        for key in ("wall_us", "file_us", "outside_us", "peak_rust_heap"):
+            for key in PHASE_IO:
+                row[prefix + key] = phase.get(key) if phase else None
+        for key in ("wall_us", "file_us", "outside_us", "peak_rust_heap", *PHASE_IO):
             row["delta_" + key] = (
                 row[key] - row["baseline_" + key]
                 if row[key] is not None and row["baseline_" + key] is not None

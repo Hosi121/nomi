@@ -27,6 +27,33 @@ def counters(line):
     return values
 
 
+PHASE_IO = ("read_bytes", "write_bytes", "model_bytes", "model_us")
+
+
+def _check_phase_io(stages, files):
+    # The runner enters "input" before opening the archive. File zero is
+    # already included in phase reads. Require exact coverage on new logs.
+    for name, phase in stages.items():
+        if (
+            phase["model_bytes"] > phase["read_bytes"]
+            or phase["model_us"] > phase["read_us"]
+        ):
+            raise ValueError(f"model reads exceed phase reads in {name}")
+    for field, source in (
+        ("model_bytes", "read_bytes"),
+        ("model_us", "read_us"),
+        ("read_bytes", "read_bytes"),
+        ("write_bytes", "write_bytes"),
+        ("read_us", "read_us"),
+        ("write_us", "write_us"),
+    ):
+        total = sum(
+            f[source] for f in files if not field.startswith("model_") or f["file"] == 0
+        )
+        if sum(p[field] for p in stages.values()) != total:
+            raise ValueError(f"phase totals disagree with files for {field}")
+
+
 def validate_sample(sample):
     """Check the nested intervals and byte counters, including non-median boots."""
 
@@ -78,6 +105,10 @@ def validate_sample(sample):
             or phase["read_us"] + phase["write_us"] > phase["elapsed_us"]
         ):
             raise ValueError(f"inconsistent counters in phase {name}")
+    if any(key in p for p in stages.values() for key in PHASE_IO):
+        for phase in stages.values():
+            require(phase, " ".join(PHASE_IO))
+        _check_phase_io(stages, files)
     if any("peak_rust_heap" in p for p in stages.values()):
         for phase in stages.values():
             require(phase, "peak_rust_heap")

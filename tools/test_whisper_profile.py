@@ -71,6 +71,10 @@ class WhisperProfile(unittest.TestCase):
 
     def test_check_every_boot_and_require_complete_timings(self):
         later = self.report["samples"][1]["stages"]
+        later["decoder"]["visits"] = 2
+        with self.assertRaisesRegex(ValueError, "Whisper decoder"):
+            whisper.predictions(self.report, self.path)
+        later["decoder"]["visits"] = 3
         later["vocabulary"]["visits"] = 1
         with self.assertRaisesRegex(ValueError, "vocabulary visits"):
             whisper.predictions(self.report, self.path)
@@ -78,6 +82,21 @@ class WhisperProfile(unittest.TestCase):
         del later["encoder_mlp"]
         with self.assertRaisesRegex(ValueError, "encoder_mlp"):
             whisper.predictions(self.report, self.path)
+
+    def test_file_reads_are_disjoint_per_prediction(self):
+        sample = self.report["samples"][0]
+        for name in ("decoder", "vocabulary"):
+            sample["stages"][name].update(
+                read_us=2500,
+                model_us=2000,
+                read_bytes=400,
+                model_bytes=350,
+                write_bytes=10,
+            )
+        log = io.StringIO()
+        with redirect_stdout(log):
+            whisper.display(2, sample, None)
+        self.assertIn("decoder 175 1.00 25 0.25 5", " ".join(log.getvalue().split()))
 
     def test_compare_all_ffn_tiles_in_every_boot(self):
         self.assertFalse(whisper.verify_ffn(self.report))
@@ -138,4 +157,5 @@ class WhisperProfile(unittest.TestCase):
         self.store(struct.pack("<8sII", b"NWHOUT01", 224, 0) + bytes(224 * 4))
         for boot in self.report["samples"]:
             boot["stages"]["vocabulary"]["visits"] = 224
+            boot["stages"]["decoder"]["visits"] = 225
         self.assertEqual(whisper.predictions(self.report, self.path), 224)
