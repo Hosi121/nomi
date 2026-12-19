@@ -33,17 +33,36 @@ impl Linear {
         input: usize,
         output: usize,
     ) -> Result<Self, Error> {
-        let weights = archive.floats(io, &format!("{name}.weight"), input * output)?;
-        let biases = if name.ends_with(".key") {
-            vec![0.; output]
-        } else {
-            archive.floats(io, &format!("{name}.bias"), output)?
-        };
+        Self::load_rows(archive, io, name, input, output, 0..output)
+    }
+
+    /// Read a complete range of output channels, retaining the file's input order.
+    pub(super) fn load_rows(
+        archive: &Archive,
+        io: &mut impl ModelIo,
+        name: &str,
+        input: usize,
+        output: usize,
+        rows: core::ops::Range<usize>,
+    ) -> Result<Self, Error> {
+        if rows.is_empty() || rows.end > output {
+            return Err(Error::Shape);
+        }
+        let mut weights = vec![0.; input * rows.len()];
+        archive
+            .tensor(&format!("{name}.weight"), input * output)?
+            .read(io, input * rows.start, &mut weights)?;
+        let mut biases = vec![0.; rows.len()];
+        if !name.ends_with(".key") {
+            archive
+                .tensor(&format!("{name}.bias"), output)?
+                .read(io, rows.start, &mut biases)?;
+        }
         Ok(Self {
             weights,
             biases,
             input,
-            output,
+            output: rows.len(),
         })
     }
 
@@ -79,7 +98,7 @@ impl Linear {
         self.project_planes(source, rows, executor)
     }
 
-    fn project_planes(
+    pub(super) fn project_planes(
         &self,
         source: &[f32],
         rows: usize,
@@ -99,6 +118,23 @@ impl Linear {
             .run_scheduled(source, &mut y, executor)
             .map_err(|_| Error::Shape)?;
         Ok(y)
+    }
+
+    /// Add a channel-major projection directly to a token-major residual.
+    pub(super) fn add_to(
+        &self,
+        source: &[f32],
+        residual: &mut [f32],
+        executor: &dyn nomi::conv::PlaneExecutor,
+    ) -> Result<(), Error> {
+        let count = residual.len() / self.output;
+        let update = self.project_planes(source, count, executor)?;
+        for (c, plane) in update.chunks_exact(count).enumerate() {
+            for (row, &value) in residual.chunks_exact_mut(self.output).zip(plane) {
+                row[c] += value;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -152,19 +188,13 @@ pub fn mlp(
     let up = Linear::load(archive, io, &format!("{block}.mlp.0"), D, FF)?;
     let down = Linear::load(archive, io, &format!("{block}.mlp.2"), FF, D)?;
     for residual in x.chunks_mut(TRANSFORMER_TILE * D) {
-        let count = residual.len() / D;
         let mut activated = {
             let mut input = residual.to_vec();
             ln.apply(&mut input);
             up.run_planes(&input, io.planes())?
         };
         gelu(io, &mut activated);
-        let update = down.project_planes(&activated, count, io.planes())?;
-        for (c, plane) in update.chunks_exact(count).enumerate() {
-            for (row, &value) in residual.chunks_exact_mut(D).zip(plane) {
-                row[c] += value;
-            }
-        }
+        down.add_to(&activated, residual, io.planes())?;
     }
     Ok(())
 }

@@ -10,34 +10,23 @@ use crate::{
 
 const LAYER_BYTES: u64 = (POSITIONS * D * 4) as u64;
 
-fn project_heads(
+fn project_cross(
     archive: &Archive,
     io: &mut impl ModelIo,
     name: &str,
     source: &[f32],
-    norm: Option<&Norm>,
-    (file, base): (u32, u64),
-    stride: usize,
+    file: u32,
+    base: u64,
 ) -> Result<(), Error> {
     let projection = Linear::load(archive, io, name, D, D)?;
-    // Each feature becomes one contiguous plane on the card. The decoder
-    // can reread a head directly in the layout used by attention. This single
-    // projection buffer is released before encoder attention or the MLP.
-    let mut matrix = vec![0.; stride * D];
+    // Cross-attention reuses the same audio at every decode step.
+    let mut matrix = vec![0.; POSITIONS * D];
     for (t, rows) in source.chunks(TRANSFORMER_TILE * D).enumerate() {
-        let mut normalized;
-        let input = if let Some(norm) = norm {
-            normalized = rows.to_vec();
-            norm.apply(&mut normalized);
-            &normalized[..]
-        } else {
-            rows
-        };
-        let projected = projection.run_planes(input, io.planes())?;
+        let projected = projection.run_planes(rows, io.planes())?;
         let count = rows.len() / D;
         for (src, dst) in projected
             .chunks_exact(count)
-            .zip(matrix.chunks_exact_mut(stride))
+            .zip(matrix.chunks_exact_mut(POSITIONS))
         {
             dst[t * TRANSFORMER_TILE..][..count].copy_from_slice(src);
         }
@@ -88,49 +77,98 @@ pub(super) fn attend(
     Ok(out)
 }
 
+// Two heads fit beside the residual and the joined output on the 8 MiB plan.
+// Their K and V buffers together use about 1.5 MiB.
+const GROUP: usize = 2 * HEAD;
+
+fn project_group(
+    archive: &Archive,
+    io: &mut impl ModelIo,
+    block: &str,
+    first: usize,
+    source: &[f32],
+    norm: &Norm,
+    mut planes: [&mut [f32]; 3],
+) -> Result<(), Error> {
+    let mut load = |name: &str| {
+        Linear::load_rows(
+            archive,
+            io,
+            &format!("{block}.attn.{name}"),
+            D,
+            D,
+            first..first + GROUP,
+        )
+    };
+    let projections = [load("query")?, load("key")?, load("value")?];
+    for (t, rows) in source.chunks(TRANSFORMER_TILE * D).enumerate() {
+        let count = rows.len() / D;
+        let mut normalized = rows.to_vec();
+        norm.apply(&mut normalized);
+        let packed = transpose(&normalized, D);
+        for (projection, output) in projections.iter().zip(&mut planes) {
+            let stride = output.len() / GROUP;
+            let tile = projection.project_planes(&packed, count, io.planes())?;
+            for (src, dst) in tile
+                .chunks_exact(count)
+                .zip(output.chunks_exact_mut(stride))
+            {
+                dst[t * TRANSFORMER_TILE..][..count].copy_from_slice(src);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn encoder_attention(
     archive: &Archive,
     io: &mut impl ModelIo,
     block: &str,
     x: &mut [f32],
 ) -> Result<(), Error> {
+    use crate::head::KEY_STRIDE;
+    const { assert!(D.is_multiple_of(GROUP)) }
     io.phase(c"encoder_projections");
     let norm = Norm::load(archive, io, &format!("{block}.attn_ln"))?;
-    for (name, file, stride) in [
-        ("query", 3, POSITIONS),
-        ("key", 4, crate::head::KEY_STRIDE),
-        ("value", 5, POSITIONS),
-    ] {
-        project_heads(
-            archive,
-            io,
-            &format!("{block}.attn.{name}"),
-            x,
-            Some(&norm),
-            (file, 0),
-            stride,
-        )?;
-    }
-    io.phase(c"encoder_attention");
-    let mut all = vec![0.; POSITIONS * D];
-    for h in 0..HEADS {
-        let mut q = read_head(io, 3, 0, h, POSITIONS)?;
-        let k = read_head(io, 4, 0, h, crate::head::KEY_STRIDE)?;
-        let v = read_head(io, 5, 0, h, POSITIONS)?;
-        crate::head::run(&mut q, &k, &v, io.planes())?;
-        for (channel, plane) in q.chunks_exact(POSITIONS).enumerate() {
-            for (row, &val) in all.chunks_exact_mut(D).zip(plane) {
-                row[h * HEAD + channel] = val;
+    let mut joined = FeatureValues::zeros(POSITIONS * D)?;
+    {
+        let mut keys = FeatureValues::zeros(GROUP * KEY_STRIDE)?;
+        let mut values = FeatureValues::zeros(GROUP * POSITIONS)?;
+        // Attention overwrites Q in its final position. Recycle K and V for
+        // the next pair once both heads have finished.
+        for (group, queries) in joined.chunks_exact_mut(GROUP * POSITIONS).enumerate() {
+            project_group(
+                archive,
+                io,
+                block,
+                group * GROUP,
+                x,
+                &norm,
+                [queries, &mut keys, &mut values],
+            )?;
+            io.phase(c"encoder_attention");
+            for ((q, k), v) in queries
+                .chunks_exact_mut(HEAD * POSITIONS)
+                .zip(keys.chunks_exact(HEAD * KEY_STRIDE))
+                .zip(values.chunks_exact(HEAD * POSITIONS))
+            {
+                crate::head::run(q, k, v, io.planes())?;
             }
+            io.phase(c"encoder_projections");
         }
     }
-    io.phase(c"encoder_projections");
     let out = Linear::load(archive, io, &format!("{block}.attn.out"), D, D)?;
-    for (row, residual) in all
-        .chunks(TRANSFORMER_TILE * D)
-        .zip(x.chunks_mut(TRANSFORMER_TILE * D))
-    {
-        add(residual, &out.run(row, io.planes())?);
+    let mut tile = FeatureValues::zeros(TRANSFORMER_TILE * D)?;
+    for (t, residual) in x.chunks_mut(TRANSFORMER_TILE * D).enumerate() {
+        let count = residual.len() / D;
+        let packed = &mut tile[..residual.len()];
+        for (src, dst) in joined
+            .chunks_exact(POSITIONS)
+            .zip(packed.chunks_exact_mut(count))
+        {
+            dst.copy_from_slice(&src[t * TRANSFORMER_TILE..][..count]);
+        }
+        out.add_to(packed, residual, io.planes())?;
     }
     Ok(())
 }
@@ -151,18 +189,16 @@ pub fn encode(archive: &Archive, io: &mut impl ModelIo, mut x: Vec<f32>) -> Resu
     }
     io.phase(c"cross_projections");
     Norm::load(archive, io, "encoder.ln_post")?.apply(&mut x);
-    // The encoder Q/K/V files are no longer live. Reuse two of them for
-    // decoder cross-attention caches, including all 1500 audio positions.
+    // Keep all 1,500 audio positions for the decoder in feature-major order.
     for layer in 0..LAYERS {
         for (name, file) in [("key", 3), ("value", 4)] {
-            project_heads(
+            project_cross(
                 archive,
                 io,
                 &format!("decoder.blocks.{layer}.cross_attn.{name}"),
                 &x,
-                None,
-                (file, layer as u64 * LAYER_BYTES),
-                POSITIONS,
+                file,
+                layer as u64 * LAYER_BYTES,
             )?;
         }
     }
@@ -273,4 +309,63 @@ pub fn decoder_step(
     }
     Norm::load(archive, io, "decoder.ln")?.apply(&mut x);
     Ok(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{audio, test_io::Memory};
+
+    #[test]
+    #[ignore = "requires NOMI_WHISPER_MODEL and its companion input.bin"]
+    fn paired_encoder_heads_match_full_projections_without_scratch_files() {
+        let mut io = Memory::trained(true);
+        let archive = Archive::open(&mut io).unwrap();
+        let block = "encoder.blocks.0";
+        let mut x = audio::frontend(&archive, &mut io).unwrap();
+        let positions = archive
+            .floats(&mut io, "encoder.positional_embedding", POSITIONS * D)
+            .unwrap();
+        add(&mut x, &positions);
+        let mut normalized = x.clone();
+        Norm::load(&archive, &mut io, &format!("{block}.attn_ln"))
+            .unwrap()
+            .apply(&mut normalized);
+        let mut project = |name: &str| {
+            Linear::load(&archive, &mut io, &format!("{block}.attn.{name}"), D, D)
+                .unwrap()
+                .run_planes(&normalized, io.planes())
+                .unwrap()
+        };
+        let (queries, keys, values) = (project("query"), project("key"), project("value"));
+        let mut expected = x.clone();
+        let mut joined = vec![0.; POSITIONS * D];
+        for h in 0..HEADS {
+            let head = h * HEAD * POSITIONS..(h + 1) * HEAD * POSITIONS;
+            let result = attend(
+                &queries[head.clone()],
+                &keys[head.clone()],
+                &values[head],
+                io.planes(),
+            )
+            .unwrap();
+            for (c, plane) in result.chunks_exact(POSITIONS).enumerate() {
+                for (row, &v) in joined.chunks_exact_mut(D).zip(plane) {
+                    row[h * HEAD + c] = v;
+                }
+            }
+        }
+        let out = Linear::load(&archive, &mut io, &format!("{block}.attn.out"), D, D).unwrap();
+        add(&mut expected, &out.run(&joined, io.planes()).unwrap());
+        for file in &mut io.files[3..] {
+            file.clear();
+        }
+        encoder_attention(&archive, &mut io, block, &mut x).unwrap();
+        assert!(io.files[3..].iter().all(Vec::is_empty));
+        assert!(
+            x.iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 }

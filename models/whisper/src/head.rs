@@ -1,4 +1,4 @@
-//! Full 1,500-position encoder self-attention. The self-K spool supplies
+//! Full 1,500-position encoder self-attention. The key buffer supplies
 //! padding lanes for projection only; softmax sees exactly the recorded keys.
 use crate::{HEAD, POSITIONS};
 #[cfg(test)]
