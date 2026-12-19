@@ -2756,8 +2756,8 @@ nomi_key_upper:
     ret
     .size nomi_key_upper, .-nomi_key_upper
 
-// Max of eight signed 288-tap dots shifted once after the final MAC.
-// Use the same 36 groups of eight coefficients as the S3 kernel.
+// Max of eight signed 288- or 384-tap dots shifted once after the final MAC.
+// a3 counts the eight-coefficient groups after the first.
 
     .section .text.nomi_screen8, "ax", @progbits
     .p2align 2
@@ -2765,7 +2765,6 @@ nomi_key_upper:
     .type nomi_screen8, @function
 nomi_screen8:
     esp.zero.qacc
-    li a3, 35
     esp.vld.128.ip q5, a0, 16
     esp.vld.128.ip q6, a0, 16
     nomi_proj16_first esp, a1, a0
@@ -2785,7 +2784,6 @@ nomi_screen8:
     .type nomi_pack8, @function
 nomi_pack8:
     fmv.w.x f10,a3
-    li t1,288
 1:
     .irp i,0,1,2,3,4,5,6,7
         flw f\i,4*\i(a1)
@@ -2795,8 +2793,8 @@ nomi_pack8:
     .endr
     add a1,a1,a2
     addi a0,a0,16
-    addi t1,t1,-1
-    bnez t1,1b
+    addi a4,a4,-1
+    bnez a4,1b
     ret
     .size nomi_pack8, .-nomi_pack8
 
@@ -2810,7 +2808,6 @@ nomi_active8:
     .irp i,0,1,2,3,4,5,6,7
         fmv.w.x f\i,a4
     .endr
-    li t1,72
 1:
     .irp k,0,1,2,3
         flw f10,4*\k(a2)
@@ -2822,8 +2819,8 @@ nomi_active8:
         add a1,a1,a3
     .endr
     addi a2,a2,16
-    addi t1,t1,-1
-    bnez t1,1b
+    addi a5,a5,-1
+    bnez a5,1b
     .irp i,0,1,2,3,4,5,6,7
         fsw f\i,4*\i(a0)
     .endr

@@ -2454,7 +2454,6 @@ nomi_pack8:
     entry sp, 16
     wfr f8, a5
     addi a4, a4, -16
-    movi a6, 288
     loop a6, 1f
     ee.ldf.128.ip f3, f2, f1, f0, a3, 16
     ee.ldf.128.xp f7, f6, f5, f4, a3, a4
@@ -2473,7 +2472,7 @@ nomi_pack8:
 1:  retw
     .size nomi_pack8, .-nomi_pack8
 
-    // 36 groups of 8 taps, shifted once after the last MAC.
+    // a5 is the number of eight-coefficient groups after the first.
     .section .text.nomi_screen8, "ax", @progbits
     .p2align 2
     .global nomi_screen8
@@ -2482,7 +2481,7 @@ nomi_screen8:
     entry sp, 32
     mov.n a8, a4
     mov.n a4, a2
-    movi.n a7, 35
+    mov.n a7, a5
     ee.zero.qacc
     ee.vld.128.ip q5, a4, 16
     ee.vld.128.ip q6, a4, 16

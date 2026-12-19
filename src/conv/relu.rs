@@ -14,20 +14,20 @@ const PATCH_WORDS: usize = STRIP * TAPS / 2;
     all(feature = "esp32p4-fp", target_arch = "riscv32"),
     all(feature = "esp32s3-fp", target_arch = "xtensa")
 ))]
-use nomi_esp_kernels::relu as kernel;
+pub(super) use nomi_esp_kernels::relu as kernel;
 
 #[cfg(not(any(
     all(feature = "esp32p4-fp", target_arch = "riscv32"),
     all(feature = "esp32s3-fp", target_arch = "xtensa")
 )))]
-mod kernel {
+pub(super) mod kernel {
     use super::STRIP;
 
-    pub(super) fn truncate(x: f32) -> i16 {
+    pub(in crate::conv) fn truncate(x: f32) -> i16 {
         x as i16
     }
 
-    pub(super) fn pack8(dst: &mut [i16], src: &[f32], pitch: usize, scale: f32) {
+    pub(in crate::conv) fn pack8(dst: &mut [i16], src: &[f32], pitch: usize, scale: f32) {
         for (row, values) in dst.chunks_exact_mut(STRIP).zip(src.chunks(pitch)) {
             for (d, &v) in row.iter_mut().zip(values) {
                 *d = truncate(v * scale);
@@ -35,7 +35,7 @@ mod kernel {
         }
     }
 
-    pub(super) fn screen8(x: &[i16], weights: &[i16], shift: u32) -> i32 {
+    pub(in crate::conv) fn screen8(x: &[i16], weights: &[i16], shift: u32) -> i32 {
         let mut dots = [0i64; STRIP];
         for (row, &w) in x.chunks_exact(STRIP).zip(weights) {
             for (acc, &v) in dots.iter_mut().zip(row) {
@@ -45,7 +45,13 @@ mod kernel {
         (dots.into_iter().max().unwrap() >> shift) as i32
     }
 
-    pub(super) fn project8(dst: &mut [f32], src: &[f32], weights: &[f32], pitch: usize, bias: f32) {
+    pub(in crate::conv) fn project8(
+        dst: &mut [f32],
+        src: &[f32],
+        weights: &[f32],
+        pitch: usize,
+        bias: f32,
+    ) {
         dst.fill(bias);
         for (row, &w) in src.chunks(pitch).zip(weights) {
             for (acc, &v) in dst.iter_mut().zip(row) {
@@ -69,13 +75,13 @@ pub struct ReluBand<'a> {
     scaled_bias: [f32; CHANNELS],
 }
 
-fn power(exponent: i32) -> f32 {
+pub(super) fn power(exponent: i32) -> f32 {
     f32::from_bits(((exponent + 127) as u32) << 23)
 }
 
 // Cap the range so neither the scale nor the error bound can overflow.
 // A NaN or infinity has exponent 128, so no nonfinite value passes.
-fn magnitude(values: &[f32]) -> u32 {
+pub(super) fn magnitude(values: &[f32]) -> u32 {
     values
         .iter()
         .map(|x| x.to_bits() & 0x7fff_ffff)

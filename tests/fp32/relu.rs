@@ -5,8 +5,15 @@ use nomi_esp_kernels::relu::{pack8, project8, screen8, truncate};
 
 #[inline(never)]
 pub(super) fn run() -> usize {
-    const N: usize = 288;
-    let mut x = Aligned([0i16; N * 8]);
+    check_length::<288, { 288 * 8 }>()
+        + check_length::<384, { 384 * 8 }>()
+        + packed::<288, { 288 * 8 }>()
+        + packed::<384, { 384 * 8 }>()
+}
+
+#[inline(never)]
+fn check_length<const N: usize, const T: usize>() -> usize {
+    let mut x = Aligned([0i16; T]);
     let mut w = Aligned([0i16; N]);
     let mut cases = 0;
     for sign in [-1i16, 1] {
@@ -46,7 +53,7 @@ pub(super) fn run() -> usize {
             }
         }
     }
-    cases + packed()
+    cases
 }
 
 fn check_screen(case: usize, x: &[i16], w: &[i16], shift: u32) {
@@ -70,11 +77,11 @@ fn check_screen(case: usize, x: &[i16], w: &[i16], shift: u32) {
 }
 
 #[inline(never)]
-fn packed() -> usize {
-    let mut src = Aligned([0f32; 288 * 12]);
-    let mut q = Aligned([0i16; 288 * 8]);
+fn packed<const N: usize, const T: usize>() -> usize {
+    let mut src = Aligned([0f32; 384 * 12]);
+    let mut q = Aligned([0i16; T]);
     let mut out = Aligned([f32::NAN; 12]);
-    let mut weights = [0f32; 288];
+    let mut weights = [0f32; N];
     for (i, v) in src.0.iter_mut().enumerate() {
         *v = ((i * 349 % 65535) as f32 - 32767.9375) / 64.;
     }
