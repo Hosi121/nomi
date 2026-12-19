@@ -122,31 +122,27 @@ With 512×512 RGB input, SmolVLM produced the same 121-byte result on both chips
 
 The SD benchmarks below stream weights from `/sd/MODEL.LM` through an 8 KiB internal SRAM buffer. PSRAM holds the KV cache and working tensors. With weight caching off, SmolLM2 W4 reads about 75.8 MB per token after the prompt. [Weight placement and caching options (日本語)](docs/llm-profile.ja.md#重みを置く場所)
 
-With the weight cache enabled, both cores now use complete rows directly from PSRAM. On TinyStories 15M, five-token inference fell by **36.9% on S3 and 37.3% on P4** for W4. The two builds used the same cache limit on each chip. Only P4 held the full model. All 24 ESP-EMU boots across W4 and W8 matched all 160,000 host logits per boot.
+Sharing W4 prompt rows between the reader and the second core reduced **time to first token by 21.5% on S3 and 12.5% on P4** for SmolLM2-135M-Instruct with the weight cache off. Both builds used the same five-token prompt, two cores, FP32 KV and the same cache limit per row below.
 
-| Cached TinyStories 15M | Cache limit | W4, five tokens | W8, five tokens |
+| SmolLM2 W4 | Weight cache | First token | Later token, new build | Five tokens |
+| --- | ---: | ---: | ---: | ---: |
+| S3 | 0 MiB | 18.300 → 14.357 s | 9.875 s | 57.759 → 53.845 s |
+| S3 | 6 MiB | 18.325 → 14.785 s | 9.362 s | 55.756 → 52.216 s |
+| P4 rev3 | 0 MiB | 7.751 → 6.779 s | 5.587 s | 30.100 → 29.108 s |
+| P4 rev3 | 24 MiB | 8.010 → 7.510 s | 4.222 s | 24.881 → 24.381 s |
+
+Each row compares three alternating boots per build on ESP-EMU. All 24 boots matched all 245,760 host logits. The first token includes setup. Five-token inference includes loading the weight cache and excludes setup and logit checks. With the cache off, S3 took 0.10% longer per later token. [Full W4 comparison from `1c3f57f` to `84e96cc` (日本語)](docs/llm-profile.ja.md#w4-のプロンプト処理を分担する)
+
+#### TinyStories 15M
+
+With weight caching off, the same change cut five-token W4 inference from 5.858 to 5.648 s on S3 and 3.184 to 3.164 s on P4. With caching on, first-token time was unchanged on both chips. All 24 boots matched all 160,000 host logits.
+
+An earlier change let both cores use complete rows directly from PSRAM. At fixed cache limits, W4 inference fell by **36.9% on S3 and 37.3% on P4**. Only P4 held the full model. [W4 and W8 at fixed cache limits (日本語)](docs/llm-profile.ja.md#psram-上の射影行を直接使う)
+
+| Chip | Cache limit | W4, five tokens | W8, five tokens |
 | --- | ---: | ---: | ---: |
 | S3 | 6 MiB | 6.350 → 4.005 s | 8.910 → 7.745 s |
 | P4 rev3 | 24 MiB | 2.468 → 1.548 s | 2.866 → 2.025 s |
-
-With the same cache limits, SmolLM2-135M W4 still read 69.5 MB per subsequent token on S3 and 50.6 MB on P4. Five-token inference fell from **58.850 to 55.756 s on S3** and **27.881 to 24.881 s on P4**. All 12 boots matched 245,760 host logits each.
-
-Medians include loading the cache from SD. Both revisions used two cores, FP32 KV and a five-token prompt. [Compare `7947c43` and `1c3f57f` with the same cache (日本語)](docs/llm-profile.ja.md#psram-上の射影行を直接使う)
-
-#### SD streaming with weight caching off
-
-TinyStories 15M used a five-token prompt, two cores, FP32 KV and no weight cache. Sharing weight expansion and normalization reads across the prompt, tuning SD buffering and reusing projection buffers cut median inference time for five generated tokens by **30.67–32.04%** across W4 and W8. All 24 ESP-EMU boots in the comparison matched all 160,000 host logits per boot.
-
-On SmolLM2-135M-Instruct the earlier changes to weight expansion, attention and SD buffering cut inference time by **29.8% on S3 and 31.8% on P4** for W4 and **28.5% and 32.5%** for W8. Each of the 24 boots matched all 245,760 host logits. Both comparisons started at `59ab880` with a fixed SD image per model and weight format. TinyStories ended at `b2ff441` and SmolLM2 at `d4ee632`.
-
-| W4 from SD | Chip | First token | Per later token | Five tokens |
-| --- | --- | ---: | ---: | ---: |
-| TinyStories 15M | S3 | 2.668 → 1.611 s | 1.504 → 1.075 s | 8.674 → 5.910 s |
-| TinyStories 15M | P4 rev3 | 1.221 → 0.742 s | 0.848 → 0.613 s | 4.592 → 3.184 s |
-| SmolLM2-135M | S3 | 33.224 → 20.446 s | 13.093 → 9.905 s | 85.570 → 60.051 s |
-| SmolLM2-135M | P4 rev3 | 13.693 → 7.604 s | 7.503 → 5.582 s | 43.853 → 29.916 s |
-
-First-token latency includes setup. The later-token column gives the median for steps 2–5. Five-token inference excludes setup and verification. [W4 and W8 timings, memory cost and separate decoder attention measurements (日本語)](docs/llm-profile.ja.md#tinystories-15m-の短いプロンプト)
 
 #### Other language model configurations
 
