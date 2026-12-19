@@ -29,7 +29,6 @@ const TEXT_CTX: usize = 448;
 const MAX_TOKENS: usize = TEXT_CTX / 2;
 const MAX_PREFIX: usize = 4;
 const MAX_STEPS: usize = MAX_TOKENS + MAX_PREFIX;
-const TILE: usize = 16;
 // Keep each projected row on the register kernel. Sixty tokens
 // divide the audio context exactly and fill ten P4 six-position strips.
 const TRANSFORMER_TILE: usize = if nomi::conv::pointwise_row_group(D, 60) == 4 {
