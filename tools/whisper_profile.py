@@ -17,6 +17,57 @@ def dense_macs():
     }
 
 
+def verify_ffn(report):
+    """Identify runs comparing the ordered and optimized FFN on every tile."""
+    if report["model"] != "whisper":
+        return False
+    timings = ("ffn_dense_up", "ffn_up", "ffn_dense_down", "ffn_down")
+    enabled = False
+    tiles = set()
+    for sample in report["samples"]:
+        stages = sample.get("stages", {})
+        count = stages.get("ffn_up", {}).get("visits", 0)
+        tiles.add(count)
+        if not any(name in stages for name in (*timings, "ffn_verify")):
+            continue
+        enabled = True
+        if count not in range(4, 4 * 1500 + 1, 4):
+            raise ValueError("invalid Whisper FFN tile count")
+        # The encoder enters each block once, then returns to it after
+        # checking each tile. Check both the entry and the return markers.
+        if stages.get("encoder_mlp", {}).get("visits") != count + 4:
+            raise ValueError("incomplete Whisper comparison at encoder_mlp")
+        for name in (*timings, "ffn_verify"):
+            stage = stages.get(name, {})
+            expected = count * (2 if name == "ffn_verify" else 1)
+            if stage.get("visits") != expected or stage.get("elapsed_us", 0) <= 0:
+                raise ValueError(f"incomplete Whisper comparison at {name}")
+            if stage.get("read_us") or stage.get("write_us"):
+                raise ValueError(f"unexpected Whisper I/O at {name}")
+    if enabled and len(tiles) != 1:
+        raise ValueError("inconsistent Whisper FFN tile counts across boots")
+    return enabled
+
+
+def show_ffn(sample):
+    stages = sample["stages"]
+    print(
+        f"Whisper FFN verification, {stages['ffn_up']['visits']} tiles per boot. "
+        "Compared 9,216,000 GELU and 2,304,000 residual FP32 bit patterns."
+    )
+    print("Projection           Dense ms    Trial ms    Change")
+    saved = 0
+    for label, suffix in (("Up and GELU", "up"), ("Down and add", "down")):
+        dense = stages[f"ffn_dense_{suffix}"]["elapsed_us"]
+        trial = stages[f"ffn_{suffix}"]["elapsed_us"]
+        saved += dense - trial
+        print(
+            f"{label:<20} {dense / 1000:>8,.2f} {trial / 1000:>11,.2f} "
+            f"{trial / dense - 1:>+9.2%}"
+        )
+    print(f"FFN time saved in this boot {saved / 1e6:+.3f} s, excluding comparisons.")
+
+
 def predictions(report, path):
     if report["model"] != "whisper":
         raise ValueError("expected a Whisper capture")
@@ -42,6 +93,9 @@ def predictions(report, path):
 
 
 def display(count, sample, baseline, control=None):
+    if "ffn_verify" in sample["stages"]:
+        show_ffn(sample)
+        return
     work = dense_macs()
     pairs = sum(work.values())
     phases = sample["stages"]
@@ -67,7 +121,7 @@ def display(count, sample, baseline, control=None):
         )
     print(
         "Phase times include normalization, activation and I/O where applicable. "
-        "MACs count matrix products only."
+        "Dense MACs include skipped products and exclude non-matrix operations."
     )
     if control:
         clock, rates = control

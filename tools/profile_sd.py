@@ -804,6 +804,11 @@ def main():
                 "a regression limit needs --baseline or a raw depth-replay capture"
             )
         baseline = load(args.baseline) if args.baseline else None
+        verification = whisper_profile.verify_ffn(report)
+        if baseline and verification != whisper_profile.verify_ffn(baseline):
+            raise ValueError("cannot compare Whisper verification with ordinary inference")
+        if verification:
+            print("Whisper verification build. Elapsed time includes a second FFN and bitwise comparisons.")
         session = (
             load_session(args.image_reuse, report, args.cores)
             if args.image_reuse

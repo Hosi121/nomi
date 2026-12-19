@@ -79,6 +79,41 @@ class WhisperProfile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "encoder_mlp"):
             whisper.predictions(self.report, self.path)
 
+    def test_compare_all_ffn_tiles_in_every_boot(self):
+        self.assertFalse(whisper.verify_ffn(self.report))
+        for sample in self.report["samples"]:
+            sample["stages"]["encoder_mlp"]["visits"] = 156
+            for name in ("up", "down", "dense_up", "dense_down", "verify"):
+                sample["stages"]["ffn_" + name] = {
+                    "visits": 304 if name == "verify" else 152,
+                    "elapsed_us": 200_000 if name.startswith("dense") else 150_000,
+                }
+        self.assertTrue(whisper.verify_ffn(self.report))
+        log = io.StringIO()
+        with redirect_stdout(log):
+            whisper.display(2, self.report["samples"][0], None)
+        text = log.getvalue()
+        self.assertIn("9,216,000 GELU", text)
+        self.assertIn("2,304,000 residual", text)
+        self.assertIn("-25.00%", text)
+        self.assertNotIn("MMAC/s", text)
+        self.assertIn("+0.100 s", text)
+        stages = self.report["samples"][1]["stages"]
+        stages["encoder_mlp"]["visits"] -= 1
+        with self.assertRaisesRegex(ValueError, "encoder_mlp"):
+            whisper.verify_ffn(self.report)
+        stages["encoder_mlp"]["visits"] += 1
+        stages["ffn_verify"]["visits"] -= 1
+        with self.assertRaisesRegex(ValueError, "ffn_verify"):
+            whisper.verify_ffn(self.report)
+        stages["ffn_verify"]["visits"] += 1
+        stages["ffn_down"]["read_us"] = 1
+        with self.assertRaisesRegex(ValueError, "I/O at ffn_down"):
+            whisper.verify_ffn(self.report)
+        self.report["samples"][1]["stages"] = {}
+        with self.assertRaisesRegex(ValueError, "across boots"):
+            whisper.verify_ffn(self.report)
+
     def test_invalid_outputs_and_model(self):
         self.output.write_bytes(self.payload)
         with self.assertRaisesRegex(ValueError, "match"):
