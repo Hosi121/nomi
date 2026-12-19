@@ -177,6 +177,10 @@ python3 models/vilt/compare.py "$d/reference.bin" "$d/output.bin"
 
 The default request uses a 256×256 cat photograph. Supply `--image` and `--question` for your own input. Image sides range from 64 to 512 in steps of 64. The prompt, including image tokens, plus the generation limit must fit 112 tokens.
 
+The decoder processes the entire prompt in one pass through the language layers. For requests that allow more than one generated token, it can reuse the last weight rows between tokens. It reserves the first 8 MiB of the planning budget for the model and runtime. It can use up to 24 MiB of the remaining budget to cache language weights as it reads them. If the allocation cannot fit, reads continue from the model file. This weight cache lasts for one request. The separate `cache.bin` stores image features across requests.
+
+Use `--psram-mib 8` on the host or `-D NOMI_MODEL_PLAN_MIB=8` when building the SD example to leave the weight cache off. Use `--psram-mib 32` on the host to exercise the full weight cache. The SD firmware uses detected PSRAM by default.
+
 ```sh
 python3 -m pip install torch==2.10.0 transformers==5.2.0 safetensors pillow numpy scikit-image==0.26.0
 d=target/smolvlm-cat
