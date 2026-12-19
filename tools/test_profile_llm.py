@@ -62,6 +62,23 @@ class LlmProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected worker"):
             profile.sample(self.log, self.settings, "baseline")
 
+    def test_breakdown_uses_all_steps_and_excludes_setup_and_checks(self):
+        a = profile.sample(self.log, self.settings, "candidate")
+        b = deepcopy(a)
+        b["steps"][1].update(elapsed_us=800, read_us=600, model_bytes=4200)
+        means = dict(profile.step_breakdown([a, b]))
+        first, later = means["first step"], means["decode/token"]
+        self.assertEqual(first["elapsed_us"], 900)
+        self.assertEqual(first["model_bytes"], 4200)
+        self.assertEqual(later["elapsed_us"], 700)
+        self.assertEqual(later["read_us"], 470)
+        self.assertAlmostEqual(later["read_pct"], 47000 / 700)
+        self.assertEqual(later["model_bytes"], 4122)
+        self.assertEqual(later["yield_us"] + later["other_us"], 230)
+        for step in a["steps"][1:]:
+            step.update(read_us=0, other_us=step["elapsed_us"] - step["yield_us"], reads=0, model_bytes=0)
+        self.assertEqual(dict(profile.step_breakdown([a]))["decode/token"]["read_pct"], 0)
+
     def test_rejects_tolerated_rounding_and_inconsistent_or_failed_boot(self):
         for old, new in [
             ("bit_differences=0", "bit_differences=1"),
@@ -205,6 +222,7 @@ class LlmProfileTest(unittest.TestCase):
             resume_from=None,
             expect_saved_bytes=profile.NO_SAVINGS,
             csv=self.folder / "steps.csv",
+            breakdown=True,
             min_worker_stack_bytes=512,
             max_regression_pct=0,
         )
@@ -228,8 +246,10 @@ class LlmProfileTest(unittest.TestCase):
         stored = json.loads((args.folder / "summary.json").read_text())
         self.assertEqual(report, profile.audit(args.folder))
         self.assertEqual(report, stored)
-        with redirect_stdout(io.StringIO()):
+        with redirect_stdout(io.StringIO()) as output:
             profile.display(report, args)
+            self.assertIn("decode/token", output.getvalue())
+            self.assertIn("PSRAM peak <= 88,608 B", output.getvalue())
             args.csv = None
             args.min_worker_stack_bytes = 801
             with self.assertRaisesRegex(ValueError, "stack"):

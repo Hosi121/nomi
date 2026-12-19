@@ -99,7 +99,7 @@ for rev in 59ab880 d4ee632; do
 done
 python3 tools/profile_llm.py run "$b/$chip-59ab880" "$b/$chip-d4ee632" "$b/$chip-result" \
   --sd "$b/sd.img" --rounds 3 --timeout 43200 --csv "$b/$chip-steps.csv"
-python3 tools/profile_llm.py recheck "$b/$chip-result" --max-regression-pct 0
+python3 tools/profile_llm.py recheck "$b/$chip-result" --breakdown --max-regression-pct 0
 ```
 
 ### 正規化の重みと作業領域を共有した結果
@@ -193,7 +193,7 @@ for mode in serial pipeline; do
 done
 python3 tools/profile_llm.py run "$b/$chip-serial" "$b/$chip-pipeline" "$b/$chip-result" \
   --sd "$b/sd.img" --rounds 3 --timeout 43200 --csv "$b/$chip-steps.csv"
-python3 tools/profile_llm.py recheck "$b/$chip-result" --max-regression-pct 0
+python3 tools/profile_llm.py recheck "$b/$chip-result" --breakdown --max-regression-pct 0
 ```
 
 `run` は新しい出力先を使う。各起動の UART、ファーム、SDK 設定、比較条件のハッシュを残し、`summary.json` に全試行を保存する。`recheck` は保存したログから集計を再構築する。SD イメージやエミュレータ本体は保存しない。計測後に差し替わっていないか確認するときは、手元のファイルの SHA-256 を `manifest.json` と照合する。
@@ -211,6 +211,18 @@ python3 tools/profile_llm.py run "$b/$chip-serial" "$b/$chip-pipeline" "$b/$chip
 SD、エミュレータ、ファーム、SDK 設定、起動回数を照合し、先頭から連続して完了した起動の UART を再検査して取り込む。未完の起動は最初からやり直す。完了記録の欠落、出力不一致、ウォッチドッグの発火があれば中止する。元のディレクトリは変更しない。
 
 比較で許す SDK 設定の差は `CONFIG_NOMI_DUAL_CORE` のみ。ワーカーの空きスタックの下限は既定で 512 B。`--max-regression-pct 0` は 3 指標のどれか 1 つでも遅くなれば失敗する。生成中にウォッチドッグが発火した試行、トークン列が違う試行は採用しない。既定では全起動でメモリの割り当て量とステップごとのモデル読み出し量も揃える。
+
+### SD 読み出しの影響を調べる
+
+`run` と `recheck` に `--breakdown` を付けると、初回の計算（`first step`）と後続の 1 トークン（`decode/token`）を分けて、SD から読んだ重みのバイト数、読み出し回数、時間の内訳を表示する。過去の記録にも使える。重みの常駐量と、起動後の PSRAM 使用量の上限も確認できる。
+
+| 表示 | 集計範囲 |
+| --- | --- |
+| `read` | モデルファイルの読み出し中に経過した時間。別コアの計算と重なる部分を含む |
+| `yield` | ウォッチドッグ対策で呼び出し側が待機した時間 |
+| `other` | ステップの経過時間から上の 2 項目を引いた残り。計算やワーカーとの同期を含む |
+
+各時間は該当する全ステップの算術平均で、`read` の割合は読み出し時間の合計をステップ時間の合計で割る。初回には重みキャッシュの準備を含め、推論開始前のセットアップと参照ロジットの検査は除く。回帰判定には従来どおり `first`（セットアップ込み）、`decode`、`inference` の起動ごとの値から求めた中央値を使う。
 
 ### 省いた読み出し量と作業領域を検証する
 

@@ -296,6 +296,34 @@ def compare_captures(earlier, later, savings=NO_SAVINGS):
     return report
 
 
+def step_breakdown(runs):
+    """Average additive counters over boots, separately for first and later tokens."""
+    for phase, span in (("first step", slice(1)), ("decode/token", slice(1, None))):
+        steps = [step for boot in runs for step in boot["steps"][span]]
+        totals = {
+            key: sum(step[key] for step in steps)
+            for key in ("model_bytes", "reads", "elapsed_us", "read_us", "yield_us", "other_us")
+        }
+        yield phase, {
+            **{key: total / len(steps) for key, total in totals.items()},
+            "read_pct": 100 * totals["read_us"] / totals["elapsed_us"],
+        }
+
+
+def display_breakdown(groups):
+    print("Step means excluding setup and logit checks. Storage reads can overlap worker compute.")
+    for name, runs in groups.items():
+        psram = max(boot["psram_upper_bytes"] for boot in runs)
+        print(f"{name}  resident {runs[0]['resident_bytes']:,} B  PSRAM peak <= {psram:,} B")
+        for phase, row in step_breakdown(runs):
+            print(
+                f"  {phase:12}  {row['elapsed_us'] / 1e6:.6f} s"
+                f"  read {row['read_us'] / 1e6:.6f} s ({row['read_pct']:.1f}%)"
+                f"  yield {row['yield_us'] / 1e6:.6f} s  other {row['other_us'] / 1e6:.6f} s"
+                f"  {row['model_bytes']:,.1f} B in {row['reads']:,.1f} reads"
+            )
+
+
 def display(report, args):
     if "firmware" in report:
         print("Separate captures, compared firmware SHA-256")
@@ -319,6 +347,8 @@ def display(report, args):
             f"{key[:-3]}  {row['baseline'] / 1e6:.6f} -> {row['candidate'] / 1e6:.6f} s"
             f"  {row['speedup']:.3f}x  {row['change_pct']:+.2f}%"
         )
+    if args.breakdown:
+        display_breakdown(report["runs"])
     if args.csv:
         with args.csv.open("x", newline="") as file:
             writer = None
@@ -464,6 +494,8 @@ def main():
     for parser in (run, recheck):
         parser.add_argument("folder", type=Path)
         parser.add_argument("--csv", type=Path, help="new file for each boot's individual steps")
+        parser.add_argument("--breakdown", action="store_true",
+                            help="show mean storage, yield and remaining time per first and later token")
         parser.add_argument("--min-worker-stack-bytes", type=int, default=512)
         parser.add_argument("--max-regression-pct", type=float, help="limit for each latency median")
     args = p.parse_args()
