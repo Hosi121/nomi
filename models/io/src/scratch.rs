@@ -98,6 +98,15 @@ impl<I: ModelIo, const N: usize> ModelIo for Scratch<'_, I, N> {
         self.read(file, offset, out)
     }
 
+    fn read_model_stream(
+        &mut self,
+        offset: u64,
+        out: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        self.io.read_model_stream(offset, out, consume)
+    }
+
     fn write(&mut self, file: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
         let Some((bytes, limit)) = self.resident(file) else {
             return self.io.write(file, offset, data);
@@ -153,6 +162,15 @@ mod tests {
             consume();
             self.read(file, offset, out)
         }
+        fn read_model_stream(
+            &mut self,
+            offset: u64,
+            out: &mut [u8],
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<(), Error> {
+            self.phase = c"stream";
+            self.read_while(0, offset, out, consume)
+        }
         fn write(&mut self, file: u32, _: u64, _: &[u8]) -> Result<(), Error> {
             self.file = file;
             Ok(())
@@ -179,6 +197,12 @@ mod tests {
             Err(Error::Io)
         );
         assert_eq!(done, 3);
+        assert_eq!(io.io.file, 0);
+        io.read_model_stream(19, &mut out, &mut || done += 1)
+            .unwrap();
+        assert_eq!(out, [19]);
+        assert_eq!(done, 4);
+        assert_eq!(source.phase, c"stream");
         assert_eq!(source.file, 0);
     }
 

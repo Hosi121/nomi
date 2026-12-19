@@ -68,6 +68,8 @@ Use the same adapter name in `-D NOMI_MODELS=...` and the first argument to the 
 | `whisper` | `target/whisper-ja` | Japanese transcription |
 | `vilt` | `target/vilt-batch` | Two questions on one image |
 
+For a [Whisper decoder replay](../../docs/profile-sd.ja.md#whisper-のデコーダーを同じ音声特徴量で比較する), use `NOMI_MODELS=whisper-replay` and the `whisper-replay` adapter. This profiling build takes saved FP32 encoder features as input. Use `whisper` with PCM audio for end-to-end measurements.
+
 The optional [attention replay](../../docs/profile-sd.ja.md#先頭ヘッドで配置を選ぶ) uses `NOMI_MODELS=attention` and a separate `target/attention` directory. It compares eight layouts for the first Depth encoder head and returns the compact FP32 head output. Keep the original depth map in `target/depth`.
 
 Use [`NOMI_MODELS=depth-replay`](../../docs/profile-sd.ja.md#depth-の中間値で比較する) to compare GELU and the final 3×3 convolution with ReLU against their references on recorded activations. The host recorder checks the original depth map before exporting the samples to a new directory.

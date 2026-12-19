@@ -139,6 +139,21 @@ fn read_row(
     Ok(())
 }
 
+// Each lane accumulates one token in the original feature order.
+// Keep the compute tile small enough to overlap a sequential SD read.
+fn add_column<const LANES: usize>(sums: &mut [f32], plane: &[u8], table: &[f32; 256]) {
+    let (words, tail) = sums.as_chunks_mut::<LANES>();
+    let (ids, rest) = plane.as_chunks::<LANES>();
+    for (group, prefixes) in words.iter_mut().zip(ids) {
+        for (sum, &prefix) in group.iter_mut().zip(prefixes) {
+            *sum += table[prefix as usize];
+        }
+    }
+    for (sum, &prefix) in tail.iter_mut().zip(rest) {
+        *sum += table[prefix as usize];
+    }
+}
+
 fn select_split(
     io: &mut impl ModelIo,
     start: u64,
@@ -156,9 +171,20 @@ fn select_split(
     }
     // File reads stay on the caller. Only the ordered sums for the previous
     // tile are sent to the worker. Exact candidates are still visited by ID.
-    let mut high = vec![0; BATCH * D];
-    let mut next = vec![0; BATCH * D];
-    io.read(0, start, &mut high[..vocab.min(BATCH) * D])?;
+    // A whole vocabulary tile occupies 96 sectors. Carry the next
+    // tile's prefix with the current one, keeping every intermediate
+    // transfer sector aligned without changing the packed archive.
+    // Serial reads keep the archive boundaries and need no prefix copy.
+    const { assert!((BATCH * D).is_multiple_of(512)) }
+    let extra = if io.overlap_reads() {
+        start.wrapping_neg() as usize & 511
+    } else {
+        0
+    };
+    let end = |row: usize| (row * D + extra).min(vocab * D);
+    let mut high = vec![0; BATCH * D + extra];
+    let mut next = vec![0; BATCH * D + extra];
+    io.read(0, start, &mut high[..end(BATCH)])?;
     let mut bounds = [0.; BATCH];
     let mut weight = vec![0.; D];
     for base in (0..vocab).step_by(BATCH) {
@@ -167,18 +193,20 @@ fn select_split(
         let sums = &mut bounds[..rows];
         let mut accumulate = || {
             sums.fill(0.);
-            for (plane, table) in tile.chunks_exact(rows).zip(products.chunks_exact(256)) {
-                for (sum, &prefix) in sums.iter_mut().zip(plane) {
-                    *sum += table[prefix as usize];
-                }
+            const LANES: usize = if cfg!(target_arch = "xtensa") { 8 } else { 2 };
+            for (plane, table) in tile.chunks_exact(rows).zip(products.as_chunks::<256>().0) {
+                add_column::<LANES>(sums, plane, table);
             }
         };
         let after = base + rows;
-        if after < vocab {
-            io.read_while(
-                0,
-                start + (after * D) as u64,
-                &mut next[..BATCH.min(vocab - after) * D],
+        let at = end(after);
+        let carry = at - after * D;
+        next[..carry].copy_from_slice(&high[tile.len()..][..carry]);
+        let limit = end(after + BATCH);
+        if at < limit {
+            io.read_model_stream(
+                start + at as u64,
+                &mut next[carry..carry + limit - at],
                 &mut accumulate,
             )?;
         } else {
@@ -229,8 +257,11 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
-    struct Memory(Vec<u8>);
+    struct Memory(Vec<u8>, bool);
     impl ModelIo for Memory {
+        fn overlap_reads(&self) -> bool {
+            self.1
+        }
         fn len(&mut self, _: u32) -> Result<u64, Error> {
             Ok(self.0.len() as u64)
         }
@@ -238,8 +269,71 @@ mod tests {
             out.copy_from_slice(&self.0[offset as usize..][..out.len()]);
             Ok(())
         }
+        fn read_model_stream(
+            &mut self,
+            offset: u64,
+            out: &mut [u8],
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<(), Error> {
+            if self.1 {
+                assert!(offset.is_multiple_of(512));
+            }
+            assert!(!out.is_empty());
+            self.read_while(0, offset, out, consume)
+        }
         fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<(), Error> {
             Err(Error::Io)
+        }
+    }
+
+    #[test]
+    fn next_plane_prefix_can_span_the_last_short_tile() {
+        // The only nonzero word is in the last tile. Exercise the case
+        // where the full last tile fits in the first transfer's overhang.
+        let mut x = [0.; D];
+        x[D - 1] = 1.;
+        for rows in [1, 128, 129, 130, 256, 257, 281] {
+            let mask = Mask {
+                always: vec![false; rows],
+                first_only: [0, 1],
+            };
+            for start in [0, 1, 36, 108, 128, 511] {
+                let mut io = Memory(vec![0u8; start + rows * D * 2], false);
+                io.0[start + rows * D - 1] = 0x3c;
+                *io.0.last_mut().unwrap() = 1;
+                for concurrent in [false, true] {
+                    io.1 = concurrent;
+                    let mut best = Winner::new();
+                    select_split(&mut io, start as u64, &x, &mask, false, &mut best).unwrap();
+                    assert_eq!(best.id, Some(rows - 1));
+                    assert_eq!(best.score.to_bits(), widen(0x3c01));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_sums_include_the_short_last_group() {
+        let table = core::array::from_fn(|i| (i as f32 - 103.) / 7.);
+        for rows in 1..=BATCH {
+            let mut expected = vec![0.; rows];
+            let mut actual = core::array::from_fn::<_, 4, _>(|_| expected.clone());
+            for k in 0..D {
+                let ids: [u8; BATCH] = core::array::from_fn(|i| (k * 7 + i * 19) as u8);
+                let p = &ids[..rows];
+                for (sum, &v) in expected.iter_mut().zip(p) {
+                    *sum += table[v as usize];
+                }
+                add_column::<1>(&mut actual[0], p, &table);
+                add_column::<2>(&mut actual[1], p, &table);
+                add_column::<4>(&mut actual[2], p, &table);
+                add_column::<8>(&mut actual[3], p, &table);
+            }
+            for sums in &actual {
+                for (a, b) in sums.iter().zip(&expected) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
         }
     }
 
@@ -278,7 +372,7 @@ mod tests {
             }
         }
         packed.extend(words.iter().map(|&v| v as u8));
-        let mut io = Memory(packed);
+        let mut io = Memory(packed, true);
         let mut mask = Mask {
             always: vec![false; rows],
             first_only: [50256, 220],

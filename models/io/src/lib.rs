@@ -156,6 +156,20 @@ pub trait ModelIo {
         consume();
         self.read(file, offset, out)
     }
+
+    /// Read a sequence of model tiles interleaved with random lookups.
+    /// An implementation can keep a second cursor for these tiles. The
+    /// offset is always absolute. The callback contract is the same as
+    /// for [`ModelIo::read_while`] on file zero.
+    fn read_model_stream(
+        &mut self,
+        offset: u64,
+        out: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        self.read_while(0, offset, out, consume)
+    }
+
     fn write(&mut self, file: u32, offset: u64, data: &[u8]) -> Result<(), Error>;
 }
 

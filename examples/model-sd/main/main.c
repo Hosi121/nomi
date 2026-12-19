@@ -108,6 +108,14 @@ size_t model_largest_external_block(void) {
     return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
 }
 
+#ifdef NOMI_MODEL_IO_PROFILE
+static void allocation_failed(size_t align, size_t size) {
+    ESP_LOGW(tag, "allocation_failed phase=%s bytes=%zu align=%zu free_psram=%zu largest_psram=%zu",
+             current ? current->name : "startup", size, align,
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+}
+#endif
+
 void *model_alloc(size_t align, size_t size) {
     align = align < sizeof(void *) ? sizeof(void *) : align;
     unsigned caps = MALLOC_CAP_8BIT | (size >= 4096 ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);
@@ -122,11 +130,7 @@ void *model_alloc(size_t align, size_t size) {
     void *ptr = heap_caps_aligned_alloc(align, size, caps);
     if (!ptr) ptr = heap_caps_aligned_alloc(align, size, MALLOC_CAP_8BIT);
 #ifdef NOMI_MODEL_IO_PROFILE
-    if (!ptr) {
-        ESP_LOGW(tag, "allocation_failed phase=%s bytes=%zu align=%zu free_psram=%zu largest_psram=%zu",
-                 current ? current->name : "startup", size, align,
-                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-    }
+    if (!ptr) allocation_failed(align, size);
 #endif
     return ptr;
 }
@@ -222,6 +226,94 @@ int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
     return 0;
 }
 
+// Keep the sequential weight cursor independent of small lookups in the
+// same read-only archive. Only the inference task ever accesses the files.
+// A 48 KiB vocabulary tile takes three blocks on S3 and two on P4.
+#if CONFIG_IDF_TARGET_ESP32S3
+enum { SD_BLOCK = 16384 };
+#else
+enum { SD_BLOCK = 24576 };
+#endif
+static FILE *weight_stream;
+static uint8_t *dma_block;
+static uint64_t weight_next = UINT64_MAX;
+static bool stream_unavailable;
+#ifdef NOMI_MODEL_IO_PROFILE
+static uint64_t stream_bytes;
+static uint32_t stream_calls;
+static int64_t stream_us, stream_max_us;
+#endif
+
+static int close_weight_stream(void) {
+    int rc = weight_stream ? fclose(weight_stream) : 0;
+    free(dma_block);
+    dma_block = NULL;
+    weight_stream = NULL;
+    weight_next = UINT64_MAX;
+    return rc;
+}
+
+int32_t model_prefetch(uint64_t offset, uint8_t *dst, size_t size) {
+    if (stream_unavailable) return model_read(0, offset, dst, size);
+    if (offset > LONG_MAX) return -1;
+#ifdef NOMI_MODEL_IO_PROFILE
+    int64_t start = esp_timer_get_time();
+#endif
+    if (!weight_stream) {
+        char path[32];
+        file_path(0, path);
+        unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+        if (heap_caps_get_largest_free_block(caps) >= SD_BLOCK + 64) {
+            dma_block = heap_caps_aligned_alloc(64, SD_BLOCK, caps);
+#ifdef NOMI_MODEL_IO_PROFILE
+            if (!dma_block) allocation_failed(64, SD_BLOCK);
+#endif
+        }
+        if (dma_block) weight_stream = fopen(path, "rb");
+        if (!weight_stream) {
+            close_weight_stream();
+            stream_unavailable = true;
+            return model_read(0, offset, dst, size);
+        }
+    }
+#ifdef NOMI_MODEL_IO_PROFILE
+    calls[0]++;
+#endif
+    int fd = fileno(weight_stream);
+    bool seek = weight_next != offset;
+    weight_next = UINT64_MAX;
+    if (seek) {
+        if (lseek(fd, (off_t)offset, SEEK_SET) != (off_t)offset) return -1;
+#ifdef NOMI_MODEL_IO_PROFILE
+        seeks[0]++;
+#endif
+    }
+    // Complete an unaligned sector before requesting multi-sector DMA.
+    // A short read can leave the next request between sector boundaries.
+    for (size_t pos = 0; pos < size;) {
+        size_t skip = (offset + pos) & 511;
+        size_t chunk = skip ? 512 - skip : SD_BLOCK;
+        if (chunk > size - pos) chunk = size - pos;
+        uint8_t *buffer = chunk < 1024 ? dst + pos : dma_block;
+        ssize_t n = read(fd, buffer, chunk);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        if (buffer == dma_block) memcpy(dst + pos, buffer, (size_t)n);
+        pos += (size_t)n;
+    }
+    weight_next = offset + size;
+#ifdef NOMI_MODEL_IO_PROFILE
+    int64_t elapsed = esp_timer_get_time() - start;
+    read_us[0] += elapsed;
+    stream_bytes += size;
+    stream_calls++;
+    stream_us += elapsed;
+    if (elapsed > stream_max_us) stream_max_us = elapsed;
+#endif
+    reads[0] += size;
+    return 0;
+}
+
 int32_t model_write(uint32_t id, uint64_t offset, const uint8_t *src, size_t size) {
     if (id < 2 || id == CACHE_FILE) return -1;
 #ifdef NOMI_MODEL_IO_PROFILE
@@ -258,7 +350,7 @@ void app_main(void) {
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4;
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-    esp_vfs_fat_sdmmc_mount_config_t config = {.max_files = 9};
+    esp_vfs_fat_sdmmc_mount_config_t config = {.max_files = FILE_COUNT};
     sdmmc_card_t *card;
     if (esp_vfs_fat_sdmmc_mount("/sd", &host, &slot, &config, &card) != ESP_OK) {
         ESP_LOGE(tag, "SD mount failed"); return;
@@ -315,11 +407,19 @@ void app_main(void) {
         // A saved predictor can answer without opening the model. Report
         // the zero counters so the verifier can check every summary field.
         if (!files[i] && i >= 3) continue;
+        char stream[192] = "";
+        if (i == 0 && (stream_calls || stream_unavailable)) {
+            snprintf(stream, sizeof(stream),
+                     " stream_buffer=%u stream_bytes=%" PRIu64 " stream_calls=%" PRIu32
+                     " stream_us=%" PRId64 " stream_max_us=%" PRId64,
+                     stream_unavailable ? 0u : (unsigned)SD_BLOCK, stream_bytes, stream_calls,
+                     stream_us, stream_max_us);
+        }
         ESP_LOGI(tag, "file=%u read_bytes=%" PRIu64 " write_bytes=%" PRIu64
                  " read_us=%" PRId64 " write_us=%" PRId64 " seeks=%" PRIu32 " calls=%" PRIu32
-                 " written_extent=%" PRIu64,
+                 " written_extent=%" PRIu64 "%s",
                  i, reads[i], writes[i], read_us[i], write_us[i], seeks[i], calls[i],
-                 written_extent[i]);
+                 written_extent[i], stream);
 #endif
         if (!files[i]) continue;
         if (fclose(files[i])) rc = -1;
@@ -328,6 +428,7 @@ void app_main(void) {
             if (unlink(path)) rc = -1;
         }
     }
+    if (close_weight_stream()) rc = -1;
     if (esp_vfs_fat_sdcard_unmount("/sd", card) != ESP_OK) rc = -1;
     ESP_LOGI(tag, "model=%s rc=%d elapsed_us=%" PRId64 " peak_rust_heap=%zu model_read=%" PRIu64
              " input_read=%" PRIu64 " output_written=%" PRIu64, name, rc, elapsed, peak, reads[0], reads[1], writes[2]);

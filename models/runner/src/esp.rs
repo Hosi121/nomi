@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn model_phase(name: *const core::ffi::c_char);
     fn model_len(file: u32, len: *mut u64) -> i32;
     fn model_read(file: u32, offset: u64, data: *mut u8, len: usize) -> i32;
+    fn model_prefetch(offset: u64, data: *mut u8, len: usize) -> i32;
     fn model_write(file: u32, offset: u64, data: *const u8, len: usize) -> i32;
 }
 struct EspHeap;
@@ -96,6 +97,23 @@ impl ModelIo for Sd {
             status(unsafe { model_read(id, offset, out.as_mut_ptr(), out.len()) })
         })
     }
+
+    fn read_model_stream(
+        &mut self,
+        offset: u64,
+        out: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        // A full Whisper vocabulary tile is 48 KiB. Short final tiles and
+        // serial runs do not need a dedicated SD cursor or DMA buffer.
+        if out.len() <= 32 * 1024 || !self.overlap_reads() {
+            return self.read_while(0, offset, out, consume);
+        }
+        self.0.overlap(consume, || {
+            status(unsafe { model_prefetch(offset, out.as_mut_ptr(), out.len()) })
+        })
+    }
+
     fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
         status(unsafe { model_write(id, offset, data.as_ptr(), data.len()) })
     }

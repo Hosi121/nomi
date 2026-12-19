@@ -166,6 +166,8 @@ The decoder keeps the last layer’s audio keys and values in RAM (4,608,000 byt
 
 When memory permits, the decoder caches the first 32 positions of self-attention history across all four layers (393,216 bytes). File 5 holds the remaining history, or the entire history if the prefix allocation fails. The decoder also keeps frequently reused binary16 weights in their original representation and streams uncached matrices in tiles. Its optional 256 KiB table widens binary16 values to FP32 before multiplication.
 
+With split embeddings, the classifier scans the high bytes of the vocabulary and fetches low bytes only for candidates that could win. The two-core SD runner can open a second read-only cursor on the same archive so those lookups leave the sequential scan in place. It uses an optional internal DMA buffer of 16 KiB on S3 or 24 KiB on P4, outside the Rust heap. Ordinary reads still work with one core, a single cursor or limited internal RAM. Both paths use the same packed weights, FP32 addition order and token tie-breaking.
+
 Use `--psram-mib 8` or `--psram-mib 32` with `--profile-io` before the directory argument in the host command to compare file traffic. The [SD verifier](../docs/profile-sd.ja.md#一時ファイルを-ram-に置く候補を調べる) also measures time spent on each temporary file in ESP-EMU.
 
 ## ViLT-B/32
