@@ -136,6 +136,26 @@ pub trait ModelIo {
 
     fn len(&mut self, file: u32) -> Result<u64, Error>;
     fn read(&mut self, file: u32, offset: u64, out: &mut [u8]) -> Result<(), Error>;
+
+    /// Whether reads from the model can run concurrently with arithmetic.
+    /// A wrapper that decodes or caches bytes can keep the serial default.
+    fn overlap_reads(&self) -> bool {
+        false
+    }
+
+    /// Read the next tile on the caller while consuming the preceding one.
+    /// Run `consume` exactly once and join it before returning, even on I/O
+    /// failure. The serial implementation needs no worker.
+    fn read_while(
+        &mut self,
+        file: u32,
+        offset: u64,
+        out: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        consume();
+        self.read(file, offset, out)
+    }
     fn write(&mut self, file: u32, offset: u64, data: &[u8]) -> Result<(), Error>;
 }
 

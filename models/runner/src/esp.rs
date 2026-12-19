@@ -81,6 +81,21 @@ impl ModelIo for Sd {
     fn read(&mut self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), Error> {
         status(unsafe { model_read(id, offset, out.as_mut_ptr(), out.len()) })
     }
+
+    fn overlap_reads(&self) -> bool {
+        self.planes().parallelism(2, 65536) > 1
+    }
+    fn read_while(
+        &mut self,
+        id: u32,
+        offset: u64,
+        out: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        self.0.overlap(consume, || {
+            status(unsafe { model_read(id, offset, out.as_mut_ptr(), out.len()) })
+        })
+    }
     fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
         status(unsafe { model_write(id, offset, data.as_ptr(), data.len()) })
     }

@@ -44,6 +44,10 @@ impl<'a, I: ModelIo, const N: usize> Scratch<'a, I, N> {
 }
 
 impl<I: ModelIo, const N: usize> ModelIo for Scratch<'_, I, N> {
+    fn overlap_reads(&self) -> bool {
+        self.io.overlap_reads()
+    }
+
     fn phase(&mut self, name: &'static core::ffi::CStr) {
         self.io.phase(name);
     }
@@ -78,6 +82,20 @@ impl<I: ModelIo, const N: usize> ModelIo for Scratch<'_, I, N> {
             .ok_or(Error::Io)?;
         out.copy_from_slice(src);
         Ok(())
+    }
+
+    fn read_while(
+        &mut self,
+        file: u32,
+        offset: u64,
+        out: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        if self.resident(file).is_none() {
+            return self.io.read_while(file, offset, out, consume);
+        }
+        consume();
+        self.read(file, offset, out)
     }
 
     fn write(&mut self, file: u32, offset: u64, data: &[u8]) -> Result<(), Error> {
@@ -124,10 +142,44 @@ mod tests {
             out.fill((offset + u64::from(file)) as u8);
             Ok(())
         }
+        fn read_while(
+            &mut self,
+            file: u32,
+            offset: u64,
+            out: &mut [u8],
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<(), Error> {
+            self.file = file;
+            consume();
+            self.read(file, offset, out)
+        }
         fn write(&mut self, file: u32, _: u64, _: &[u8]) -> Result<(), Error> {
             self.file = file;
             Ok(())
         }
+    }
+
+    #[test]
+    fn overlapped_reads_dispatch_once_and_keep_private_files_local() {
+        let mut source = Stub {
+            ram: 16,
+            file: 99,
+            phase: c"",
+        };
+        let mut io = Scratch::new(&mut source, 8, [8]);
+        io.write(3, 0, &[9]).unwrap();
+        let mut done = 0;
+        let mut out = [0];
+        io.read_while(0, 5, &mut out, &mut || done += 1).unwrap();
+        assert_eq!(out, [5]);
+        io.read_while(3, 0, &mut out, &mut || done += 1).unwrap();
+        assert_eq!(out, [9]);
+        assert_eq!(
+            io.read_while(3, 1, &mut out, &mut || done += 1),
+            Err(Error::Io)
+        );
+        assert_eq!(done, 3);
+        assert_eq!(source.file, 0);
     }
 
     #[test]
