@@ -13,7 +13,14 @@ fn partition(dim: usize, positions: usize, group: usize) -> (usize, usize) {
     } else {
         24
     };
-    let pairs = (16_384 / dim / group / 2).max(2);
+    // A pair of 3072-wide S3 rows costs 24 KiB. Three pairs let a
+    // worker cover one third of a 72-position projection during the read.
+    let min_pairs = if cfg!(target_arch = "riscv32") || group > 1 {
+        2
+    } else {
+        3
+    };
+    let pairs = (16_384 / dim / group / 2).max(min_pairs);
     let hidden = ((pairs * coverage + positions / 2) / positions).min(pairs);
     (pairs * 2 * group, hidden * 2 * group)
 }
@@ -29,6 +36,7 @@ impl<I: ModelIo> Model<'_, I> {
         // Try one contiguous pair of banks. A one-core build or fragmented
         // PSRAM keeps the original single-bank allocation and row count.
         let (mut storage, block, overlap) = if parallel
+            && self.io.overlap_reads()
             && overlap > 0
             && out > rows
             && self.io.largest_external_block() >= 2 * rows * dim * 4
@@ -112,6 +120,7 @@ mod tests {
         offset: usize,
         pending: usize,
         fail: bool,
+        can_overlap: bool,
         largest: usize,
     }
 
@@ -146,6 +155,9 @@ mod tests {
             dst.copy_from_slice(&self.bytes[self.offset..][..dst.len()]);
             self.offset += dst.len();
             Ok(())
+        }
+        fn overlap_reads(&self) -> bool {
+            self.can_overlap
         }
         fn read_while(
             &mut self,
@@ -197,6 +209,7 @@ mod tests {
                 offset: 0,
                 pending: 0,
                 fail: false,
+                can_overlap: true,
                 largest: usize::MAX,
             };
             let end = io.bytes.len() as u64;
@@ -231,23 +244,26 @@ mod tests {
             ));
             assert_eq!(io.pending, 3);
 
-            io.offset = 0;
-            io.largest = 64 * 1024;
-            let compact = Model {
-                io: &mut io,
-                offset: 0,
-                end,
+            for (can_overlap, largest) in [(true, 64 * 1024), (false, usize::MAX)] {
+                io.can_overlap = can_overlap;
+                io.offset = 0;
+                io.largest = largest;
+                let compact = Model {
+                    io: &mut io,
+                    offset: 0,
+                    end,
+                }
+                .linear(&x, n, out)
+                .unwrap();
+                assert_eq!(io.pending, 3);
+                assert_eq!(io.offset, io.bytes.len());
+                assert!(
+                    values
+                        .iter()
+                        .zip(compact.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
             }
-            .linear(&x, n, out)
-            .unwrap();
-            assert_eq!(io.pending, 3);
-            assert_eq!(io.offset, io.bytes.len());
-            assert!(
-                values
-                    .iter()
-                    .zip(compact.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-            );
         }
     }
 }

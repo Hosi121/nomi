@@ -205,6 +205,14 @@ impl<I: ModelIo> Model<'_, I> {
         // plane. Softmax still receives only the keys of its own question.
         let stride = if cfg!(target_arch = "xtensa") {
             tokens.next_multiple_of(8)
+        } else if cfg!(target_arch = "riscv32")
+            && input.text_lengths.len() > 1
+            && tokens >= 24
+            && tokens % 6 >= 3
+        {
+            // In a batch the attention rows are already compacted. Complete
+            // the last P4 projection strip instead of running 3–5 scalar lanes.
+            tokens.next_multiple_of(6)
         } else {
             tokens
         };
