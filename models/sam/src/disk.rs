@@ -5,7 +5,9 @@ use super::{
 };
 use core::{cmp::Reverse, ops::Range};
 use nomi::conv::Conv2d;
-use nomi_model_io::bands::RowFile;
+use nomi_model_io::{FeatureValues, bands::RowFile};
+
+mod cache;
 
 pub(super) const ROWS: usize = 8;
 
@@ -15,6 +17,44 @@ struct Slot {
     end: u64,
     last_use: usize,
     joined: Option<[u32; 2]>,
+}
+
+// A clipped first band can be a row smaller than the next one. Size both
+// buffers before the first read so a later reallocation never needs space
+// for the old and new bands while a cached output is being built.
+struct Bands {
+    input: usize,
+    output: usize,
+    staging: usize,
+}
+
+impl Bands {
+    fn new(op: Record, maps: &[Slot], out: Image) -> Self {
+        let [code, src, _, _, kernel, stride, ..] = op;
+        let slot = maps[src as usize];
+        let a = slot.disk.image;
+        let rows = ROWS.min(out.height);
+        let needed = match code {
+            CONV => (rows - 1) * stride as usize + kernel as usize,
+            POOL => rows + 4,
+            SHUFFLE | NEAREST => rows.div_ceil(2),
+            _ => rows,
+        }
+        .min(a.height);
+        let input = needed * a.width * a.channels;
+        let output = rows * out.width * out.channels;
+        let read = if let Some([left, right]) = slot.joined {
+            let channels = |id: u32| maps[id as usize].disk.image.channels;
+            needed * a.width * channels(left).max(channels(right))
+        } else {
+            input
+        };
+        Self {
+            input,
+            output,
+            staging: read.max(output),
+        }
+    }
 }
 
 fn shape(op: Record, maps: &[Slot]) -> Result<Image, Error> {
@@ -347,10 +387,10 @@ impl<I: ModelIo> WeightReader<'_, I> {
             .map(|k| k.desc.layer(a.image, 0, &k.values))
             .transpose()?;
         let w = out.image.width;
-        let max_rows = ROWS.min(out.image.height);
-        let mut result = filled(out.image.channels * w * max_rows, 0.)?;
-        let mut input = Vec::new();
-        let mut scratch = Vec::new();
+        let bands = Bands::new(op, maps, out.image);
+        let mut result = FeatureValues::zeros(bands.output)?;
+        let mut input = FeatureValues::zeros(bands.input)?;
+        let mut scratch = FeatureValues::zeros(bands.staging)?;
         for y in (0..out.image.height).step_by(ROWS) {
             let rows = y..(y + ROWS).min(out.image.height);
             let needed = match code {
@@ -364,31 +404,16 @@ impl<I: ModelIo> WeightReader<'_, I> {
                 SHUFFLE | NEAREST => y / 2..rows.end.div_ceil(2),
                 _ => rows.clone(),
             };
-            let src = resized(&mut input, needed.len() * a.image.width * a.image.channels)?;
+            let src = &mut input[..needed.len() * a.image.width * a.image.channels];
             let dst = &mut result[..rows.len() * w * out.image.channels];
             if let Some([left, right]) = slot.joined {
                 let x = maps[left as usize].disk;
                 let y = maps[right as usize].disk;
                 let (lo, hi) = src.split_at_mut(needed.len() * x.image.width * x.image.channels);
-                x.read(
-                    self.io,
-                    needed.clone(),
-                    lo,
-                    resized(&mut scratch, lo.len())?,
-                )?;
-                y.read(
-                    self.io,
-                    needed.clone(),
-                    hi,
-                    resized(&mut scratch, hi.len())?,
-                )?;
+                x.read(self.io, needed.clone(), lo, &mut scratch)?;
+                y.read(self.io, needed.clone(), hi, &mut scratch)?;
             } else {
-                a.read(
-                    self.io,
-                    needed.clone(),
-                    src,
-                    resized(&mut scratch, src.len())?,
-                )?;
+                a.read(self.io, needed.clone(), src, &mut scratch)?;
             }
             match code {
                 CONV => layer
@@ -397,12 +422,9 @@ impl<I: ModelIo> WeightReader<'_, I> {
                     .run_band_scheduled(src, rows.clone(), dst, self.io.planes())
                     .map_err(|_| Error::Shape)?,
                 ADD => {
-                    maps[b as usize].disk.read(
-                        self.io,
-                        rows.clone(),
-                        dst,
-                        resized(&mut scratch, dst.len())?,
-                    )?;
+                    maps[b as usize]
+                        .disk
+                        .read(self.io, rows.clone(), dst, &mut scratch)?;
                     for (out, &lhs) in dst.iter_mut().zip(src.iter()) {
                         let rhs = *out;
                         *out = lhs + rhs;
@@ -411,12 +433,9 @@ impl<I: ModelIo> WeightReader<'_, I> {
                 CAT => {
                     let (first, second) = dst.split_at_mut(src.len());
                     first.copy_from_slice(src);
-                    maps[b as usize].disk.read(
-                        self.io,
-                        rows.clone(),
-                        second,
-                        resized(&mut scratch, second.len())?,
-                    )?;
+                    maps[b as usize]
+                        .disk
+                        .read(self.io, rows.clone(), second, &mut scratch)?;
                 }
                 HALF => {
                     let at = arg as usize * dst.len();
@@ -426,7 +445,7 @@ impl<I: ModelIo> WeightReader<'_, I> {
                 NEAREST | SHUFFLE => upsample(src, dst, a.image, rows.clone(), code == SHUFFLE),
                 _ => return Err(Error::Format),
             }
-            out.write(self.io, rows, dst, resized(&mut scratch, dst.len())?)?;
+            out.write(self.io, rows, dst, &mut scratch)?;
         }
         Ok(())
     }
@@ -457,8 +476,9 @@ pub(super) fn run(
         store_input(io, &input, maps[0].disk)?;
     }
     let end = io.len(0)?;
+    let mut cache = cache::Cache::new(io);
     let mut weights = WeightReader {
-        io,
+        io: &mut cache,
         start,
         end,
         native,
@@ -472,6 +492,7 @@ pub(super) fn run(
     }
     while index < plan.len() {
         let first = index + 1;
+        weights.io.begin(first, &plan, &maps);
         let op = plan[index];
         let source = maps[op[1] as usize].disk;
         if maps[first].joined.is_some() {
@@ -497,11 +518,18 @@ pub(super) fn run(
             index += 4;
         } else {
             weights.io.phase(super::op_phase(op));
-            weights.disk_op(op, &maps, maps[first].disk)?;
+            match weights.disk_op(op, &maps, maps[first].disk) {
+                Err(Error::Memory) => {
+                    weights.io.spill(first)?;
+                    weights.disk_op(op, &maps, maps[first].disk)?;
+                }
+                result => result?,
+            }
             index += 1;
         }
     }
     drop(weights);
+    drop(cache);
     io.phase(c"read_heads");
     let mut heads = Vec::new();
     heads
@@ -520,6 +548,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn planned_strips_cover_clipped_edges_and_full_interior_windows() {
+        for size in [4, 8, 9, 16, 17, 32, 33, 160] {
+            let input = Image {
+                channels: 64,
+                width: size,
+                height: size,
+            };
+            for kernel in [1, 3] {
+                for stride in [1, 2] {
+                    let op = [CONV, 0, 0, 128, kernel, stride, 0, 0];
+                    let maps = layout(input, &[op], &[1; 10]).unwrap();
+                    let out = maps[1].disk.image;
+                    let plan = Bands::new(op, &maps, out);
+                    let conv = Conv2d::new(
+                        input,
+                        128,
+                        [kernel as usize; 2],
+                        [stride as usize; 2],
+                        [kernel as usize / 2; 2],
+                        1,
+                    )
+                    .unwrap();
+                    for y in (0..out.height).step_by(ROWS) {
+                        let rows = y..(y + ROWS).min(out.height);
+                        let needed = conv.input_rows(rows.clone()).unwrap();
+                        assert!(plan.input >= needed.len() * input.width * input.channels);
+                        assert!(plan.output >= rows.len() * out.width * out.channels);
+                    }
+                    assert_eq!(plan.staging, plan.input.max(plan.output));
+                    if (size, kernel, stride) == (160, 3, 2) {
+                        assert_eq!(plan.input * 4, 696_320);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn joined_convolution_reads_both_sources_through_its_last_band() {
         let image = Image {
             channels: 3,
@@ -533,6 +599,9 @@ mod tests {
         ];
         let slots = layout(image, &ops, &[3; 10]).unwrap();
         assert_eq!(slots[2].joined, Some([0, 1]));
+        let plan = Bands::new(ops[2], &slots, slots[3].disk.image);
+        assert_eq!(plan.input, 10 * 32 * 6);
+        assert_eq!(plan.staging, ROWS * 32 * 4);
         assert_eq!(slots[2].disk.base, slots[2].end);
         assert!(slots[..2].iter().all(|s| s.last_use == 3));
         let mut outputs = [3; 10];

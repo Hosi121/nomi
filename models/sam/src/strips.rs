@@ -1,5 +1,6 @@
 //! Evaluate a single-consumer subpixel prototype head without its full hidden images.
 use core::ops::Range;
+use nomi_model_io::FeatureValues;
 
 use super::{
     CONV, Error, Filters, Image, ModelIo, Record, SHUFFLE, Tensor, Vec, WeightReader, filled,
@@ -119,11 +120,11 @@ impl<I: ModelIo> WeightReader<'_, I> {
         let nrows = ROWS.min(side);
         let halo = (nrows + 2).min(side);
         let low_rows = (halo + 1).div_ceil(2).min(a.width);
-        let mut input = filled(a.channels * low_rows * a.width, 0.)?;
-        let mut phases = filled(expand.desc.channels * low_rows * a.width, 0.)?;
-        let mut shuffled = filled(channels * halo * side, 0.)?;
-        let mut hidden = filled(spatial.desc.channels * nrows * side, 0.)?;
-        let mut output_band = filled(project.desc.channels * nrows * side, 0.)?;
+        let mut input = FeatureValues::zeros(a.channels * low_rows * a.width)?;
+        let mut phases = FeatureValues::zeros(expand.desc.channels * low_rows * a.width)?;
+        let mut shuffled = FeatureValues::zeros(channels * halo * side)?;
+        let mut hidden = FeatureValues::zeros(spatial.desc.channels * nrows * side)?;
+        let mut output_band = FeatureValues::zeros(project.desc.channels * nrows * side)?;
         for y in (0..side).step_by(ROWS) {
             let rows = y..(y + ROWS).min(side);
             let needed = spatial_layer
