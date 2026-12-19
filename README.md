@@ -89,6 +89,14 @@ The trained 3D backbone processes 16 RGB frames at 224×224. A one-frame shift r
 
 FMA rounds each pointwise multiply-add once. Both modes matched their respective host references. At 30 fps a camera produces more than a full clip during each inference, so the full-clip column applies when sampling the newest frames. [Backbone export](tools/yowo_stage.py) · [Window reference](tools/yowo_windows.py)
 
+Use the [pinned ShuffleNetV2 source](https://github.com/yjh0410/YOWOv2/blob/9e8d23c11ad26ef5e6cfc01e3f4f1112dee634bf/models/backbone/backbone_3d/cnn_3d/shufflnetv2.py) and [16-frame UCF24 checkpoint](https://github.com/yjh0410/YOWOv2/releases/download/yowo_v2_weight/yowo_v2_nano_ucf24.pth) for all three exports. To reproduce the original standalone stem and final block, fold batch normalization in PyTorch before exporting.
+
+```sh
+python3 tools/yowo_stage.py shufflnetv2.py yowo_v2_nano_ucf24.pth target/yowo/full --backbone
+python3 tools/yowo_stage.py shufflnetv2.py yowo_v2_nano_ucf24.pth target/yowo/stem --stem --fold-bn
+python3 tools/yowo_stage.py shufflnetv2.py yowo_v2_nano_ucf24.pth target/yowo/last --first 15 --fold-bn
+```
+
 ### Models streamed from SD
 
 The December 2026 benchmarks report **guest seconds per request** on two cores in ESP-EMU 1.5.0. Timing includes SD reads and writes and excludes card mounting and file close. Physical-board latency remains unmeasured.
