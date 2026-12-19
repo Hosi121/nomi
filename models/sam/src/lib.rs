@@ -218,6 +218,41 @@ impl Filters {
     }
 }
 
+// A partial dual-core wave can discard the paired 3x3 kernel for the whole
+// tile. Keep the original buffer and leave only the last tile short.
+fn filter_rows(capacity: usize, channels: usize, wave: usize) -> usize {
+    if capacity < channels && capacity >= wave {
+        capacity / wave * wave
+    } else {
+        capacity.min(channels)
+    }
+}
+
+#[test]
+fn complete_filter_groups_keep_the_original_storage_limit() {
+    for (inputs, outputs, group, rows) in [
+        (128, 128, 4, 12),
+        (256, 128, 4, 4),
+        (512, 64, 4, 3),
+        (64, 3, 4, 3),
+        (128, 128, 1, 14),
+    ] {
+        assert_eq!(
+            filter_rows(FILTER_TILE / (inputs * 9), outputs, group),
+            rows
+        );
+    }
+    for available in 1..=128 {
+        for step in [1, 2, 4, 8] {
+            let count = filter_rows(available, 64, step);
+            assert!((1..=available.min(64)).contains(&count));
+            if available >= step {
+                assert!(count.is_multiple_of(step));
+            }
+        }
+    }
+}
+
 impl<I: ModelIo> WeightReader<'_, I> {
     fn filters(&mut self, input_channels: usize, op: Record) -> Result<Filters, Error> {
         let [_, _, storage, channels, kernel, stride, silu, position] = op;
@@ -278,8 +313,21 @@ impl<I: ModelIo> WeightReader<'_, I> {
         }
         let filter = self.filters(image.channels, op)?;
         let mut out = Tensor::new(filter.channels, a.side.div_ceil(filter.stride))?;
-        let block = self.tile.len() / filter.row;
         let plane = out.side * out.side;
+        let capacity = self.tile.len() / filter.row;
+        let width = if filter.k == 3 && cfg!(target_arch = "riscv32") && out.side >= 8 {
+            2
+        } else if filter.k == 1 {
+            nomi::conv::pointwise_row_group(image.channels, plane)
+        } else {
+            1
+        };
+        let workers = self
+            .io
+            .planes()
+            .parallelism(capacity, plane.saturating_mul(filter.row))
+            .clamp(1, 2);
+        let block = filter_rows(capacity, filter.channels, workers * width);
         for first in (0..filter.channels).step_by(block) {
             let count = (filter.channels - first).min(block);
             let bank = &mut self.tile[..count * filter.row];
@@ -498,7 +546,13 @@ fn resident(io: &mut impl ModelIo, graph: &mut Graph, request: &Input) -> Result
         start: (HEADER + operations * size_of::<Record>()) as u64,
         end,
         native: *native,
-        tile: filled(FILTER_TILE, 0.)?,
+        // 18 Ki floats hold 16, 8 and 4 complete rows for a 3x3
+        // convolution with 128, 256 and 512 input channels respectively.
+        tile: if cfg!(target_arch = "riscv32") {
+            filled(18 * 1024, 0.).or_else(|_| filled(FILTER_TILE, 0.))?
+        } else {
+            filled(FILTER_TILE, 0.)?
+        },
     };
     let mut index = 0;
     while index < plan.len() {
