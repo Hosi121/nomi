@@ -154,19 +154,35 @@ fn select_split(
             *v = product_bound(q, high as u8);
         }
     }
+    // File reads stay on the caller. Only the ordered sums for the previous
+    // tile are sent to the worker. Exact candidates are still visited by ID.
     let mut high = vec![0; BATCH * D];
+    let mut next = vec![0; BATCH * D];
+    io.read(0, start, &mut high[..vocab.min(BATCH) * D])?;
     let mut bounds = [0.; BATCH];
     let mut weight = vec![0.; D];
     for base in (0..vocab).step_by(BATCH) {
         let rows = BATCH.min(vocab - base);
-        let tile = &mut high[..rows * D];
-        io.read(0, start + (base * D) as u64, tile)?;
+        let tile = &high[..rows * D];
         let sums = &mut bounds[..rows];
-        sums.fill(0.);
-        for (plane, table) in tile.chunks_exact(rows).zip(products.chunks_exact(256)) {
-            for (sum, &prefix) in sums.iter_mut().zip(plane) {
-                *sum += table[prefix as usize];
+        let mut accumulate = || {
+            sums.fill(0.);
+            for (plane, table) in tile.chunks_exact(rows).zip(products.chunks_exact(256)) {
+                for (sum, &prefix) in sums.iter_mut().zip(plane) {
+                    *sum += table[prefix as usize];
+                }
             }
+        };
+        let after = base + rows;
+        if after < vocab {
+            io.read_while(
+                0,
+                start + (after * D) as u64,
+                &mut next[..BATCH.min(vocab - after) * D],
+                &mut accumulate,
+            )?;
+        } else {
+            accumulate();
         }
         for (r, &bound) in sums.iter().enumerate() {
             let id = base + r;
@@ -177,6 +193,7 @@ fn select_split(
             read_row(io, start + (vocab * D) as u64, id, tile, rows, &mut weight)?;
             best.visit(id, dot(&weight, x));
         }
+        core::mem::swap(&mut high, &mut next);
     }
     Ok(())
 }
@@ -239,7 +256,8 @@ mod tests {
 
     #[test]
     fn candidates_match_dense_with_ties_masks_and_special_values() {
-        let rows = 225;
+        // Reuse both buffers and finish with a single, unpadded row.
+        let rows = 2 * BATCH + 1;
         let mut words = vec![0u16; rows * D];
         for (r, row) in words.chunks_exact_mut(D).enumerate() {
             row[0] = if r % 2 == 0 {
