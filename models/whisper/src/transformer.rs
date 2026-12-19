@@ -85,7 +85,7 @@ fn project_group(
     block: &str,
     first: usize,
     source: &[f32],
-    norm: &Norm,
+    normalized: (&Norm, &[[f32; 2]]),
     mut planes: [&mut [f32]; 3],
 ) -> Result<(), Error> {
     let mut load = |name: &str| {
@@ -99,11 +99,14 @@ fn project_group(
         )
     };
     let projections = [load("query")?, load("key")?, load("value")?];
-    for (t, rows) in source.chunks(TRANSFORMER_TILE * D).enumerate() {
+    let (norm, stats) = normalized;
+    for (t, (rows, moments)) in source
+        .chunks(TRANSFORMER_TILE * D)
+        .zip(stats.chunks(TRANSFORMER_TILE))
+        .enumerate()
+    {
         let count = rows.len() / D;
-        let mut normalized = rows.to_vec();
-        norm.apply(&mut normalized);
-        let packed = transpose(&normalized, D);
+        let packed = norm.pack(rows, moments, io)?;
         for (projection, output) in projections.iter().zip(&mut planes) {
             let stride = output.len() / GROUP;
             let tile = projection.project_planes(&packed, count, io.planes())?;
@@ -130,6 +133,7 @@ fn encoder_attention(
     let norm = Norm::load(archive, io, &format!("{block}.attn_ln"))?;
     let mut joined = FeatureValues::zeros(POSITIONS * D)?;
     {
+        let stats = Norm::statistics(x, io);
         let mut keys = FeatureValues::zeros(GROUP * KEY_STRIDE)?;
         let mut values = FeatureValues::zeros(GROUP * POSITIONS)?;
         // Attention overwrites Q in its final position. Recycle K and V for
@@ -141,7 +145,7 @@ fn encoder_attention(
                 block,
                 group * GROUP,
                 x,
-                &norm,
+                (&norm, &stats),
                 [queries, &mut keys, &mut values],
             )?;
             io.phase(c"encoder_attention");

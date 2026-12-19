@@ -35,6 +35,10 @@ const TRANSFORMER_TILE: usize = if nomi::conv::pointwise_row_group(D, 60) == 4 {
     60
 } else if cfg!(target_arch = "riscv32") {
     14
+} else if cfg!(target_arch = "xtensa") {
+    // Five strips keep 1,536-channel activations below the 256 KiB
+    // limit for automatic alignment of temporary ESP32-S3 tiles.
+    40
 } else {
     16
 };

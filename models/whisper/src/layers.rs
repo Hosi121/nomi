@@ -3,7 +3,7 @@ use nomi::{
     Image,
     conv::{Conv2d, Layer},
 };
-use nomi_model_io::{Error, ModelIo};
+use nomi_model_io::{Error, FeatureValues, ModelIo};
 
 use crate::{D, FF, TRANSFORMER_TILE, archive::Archive};
 
@@ -151,15 +151,53 @@ impl Norm {
         })
     }
 
+    fn moments(row: &[f32]) -> [f32; 2] {
+        let mean = row.iter().sum::<f32>() / D as f32;
+        let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / D as f32;
+        [mean, 1. / libm::sqrtf(variance + 1e-5)]
+    }
+
     pub fn apply(&self, x: &mut [f32]) {
         for row in x.chunks_exact_mut(D) {
-            let mean = row.iter().sum::<f32>() / D as f32;
-            let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / D as f32;
-            let inv = 1. / libm::sqrtf(variance + 1e-5);
+            let [mean, inv] = Self::moments(row);
             for ((v, &w), &b) in row.iter_mut().zip(&self.weight).zip(&self.bias) {
                 *v = (*v - mean) * inv * w + b;
             }
         }
+    }
+
+    /// Each pair of encoder heads sees the same residual. Retain two
+    /// statistics per position across pairs instead of the normalized tensor.
+    pub(super) fn statistics(x: &[f32], io: &impl ModelIo) -> Vec<[f32; 2]> {
+        let mut stats = vec![[0.; 2]; x.len() / D];
+        io.planes()
+            .for_each(stats.as_flattened_mut(), 2, D * 3, &mut || {}, &|r, out| {
+                out.copy_from_slice(&Self::moments(&x[r * D..][..D]));
+            });
+        stats
+    }
+
+    pub(super) fn pack(
+        &self,
+        x: &[f32],
+        stats: &[[f32; 2]],
+        io: &impl ModelIo,
+    ) -> Result<FeatureValues, Error> {
+        let mut packed = FeatureValues::zeros(x.len())?;
+        io.planes().for_each(
+            &mut packed,
+            stats.len(),
+            stats.len() * 6,
+            &mut || {},
+            &|c, plane| {
+                let w = self.weight[c];
+                let b = self.bias[c];
+                for ((src, &[mean, inv]), dst) in x.chunks_exact(D).zip(stats).zip(plane) {
+                    *dst = (src[c] - mean) * inv * w + b;
+                }
+            },
+        );
+        Ok(packed)
     }
 }
 
@@ -186,23 +224,27 @@ pub fn mlp(
 ) -> Result<(), Error> {
     let ln = Norm::load(archive, io, &format!("{block}.mlp_ln"))?;
     let up = Linear::load(archive, io, &format!("{block}.mlp.0"), D, FF)?;
-    let activate = |row: &[f32], planes: &dyn nomi::conv::PlaneExecutor| {
-        let mut input = row.to_vec();
-        ln.apply(&mut input);
-        up.run_planes(&input, planes)
-    };
     let down = format!("{block}.mlp.2");
     if x.len() <= TRANSFORMER_TILE * D {
         // The decoder uses one tile. Its up and down weights need never
         // coexist, leaving room to keep a full audio K/V pair.
-        let mut activated = activate(x, io.planes())?;
+        let mut input = x.to_vec();
+        ln.apply(&mut input);
+        let mut activated = up.run_planes(&input, io.planes())?;
+        drop(input);
         drop(up);
         gelu(io, &mut activated);
         return Linear::load(archive, io, &down, FF, D)?.add_to(&activated, x, io.planes());
     }
     let down = Linear::load(archive, io, &down, FF, D)?;
-    for residual in x.chunks_mut(TRANSFORMER_TILE * D) {
-        let mut activated = activate(residual, io.planes())?;
+    let stats = Norm::statistics(x, io);
+    for (residual, moments) in x
+        .chunks_mut(TRANSFORMER_TILE * D)
+        .zip(stats.chunks(TRANSFORMER_TILE))
+    {
+        let input = ln.pack(residual, moments, io)?;
+        let mut activated = up.project_planes(&input, moments.len(), io.planes())?;
+        drop(input);
         gelu(io, &mut activated);
         down.add_to(&activated, residual, io.planes())?;
     }
