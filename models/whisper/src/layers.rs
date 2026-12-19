@@ -104,6 +104,18 @@ impl Linear {
         rows: usize,
         executor: &dyn nomi::conv::PlaneExecutor,
     ) -> Result<Vec<f32>, Error> {
+        let mut y = vec![0.; rows * self.output];
+        self.project_into(source, rows, &mut y, executor)?;
+        Ok(y)
+    }
+
+    pub(super) fn project_into(
+        &self,
+        source: &[f32],
+        rows: usize,
+        output: &mut [f32],
+        executor: &dyn nomi::conv::PlaneExecutor,
+    ) -> Result<(), Error> {
         let image = Image {
             channels: self.input,
             height: 1,
@@ -113,11 +125,9 @@ impl Linear {
             Conv2d::new(image, self.output, [1, 1], [1, 1], [0, 0], 1).map_err(|_| Error::Shape)?;
         let layer =
             Layer::fp32(shape, &self.weights, &self.biases, false).map_err(|_| Error::Shape)?;
-        let mut y = vec![0.; rows * self.output];
         layer
-            .run_scheduled(source, &mut y, executor)
-            .map_err(|_| Error::Shape)?;
-        Ok(y)
+            .run_scheduled(source, output, executor)
+            .map_err(|_| Error::Shape)
     }
 
     /// Add a channel-major projection directly to a token-major residual.

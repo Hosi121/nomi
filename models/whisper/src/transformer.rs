@@ -15,20 +15,10 @@ fn project_cross(
     io: &mut impl ModelIo,
     name: &str,
     source: &[f32],
-) -> Result<Vec<f32>, Error> {
+) -> Result<FeatureValues, Error> {
     let projection = Linear::load(archive, io, name, D, D)?;
-    // Cross-attention reuses the same audio at every decode step.
-    let mut matrix = vec![0.; POSITIONS * D];
-    for (t, rows) in source.chunks(TRANSFORMER_TILE * D).enumerate() {
-        let projected = projection.run_planes(rows, io.planes())?;
-        let count = rows.len() / D;
-        for (src, dst) in projected
-            .chunks_exact(count)
-            .zip(matrix.chunks_exact_mut(POSITIONS))
-        {
-            dst[t * TRANSFORMER_TILE..][..count].copy_from_slice(src);
-        }
-    }
+    let mut matrix = FeatureValues::zeros(POSITIONS * D)?;
+    projection.project_into(source, POSITIONS, &mut matrix, io.planes())?;
     Ok(matrix)
 }
 
@@ -45,8 +35,8 @@ fn read_head(
     Ok(values)
 }
 
-/// All inputs are feature-major for one head. Nomi tiles four queries at a
-/// time, so scratch grows linearly with the number of keys.
+/// All inputs are feature-major for one head. A single query needs one
+/// score per key. The prompt can share K and V across four queries.
 pub(super) fn attend(
     q: &[f32],
     k: &[f32],
@@ -88,6 +78,7 @@ fn project_group(
     normalized: (&Norm, &[[f32; 2]]),
     mut planes: [&mut [f32]; 3],
 ) -> Result<(), Error> {
+    let group_width = planes[0].len() / POSITIONS;
     let mut load = |name: &str| {
         Linear::load_rows(
             archive,
@@ -95,11 +86,18 @@ fn project_group(
             &format!("{block}.attn.{name}"),
             D,
             D,
-            first..first + GROUP,
+            first..first + group_width,
         )
     };
     let projections = [load("query")?, load("key")?, load("value")?];
     let (norm, stats) = normalized;
+    if group_width == D {
+        let packed = norm.pack(source, stats, io)?;
+        for (projection, output) in projections.iter().zip(&mut planes) {
+            projection.project_into(&packed, POSITIONS, output, io.planes())?;
+        }
+        return Ok(());
+    }
     for (t, (rows, moments)) in source
         .chunks(TRANSFORMER_TILE * D)
         .zip(stats.chunks(TRANSFORMER_TILE))
@@ -131,19 +129,29 @@ fn encoder_attention(
     const { assert!(D.is_multiple_of(GROUP)) }
     io.phase(c"encoder_projections");
     let norm = Norm::load(archive, io, &format!("{block}.attn_ln"))?;
+    // If the full attention workspace fits, write the three matrices
+    // in final head order with a single normalized input.
+    let width = if KEY_STRIDE == POSITIONS
+        && io.external_ram_bytes() >= 15 << 20
+        && io.largest_external_block() >= POSITIONS * D * 4
+    {
+        D
+    } else {
+        GROUP
+    };
     let mut joined = FeatureValues::zeros(POSITIONS * D)?;
     {
         let stats = Norm::statistics(x, io);
-        let mut keys = FeatureValues::zeros(GROUP * KEY_STRIDE)?;
-        let mut values = FeatureValues::zeros(GROUP * POSITIONS)?;
+        let mut keys = FeatureValues::zeros(width * KEY_STRIDE)?;
+        let mut values = FeatureValues::zeros(width * POSITIONS)?;
         // Attention overwrites Q in its final position. Recycle K and V for
         // the next pair once both heads have finished.
-        for (group, queries) in joined.chunks_exact_mut(GROUP * POSITIONS).enumerate() {
+        for (group, queries) in joined.chunks_exact_mut(width * POSITIONS).enumerate() {
             project_group(
                 archive,
                 io,
                 block,
-                group * GROUP,
+                group * width,
                 x,
                 (&norm, &stats),
                 [queries, &mut keys, &mut values],
@@ -160,6 +168,9 @@ fn encoder_attention(
         }
     }
     let out = Linear::load(archive, io, &format!("{block}.attn.out"), D, D)?;
+    if width == D {
+        return out.add_to(&joined, x, io.planes());
+    }
     let mut tile = FeatureValues::zeros(TRANSFORMER_TILE * D)?;
     for (t, residual) in x.chunks_mut(TRANSFORMER_TILE * D).enumerate() {
         let count = residual.len() / D;
@@ -179,7 +190,7 @@ pub fn encode(
     archive: &Archive,
     io: &mut impl ModelIo,
     mut x: Vec<f32>,
-) -> Result<[Vec<f32>; 2], Error> {
+) -> Result<[FeatureValues; 2], Error> {
     let pos = archive.tensor("encoder.positional_embedding", POSITIONS * D)?;
     let mut tile = vec![0.; TRANSFORMER_TILE * D];
     for (t, rows) in x.chunks_mut(TRANSFORMER_TILE * D).enumerate() {
@@ -194,18 +205,24 @@ pub fn encode(
         mlp(archive, io, &block, &mut x)?;
     }
     io.phase(c"cross_projections");
-    Norm::load(archive, io, "encoder.ln_post")?.apply(&mut x);
-    // Earlier decoder layers are streamed. Keep the final pair once the
-    // encoder has released its workspace. No decoder step needs another
-    // copy of those 4,608,000 bytes.
+    // All eight cross-attention projections use the same normalized
+    // audio. Write it directly in channel order and release the residual.
+    let source = {
+        let norm = Norm::load(archive, io, "encoder.ln_post")?;
+        let stats = Norm::statistics(&x, io);
+        norm.pack(&x, &stats, io)?
+    };
+    drop(x);
     let project = |layer: usize, name: &str, io: &mut _| {
         project_cross(
             archive,
             io,
             &format!("decoder.blocks.{layer}.cross_attn.{name}"),
-            &x,
+            &source,
         )
     };
+    // Earlier decoder layers can spill to files. Keep the final K/V pair
+    // once the encoder has released its workspace.
     for layer in 0..LAYERS - 1 {
         for (name, file) in [("key", 3), ("value", 4)] {
             let matrix = project(layer, name, io)?;
@@ -323,7 +340,7 @@ fn cached_cross(
     io: &mut impl ModelIo,
     layer: usize,
     q: &[f32],
-    last: &[Vec<f32>; 2],
+    last: &[FeatureValues; 2],
 ) -> Result<Vec<f32>, Error> {
     let count = q.len() / D;
     if count == 1 && layer + 1 < LAYERS {
@@ -372,7 +389,7 @@ pub fn decoder_step(
     io: &mut impl ModelIo,
     mut x: Vec<f32>,
     pos: usize,
-    last: &[Vec<f32>; 2],
+    last: &[FeatureValues; 2],
     state: &mut crate::decoder::State,
 ) -> Result<Vec<f32>, Error> {
     for layer in 0..LAYERS {
