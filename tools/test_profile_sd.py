@@ -411,6 +411,71 @@ class Captures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagrees"):
             profile.progress(self.capture)
 
+    def test_recovered_allocation_only_on_a_nonrepresentative_boot(self):
+        warning = (
+            "\x1b[33mW (66371) nomi: allocation_failed phase=conv_3x3 bytes=696320 "
+            "align=4 free_psram=1104512 largest_psram=655360\x1b[0m\n"
+        )
+
+        def run(args, **kwargs):
+            result = self.emulate(args, **kwargs)
+            if self.calls == [1, 2, 2]:
+                log = Path(args[3]) / "esp32p4-2c.log"
+                log.write_text(UART.replace("I (20) nomi: cores", warning + "I (20) nomi: cores"))
+            return result
+
+        report = self.run_bench(run)
+        self.assertEqual(profile.representative(report, 2)[0]["round"], 1)
+        cmd = ["profile_sd.py", str(self.capture), "--cores", "2"]
+        with (
+            patch.object(sys, "argv", cmd),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            profile.main()
+            self.assertIn("allocation failed in conv_3x3, 696,320 B", out.getvalue())
+            self.assertIn("largest block 655,360 B", out.getvalue())
+            cmd.append("--reject-allocation-failures")
+            with self.assertRaises(SystemExit):
+                profile.main()
+            self.assertIn("round 2 recorded 1 allocation warning", err.getvalue())
+            cmd[3] = "1"
+            profile.main()
+            summary = self.root / "summary.json"
+            summary.write_text(json.dumps(report))
+            cmd[1] = str(summary)
+            with self.assertRaises(SystemExit):
+                profile.main()
+            self.assertIn("needs a raw capture", err.getvalue())
+
+        sample = report["samples"][2]
+        log = self.capture / "round-2-2c" / "guest.log"
+        log.write_text(warning.replace("bytes=696320", ""))
+        with self.assertRaisesRegex(ValueError, "changed UART"):
+            profile.allocation_warnings(self.capture, sample)
+        with self.assertRaisesRegex(ValueError, "malformed allocation"):
+            profile.allocation_warnings(self.capture, {**sample, "uart_sha256": bench.digest(log)})
+
+    def test_allocation_gate_requires_profiled_uart(self):
+        def run(args, **kwargs):
+            result = self.emulate(args, **kwargs)
+            log = Path(args[3]) / "esp32p4-2c.log"
+            log.write_text("\n".join(
+                line for line in UART.splitlines() if "phase=" not in line and "file=" not in line
+            ))
+            return result
+
+        self.run_bench(run, ["--cores", "2"])
+        cmd = ["profile_sd.py", str(self.capture), "--reject-allocation-failures"]
+        with (
+            patch.object(sys, "argv", cmd),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit),
+        ):
+            profile.main()
+        self.assertIn("require NOMI_MODEL_IO_PROFILE", err.getvalue())
+
     def test_replay_requires_original_uart_summary_output_and_manifest(self):
         self.run_bench()
         folder = self.capture / "round-2-2c"

@@ -78,6 +78,8 @@ python3 tools/profile_sd.py "$pair" --cores 2 --depth-input target/depth/input.b
 
 `profile_sd.py` の工程表、CSV、HTML は時間の中央値に最も近い起動を使う。CSV の `peak_rust_heap` と `delta_peak_rust_heap` の単位は B。工程別の記録がない旧版との比較では差を空欄にする。各起動で工程別の最大値と推論全体のピークが一致することを検証し、`--max-heap-bytes` は全起動の最大値で判定する。
 
+空き容量の合計が足りていても、連続した領域を確保できずに SD 経由でやり直す場合がある。生の記録を渡すと、端末に `allocation_failed` が出た回と工程、要求バイト数、アラインメント、PSRAM の空き総量と最大連続領域を表示する。`--progress` でも確認できる。出力が一致した再試行も検出したい場合は、`NOMI_MODEL_IO_PROFILE=ON` で計測し、`--reject-allocation-failures` を付ける。選択したコア数の変更版で UART に確保失敗が 1 件でもあれば検査に失敗する。集計 JSON 単体ではこの判定はできない。
+
 配置を変える前に PC でもピークの位置を調べられる。上で準備した入力を使い、一時ディレクトリに出力して毎回参照と照合する。
 
 ```sh

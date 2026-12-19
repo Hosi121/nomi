@@ -109,6 +109,7 @@ class DepthReplay(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as folder,
             patch.object(profile_sd, "load", return_value=report),
+            patch.object(profile_sd, "allocation_warnings", return_value=0),
             patch.object(
                 sys, "argv", ["profile_sd", folder, "--max-regression-pct", "2"]
             ),

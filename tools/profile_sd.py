@@ -540,6 +540,34 @@ def display_session(result):
     )
 
 
+def allocation_warnings(path, sample):
+    """Recover optional allocator diagnostics without changing the v1 boot format."""
+    boot = path / f"round-{sample['round']}-{sample['cores']}c"
+    raw = (boot / "guest.log").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sample["uart_sha256"]:
+        raise ValueError(f"changed UART in {boot}")
+    marker = "nomi: allocation_failed"
+    if marker.encode() not in raw:
+        return 0
+    failures = 0
+    for line in re.sub(r"\x1b\[[\d;]*m", "", raw.decode()).splitlines():
+        if marker not in line:
+            continue
+        match = re.fullmatch(
+            r" phase=(\S+) bytes=(\d+) align=(\d+) free_psram=(\d+) largest_psram=(\d+)",
+            line.partition(marker)[2].rstrip(),
+        )
+        if not match:
+            raise ValueError(f"malformed allocation diagnostic in {boot}")
+        phase, size, alignment, free, largest = match.groups()
+        print(
+            f"  {boot}  allocation failed in {phase}, {int(size):,} B at alignment {alignment}, "
+            f"free PSRAM {int(free):,} B, largest block {int(largest):,} B"
+        )
+        failures += 1
+    return failures
+
+
 def progress(path):
     """List committed boots, without building a benchmark from a partial run."""
     info = read_manifest(path)
@@ -561,6 +589,7 @@ def progress(path):
             f"heap {sample['peak_rust_heap']:,} B  "
             f"output {info['bytes']['output.bin']:,} B"
         )
+        allocation_warnings(path, sample)
 
 
 def main():
@@ -655,6 +684,11 @@ def main():
         type=int,
         help="check peak live Rust heap in every selected boot",
     )
+    parser.add_argument(
+        "--reject-allocation-failures",
+        action="store_true",
+        help="reject allocator warnings in any selected profiled UART, including recovered retries",
+    )
     args = parser.parse_args()
     if args.progress:
         if any(
@@ -701,6 +735,8 @@ def main():
         parser.error("an attention budget needs --attention-plans and a nonnegative byte count")
     if args.max_heap_bytes is not None and args.max_heap_bytes < 0:
         parser.error("expected a nonnegative heap limit")
+    if args.reject_allocation_failures and not args.report.is_dir():
+        parser.error("--reject-allocation-failures needs a raw capture directory")
     if args.max_median_us is not None and args.max_median_us <= 0:
         parser.error("expected a positive median budget in microseconds")
     if args.allow_model_change and not args.baseline:
@@ -844,13 +880,23 @@ def main():
                         f"mean follow-up {times['next_query'] / 1000:.3f} ms"
                     )
             rows.extend(phases)
-            sources = (report, *session[:2]) if session else (report,)
-            boots = (
-                (src["model"], s)
-                for src in sources
-                for s in src["samples"]
-                if s["cores"] == mode
-            )
+            captures = [(report, args.report)]
+            if session:
+                captures.extend(zip(session[:2], args.image_reuse[:2], strict=True))
+            boots = []
+            for src, path in captures:
+                for sample in src["samples"]:
+                    if sample["cores"] != mode:
+                        continue
+                    boots.append((src["model"], sample))
+                    if args.reject_allocation_failures and not sample.get("files"):
+                        raise ValueError("allocation checks require NOMI_MODEL_IO_PROFILE")
+                    count = allocation_warnings(path, sample) if path.is_dir() else 0
+                    if count and args.reject_allocation_failures:
+                        failures.append(
+                            f"{mode} cores, {src['model']} round {sample['round']} "
+                            f"recorded {count} allocation warning{'s' if count != 1 else ''}"
+                        )
             model, largest = max(boots, key=lambda pair: pair[1]["peak_rust_heap"])
             peak = largest["peak_rust_heap"]
             print(f"Maximum live Rust heap across boots {peak:,} B")
