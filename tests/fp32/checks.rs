@@ -8,6 +8,7 @@ use nomi::{
 };
 
 mod bf16;
+mod gelu;
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 mod projections;
 #[cfg(feature = "rates")]
@@ -325,6 +326,7 @@ pub extern "C" fn run_fp32_checks() {
     unsafe {
         fp32_checked(c"relu".as_ptr(), relu::run())
     };
+    unsafe { fp32_checked(c"gelu".as_ptr(), gelu::run()) };
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
     unsafe { fp32_checked(c"sparse".as_ptr(), spatial::sparse()) };
     unsafe { fp32_checked(c"bf16".as_ptr(), bf16::run()) };
