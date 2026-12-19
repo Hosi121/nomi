@@ -98,8 +98,17 @@ pub(super) fn run(
                 v.copy_within(channel * stride..channel * stride + n, channel * n);
             }
         }
-        head.run_in_place([k, &v[..HEAD * n]], out, scratch, 0.125, io.planes())
+        let v = &v[..HEAD * n];
+        #[cfg(all(feature = "replay", not(target_os = "none")))]
+        {
+            io.observe_f32("query", out)?;
+            io.observe_f32("key", k)?;
+            io.observe_f32("value", v)?;
+        }
+        head.run_in_place([k, v], out, scratch, 0.125, io.planes())
             .map_err(|_| Error::Shape)?;
+        #[cfg(all(feature = "replay", not(target_os = "none")))]
+        io.observe_f32("attended", out)?;
         if stride != n {
             for row in out.chunks_exact_mut(stride) {
                 row[n..].fill(0.);

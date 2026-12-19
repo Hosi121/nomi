@@ -1,5 +1,8 @@
-//! Extract real activation tiles while verifying a complete 8 MiB host run.
+//! Extract real activation tiles or measure sparsity in a verified 8 MiB host run.
 //! Only the new fixture directory is writable. Source files stay read-only.
+#[path = "record_depth/sparsity.rs"]
+mod sparsity;
+
 use nomi_depth::replay;
 use nomi_model_io::{Error, ModelIo, host};
 use std::{
@@ -19,6 +22,7 @@ struct Source {
     files: [File; 3],
     verified: u64,
     tensors: RefCell<Tensors>,
+    scan: Option<RefCell<sparsity::Scan>>,
 }
 
 impl ModelIo for Source {
@@ -56,10 +60,14 @@ impl ModelIo for Source {
     }
 
     fn observe_f32(&self, name: &'static str, values: &[f32]) -> Result<(), Error> {
+        if let Some(scan) = &self.scan {
+            return scan.borrow_mut().observe(name, values);
+        }
         let mut tensors = self.tensors.borrow_mut();
         let file = match name {
             "gelu" | "predict" => &mut tensors.input,
             "weights" | "bias" => &mut tensors.model,
+            "query" | "key" | "value" | "attended" | "activated" => return Ok(()),
             _ => return Err(Error::Format),
         };
         file.extend_from_slice(bytemuck::cast_slice(values));
@@ -70,10 +78,11 @@ impl ModelIo for Source {
 fn main() -> std::io::Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [source, destination] = args.as_slice() else {
-        eprintln!("usage: record_depth DEPTH_DIRECTORY NEW_REPLAY_DIRECTORY");
+        eprintln!("usage: record_depth DEPTH_DIRECTORY NEW_REPLAY_DIRECTORY|--sparsity");
         std::process::exit(2)
     };
-    if destination.try_exists()? {
+    let profile = destination.as_os_str() == "--sparsity";
+    if !profile && destination.try_exists()? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "choose a new replay directory",
@@ -86,6 +95,7 @@ fn main() -> std::io::Result<()> {
             File::open(source.join("output.bin"))?,
         ],
         verified: 0,
+        scan: profile.then(RefCell::default),
         tensors: RefCell::new(Tensors {
             model: replay::MAGIC.to_vec(),
             input: Vec::new(),
@@ -108,6 +118,9 @@ fn main() -> std::io::Result<()> {
     })?;
     if io.verified != io.files[2].metadata()?.len() {
         return Err(std::io::Error::other("incomplete Depth reference"));
+    }
+    if let Some(scan) = io.scan {
+        return scan.into_inner().report();
     }
     let tensors = io.tensors.into_inner();
     fs::create_dir(destination)?;

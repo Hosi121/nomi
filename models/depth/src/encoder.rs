@@ -239,6 +239,8 @@ impl<I: ModelIo> Model<'_, I> {
                 self.io.observe_f32("gelu", wide)?;
             }
             gelu(self.io, wide);
+            #[cfg(all(feature = "replay", not(target_os = "none")))]
+            self.io.observe_f32("activated", wide)?;
             contract.project(self.io, wide, len, narrow)?;
             x.add_scaled_tile(self.io, first, len, narrow, &scales);
             first += len;
