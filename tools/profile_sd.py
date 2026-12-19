@@ -14,6 +14,7 @@ import attention_plan
 import depth_profile
 import image_reuse
 import profile_latency
+import whisper_profile
 from bench_model_sd import (
     completed,
     fingerprint,
@@ -654,8 +655,12 @@ def main():
         help="check the Depth input and compare nominal MACs with guest phase time",
     )
     parser.add_argument(
+        "--whisper-work", action="store_true",
+        help="check Whisper predictions and show dense MACs and time per prediction from raw captures",
+    )
+    parser.add_argument(
         "--fp32-rates", type=Path, metavar="LOG",
-        help="estimate the dense encoder work from a separate tests/fp32 rate log with --depth-input",
+        help="estimate dense work from a tests/fp32 rate log with --depth-input or --whisper-work",
     )
     parser.add_argument(
         "--scratch-bytes", type=int,
@@ -746,8 +751,13 @@ def main():
         args.baseline = paths[0]
     if args.pc_top is not None and (not args.report.is_dir() or args.pc_top <= 0):
         parser.error("--pc-top needs a capture directory and a positive count")
-    if args.fp32_rates and not args.depth_input:
-        parser.error("--fp32-rates needs --depth-input")
+    if args.whisper_work:
+        if args.depth_input:
+            parser.error("--whisper-work and --depth-input select different models")
+        if not args.report.is_dir() or (args.baseline and not args.baseline.is_dir()):
+            parser.error("--whisper-work needs raw capture directories")
+    if args.fp32_rates and not (args.depth_input or args.whisper_work):
+        parser.error("--fp32-rates needs --depth-input or --whisper-work")
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
     if args.max_model_read_bytes is not None and args.max_model_read_bytes < 0:
@@ -793,17 +803,23 @@ def main():
             parser.error(
                 "a regression limit needs --baseline or a raw depth-replay capture"
             )
-        geometry = (
-            depth_profile.geometry(report, args.depth_input)
-            if args.depth_input
-            else None
-        )
         baseline = load(args.baseline) if args.baseline else None
         session = (
             load_session(args.image_reuse, report, args.cores)
             if args.image_reuse
             else None
         )
+        work = None
+        if args.depth_input:
+            work = depth_profile.display, depth_profile.geometry(report, args.depth_input)
+        elif args.whisper_work:
+            predictions = whisper_profile.predictions(report, args.report)
+            if (
+                baseline
+                and whisper_profile.predictions(baseline, args.baseline) != predictions
+            ):
+                raise ValueError("Whisper prediction counts differ")
+            work = whisper_profile.display, predictions
         modes = {s["cores"] for s in report["samples"]}
         budgets = None
         if baseline:
@@ -870,9 +886,10 @@ def main():
                 print("Samples     Peak PC  Function")
                 for row in functions[: args.pc_top]:
                     print(f"{row['retained_samples']:7d}  {row['peak_pc']:>10}  {row['function']}")
-            if geometry:
-                depth_profile.display(
-                    geometry,
+            if work:
+                show_work, dimensions = work
+                show_work(
+                    dimensions,
                     representative(report, mode)[0],
                     representative(baseline, mode)[0] if baseline else None,
                     depth_profile.control_rates(args.fp32_rates, report["chip"], mode)
