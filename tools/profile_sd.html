@@ -144,7 +144,7 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
       <label for="factor" class="line" id="factorLabel">想定する倍率 <output id="rate" for="factor"></output></label>
       <input type="range" min="1" max="10" step="0.25" value="2" id="factor">
       <div aria-live="polite"><p id="estimate"></p><p id="gain"></p></div>
-      <p class="note">代表回で対象範囲だけが速くなり、ほかの時間は変わらないと仮定します。</p>
+      <p class="note">代表回で対象範囲だけが速くなり、ほかの時間は変わらないと仮定します。ファイル I/O には別コアでの演算と重なる時間も含むため、読み出しの短縮効果を大きく見積もる場合があります。</p>
     </div>
   </section>
 </div>

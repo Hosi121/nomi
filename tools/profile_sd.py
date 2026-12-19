@@ -402,7 +402,7 @@ def display(report, cores, baseline):
         io = sum(f["read_us"] + f["write_us"] for f in sample["files"])
         print(
             f"All timed file callbacks {io / 1e6:.3f} s ({io / total:.1%}), "
-            f"2x faster callbacks would give {speedup(total, io):.3f}x overall"
+            f"2x callbacks with no overlapping compute would give {speedup(total, io):.3f}x overall"
         )
     rows = sorted(phase_rows(sample, other), key=lambda r: -(r["outside_us"] or 0))
     if not rows:
