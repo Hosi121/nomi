@@ -15,9 +15,7 @@ fn project_cross(
     io: &mut impl ModelIo,
     name: &str,
     source: &[f32],
-    file: u32,
-    base: u64,
-) -> Result<(), Error> {
+) -> Result<Vec<f32>, Error> {
     let projection = Linear::load(archive, io, name, D, D)?;
     // Cross-attention reuses the same audio at every decode step.
     let mut matrix = vec![0.; POSITIONS * D];
@@ -31,7 +29,7 @@ fn project_cross(
             dst[t * TRANSFORMER_TILE..][..count].copy_from_slice(src);
         }
     }
-    write_floats(io, file, base, &matrix)
+    Ok(matrix)
 }
 
 fn read_head(
@@ -173,7 +171,11 @@ fn encoder_attention(
     Ok(())
 }
 
-pub fn encode(archive: &Archive, io: &mut impl ModelIo, mut x: Vec<f32>) -> Result<(), Error> {
+pub fn encode(
+    archive: &Archive,
+    io: &mut impl ModelIo,
+    mut x: Vec<f32>,
+) -> Result<[Vec<f32>; 2], Error> {
     let pos = archive.tensor("encoder.positional_embedding", POSITIONS * D)?;
     let mut tile = vec![0.; TRANSFORMER_TILE * D];
     for (t, rows) in x.chunks_mut(TRANSFORMER_TILE * D).enumerate() {
@@ -189,20 +191,27 @@ pub fn encode(archive: &Archive, io: &mut impl ModelIo, mut x: Vec<f32>) -> Resu
     }
     io.phase(c"cross_projections");
     Norm::load(archive, io, "encoder.ln_post")?.apply(&mut x);
-    // Keep all 1,500 audio positions for the decoder in feature-major order.
-    for layer in 0..LAYERS {
+    // Earlier decoder layers are streamed. Keep the final pair once the
+    // encoder has released its workspace. No decoder step needs another
+    // copy of those 4,608,000 bytes.
+    let project = |layer: usize, name: &str, io: &mut _| {
+        project_cross(
+            archive,
+            io,
+            &format!("decoder.blocks.{layer}.cross_attn.{name}"),
+            &x,
+        )
+    };
+    for layer in 0..LAYERS - 1 {
         for (name, file) in [("key", 3), ("value", 4)] {
-            project_cross(
-                archive,
-                io,
-                &format!("decoder.blocks.{layer}.cross_attn.{name}"),
-                &x,
-                file,
-                layer as u64 * LAYER_BYTES,
-            )?;
+            let matrix = project(layer, name, io)?;
+            write_floats(io, file, layer as u64 * LAYER_BYTES, &matrix)?;
         }
     }
-    Ok(())
+    Ok([
+        project(LAYERS - 1, "key", io)?,
+        project(LAYERS - 1, "value", io)?,
+    ])
 }
 
 fn cached_self(
@@ -237,16 +246,30 @@ fn cached_self(
     Ok(())
 }
 
-fn cached_cross(io: &mut impl ModelIo, layer: usize, q: &[f32]) -> Result<Vec<f32>, Error> {
+fn cached_cross(
+    io: &mut impl ModelIo,
+    layer: usize,
+    q: &[f32],
+    last: &[Vec<f32>; 2],
+) -> Result<Vec<f32>, Error> {
     let count = q.len() / D;
     let mut joined = vec![0.; q.len()];
     for h in 0..HEADS {
         let start = layer as u64 * LAYER_BYTES;
-        let k = read_head(io, 3, start, h, POSITIONS)?;
-        let v = read_head(io, 4, start, h, POSITIONS)?;
+        let raw;
+        let [k, v] = if layer + 1 == LAYERS {
+            last.each_ref()
+                .map(|values| &values[h * HEAD * POSITIONS..][..HEAD * POSITIONS])
+        } else {
+            raw = [
+                read_head(io, 3, start, h, POSITIONS)?,
+                read_head(io, 4, start, h, POSITIONS)?,
+            ];
+            raw.each_ref().map(|values| &values[..])
+        };
         let part = h * HEAD..(h + 1) * HEAD;
         if count == 1 {
-            let result = attend(&q[part.clone()], &k, &v, io.planes())?;
+            let result = attend(&q[part.clone()], k, v, io.planes())?;
             joined[part].copy_from_slice(&result);
         } else {
             // The known prompt queries all attend to exactly the same audio.
@@ -257,7 +280,7 @@ fn cached_cross(io: &mut impl ModelIo, layer: usize, q: &[f32]) -> Result<Vec<f3
                     queries[d * count + t] = val;
                 }
             }
-            let result = attend(&queries, &k, &v, io.planes())?;
+            let result = attend(&queries, k, v, io.planes())?;
             for (t, row) in joined.chunks_exact_mut(D).enumerate() {
                 for (d, val) in row[part.clone()].iter_mut().enumerate() {
                     *val = result[d * count + t];
@@ -273,6 +296,7 @@ pub fn decoder_step(
     io: &mut impl ModelIo,
     mut x: Vec<f32>,
     pos: usize,
+    last: &[Vec<f32>; 2],
 ) -> Result<Vec<f32>, Error> {
     for layer in 0..LAYERS {
         let block = format!("decoder.blocks.{layer}");
@@ -299,7 +323,7 @@ pub fn decoder_step(
                 }
                 joined
             } else {
-                cached_cross(io, layer, &q)?
+                cached_cross(io, layer, &q, last)?
             };
             let out = Linear::load(archive, io, &format!("{base}.out"), D, D)?
                 .run(&attended, io.planes())?;

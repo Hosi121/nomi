@@ -158,17 +158,18 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
             return classifier::benchmark(io, &embedding, &mask);
         }
     }
-    // The two cross-attention files each hold one full projection per
-    // decoder layer. File 5 holds only decoder self-attention history.
+    // The two cross-attention files hold the first three layers. The final
+    // layer stays live after the encoder releases its working set.
+    // File 5 holds only decoder self-attention history.
     // Leave the original 8 MiB plan available for live tensors.
-    const CROSS: usize = LAYERS * POSITIONS * D * 4;
+    const CROSS: usize = (LAYERS - 1) * POSITIONS * D * 4;
     const HISTORY: usize = LAYERS * 2 * MAX_STEPS * D * 4;
     let mut scratch = nomi_model_io::Scratch::new(io, 8 << 20, [CROSS, CROSS, HISTORY]);
     let io = &mut scratch;
     io.phase(c"frontend");
     let input = audio::frontend(&archive, io)?;
     io.phase(c"encoder");
-    transformer::encode(&archive, io, input)?;
+    let last = transformer::encode(&archive, io, input)?;
     io.phase(c"decoder");
     let mask = suppress(&archive, io, &decoding)?;
     let positional = archive.tensor("decoder.positional_embedding", TEXT_CTX * D)?;
@@ -191,7 +192,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
             positional.read(io, (pos + i) * D, &mut p)?;
             layers::add(row, &p);
         }
-        let x = transformer::decoder_step(&archive, io, x, pos)?;
+        let x = transformer::decoder_step(&archive, io, x, pos, &last)?;
         pos += tokens.len();
         io.phase(c"vocabulary");
         next[0] = embedding.select(io, &x[x.len() - D..], &mask, step == 0)?;
@@ -217,7 +218,7 @@ mod tests {
         let archive = Archive::open(&mut io).unwrap();
         let decoding = Decoding::read(&archive, &mut io).unwrap();
         let audio = audio::frontend(&archive, &mut io).unwrap();
-        transformer::encode(&archive, &mut io, audio).unwrap();
+        let last = transformer::encode(&archive, &mut io, audio).unwrap();
 
         let embedding = Embedding::open(&archive, decoding.vocab).unwrap();
         let positional = archive
@@ -238,11 +239,12 @@ mod tests {
         let initial = io.files[5].clone();
         let mut expected = Vec::new();
         for (pos, row) in prompt.chunks_exact(D).enumerate() {
-            expected
-                .extend(transformer::decoder_step(&archive, &mut io, row.to_vec(), pos).unwrap());
+            expected.extend(
+                transformer::decoder_step(&archive, &mut io, row.to_vec(), pos, &last).unwrap(),
+            );
         }
         let sequential_cache = core::mem::replace(&mut io.files[5], initial);
-        let actual = transformer::decoder_step(&archive, &mut io, prompt, 0).unwrap();
+        let actual = transformer::decoder_step(&archive, &mut io, prompt, 0, &last).unwrap();
         assert!(
             actual
                 .iter()

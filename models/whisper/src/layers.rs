@@ -186,13 +186,23 @@ pub fn mlp(
 ) -> Result<(), Error> {
     let ln = Norm::load(archive, io, &format!("{block}.mlp_ln"))?;
     let up = Linear::load(archive, io, &format!("{block}.mlp.0"), D, FF)?;
-    let down = Linear::load(archive, io, &format!("{block}.mlp.2"), FF, D)?;
+    let activate = |row: &[f32], planes: &dyn nomi::conv::PlaneExecutor| {
+        let mut input = row.to_vec();
+        ln.apply(&mut input);
+        up.run_planes(&input, planes)
+    };
+    let down = format!("{block}.mlp.2");
+    if x.len() <= TRANSFORMER_TILE * D {
+        // The decoder uses one tile. Its up and down weights need never
+        // coexist, leaving room to keep a full audio K/V pair.
+        let mut activated = activate(x, io.planes())?;
+        drop(up);
+        gelu(io, &mut activated);
+        return Linear::load(archive, io, &down, FF, D)?.add_to(&activated, x, io.planes());
+    }
+    let down = Linear::load(archive, io, &down, FF, D)?;
     for residual in x.chunks_mut(TRANSFORMER_TILE * D) {
-        let mut activated = {
-            let mut input = residual.to_vec();
-            ln.apply(&mut input);
-            up.run_planes(&input, io.planes())?
-        };
+        let mut activated = activate(residual, io.planes())?;
         gelu(io, &mut activated);
         down.add_to(&activated, residual, io.planes())?;
     }
