@@ -6,6 +6,7 @@ publish = false
 
 [features]
 classifier-bench = []
+verify-ffn = []
 
 [dependencies]
 bytemuck = { version = "1", default-features = false }

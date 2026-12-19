@@ -30,19 +30,19 @@ const TEXT_CTX: usize = 448;
 const MAX_TOKENS: usize = TEXT_CTX / 2;
 const MAX_PREFIX: usize = 4;
 const MAX_STEPS: usize = MAX_TOKENS + MAX_PREFIX;
-// Keep each projected row on the register kernel. Sixty tokens
-// divide the audio context exactly and fill ten P4 six-position strips.
+// Fill complete eight-position groups for the integer bound. The P4
+// projection also consumes six positions per strip. On S3, forty rows
+// of 1,536 channels fit the aligned 256 KiB allocation class.
 const TRANSFORMER_TILE: usize = if nomi::conv::pointwise_row_group(D, 60) == 4 {
-    60
+    48
 } else if cfg!(target_arch = "riscv32") {
     14
 } else if cfg!(target_arch = "xtensa") {
-    // Five strips keep 1,536-channel activations below the 256 KiB
-    // limit for automatic alignment of temporary ESP32-S3 tiles.
     40
 } else {
     16
 };
+
 struct Decoding {
     vocab: usize,
     eot: usize,

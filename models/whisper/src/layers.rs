@@ -1,3 +1,5 @@
+mod sparse;
+
 use alloc::{format, vec, vec::Vec};
 use nomi::{
     Image,
@@ -226,6 +228,48 @@ pub fn gelu(io: &impl ModelIo, x: &mut [f32]) {
     });
 }
 
+impl Linear {
+    fn activate(
+        &self,
+        io: &impl ModelIo,
+        input: &[f32],
+        positions: usize,
+        screen: bool,
+    ) -> Result<Vec<f32>, Error> {
+        let scratch_len = input.len() / 2 + 3;
+        if screen
+            && !nomi::conv::POINTWISE_FMA
+            && positions.is_multiple_of(8)
+            && io.largest_external_block() >= (positions * self.output + scratch_len) * 4
+            && let Ok(mut scratch) = FeatureValues::zeros(scratch_len)
+        {
+            let mut out = vec![0.; positions * self.output];
+            if nomi::conv::project_gelu384(
+                input,
+                &self.weights,
+                &self.biases,
+                &mut out,
+                &mut scratch,
+                io.planes(),
+            ) {
+                return Ok(out);
+            }
+        }
+        let mut out = self.project_planes(input, positions, io.planes())?;
+        gelu(io, &mut out);
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "verify-ffn")]
+fn compare(io: &mut impl ModelIo, expected: &[f32], actual: &[f32]) -> Result<(), Error> {
+    io.phase(c"ffn_verify");
+    if bytemuck::cast_slice::<_, u8>(expected) != bytemuck::cast_slice::<_, u8>(actual) {
+        return Err(Error::Format);
+    }
+    Ok(())
+}
+
 pub fn mlp(
     archive: &Archive,
     io: &mut impl ModelIo,
@@ -236,16 +280,46 @@ pub fn mlp(
     let up = Linear::load(archive, io, &format!("{block}.mlp.0"), D, FF)?;
     let down = format!("{block}.mlp.2");
     let down = Linear::load(archive, io, &down, FF, D)?;
+    let finite = down
+        .weights
+        .iter()
+        .chain(&down.biases)
+        .all(|x| x.is_finite());
     let stats = Norm::statistics(x, io);
+    // Use the observed sparsity of the previous tile to decide whether
+    // an integer bound merits its cost. It never decides a GELU value.
+    let mut screen = false;
     for (residual, moments) in x
         .chunks_mut(TRANSFORMER_TILE * D)
         .zip(stats.chunks(TRANSFORMER_TILE))
     {
         let input = ln.pack(residual, moments, io)?;
-        let mut activated = up.project_planes(&input, moments.len(), io.planes())?;
+        #[cfg(feature = "verify-ffn")]
+        io.phase(c"ffn_up");
+        let mut activated = up.activate(io, &input, moments.len(), screen)?;
+        #[cfg(feature = "verify-ffn")]
+        let reference = {
+            io.phase(c"ffn_dense_up");
+            let mut dense = up.project_planes(&input, moments.len(), io.planes())?;
+            gelu(io, &mut dense);
+            compare(io, &dense, &activated)?;
+            let mut target = residual.to_vec();
+            io.phase(c"ffn_dense_down");
+            down.add_to(&dense, &mut target, io.planes())?;
+            io.phase(c"ffn_down");
+            target
+        };
         drop(input);
-        gelu(io, &mut activated);
-        down.add_to(&activated, residual, io.planes())?;
+        if finite {
+            screen = down.add_active(io, &mut activated, residual)?;
+        } else {
+            down.add_to(&activated, residual, io.planes())?;
+        }
+        #[cfg(feature = "verify-ffn")]
+        {
+            compare(io, &reference, residual)?;
+            io.phase(c"encoder_mlp");
+        }
     }
     Ok(())
 }
