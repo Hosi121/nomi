@@ -4,8 +4,10 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use nomi::{Image, attention, conv};
+use nomi::{attention, conv};
 use nomi_model_io::{Error, FeatureValues, ModelIo};
+
+mod projection;
 
 const D: usize = 768;
 const LABELS: usize = 3129;
@@ -126,47 +128,6 @@ impl<I: ModelIo> Model<'_, I> {
         let mut v = zeros(n)?;
         self.io.read(0, at, bytemuck::cast_slice_mut(&mut v))?;
         Ok(v)
-    }
-
-    fn linear(&mut self, x: &[f32], n: usize, out: usize) -> Result<FeatureValues> {
-        let dim = x.len() / n;
-        let bias = self.floats(out)?;
-        let workers = if self.io.planes().parallelism(out, dim * n) > 1 {
-            2
-        } else {
-            1
-        };
-        // Each P4 worker accumulates four projection rows in registers. For a
-        // 3,072-wide MLP this needs eight rows (96 KiB) to occupy both cores.
-        let group = workers * conv::pointwise_row_group(dim, n);
-        let block = ((16_384 / dim / group).max(1) * group).min(out);
-        let mut weights: Vec<f32> = zeros(block * dim)?;
-        let mut y = FeatureValues::zeros(out * n)?;
-        for start in (0..out).step_by(block) {
-            let rows = block.min(out - start);
-            let w = &mut weights[..rows * dim];
-            let off = self.take(w.len())?;
-            self.io.read(0, off, bytemuck::cast_slice_mut(w))?;
-            let shape = conv::Conv2d::new(
-                Image {
-                    channels: dim,
-                    height: 1,
-                    width: n,
-                },
-                rows,
-                [1, 1],
-                [1, 1],
-                [0, 0],
-                1,
-            )
-            .map_err(|_| Error::Shape)?;
-            conv::Layer::fp32(shape, w, &bias[start..start + rows], false)
-                .and_then(|l| {
-                    l.run_scheduled(x, &mut y[start * n..(start + rows) * n], self.io.planes())
-                })
-                .map_err(|_| Error::Shape)?;
-        }
-        Ok(y)
     }
 
     fn norm(&mut self, x: &[f32], n: usize, eps: f32) -> Result<FeatureValues> {
