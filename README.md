@@ -129,6 +129,8 @@ With the weight cache enabled, both cores now use complete rows directly from PS
 | S3 | 6 MiB | 6.350 → 4.005 s | 8.910 → 7.745 s |
 | P4 rev3 | 24 MiB | 2.468 → 1.548 s | 2.866 → 2.025 s |
 
+With the same cache limits, SmolLM2-135M W4 still read 69.5 MB per subsequent token on S3 and 50.6 MB on P4. Five-token inference fell from **58.850 to 55.756 s on S3** and **27.881 to 24.881 s on P4**. All 12 boots matched 245,760 host logits each.
+
 Medians include loading the cache from SD. Both revisions used two cores, FP32 KV and a five-token prompt. [Compare `7947c43` and `1c3f57f` with the same cache (日本語)](docs/llm-profile.ja.md#psram-上の射影行を直接使う)
 
 #### SD streaming with weight caching off
