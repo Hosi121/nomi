@@ -270,6 +270,53 @@ fn direct_tile(tile: usize, compact: bool) -> usize {
     cases
 }
 
+// Keep the reference independent of Nomi's reduced negative exponential
+// and the Xtensa quotient. Cover both sides of 1 + exp(-abs(x)) == 1.
+#[inline(never)]
+fn activations() -> usize {
+    let mut count = 0;
+    let mut verify = |bits: u32| {
+        for sign in [0, 0x8000_0000] {
+            let x = f32::from_bits(bits | sign);
+            let expected = if x >= 0. {
+                1. / (1. + libm::expf(-x))
+            } else {
+                let e = libm::expf(x);
+                e / (1. + e)
+            };
+            check(c"sigmoid", count, 0, expected, nomi::sigmoid(x));
+            if x.is_finite() {
+                check(c"silu", count, 0, x * expected, nomi::silu(x));
+            }
+            count += 1;
+        }
+    };
+    for center in [
+        0x3900_0000,
+        0x3eb1_7218,
+        0x3f85_1593,
+        (24. * core::f32::consts::LN_2).to_bits(),
+        80f32.to_bits(),
+        104f32.to_bits(),
+    ] {
+        for bits in center - 256..=center + 256 {
+            verify(bits);
+        }
+    }
+    for bits in (0x3900_0000..=0x42d0_0000).step_by(2053) {
+        verify(bits);
+    }
+    for bits in [0, 1, 0x7f_ffff, 0x80_0000, 0x7f7f_ffff, 0x7f80_0000] {
+        verify(bits);
+    }
+    count
+}
+
+#[test]
+fn host_activation_rounding() {
+    assert!(activations() > 160_000);
+}
+
 // Compare every transition on both sides of the origin. Uniform bit
 // samples include the small signed ratios near the polynomial's roots.
 #[inline(never)]
@@ -317,6 +364,7 @@ fn host_erf() {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn run_fp32_checks() {
+    unsafe { fp32_checked(c"activation".as_ptr(), activations()) };
     unsafe { fp32_checked(c"erf".as_ptr(), erf()) };
     #[cfg(target_arch = "xtensa")]
     ratios::run();

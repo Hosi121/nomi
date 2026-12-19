@@ -45,12 +45,17 @@ impl Image {
 /// Numerically stable for finite inputs including large negative activations.
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + libm::expf(-x))
-    } else {
-        let e = libm::expf(x);
-        e / (1.0 + e)
+    // Keep exp on the nonpositive branch and divide after rounding 1+e.
+    // For a rounded denominator above one both operands are normal.
+    let positive = x >= 0.;
+    let e = attention::softmax_exp(if positive { -x } else { x });
+    let numerator = if positive { 1. } else { e };
+    let denominator = 1. + e;
+    #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+    if denominator > 1. {
+        return nomi_esp_kernels::division::quotient(numerator, denominator);
     }
+    numerator / denominator
 }
 
 #[inline]
