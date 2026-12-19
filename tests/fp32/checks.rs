@@ -286,11 +286,15 @@ fn erf() -> usize {
         0x3f58_0000,
         0x3fa0_0000,
         0x4036_db6d,
+        0x4080_0000,
         0x40c0_0000,
     ] {
         for bits in center - 256..=center + 256 {
             verify(bits);
         }
+    }
+    for bits in (0x4080_0000..0x40c0_0000).step_by(1021) {
+        verify(bits);
     }
     for bits in (0x3180_0000..0x4036_db6d).step_by(4093) {
         verify(bits);

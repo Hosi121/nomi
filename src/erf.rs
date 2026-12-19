@@ -36,6 +36,11 @@ fn ratio(a: f32, b: f32) -> f32 {
 #[inline(always)]
 pub fn erf(x: f32) -> f32 {
     let bits = x.to_bits() & 0x7fff_ffff;
+    // erff rounds to ±1 from |x| = 4 to infinity. The entire interval
+    // [4, 6) is checked in release. Above that libm returns ±(1-2^-120).
+    if (0x4080_0000..=0x7f80_0000).contains(&bits) {
+        return 1.0_f32.copysign(x);
+    }
     if !(0x3180_0000..0x4036_db6d).contains(&bits) {
         return libm::erff(x);
     }
@@ -152,7 +157,7 @@ mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "exhaustive release check")]
     fn matches_every_specialized_input_in_release() {
-        for bits in 0x3180_0000..0x4036_db6d {
+        for bits in (0x3180_0000..0x4036_db6d).chain(0x4080_0000..=0x40c0_0000) {
             check(bits);
         }
     }
