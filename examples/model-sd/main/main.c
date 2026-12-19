@@ -27,6 +27,9 @@ enum access_mode { UNPOSITIONED, READING, WRITING };
 static struct {
     uint64_t next;
     enum access_mode mode;
+#if CONFIG_IDF_TARGET_ESP32S3
+    bool bulk;
+#endif
 } cursor[FILE_COUNT];
 #ifdef NOMI_MODEL_IO_PROFILE
 static int64_t read_us[FILE_COUNT], write_us[FILE_COUNT];
@@ -141,11 +144,11 @@ static FILE *open_file(unsigned id) {
     return files[id];
 }
 
-// The S3 weight stream uses the underlying file descriptor for every data
-// transfer. Input, output and scratch keep stdio's buffering for small records.
-static bool direct_weights(unsigned id) {
+// Keep the same access method throughout an update stream. Small history
+// records benefit from stdio. Whole tensor bands can bypass that copy.
+static bool direct_file(unsigned id) {
 #if CONFIG_IDF_TARGET_ESP32S3
-    return id == 0;
+    return id == 0 || cursor[id].bulk;
 #else
     (void)id;
     return false;
@@ -163,7 +166,7 @@ static FILE *position_file(uint32_t id, uint64_t offset, enum access_mode mode) 
 #endif
     if (cursor[id].mode != mode || cursor[id].next != offset) {
         cursor[id].mode = UNPOSITIONED;
-        if (direct_weights(id)) {
+        if (direct_file(id)) {
             if (lseek(fileno(f), (off_t)offset, SEEK_SET) != (off_t)offset) return NULL;
         } else if (fseek(f, (long)offset, SEEK_SET)) return NULL;
 #ifdef NOMI_MODEL_IO_PROFILE
@@ -188,7 +191,7 @@ int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
 #endif
     FILE *f = position_file(id, offset, READING);
     if (!f) return -1;
-    if (direct_weights(id)) {
+    if (direct_file(id)) {
         size_t pos = 0;
         while (pos < size) {
             ssize_t n = read(fileno(f), dst + pos, size - pos);
@@ -211,9 +214,20 @@ int32_t model_write(uint32_t id, uint64_t offset, const uint8_t *src, size_t siz
 #ifdef NOMI_MODEL_IO_PROFILE
     int64_t start = esp_timer_get_time();
 #endif
+#if CONFIG_IDF_TARGET_ESP32S3
+    if (id >= 3 && id < CACHE_FILE && !files[id] && size >= 8192) cursor[id].bulk = true;
+#endif
     FILE *f = position_file(id, offset, WRITING);
     if (!f) return -1;
-    if (fwrite(src, 1, size, f) != size) return -1;
+    if (direct_file(id)) {
+        size_t pos = 0;
+        while (pos < size) {
+            ssize_t n = write(fileno(f), src + pos, size - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return -1;
+            pos += (size_t)n;
+        }
+    } else if (fwrite(src, 1, size, f) != size) return -1;
     cursor[id].next = offset + size;
     cursor[id].mode = WRITING;
 #ifdef NOMI_MODEL_IO_PROFILE
