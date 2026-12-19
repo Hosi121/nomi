@@ -5,7 +5,7 @@ use nomi_model_io::{Error, FeatureValues, ModelIo};
 use crate::{
     D, HEAD, HEADS, LAYERS, MAX_STEPS, POSITIONS, TRANSFORMER_TILE,
     archive::{Archive, read_floats, write_floats},
-    layers::{Linear, Norm, add, mlp, transpose},
+    layers::{Linear, Norm, add, mlp},
 };
 
 const LAYER_BYTES: u64 = (POSITIONS * D * 4) as u64;
@@ -218,36 +218,105 @@ pub fn encode(
     ])
 }
 
-fn cached_self(
+/// Keep each layer's keys and values together in token order. A layer
+/// writes two complete rows per step. Only the uncached suffix goes to file 5.
+fn self_history<'a>(
     io: &mut impl ModelIo,
+    prefix: &'a mut [f32],
     layer: usize,
     pos: usize,
-    q: &[f32],
     key: &[f32],
     value: &[f32],
+    extra: &'a mut Vec<f32>,
+) -> Result<&'a [f32], Error> {
+    const ROW: usize = 2 * D;
+    let capacity = prefix.len() / (ROW * LAYERS);
+    let local = &mut prefix[layer * capacity * ROW..][..capacity * ROW];
+    let count = pos + 1;
+    if count <= capacity {
+        local[pos * ROW..][..D].copy_from_slice(key);
+        local[pos * ROW + D..][..D].copy_from_slice(value);
+        return Ok(&local[..count * ROW]);
+    }
+    let start = (layer * MAX_STEPS * ROW * 4) as u64;
+    let offset = start + ((pos - capacity) * ROW * 4) as u64;
+    extra.resize(count * ROW, 0.);
+    extra[..local.len()].copy_from_slice(local);
+    let (old, row) = extra.split_at_mut(pos * ROW);
+    row[..D].copy_from_slice(key);
+    row[D..].copy_from_slice(value);
+    write_floats(io, 5, offset, row)?;
+    if pos > capacity {
+        read_floats(io, 5, start, &mut old[local.len()..])?;
+    }
+    Ok(extra)
+}
+
+fn cached_self(
+    io: &mut impl ModelIo,
+    prefix: &mut [f32],
+    layer: usize,
+    pos: usize,
+    [q, key, value]: [&[f32]; 3],
     joined: &mut [f32],
 ) -> Result<(), Error> {
     let count = pos + 1;
+    let mut spill = Vec::new();
+    let history = self_history(io, prefix, layer, pos, key, value, &mut spill)?;
+    let mut k = vec![0.; HEAD * count];
+    let mut v = vec![0.; HEAD * count];
     for h in 0..HEADS {
         let part = h * HEAD..(h + 1) * HEAD;
-        let mut load = |which: usize, latest: &[f32]| -> Result<Vec<f32>, Error> {
-            let start = (((layer * 2 + which) * HEADS + h) * MAX_STEPS * HEAD * 4) as u64;
-            write_floats(
-                io,
-                5,
-                start + (pos * HEAD * 4) as u64,
-                &latest[part.clone()],
-            )?;
-            let mut history = vec![0.; count * HEAD];
-            read_floats(io, 5, start, &mut history)?;
-            Ok(transpose(&history, HEAD))
-        };
-        let k = load(0, key)?;
-        let v = load(1, value)?;
+        for (t, row) in history.chunks_exact(2 * D).enumerate() {
+            for c in 0..HEAD {
+                k[c * count + t] = row[part.start + c];
+                v[c * count + t] = row[D + part.start + c];
+            }
+        }
         let attention = attend(&q[part.clone()], &k, &v, io.planes())?;
         joined[part].copy_from_slice(&attention);
     }
     Ok(())
+}
+
+// Stream the two input planes independently. Only the caller accesses
+// files. The worker always finishes the previous projection before its
+// source is overwritten, so two head buffers serve the entire layer.
+fn stream_cross(io: &mut impl ModelIo, layer: usize, q: &[f32]) -> Result<Vec<f32>, Error> {
+    use nomi::attention::{mix_values, query_weights};
+    const ELEMENTS: usize = HEAD * POSITIONS;
+    let start = layer as u64 * LAYER_BYTES;
+    let mut k = FeatureValues::zeros(ELEMENTS)?;
+    let mut v = FeatureValues::zeros(ELEMENTS)?;
+    let mut scores = FeatureValues::zeros(POSITIONS)?;
+    let mut joined = vec![0.; D];
+    read_floats(io, 3, start, &mut k)?;
+    for (h, (query, dst)) in q
+        .chunks_exact(HEAD)
+        .zip(joined.chunks_exact_mut(HEAD))
+        .enumerate()
+    {
+        let offset = start + (h * ELEMENTS * 4) as u64;
+        let mut status = Ok(());
+        io.read_while(4, offset, bytemuck::cast_slice_mut(&mut v), &mut || {
+            status = query_weights(query, &k, &mut scores, 0.125);
+        })?;
+        status.map_err(|_| Error::Shape)?;
+        if h + 1 < HEADS {
+            io.read_while(
+                3,
+                offset + (ELEMENTS * 4) as u64,
+                bytemuck::cast_slice_mut(&mut k),
+                &mut || {
+                    status = mix_values(&scores, &v, dst);
+                },
+            )?;
+        } else {
+            status = mix_values(&scores, &v, dst);
+        }
+        status.map_err(|_| Error::Shape)?;
+    }
+    Ok(joined)
 }
 
 fn cached_cross(
@@ -257,6 +326,9 @@ fn cached_cross(
     last: &[Vec<f32>; 2],
 ) -> Result<Vec<f32>, Error> {
     let count = q.len() / D;
+    if count == 1 && layer + 1 < LAYERS {
+        return stream_cross(io, layer, q);
+    }
     let mut joined = vec![0.; q.len()];
     for h in 0..HEADS {
         let start = layer as u64 * LAYER_BYTES;
@@ -301,6 +373,7 @@ pub fn decoder_step(
     mut x: Vec<f32>,
     pos: usize,
     last: &[Vec<f32>; 2],
+    state: &mut crate::decoder::State,
 ) -> Result<Vec<f32>, Error> {
     for layer in 0..LAYERS {
         let block = format!("decoder.blocks.{layer}");
@@ -308,13 +381,10 @@ pub fn decoder_step(
             let base = format!("{block}.{kind}");
             let mut input = x.clone();
             Norm::load(archive, io, &format!("{base}_ln"))?.apply(&mut input);
-            let q = Linear::load(archive, io, &format!("{base}.query"), D, D)?
-                .run(&input, io.planes())?;
+            let q = state.linear(archive, io, &format!("{base}.query"), [D, D], &input)?;
             let attended = if kind == "attn" {
-                let k = Linear::load(archive, io, &format!("{base}.key"), D, D)?
-                    .run(&input, io.planes())?;
-                let v = Linear::load(archive, io, &format!("{base}.value"), D, D)?
-                    .run(&input, io.planes())?;
+                let k = state.linear(archive, io, &format!("{base}.key"), [D, D], &input)?;
+                let v = state.linear(archive, io, &format!("{base}.value"), [D, D], &input)?;
                 let mut joined = vec![0.; q.len()];
                 for (t, (((query, key), value), output)) in q
                     .chunks_exact(D)
@@ -323,17 +393,23 @@ pub fn decoder_step(
                     .zip(joined.chunks_exact_mut(D))
                     .enumerate()
                 {
-                    cached_self(io, layer, pos + t, query, key, value, output)?;
+                    cached_self(
+                        io,
+                        &mut state.history,
+                        layer,
+                        pos + t,
+                        [query, key, value],
+                        output,
+                    )?;
                 }
                 joined
             } else {
                 cached_cross(io, layer, &q, last)?
             };
-            let out = Linear::load(archive, io, &format!("{base}.out"), D, D)?
-                .run(&attended, io.planes())?;
+            let out = state.linear(archive, io, &format!("{base}.out"), [D, D], &attended)?;
             add(&mut x, &out);
         }
-        mlp(archive, io, &block, &mut x)?;
+        state.mlp(archive, io, &block, &mut x)?;
     }
     Norm::load(archive, io, "decoder.ln")?.apply(&mut x);
     Ok(x)
@@ -343,6 +419,55 @@ pub fn decoder_step(
 mod tests {
     use super::*;
     use crate::{audio, test_io::Memory};
+
+    #[test]
+    fn self_attention_history_crosses_memory_boundary_without_reordering() {
+        use alloc::vec::Vec;
+        fn memory() -> Memory {
+            Memory {
+                files: core::array::from_fn(|_| Vec::new()),
+            }
+        }
+        let mut disk = memory();
+        let mut hybrid = memory();
+        let mut local = vec![0.; 2 * D * LAYERS * 5];
+        for pos in 0..11 {
+            for layer in 0..LAYERS {
+                let latest = |factor: usize| -> Vec<f32> {
+                    (0..D)
+                        .map(|c| ((c * factor + 31 * pos + 13 * layer) % 983) as f32 / 267. - 1.39)
+                        .collect()
+                };
+                let (q, k, v) = (latest(9), latest(31), latest(71));
+                let mut reference = vec![0.; D];
+                let mut actual = vec![f32::NAN; D];
+                let inputs = [&q[..], &k[..], &v[..]];
+                cached_self(&mut disk, &mut [], layer, pos, inputs, &mut reference).unwrap();
+                cached_self(&mut hybrid, &mut local, layer, pos, inputs, &mut actual).unwrap();
+                assert!(
+                    reference
+                        .iter()
+                        .zip(&actual)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+                let start = layer * MAX_STEPS * D * 2 * 4;
+                let length = (pos + 1) * 2 * D * 4;
+                let dense = &disk.files[5][start..][..length];
+                let prefix = bytemuck::cast_slice::<_, u8>(
+                    &local[layer * 5 * 2 * D..][..(pos + 1).min(5) * 2 * D],
+                );
+                assert_eq!(prefix, &dense[..prefix.len()]);
+                if pos < 5 {
+                    assert!(hybrid.files[5].is_empty());
+                } else {
+                    assert_eq!(
+                        &hybrid.files[5][start..][..length - prefix.len()],
+                        &dense[prefix.len()..]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires NOMI_WHISPER_MODEL and its companion input.bin"]

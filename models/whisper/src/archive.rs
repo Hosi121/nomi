@@ -3,7 +3,7 @@ use nomi_model_io::{Error, ModelIo};
 
 pub(crate) struct Archive {
     entries: Vec<(String, u64, u32)>,
-    binary16_weights: bool,
+    pub(super) binary16_weights: bool,
     pub split_embedding: bool,
 }
 
@@ -93,6 +93,10 @@ pub struct Tensor {
 }
 
 impl Tensor {
+    pub(super) fn half_offset(self) -> Option<u64> {
+        self.half.then_some(self.offset)
+    }
+
     pub fn read(self, io: &mut impl ModelIo, first: usize, out: &mut [f32]) -> Result<(), Error> {
         if !self.half {
             return read_floats(io, 0, self.offset + (first * 4) as u64, out);

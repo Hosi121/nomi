@@ -7,6 +7,7 @@ extern crate alloc;
 mod archive;
 mod audio;
 mod classifier;
+mod decoder;
 mod head;
 mod layers;
 #[cfg(test)]
@@ -163,11 +164,10 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     }
     // The two cross-attention files hold the first three layers. The final
     // layer stays live after the encoder releases its working set.
-    // File 5 holds only decoder self-attention history.
+    // File 5 holds only the suffix of long decoder self-attention histories.
     // Leave the original 8 MiB plan available for live tensors.
     const CROSS: usize = (LAYERS - 1) * POSITIONS * D * 4;
-    const HISTORY: usize = LAYERS * 2 * MAX_STEPS * D * 4;
-    let mut scratch = nomi_model_io::Scratch::new(io, 8 << 20, [CROSS, CROSS, HISTORY]);
+    let mut scratch = nomi_model_io::Scratch::new(io, 8 << 20, [CROSS, CROSS]);
     let io = &mut scratch;
     io.phase(c"frontend");
     let input = audio::frontend(&archive, io)?;
@@ -179,6 +179,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     let mut ids = Vec::new();
     let mut next = [0usize];
     let mut pos = 0;
+    let mut state = decoder::State::new(&archive, io);
     for step in 0..MAX_TOKENS {
         io.phase(c"decoder");
         // The entire fixed prompt is known before the first prediction. Later
@@ -195,7 +196,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
             positional.read(io, (pos + i) * D, &mut p)?;
             layers::add(row, &p);
         }
-        let x = transformer::decoder_step(&archive, io, x, pos, &last)?;
+        let x = transformer::decoder_step(&archive, io, x, pos, &last, &mut state)?;
         pos += tokens.len();
         io.phase(c"vocabulary");
         next[0] = embedding.select(io, &x[x.len() - D..], &mask, step == 0)?;
@@ -241,13 +242,18 @@ mod tests {
         }
         let initial = io.files[5].clone();
         let mut expected = Vec::new();
+        let mut state = decoder::State::new(&archive, &io);
         for (pos, row) in prompt.chunks_exact(D).enumerate() {
             expected.extend(
-                transformer::decoder_step(&archive, &mut io, row.to_vec(), pos, &last).unwrap(),
+                transformer::decoder_step(&archive, &mut io, row.to_vec(), pos, &last, &mut state)
+                    .unwrap(),
             );
         }
         let sequential_cache = core::mem::replace(&mut io.files[5], initial);
-        let actual = transformer::decoder_step(&archive, &mut io, prompt, 0, &last).unwrap();
+        let sequential_history = state.history.clone();
+        state.history.fill(0.);
+        let actual =
+            transformer::decoder_step(&archive, &mut io, prompt, 0, &last, &mut state).unwrap();
         assert!(
             actual
                 .iter()
@@ -255,5 +261,9 @@ mod tests {
                 .all(|(&a, &b)| a.to_bits() == b.to_bits())
         );
         assert!(io.files[5] == sequential_cache);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&state.history),
+            bytemuck::cast_slice::<_, u8>(&sequential_history)
+        );
     }
 }

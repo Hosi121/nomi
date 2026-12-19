@@ -225,17 +225,6 @@ pub fn mlp(
     let ln = Norm::load(archive, io, &format!("{block}.mlp_ln"))?;
     let up = Linear::load(archive, io, &format!("{block}.mlp.0"), D, FF)?;
     let down = format!("{block}.mlp.2");
-    if x.len() <= TRANSFORMER_TILE * D {
-        // The decoder uses one tile. Its up and down weights need never
-        // coexist, leaving room to keep a full audio K/V pair.
-        let mut input = x.to_vec();
-        ln.apply(&mut input);
-        let mut activated = up.run_planes(&input, io.planes())?;
-        drop(input);
-        drop(up);
-        gelu(io, &mut activated);
-        return Linear::load(archive, io, &down, FF, D)?.add_to(&activated, x, io.planes());
-    }
     let down = Linear::load(archive, io, &down, FF, D)?;
     let stats = Norm::statistics(x, io);
     for (residual, moments) in x
