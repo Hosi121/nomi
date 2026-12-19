@@ -1,4 +1,4 @@
-//! Exact unmasked FP32 attention for channel-major vision tensors.
+//! Exact unmasked FP32 attention for channel-major tensors.
 //! Each matrix multiply follows the original reduction order.
 mod projected;
 
@@ -108,17 +108,17 @@ impl Head<'_> {
 }
 
 #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
-fn normalize(rows: &mut [[f32; QUERY_TILE]], scale: f32) {
-    let mut maxima = [f32::NEG_INFINITY; QUERY_TILE];
+fn normalize<const LANES: usize>(rows: &mut [[f32; LANES]], scale: f32) {
+    let mut maxima = [f32::NEG_INFINITY; LANES];
     for scores in &mut *rows {
-        for lane in 0..QUERY_TILE {
+        for lane in 0..LANES {
             scores[lane] *= scale;
             maxima[lane] = maxima[lane].max(scores[lane]);
         }
     }
-    let mut sums = [0.; QUERY_TILE];
+    let mut sums = [0.; LANES];
     for scores in &mut *rows {
-        for lane in 0..QUERY_TILE {
+        for lane in 0..LANES {
             let x = scores[lane] - maxima[lane];
             scores[lane] = if cfg!(all(feature = "esp32p4-fp", target_arch = "riscv32")) {
                 projected::softmax_exp(x)
@@ -129,10 +129,74 @@ fn normalize(rows: &mut [[f32; QUERY_TILE]], scale: f32) {
         }
     }
     for scores in &mut *rows {
-        for lane in 0..QUERY_TILE {
+        for lane in 0..LANES {
             scores[lane] /= sums[lane];
         }
     }
+}
+
+/// Normalize one query against a channel-major key matrix. Each output
+/// element is the probability of one key. This split lets an SD reader
+/// fetch values while the other core computes the probabilities.
+pub fn query_weights(
+    query: &[f32],
+    keys: &[f32],
+    scores: &mut [f32],
+    scale: f32,
+) -> Result<(), Error> {
+    if query.is_empty() || scores.is_empty() {
+        return Err(Error::InvalidShape);
+    }
+    if query.len().checked_mul(scores.len()) != Some(keys.len()) {
+        return Err(Error::Length);
+    }
+    scores.fill(0.);
+    // The projection has a single output channel. Attention always rounds
+    // the product before the addition, even in a fused convolution build.
+    if crate::conv::POINTWISE_FMA {
+        for (&q, plane) in query.iter().zip(keys.chunks_exact(scores.len())) {
+            for (s, &k) in scores.iter_mut().zip(plane) {
+                *s += q * k;
+            }
+        }
+    } else {
+        crate::conv::add_pointwise(scores, query, keys);
+    }
+    #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
+    projected::normalize_columns::<1>(scores, scores.len(), 1, scale);
+    #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
+    normalize(scores.as_chunks_mut::<1>().0, scale);
+    Ok(())
+}
+
+/// Compute the output channels of a single query. Values are laid out as
+/// `[channels, keys]`. The reader can refill K as soon as [`query_weights`] ends.
+pub fn mix_values(weights: &[f32], values: &[f32], output: &mut [f32]) -> Result<(), Error> {
+    if weights.is_empty() || output.is_empty() {
+        return Err(Error::InvalidShape);
+    }
+    if weights.len().checked_mul(output.len()) != Some(values.len()) {
+        return Err(Error::Length);
+    }
+    let keys = weights.len();
+    let (rows, tail) = output.as_chunks_mut::<4>();
+    let start = rows.len() * 4 * keys;
+    for (out, group) in rows.iter_mut().zip(values.chunks_exact(4 * keys)) {
+        let mut sum = [0.; 4];
+        for (i, &weight) in weights.iter().enumerate() {
+            for c in 0..4 {
+                sum[c] += group[c * keys + i] * weight;
+            }
+        }
+        *out = sum;
+    }
+    for (y, row) in tail.iter_mut().zip(values[start..].chunks_exact(keys)) {
+        *y = row
+            .iter()
+            .zip(weights)
+            .fold(0., |sum, (&x, &w)| sum + x * w);
+    }
+    Ok(())
 }
 
 enum Plan {
@@ -216,16 +280,22 @@ impl Shape {
                 return Ok(Plan::Heads { cost });
             }
         }
+        let tiles = self.heads * self.queries.div_ceil(QUERY_TILE);
+        let per_job = (tiles / 2).min(TILES_PER_JOB);
+        let cost = self
+            .keys
+            .saturating_mul(QUERY_TILE)
+            .saturating_mul(self.depth.saturating_add(self.channels))
+            .saturating_mul(per_job);
+        let serial = per_job == 0 || executor.parallelism(2, cost) < 2;
+        if serial && self.queries == 1 {
+            return Ok(Plan::Serial { scores: self.keys });
+        }
         let scores = self
             .keys
             .checked_mul(QUERY_TILE)
             .ok_or(Error::SizeOverflow)?;
-        let tiles = self.heads * self.queries.div_ceil(QUERY_TILE);
-        let per_job = (tiles / 2).min(TILES_PER_JOB);
-        let cost = scores
-            .saturating_mul(self.depth.saturating_add(self.channels))
-            .saturating_mul(per_job);
-        if per_job == 0 || executor.parallelism(2, cost) < 2 {
+        if serial {
             return Ok(Plan::Serial { scores });
         }
         let worker = self
@@ -245,7 +315,7 @@ impl Shape {
     }
 
     /// Number of FP32 elements needed by run_scheduled. Serial execution needs
-    /// keys × QUERY_TILE elements, exactly the same arena as run. The
+    /// one score per key for a single query and QUERY_TILE per key otherwise. The
     /// short-key head schedule uses 256 stack bytes per worker and no arena.
     pub fn scratch_elements(self, executor: &dyn PlaneExecutor) -> Result<usize, Error> {
         Ok(match self.plan(executor)? {
@@ -264,6 +334,18 @@ impl Shape {
         mut checkpoint: impl FnMut(),
     ) -> Result<(), Error> {
         self.buffers(qkv, out)?;
+        if self.queries == 1 {
+            let scores = scratch.get_mut(..self.keys).ok_or(Error::ScratchTooSmall {
+                required: self.keys,
+            })?;
+            for (h, dst) in out.chunks_exact_mut(self.channels).enumerate() {
+                checkpoint();
+                let head = self.head(qkv, h);
+                query_weights(head.q, head.k, scores, scale)?;
+                mix_values(scores, head.v, dst)?;
+            }
+            return Ok(());
+        }
         let required = self
             .keys
             .checked_mul(QUERY_TILE)

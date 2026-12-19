@@ -413,7 +413,7 @@ fn tiled_attention_matches_two_dense_products_for_partial_tiles_and_heads() {
             keys,
         };
         let mut got = vec![0.; expected.len()];
-        let mut work = vec![0.; QUERY_TILE * keys];
+        let mut work = vec![0.; keys * if queries == 1 { 1 } else { QUERY_TILE }];
         shape
             .run([&q, &k, &v], &mut got, &mut work, 0.3, || {})
             .unwrap();
@@ -424,6 +424,39 @@ fn tiled_attention_matches_two_dense_products_for_partial_tiles_and_heads() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn single_query_can_release_the_keys_before_mixing_values() {
+    use nomi::{
+        Error,
+        attention::{mix_values, query_weights},
+    };
+
+    let mut row = [f32::NAN; 3];
+    let mut out = [f32::NAN; 2];
+    let mut tile = [1., 2., 0., -1., 0., 1.];
+    let q = [2., -1.];
+    query_weights(&q, &tile, &mut row, 0.5).unwrap();
+    let p = [libm::expf(-0.5), 1., libm::expf(-2.5)];
+    let expected = p.map(|v| v / (p[0] + p[1] + p[2]));
+    assert_eq!(row.map(f32::to_bits), expected.map(f32::to_bits));
+    tile = [2., -3., 0., 0., 0., 1.];
+    mix_values(&row, &tile, &mut out).unwrap();
+    assert_eq!(out, [2. * expected[0] - 3. * expected[1], expected[2]]);
+
+    assert_eq!(
+        query_weights(&[], &[], &mut row, 1.),
+        Err(Error::InvalidShape)
+    );
+    assert_eq!(
+        query_weights(&q, &tile[1..], &mut row, 1.),
+        Err(Error::Length)
+    );
+    assert_eq!(mix_values(&[], &[], &mut out), Err(Error::InvalidShape));
+    assert_eq!(mix_values(&row, &tile[1..], &mut out), Err(Error::Length));
+    assert_eq!(row, expected);
+    assert_eq!(out, [2. * expected[0] - 3. * expected[1], expected[2]]);
 }
 
 #[test]
@@ -470,7 +503,7 @@ fn parallel_attention_covers_partial_query_tiles_and_odd_work_groups() {
             let qkv = [&q[..], &k[..], &v[..]];
             let mut expected = vec![0.; heads * shape.channels * queries];
             let mut actual = vec![f32::NAN; expected.len()];
-            let mut serial = vec![0.; shape.keys * QUERY_TILE];
+            let mut serial = vec![0.; shape.keys * if queries == 1 { 1 } else { QUERY_TILE }];
             assert_eq!(shape.scratch_elements(&SerialPlanes).unwrap(), serial.len());
             shape
                 .run(qkv, &mut expected, &mut serial, 0.3, || {})
