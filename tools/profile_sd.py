@@ -106,6 +106,20 @@ def representative(report, cores):
     return sample, median, len(samples)
 
 
+def whisper_audio(report, elapsed_us):
+    """The SD runner consumes headerless, mono, 16 kHz PCM16 before padding."""
+    if report.get("model") != "whisper":
+        return None
+    rate = 16_000
+    samples, partial = divmod(report["bytes"]["input.bin"], 2)
+    if partial or not 1 <= samples <= 30 * rate:
+        raise ValueError(
+            "expected 1 to 480,000 mono PCM16 samples in Whisper input.bin"
+        )
+    seconds = samples / rate
+    return {"samples": samples, "seconds": seconds, "rtf": elapsed_us / 1e6 / seconds}
+
+
 def speedup(total, part):
     if not 0 <= part <= total:
         raise ValueError("component time exceeds the inference interval")
@@ -357,13 +371,16 @@ def overview(report, cores):
     sample, middle, _ = representative(report, cores)
     runs = [s for s in report["samples"] if s["cores"] == cores]
     fields = ("round", "elapsed_us", "peak_rust_heap", "parallel_jobs", "model_read")
-    return {
+    summary = {
         "median_us": middle,
         "round": sample["round"],
         "files": sample.get("files", []),
         "scratch": scratch_choices(report, cores),
         "boots": [{k: r[k] for k in fields} for r in runs],
     }
+    if audio := whisper_audio(report, middle):
+        summary["audio"] = audio
+    return summary
 
 
 def export_html(
@@ -454,6 +471,14 @@ def display(report, cores, baseline, paired=None):
         print(
             f"Model bytes read {other['model_read']:,} -> {sample['model_read']:,} B, "
             f"peak Rust heap {other['peak_rust_heap']:,} -> {sample['peak_rust_heap']:,} B"
+        )
+    if audio := whisper_audio(report, median):
+        before = (
+            f"{whisper_audio(baseline, old_median)['rtf']:.3f} -> " if baseline else ""
+        )
+        print(
+            f"Audio {audio['seconds']:.7f} s ({audio['samples']:,} samples at 16 kHz), "
+            f"30 s encoder window, RTF {before}{audio['rtf']:.3f} (median time / audio duration)"
         )
     print(f"Profile from round {sample['round']}, elapsed {total / 1e6:.3f} s")
     if "files" in sample:
@@ -583,11 +608,15 @@ def progress(path):
         f"{len(samples)}/{len(order)} verified  {failed} failed attempts"
     )
     for sample in samples:
+        audio = whisper_audio(info, sample["elapsed_us"])
+        note = (
+            f"  audio {audio['seconds']:.7f} s  RTF {audio['rtf']:.3f}" if audio else ""
+        )
         print(
             f"  round-{sample['round']}-{sample['cores']}c  "
             f"{sample['elapsed_us'] / 1e6:.6f} s  "
             f"heap {sample['peak_rust_heap']:,} B  "
-            f"output {info['bytes']['output.bin']:,} B"
+            f"output {info['bytes']['output.bin']:,} B{note}"
         )
         allocation_warnings(path, sample)
 

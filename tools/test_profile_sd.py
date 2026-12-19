@@ -737,6 +737,38 @@ class Captures(unittest.TestCase):
         self.assertEqual((median, n), (21.5, 4))
         self.assertIn(chosen["elapsed_us"], (3, 40))
 
+    def test_whisper_rtf_uses_unpadded_input_and_time_median(self):
+        report = self.run_bench()
+        self.assertNotIn("audio", profile.overview(report, 2))
+        report["model"] = "whisper"
+        report["bytes"]["input.bin"] = 66_538
+        # A second read does not add any audio to the clip.
+        for row in report["samples"]:
+            row["input_read"] = 133_076
+            row["elapsed_us"] = (2 * row["round"] - 1) * 2_079_313
+        audio = profile.overview(report, 2)["audio"]
+        self.assertEqual(audio["samples"], 33_269)
+        self.assertEqual(audio["seconds"], 2.0793125)
+        self.assertAlmostEqual(audio["rtf"], 4.158626 / 2.0793125)
+        previous = deepcopy(report)
+        for row in previous["samples"]:
+            row["elapsed_us"] *= 2
+        output = io.StringIO()
+        with redirect_stdout(output):
+            profile.display(report, 2, previous)
+        self.assertIn("Audio 2.0793125 s (33,269 samples at 16 kHz)", output.getvalue())
+        self.assertIn("30 s encoder window, RTF 4.000 -> 2.000", output.getvalue())
+
+    def test_whisper_duration_matches_pcm16_limits(self):
+        report = {"model": "whisper", "bytes": {"input.bin": 960_000}}
+        self.assertEqual(profile.whisper_audio(report, 30_000_000)["rtf"], 1)
+        report["bytes"]["input.bin"] = 2
+        self.assertEqual(profile.whisper_audio(report, 125)["rtf"], 2)
+        for size in (0, 1, 33_269, 960_002):
+            report["bytes"]["input.bin"] = size
+            with self.assertRaisesRegex(ValueError, "PCM16"):
+                profile.whisper_audio(report, 1)
+
     def test_offline_report_keeps_raw_and_json_sources_distinct(self):
         before = self.run_bench()
         previous = self.root / "previous.json"

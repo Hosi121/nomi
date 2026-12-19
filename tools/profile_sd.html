@@ -107,6 +107,7 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
     <div><dt>ファイル I/O の割合</dt><dd id="io"></dd><p id="ioNote" class="muted"></p></div>
     <div><dt>Rust ヒープの最大値</dt><dd id="heap"></dd><p id="heapNote" class="muted"></p></div>
   </dl>
+  <p id="audio" hidden></p>
   <p class="muted" id="bootPairs" hidden></p>
 </article>
 <section id="setup" hidden>工程の時間を記録するには、ファームウェアを <code>NOMI_MODEL_IO_PROFILE=ON</code> でビルドして再計測してください。</section>
@@ -359,6 +360,13 @@ function display(p) {
     button.setAttribute("aria-pressed", String(button.value === String(p.cores)));
   }
   show("median", time(now.median_us));
+  byId("audio").hidden = !now.audio;
+  if (now.audio) {
+    const old = before ? format(before.audio.rtf, 3) + " → " : "";
+    show("audio", "入力音声 " + now.audio.seconds + " 秒（16 kHz、" + format(now.audio.samples) +
+      " サンプル）。エンコーダーの処理窓は 30 秒。実時間係数（処理時間の中央値 ÷ 音声長）は " +
+      old + format(now.audio.rtf, 3) + " です。");
+  }
   showPairs("bootPairs", p.paired);
   show("medianNote", (p.image ? "保存済み画像からの応答、" : "") + now.boots.length + " 回の起動から集計");
   if (before) {
