@@ -109,7 +109,7 @@ Each row shows the median over three boots per chip with I/O profiling enabled. 
 | EfficientSAM-Ti, three queries on a cached 256-side embedding | 5.66 s | 2.83 s |
 | Depth Anything V2 Small, 512×512 RGB to 512×512 relative depth (518×518 network input) | 460.11 s | 193.37 s |
 | ViLT-B/32, two questions on one 192×128 image | 69.47 s | 36.50 s |
-| Whisper tiny, Japanese JSUT clip through end of text | 239.47 s | 92.02 s |
+| Whisper tiny, 2.08 s of Japanese speech (JSUT) through end of text | 239.47 s | 92.02 s |
 | SmolVLM-256M, caption from cached 512-side features | 259.99 s | 145.20 s |
 
 FastSAM used `0e0e2d7`, EfficientSAM used `bb8b096`, Depth Anything used `54464b0`, ViLT used the projection change in `e6bc30b`, Whisper used `9bac4c9`, and SmolVLM used the weight cache change in `cc8c5ae`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md#sd-上のモデル)

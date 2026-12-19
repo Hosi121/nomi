@@ -144,6 +144,8 @@ In Rust, use `Predictor::predict_many` when all queries are known. For interacti
 
 Use a 16 kHz mono PCM16 clip of up to 30 seconds. Allow 76.2 MB for the weights and 24 MiB for scratch. The examples use JFK and JSUT audio. For your own audio add `--wav FILE`. [JSUT audio terms](https://huggingface.co/datasets/FluidInference/JSUT-basic5000/blob/cd13cc9c9fe70d8d4f62ffe6fbbb872aef79835c/README_en.txt)
 
+The Japanese benchmark uses JSUT `BASIC5000_4622`. After resampling, `input.bin` contains 33,269 mono samples (2.0793125 seconds). The frontend skips the Fourier transform on all-zero padding and reuses constant convolution results. Positional embeddings make the padded positions distinct, so encoder attention still covers 1,500 positions in a 30-second window.
+
 ```sh
 python3 -m pip install openai-whisper==20250625 scipy
 python3 models/whisper/prepare.py target/whisper-en

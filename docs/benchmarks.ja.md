@@ -202,7 +202,7 @@ P4 の配置予算を 8 MiB に制限した[別の比較](profile-sd.ja.md#p4-�
 
 ### Whisper tiny
 
-[JSUT の日本語音声](../models/README.md#whisper-tiny-and-tinyen) から終端トークンまでを測った。`NOMI_MODELS=vilt,whisper,smolvlm` で各構成を 3 回ずつ起動し、全 12 回でトークン列と文字列を含む 56 B がホストと一致した。
+[JSUT の日本語音声](../models/README.md#whisper-tiny-and-tinyen) `BASIC5000_4622` の **2.0793125 秒** を入力し、終端トークンまでを測った。16 kHz、モノラル PCM16 の 33,269 サンプル（66,538 B）。エンコーダーはゼロ埋めを含む 30 秒分の 1,500 位置を扱う。`NOMI_MODELS=vilt,whisper,smolvlm` で各構成を 3 回ずつ起動し、全 12 回でトークン列と文字列を含む 56 B がホストと一致した。
 
 | 対象 | `0e0e2d7` | `9bac4c9` | 短縮率 | 変更後のファイル I/O | 変更後の Rust ヒープのピーク |
 | --- | ---: | ---: | ---: | ---: | ---: |
