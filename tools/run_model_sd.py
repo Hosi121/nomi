@@ -21,7 +21,17 @@ signal.signal(signal.SIGTERM, stop)
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument(
     "model",
-    choices=("sam", "depth", "depth-replay", "attention", "whisper", "vilt", "promptsam", "smolvlm"),
+    choices=(
+        "sam",
+        "depth",
+        "depth-replay",
+        "attention",
+        "whisper",
+        "whisper-replay",
+        "vilt",
+        "promptsam",
+        "smolvlm",
+    ),
 )
 p.add_argument("directory", type=Path, help="contains model.bin and input.bin")
 p.add_argument("chip", choices=("esp32s3", "esp32p4"))

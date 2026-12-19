@@ -11,6 +11,8 @@ fn main() {
         ("depth-replay", cfg!(feature = "depth-replay")),
         ("attention", cfg!(feature = "attention")),
         ("whisper", cfg!(feature = "whisper")),
+        ("whisper-encode", cfg!(feature = "whisper-replay")),
+        ("whisper-replay", cfg!(feature = "whisper-replay")),
         ("vilt", cfg!(feature = "vilt")),
         ("promptsam", cfg!(feature = "promptsam")),
         ("smolvlm", cfg!(feature = "smolvlm")),

@@ -190,7 +190,7 @@ pub fn encode(
     archive: &Archive,
     io: &mut impl ModelIo,
     mut x: Vec<f32>,
-) -> Result<[FeatureValues; 2], Error> {
+) -> Result<FeatureValues, Error> {
     let pos = archive.tensor("encoder.positional_embedding", POSITIONS * D)?;
     let mut tile = vec![0.; TRANSFORMER_TILE * D];
     for (t, rows) in x.chunks_mut(TRANSFORMER_TILE * D).enumerate() {
@@ -207,12 +207,16 @@ pub fn encode(
     io.phase(c"cross_projections");
     // All eight cross-attention projections use the same normalized
     // audio. Write it directly in channel order and release the residual.
-    let source = {
-        let norm = Norm::load(archive, io, "encoder.ln_post")?;
-        let stats = Norm::statistics(&x, io);
-        norm.pack(&x, &stats, io)?
-    };
-    drop(x);
+    let norm = Norm::load(archive, io, "encoder.ln_post")?;
+    let stats = Norm::statistics(&x, io);
+    norm.pack(&x, &stats, io)
+}
+
+pub fn project_audio(
+    archive: &Archive,
+    io: &mut impl ModelIo,
+    source: FeatureValues,
+) -> Result<[FeatureValues; 2], Error> {
     let project = |layer: usize, name: &str, io: &mut _| {
         project_cross(
             archive,

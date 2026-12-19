@@ -659,7 +659,7 @@ def main():
     )
     parser.add_argument(
         "--whisper-work", action="store_true",
-        help="check Whisper predictions and show dense MACs and time per prediction from raw captures",
+        help="check Whisper PCM or decoder replay captures and report MACs and time per prediction",
     )
     parser.add_argument(
         "--fp32-rates", type=Path, metavar="LOG",

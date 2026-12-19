@@ -10,6 +10,8 @@ mod classifier;
 mod decoder;
 mod head;
 mod layers;
+#[cfg(feature = "replay")]
+pub mod replay;
 #[cfg(test)]
 mod test_io;
 mod transformer;
@@ -145,7 +147,24 @@ fn output(
     io.write(2, 0, &result)
 }
 
+enum Input {
+    Pcm,
+    #[cfg(feature = "replay")]
+    Encoded,
+}
+
+fn encode(archive: &Archive, io: &mut impl ModelIo) -> Result<nomi_model_io::FeatureValues, Error> {
+    io.phase(c"frontend");
+    let input = audio::frontend(archive, io)?;
+    io.phase(c"encoder");
+    transformer::encode(archive, io, input)
+}
+
 pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
+    transcribe(io, Input::Pcm)
+}
+
+fn transcribe(io: &mut impl ModelIo, input: Input) -> Result<(), Error> {
     if cfg!(target_endian = "big") {
         return Err(Error::Format);
     }
@@ -153,7 +172,7 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     let decoding = Decoding::read(&archive, io)?;
     let embedding = Embedding::open(&archive, decoding.vocab)?;
     #[cfg(feature = "classifier-bench")]
-    if io.len(1)? >= 8 {
+    if matches!(input, Input::Pcm) && io.len(1)? >= 8 {
         let mut magic = [0; 8];
         io.read(1, 0, &mut magic)?;
         if &magic == b"NWHQRY01" {
@@ -169,10 +188,12 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     const CROSS: usize = (LAYERS - 1) * POSITIONS * D * 4;
     let mut scratch = nomi_model_io::Scratch::new(io, 8 << 20, [CROSS, CROSS]);
     let io = &mut scratch;
-    io.phase(c"frontend");
-    let input = audio::frontend(&archive, io)?;
-    io.phase(c"encoder");
-    let last = transformer::encode(&archive, io, input)?;
+    let source = match input {
+        Input::Pcm => encode(&archive, io)?,
+        #[cfg(feature = "replay")]
+        Input::Encoded => replay::load(io)?,
+    };
+    let last = transformer::project_audio(&archive, io, source)?;
     io.phase(c"decoder");
     let mask = suppress(&archive, io, &decoding)?;
     let positional = archive.tensor("decoder.positional_embedding", TEXT_CTX * D)?;
@@ -222,7 +243,8 @@ mod tests {
         let archive = Archive::open(&mut io).unwrap();
         let decoding = Decoding::read(&archive, &mut io).unwrap();
         let audio = audio::frontend(&archive, &mut io).unwrap();
-        let last = transformer::encode(&archive, &mut io, audio).unwrap();
+        let source = transformer::encode(&archive, &mut io, audio).unwrap();
+        let last = transformer::project_audio(&archive, &mut io, source).unwrap();
 
         let embedding = Embedding::open(&archive, decoding.vocab).unwrap();
         let positional = archive

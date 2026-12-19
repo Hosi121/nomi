@@ -158,6 +158,8 @@ done
 
 Whisper reserves 8 MiB of the planning budget for live tensors. The frontend streams both convolutions without a temporary file. The encoder shares normalization statistics across head pairs on the 8 MiB plan. When the full workspace fits, it projects all six heads together. Each position still sees the same keys in the same order.
 
+For [decoder profiling](../docs/profile-sd.ja.md#whisper-のデコーダーを同じ音声特徴量で比較する), enable `whisper-replay`. The host command `whisper-encode` saves all 1,500 normalized positions. The `whisper-replay` command loads them and runs the original audio projections and greedy decoder. Compare its output with the PCM reference and use `whisper` to measure end-to-end latency.
+
 In a sparse encoder MLP, an integer upper bound can prove that eight consecutive GELU results are exactly negative zero. Uncertain groups use the ordered FP32 projection. The following projection can skip an input channel when every position in its tile is zero. The [Whisper verifier](../docs/profile-sd.ja.md#whisper-の-ffn-をビット単位で照合する) recomputes both projections and compares every GELU value and residual against the dense path.
 
 The decoder keeps the last layer’s audio keys and values in RAM (4,608,000 bytes). Temporary files 3 and 4 hold the other three layers’ keys and values (6,912,000 bytes each). A file can stay in PSRAM if the remaining budget covers it. On the small plan the decoder can score a query while it reads the corresponding values from SD.

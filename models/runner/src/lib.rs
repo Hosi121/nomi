@@ -15,6 +15,10 @@ pub fn run(name: &str, io: &mut impl ModelIo) -> Result<(), Error> {
         ("attention", io) => nomi_depth::probe::run(io),
         #[cfg(feature = "whisper")]
         ("whisper", io) => nomi_whisper::run(io),
+        #[cfg(all(feature = "whisper-replay", not(target_os = "none")))]
+        ("whisper-encode", io) => nomi_whisper::replay::capture(io),
+        #[cfg(feature = "whisper-replay")]
+        ("whisper-replay", io) => nomi_whisper::replay::run(io),
         #[cfg(feature = "vilt")]
         ("vilt", io) => nomi_vilt::run(io),
         #[cfg(feature = "promptsam")]

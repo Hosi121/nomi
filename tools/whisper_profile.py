@@ -3,6 +3,8 @@
 import hashlib
 import struct
 
+REPLAY_BYTES = 8 + 384 * 1500 * 4  # NWHAUD01, then all normalized FP32 channels
+
 
 def dense_macs():
     # models/whisper/src/lib.rs and transformer.rs. Four projections per
@@ -69,8 +71,11 @@ def show_ffn(sample):
 
 
 def predictions(report, path):
-    if report["model"] != "whisper":
+    replay = report["model"] == "whisper-replay"
+    if not replay and report["model"] != "whisper":
         raise ValueError("expected a Whisper capture")
+    if replay and report["bytes"]["input.bin"] != REPLAY_BYTES:
+        raise ValueError("expected 1,500 normalized audio positions for Whisper replay")
     boot = report["samples"][0]
     output = path / f"round-{boot['round']}-{boot['cores']}c" / "guest.bin"
     raw = output.read_bytes()
@@ -90,7 +95,19 @@ def predictions(report, path):
         # of the first prediction, even when it contains several tokens.
         if stages.get("decoder", {}).get("visits") != count + 1:
             raise ValueError("Whisper decoder needs setup and one visit per prediction")
-        for name in (*dense_macs(), "decoder", "vocabulary"):
+        if replay:
+            load = stages.get("load_audio", {})
+            if (
+                load.get("visits") != 1
+                or run.get("input_read") != REPLAY_BYTES
+                or load.get("read_bytes", REPLAY_BYTES) != REPLAY_BYTES
+                or any(k == "frontend" or k.startswith("encoder") for k in stages)
+            ):
+                raise ValueError("inconsistent Whisper replay stages or input reads")
+        elif "load_audio" in stages:
+            raise ValueError("Whisper replay cannot count as PCM inference")
+        work = ("load_audio", "cross_projections") if replay else dense_macs()
+        for name in (*work, "decoder", "vocabulary"):
             if stages.get(name, {}).get("elapsed_us", 0) <= 0:
                 raise ValueError(f"missing Whisper phase {name}")
     return count
@@ -101,8 +118,14 @@ def display(count, sample, baseline, control=None):
         show_ffn(sample)
         return
     work = dense_macs()
-    pairs = sum(work.values())
     phases = sample["stages"]
+    if "load_audio" in phases:
+        work = {"cross_projections": work["cross_projections"]}
+        print(
+            "Whisper decoder replay from normalized audio. Excludes PCM frontend and encoder. "
+            f"Loading the saved features took {phases['load_audio']['elapsed_us'] / 1e6:.3f} s."
+        )
+    pairs = sum(work.values())
     elapsed = sum(phases[name]["elapsed_us"] for name in work)
     print(
         f"Whisper tiny, 1,500 audio positions, {pairs:,} nominal dense MACs "

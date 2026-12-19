@@ -323,6 +323,40 @@ Whisper tiny と tiny.en では、エンコーダーの射影、Attention、MLP 
 
 工程ごとの転送量を記録したファームウェアでは、予測あたりのモデル読み出しと、それ以外の読み出しも別々に表示する。S3 の `decoder` で `Other read B` が大きければ、音声の K/V や長い自己注意の履歴が一時ファイルから読み戻されている。各列は工程内の平均で、計算と重なり得る。PSRAM だけに置いた配列へのアクセスはファイル転送に含めない。
 
+### Whisper のデコーダーを同じ音声特徴量で比較する
+
+語彙検索やデコーダーの変更を試すときは、ホストで 30 秒窓を一度処理し、最後の正規化を終えた特徴量を保存できる。[通常の入力と参照出力](../models/README.md#whisper-tiny-and-tinyen) を用意してから、次をリポジトリのルートで実行する。保存先は試行ごとに独立させ、重みは元のファイルを共有する。
+
+```bash
+set -e
+clip="$PWD/target/whisper-ja"
+work=$(mktemp -d "$PWD/target/whisper-replay.XXXXXX")
+mkdir "$work/encode" "$work/decode"
+ln -s "$clip/model.bin" "$work/encode/model.bin"
+ln -s "$clip/input.bin" "$work/encode/input.bin"
+ln -s "$clip/model.bin" "$work/decode/model.bin"
+cargo run --locked --release --manifest-path models/runner/Cargo.toml \
+  --features whisper-replay -- whisper-encode "$work/encode"
+ln -s "$work/encode/output.bin" "$work/decode/input.bin"
+cargo run --locked --release --manifest-path models/runner/Cargo.toml \
+  --features whisper-replay -- whisper-replay "$work/decode"
+cmp "$clip/reference.bin" "$work/decode/output.bin"
+
+chip=esp32s3
+build="$work/build-$chip"
+capture="$work/run-$chip"
+idf.py -C examples/model-sd -B "$build" -D IDF_TARGET="$chip" \
+  -D SDKCONFIG="$build/sdkconfig" -D NOMI_MODELS=whisper-replay \
+  -D NOMI_MODEL_IO_PROFILE=ON build merge-bin
+python3 tools/bench_model_sd.py whisper-replay "$work/decode" "$chip" "$build" \
+  --cores 2 --rounds 1 --timeout 43200 --capture "$capture" > "$capture.json"
+python3 tools/profile_sd.py "$capture" --cores 2 --whisper-work --reject-allocation-failures
+```
+
+`whisper-encode` の出力は `NWHAUD01` の 8 バイトと、384 チャンネル × 1,500 位置のリトルエンディアン FP32。合計は 2,304,008 B。特徴量にモデルの識別子は含まれないため、保存と再生には同じ `model.bin` を使い、通常の推論の参照出力と照合する。
+
+再生時間には `load_audio`、音声 K/V の射影、プロンプト、予測、出力が含まれる。特徴量の読み出しは再生固有のコストで、フロントエンドとエンコーダーは計測外。実時間係数は表示しない。同じ保存データで候補を絞った後、音声からの所要時間は `whisper` で再計測する。
+
 ### Whisper の FFN をビット単位で照合する
 
 [日本語または英語の入力と期待出力](../models/README.md#whisper-tiny-and-tinyen) を用意する。次の例では、日本語の 30 秒窓を ESP32-S3 向けに検査する。P4 では `chip=esp32p4` に変更する。ビルド時に `whisper-verify` を指定し、起動するモデル名は `whisper` のままにする。

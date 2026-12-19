@@ -98,6 +98,40 @@ class WhisperProfile(unittest.TestCase):
             whisper.display(2, sample, None)
         self.assertIn("decoder 175 1.00 25 0.25 5", " ".join(log.getvalue().split()))
 
+    def test_decoder_replay_counts_only_cross_projections(self):
+        self.report.update(model="whisper-replay", bytes={"input.bin": 2_304_008})
+        for sample in self.report["samples"]:
+            sample["input_read"] = 2_304_008
+            phases = sample["stages"]
+            for name in list(phases):
+                if name.startswith("encoder"):
+                    del phases[name]
+            phases["load_audio"] = {
+                "visits": 1,
+                "elapsed_us": 500,
+                "read_bytes": 2_304_008,
+            }
+        count = whisper.predictions(self.report, self.path)
+        log = io.StringIO()
+        with redirect_stdout(log):
+            whisper.display(count, sample, None)
+        self.assertIn("decoder replay", log.getvalue())
+        self.assertIn("1,769,472,000 nominal dense MACs", log.getvalue())
+        self.assertNotIn("encoder_attention", log.getvalue())
+        phases["frontend"] = {"elapsed_us": 2000}
+        with self.assertRaisesRegex(ValueError, "replay stages"):
+            whisper.predictions(self.report, self.path)
+        del phases["frontend"]
+        sample["input_read"] -= 4
+        with self.assertRaisesRegex(ValueError, "input reads"):
+            whisper.predictions(self.report, self.path)
+        self.report["bytes"]["input.bin"] -= 1
+        with self.assertRaisesRegex(ValueError, "positions"):
+            whisper.predictions(self.report, self.path)
+        self.report["model"] = "whisper"
+        with self.assertRaisesRegex(ValueError, "PCM inference"):
+            whisper.predictions(self.report, self.path)
+
     def test_compare_all_ffn_tiles_in_every_boot(self):
         self.assertFalse(whisper.verify_ffn(self.report))
         for sample in self.report["samples"]:
