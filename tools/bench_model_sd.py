@@ -213,7 +213,7 @@ def replay(folder, info, cores, number):
 
 def read_manifest(path):
     info = json.loads((path / "manifest.json").read_text())
-    if info.get("format") != "nomi-sd-profile-v1":
+    if not isinstance(info, dict) or info.get("format") != "nomi-sd-profile-v1":
         raise ValueError("unknown SD capture format")
     return info
 

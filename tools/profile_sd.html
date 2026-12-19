@@ -107,6 +107,7 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
     <div><dt>ファイル I/O の割合</dt><dd id="io"></dd><p id="ioNote" class="muted"></p></div>
     <div><dt>Rust ヒープの最大値</dt><dd id="heap"></dd><p id="heapNote" class="muted"></p></div>
   </dl>
+  <p class="muted" id="bootPairs" hidden></p>
 </article>
 <section id="setup" hidden>工程の時間を記録するには、ファームウェアを <code>NOMI_MODEL_IO_PROFILE=ON</code> でビルドして再計測してください。</section>
 <section id="imageReuse" hidden>
@@ -137,6 +138,7 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
     <h3 id="partTitle"></h3>
     <p id="detail"></p>
     <p class="muted" id="change"></p>
+    <p class="muted" id="phaseRounds" hidden></p>
     <div id="effect">
       <label>対象範囲<select id="domain"><option value="outside_us">この工程の I/O 以外</option>
         <option value="file_us">この工程の I/O</option><option value="wall_us">この工程の全体</option>
@@ -218,6 +220,13 @@ function table(id, columns, rows) {
   byId(id).replaceChildren(el);
 }
 let selected, profile;
+function showPairs(id, row) {
+  byId(id).hidden = !row?.paired_rounds;
+  if (!row?.paired_rounds) return;
+  show(id, "同じ回で比べると " + row.paired_rounds + " 組中 " + row.paired_faster +
+    " 組で短縮。時間差の中央値は " + signed(row.paired_median_us, time) +
+    "（最小 " + signed(row.paired_min_us, time) + "、最大 " + signed(row.paired_max_us, time) + "）");
+}
 function estimate() {
   if (!selected) return;
   const factor = Number(byId("factor").value);
@@ -236,6 +245,7 @@ function estimate() {
   show("change", all ? (diff == null ? "" : "I/O の差 " + signed(diff, time)) :
     !profile.baseline ? "" : selected.baseline_wall_us == null ? "変更前の記録にはない工程です。" :
     "工程全体の差 " + signed(selected.delta_wall_us, time) + "（うち I/O " + signed(selected.delta_file_us, time) + "）");
+  showPairs("phaseRounds", all ? null : selected);
   show("gain", time(saved) + " 短縮、全体で " + format(total / next, 3) + " 倍");
 }
 function selectPhase(row, button) {
@@ -349,6 +359,7 @@ function display(p) {
     button.setAttribute("aria-pressed", String(button.value === String(p.cores)));
   }
   show("median", time(now.median_us));
+  showPairs("bootPairs", p.paired);
   show("medianNote", (p.image ? "保存済み画像からの応答、" : "") + now.boots.length + " 回の起動から集計");
   if (before) {
     const diff = now.median_us - before.median_us;

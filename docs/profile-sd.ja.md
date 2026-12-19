@@ -62,11 +62,15 @@ pair="target/depth-$chip-pair"
 python3 tools/bench_model_sd.py depth target/depth "$chip" "$build" \
   --baseline-build "$build-before" --cores 2 --rounds 3 --timeout 43200 \
   --capture "$pair" > "$pair.json"
-python3 tools/profile_sd.py "$pair/candidate" --baseline "$pair/baseline" \
-  --cores 2 --depth-input target/depth/input.bin --max-regression-pct 0
+python3 tools/profile_sd.py "$pair" --cores 2 --depth-input target/depth/input.bin \
+  --max-regression-pct 0 --csv "$pair.csv" --html "$pair.html"
 ```
 
 `--capture` の下に `baseline` と `candidate` の 2 組の記録を残す。標準出力の JSON と任意の `--pc-elf` は変更後のビルドが対象。両方の記録に 2 つのファームの SHA-256 を保存し、どちらか一方でも変わったら再開を拒否する。変更前の照合が済んだところで中断した場合も、同じコマンドでその出力と UART を再検証し、変更後の起動から続行できる。
+
+`profile_sd.py` に親ディレクトリを渡すと、記録したファームの組み合わせと新旧の割り当て、計測条件を照合し、両側の全起動を再検証する。途中は `python3 tools/profile_sd.py --progress "$pair"` で保存済みの回だけ確認できる。
+
+短縮が何度再現したかは、同じコア数の同じ回で変更後から変更前を引いた時間差で読む。端末と HTML には短縮した組数と時間差の最小値・中央値・最大値を表示する。工程ごとの CSV の `paired_rounds` は両側にその工程がある組数、`paired_faster` は短縮した組数、`paired_min_us`、`paired_median_us`、`paired_max_us` はその時間差を表す。これらは代表回どうしの差 `delta_wall_us` と異なる場合がある。`--max-regression-pct` は従来どおり、変更前後それぞれの処理時間の中央値で判定する。
 
 ## 工程別にヒープのピークを調べる
 

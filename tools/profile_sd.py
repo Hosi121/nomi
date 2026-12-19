@@ -25,6 +25,22 @@ from bench_model_sd import (
 )
 
 
+def capture_paths(path):
+    """A paired root binds both raw captures to the same schedule and firmware roles."""
+    sides = {"baseline": path / "baseline", "candidate": path / "candidate"}
+    if (path / "manifest.json").is_file() or not any(p.is_dir() for p in sides.values()):
+        return [path]
+    records = {side: read_manifest(p) for side, p in sides.items()}
+    pins = {side: record.pop("firmware_sha256") for side, record in records.items()}
+    if not all(re.fullmatch("[0-9a-f]{64}", pin) for pin in pins.values()):
+        raise ValueError("invalid paired firmware digest")
+    if any(record.get("paired_firmware") != pins for record in records.values()):
+        raise ValueError("paired firmware does not match baseline and candidate")
+    if fingerprint(records["baseline"]) != fingerprint(records["candidate"]):
+        raise ValueError("paired capture manifests disagree")
+    return list(sides.values())
+
+
 def load(path):
     report = load_capture(path) if path.is_dir() else json.loads(path.read_text())
     for key in ("model.bin", "input.bin", "output.bin", "cache.bin"):
@@ -171,7 +187,36 @@ def query_times(report, cores):
     }
 
 
-def phase_rows(sample, other):
+def paired_timings(report, baseline, cores):
+    """Candidate minus baseline in the same round. None denotes the whole boot."""
+    def boots(source):
+        return {s["round"]: s for s in source["samples"] if s["cores"] == cores}
+
+    current, old = boots(report), boots(baseline)
+    if not current or current.keys() != old.keys():
+        raise ValueError(f"no matching schedule for {cores} cores")
+    changes = {None: []}
+    for number, after in current.items():
+        before = old[number]
+        changes[None].append(after["elapsed_us"] - before["elapsed_us"])
+        a, b = after.get("stages", {}), before.get("stages", {})
+        for name in a.keys() | b.keys():
+            values = changes.setdefault(name, [])
+            if name in a and name in b:
+                values.append(a[name]["elapsed_us"] - b[name]["elapsed_us"])
+    return {
+        name: {
+            "paired_rounds": len(values),
+            "paired_faster": sum(delta < 0 for delta in values),
+            "paired_min_us": min(values, default=None),
+            "paired_median_us": statistics.median(values) if values else None,
+            "paired_max_us": max(values, default=None),
+        }
+        for name, values in changes.items()
+    }
+
+
+def phase_rows(sample, other, paired=None):
     current = sample.get("stages", {})
     old = other.get("stages", {}) if other else {}
     for name in dict.fromkeys([*current, *old]):
@@ -195,6 +240,8 @@ def phase_rows(sample, other):
                 if row[key] is not None and row["baseline_" + key] is not None
                 else None
             )
+        if paired:
+            row.update(paired[name])
         yield row
 
 
@@ -320,7 +367,7 @@ def overview(report, cores):
 
 
 def export_html(
-    path, report, baseline, modes, raw, raw_baseline, budgets=None, session=None
+    path, report, baseline, modes, raw, raw_baseline, budgets=None, session=None, pairs=None
 ):
     def identity(source, checked):
         return {
@@ -349,7 +396,8 @@ def export_html(
     for cores in modes:
         sample = representative(report, cores)[0]
         other = representative(baseline, cores)[0] if baseline else None
-        phases = list(phase_rows(sample, other))
+        paired = pairs.get(cores) if pairs else None
+        phases = list(phase_rows(sample, other, paired))
         for row in phases:
             row["visits"] = sample.get("stages", {}).get(row["phase"], {}).get("visits")
         data["profiles"].append(
@@ -360,6 +408,8 @@ def export_html(
                 "phases": phases,
             }
         )
+        if paired:
+            data["profiles"][-1]["paired"] = paired[None]
         if budgets:
             data["profiles"][-1]["reuse"] = [
                 {"bytes": size, **query_times(source, cores)}
@@ -375,7 +425,7 @@ def export_html(
         stream.write(template.replace("{{DATA}}", text.replace("<", "\\u003c")))
 
 
-def display(report, cores, baseline):
+def display(report, cores, baseline, paired=None):
     sample, median, count = representative(report, cores)
     total = sample["elapsed_us"]
     print(f"{report['model']} on {report['chip']}, {cores} cores")
@@ -389,6 +439,14 @@ def display(report, cores, baseline):
             f"Measured change {old_median / 1e6:.3f} -> {median / 1e6:.3f} s, "
             f"{old_median / median:.3f}x speedup ({change:+.3f}%)"
         )
+        if paired:
+            boot = paired[None]
+            print(
+                f"Faster in {boot['paired_faster']}/{boot['paired_rounds']} paired rounds, "
+                f"candidate minus baseline (min/median/max) "
+                f"{boot['paired_min_us']:+,}/{boot['paired_median_us']:+,}/"
+                f"{boot['paired_max_us']:+,} us"
+            )
         print(
             f"Baseline profile from round {other['round']} of {n}, "
             f"elapsed {other['elapsed_us'] / 1e6:.3f} s"
@@ -404,7 +462,7 @@ def display(report, cores, baseline):
             f"All timed file callbacks {io / 1e6:.3f} s ({io / total:.1%}), "
             f"2x callbacks with no overlapping compute would give {speedup(total, io):.3f}x overall"
         )
-    rows = sorted(phase_rows(sample, other), key=lambda r: -(r["outside_us"] or 0))
+    rows = sorted(phase_rows(sample, other, paired), key=lambda r: -(r["outside_us"] or 0))
     if not rows:
         print("Enable NOMI_MODEL_IO_PROFILE to collect named phase timings.")
         return rows, change
@@ -508,7 +566,7 @@ def progress(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "report", type=Path, nargs="+", help="benchmark JSON or raw capture directory"
+        "report", type=Path, nargs="+", help="benchmark JSON, raw capture or paired capture root"
     )
     parser.add_argument(
         "--progress", action="store_true",
@@ -607,13 +665,22 @@ def main():
             parser.error("--progress only accepts capture directories")
         try:
             for path in args.report:
-                progress(path)
+                for capture in capture_paths(path):
+                    progress(capture)
         except (KeyError, OSError, ValueError, TypeError) as exc:
             parser.exit(1, f"{parser.prog}: {exc}\n")
         return
     if len(args.report) != 1:
         parser.error("choose one report or use --progress")
-    args.report = args.report[0]
+    try:
+        paths = capture_paths(args.report[0])
+    except (KeyError, OSError, ValueError, TypeError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+    args.report = paths[-1]
+    if len(paths) == 2:
+        if args.baseline or args.allow_model_change or args.prompt_inputs:
+            parser.error("a paired capture already specifies the comparison and inputs")
+        args.baseline = paths[0]
     if args.pc_top is not None and (not args.report.is_dir() or args.pc_top <= 0):
         parser.error("--pc-top needs a capture directory and a positive count")
     if args.fp32_rates and not args.depth_input:
@@ -684,9 +751,12 @@ def main():
         files = []
         plans = []
         failures = []
+        pairs = {}
         selected = [args.cores] if args.cores else sorted(modes)
         for mode in selected:
-            phases, change = display(report, mode, baseline)
+            if len(paths) == 2:
+                pairs[mode] = paired_timings(report, baseline, mode)
+            phases, change = display(report, mode, baseline, pairs.get(mode))
             if args.files_csv:
                 sample = representative(report, mode)[0]
                 other = representative(baseline, mode)[0] if baseline else None
@@ -811,6 +881,7 @@ def main():
                 bool(args.baseline and args.baseline.is_dir()),
                 budgets,
                 session,
+                pairs,
             )
         if failures:
             raise ValueError(", ".join(failures))

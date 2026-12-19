@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,19 @@ class Captures(unittest.TestCase):
             self.run_bench(run, extra)
         saved = self.capture / "candidate"
         self.assertEqual(len(list(saved.glob("failed-round-1-2c-*"))), 1)
+        cmd = ["profile_sd.py", str(self.capture), "--progress"]
+        with (
+            patch.object(sys, "argv", cmd),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()),
+        ):
+            profile.main()
+            self.assertIn("2/4 verified", out.getvalue())
+            self.assertIn("1/4 verified", out.getvalue())
+            cmd.pop()
+            with self.assertRaises(SystemExit):
+                profile.main()
+            self.assertNotIn("paired rounds", out.getvalue())
         result = self.run_bench(run, extra)
         self.assertEqual(order, [b"before", b"merged"] * 2 + [b"merged"] + [b"before", b"merged"] * 2)
         self.assertEqual(self.calls, [1, 1, 2, 2, 2, 2, 1, 1])
@@ -186,6 +200,98 @@ class Captures(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_bench(extra=extra)
         self.assertEqual(len(self.calls), 8)
+
+    def make_pair(self, emulate=None):
+        baseline = self.root / "original"
+        baseline.mkdir()
+        (baseline / "merged-binary.bin").write_bytes(b"before")
+        (baseline / "sdkconfig").write_bytes((self.root / "sdkconfig").read_bytes())
+        self.run_bench(emulate, ["--baseline-build", baseline, "--cores", "2", "--rounds", "3"])
+
+    def test_paired_deltas_are_distinct_from_the_regression_limit(self):
+        # Two wins, but the middle boot of each distribution is slower after the change.
+        times = iter([1100, 1400, 1300, 1200, 1800, 1500])
+
+        def run(args, **kwargs):
+            result = self.emulate(args, **kwargs)
+            elapsed = next(times)
+            log = Path(args[3]) / "esp32p4-2c.log"
+            log.write_text(
+                UART.replace("elapsed_us=1000", f"elapsed_us={elapsed}")
+                .replace("elapsed_us=600", f"elapsed_us={elapsed - 400}")
+            )
+            return result
+
+        self.make_pair(run)
+        csv_file, html = self.root / "pair.csv", self.root / "pair.html"
+        cmd = ["profile_sd.py", self.capture, "--csv", csv_file, "--html", html,
+               "--max-regression-pct", "0"]
+        with (
+            patch.object(sys, "argv", list(map(str, cmd))),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit),
+        ):
+            profile.main()
+        self.assertIn("slowed by 7.692%", err.getvalue())
+        self.assertIn("Faster in 2/3 paired rounds", out.getvalue())
+        self.assertIn("-300/-100/+300 us", out.getvalue())
+        rows = {r["phase"]: r for r in csv.DictReader(csv_file.read_text().splitlines())}
+        self.assertEqual(rows["attention"]["delta_wall_us"], "100")
+        self.assertEqual(rows["attention"]["paired_median_us"], "-100")
+        self.assertEqual(rows["feed_forward"]["paired_faster"], "0")
+        text = html.read_text()
+        ids = re.findall(r' id="([^"]+)"', text)
+        self.assertEqual(len(set(ids)), len(ids))
+        data = json.loads(text.split('type="application/json">')[1].split("</script>")[0])
+        self.assertEqual(data["profiles"][0]["paired"]["paired_faster"], 2)
+        self.assertEqual(data["profiles"][0]["phases"][0]["paired_rounds"], 3)
+
+    def test_paired_root_rejects_wrong_firmware_roles_or_schedule(self):
+        self.make_pair()
+        before, after = profile.capture_paths(self.capture)
+        cmd = ["profile_sd.py", str(self.capture), "--baseline", str(before)]
+        with (
+            patch.object(sys, "argv", cmd),
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as err,
+        ):
+            profile.main()
+        self.assertEqual(err.exception.code, 2)
+        manifest = after / "manifest.json"
+        info = bench.read_manifest(after)
+        manifest.write_text("[]")
+        with self.assertRaisesRegex(ValueError, "unknown SD capture"):
+            profile.capture_paths(self.capture)
+        for change in (
+            {"paired_firmware": {}}, {"rounds": 2}, {"firmware_sha256": "invalid"},
+            {"firmware_sha256": bench.read_manifest(before)["firmware_sha256"]},
+        ):
+            manifest.write_text(json.dumps({**info, **change}))
+            with self.assertRaisesRegex(ValueError, "paired"):
+                profile.capture_paths(self.capture)
+        manifest.write_text(json.dumps(info))
+        before.rename(self.root / "moved")
+        after.rename(before)
+        (self.root / "moved").rename(after)
+        with self.assertRaisesRegex(ValueError, "paired firmware"):
+            profile.capture_paths(self.capture)
+
+    def test_paired_phases_require_both_sides_of_the_same_round_and_core(self):
+        def boot(r, us, cores=2):
+            stages = {"qk": {"elapsed_us": us}} if us else {}
+            return {"round": r, "cores": cores, "elapsed_us": 100 + us, "stages": stages}
+
+        after = {"samples": [boot(1, 23), boot(2, 11), boot(1, 99, 1)]}
+        before = {"samples": [boot(2, 0), boot(1, 27)]}
+        stats = profile.paired_timings(after, before, 2)
+        self.assertEqual(stats[None]["paired_median_us"], 3.5)
+        self.assertEqual(stats["qk"]["paired_rounds"], 1)
+        self.assertEqual(stats["qk"]["paired_median_us"], -4)
+        before["samples"][1] = boot(1, 0)
+        self.assertIsNone(profile.paired_timings(after, before, 2)["qk"]["paired_max_us"])
+        with self.assertRaisesRegex(ValueError, "schedule"):
+            profile.paired_timings(after, before, 1)
 
     def test_pc_replays_are_separate_and_require_matching_firmware_and_output(self):
         clean = self.run_bench()
