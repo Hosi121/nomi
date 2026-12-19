@@ -717,6 +717,20 @@ fn streamed_bf16_row_tiles_preserve_partial_logits_and_batched_projections() {
 
     struct ParallelFile<'a>(&'a [u8]);
     impl ReadAt for ParallelFile<'_> {
+        fn overlap_reads(&self) -> bool {
+            true
+        }
+        fn read_while(
+            &mut self,
+            off: u64,
+            dst: &mut [u8],
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<(), Error> {
+            std::thread::scope(|scope| {
+                scope.spawn(consume);
+                self.read_at(off, dst)
+            })
+        }
         fn projection_executor(&self) -> Option<&dyn PlaneExecutor> {
             Some(&common::TwoThreads)
         }
@@ -820,7 +834,7 @@ fn streamed_bf16_row_tiles_preserve_partial_logits_and_batched_projections() {
                 data[at..at + 4].copy_from_slice(&(i as f32 - 1.25).to_le_bytes());
             }
         }
-        for batch in [15, 16, 17] {
+        for batch in [15, 16, 17, 84] {
             let words = (r.cols + r.cols.div_ceil(2) + batch) * 24;
             let x: Vec<_> = (0..batch * r.cols)
                 .map(|i| ((i * 43 % 37) as f32 - 18.) / 13.)
@@ -972,5 +986,111 @@ fn overlapping_weight_reads_keep_block_order_and_join_on_failure() {
             assert_eq!(pairs.get() > 0, bytes == 159);
             assert_eq!((scratch[0], scratch[bytes + 1]), (0x5a, 0x5a));
         }
+    }
+}
+
+#[test]
+fn overlap_bf16_uses_complete_rows_before_the_resident_tail() {
+    use nomi::{conv::PlaneExecutor, llm::Weights};
+    struct File<'a> {
+        data: &'a [u8],
+        suffix: usize,
+        pairs: &'a Cell<usize>,
+        fail: &'a Cell<bool>,
+    }
+    impl ReadAt for File<'_> {
+        fn projection_executor(&self) -> Option<&dyn PlaneExecutor> {
+            Some(&common::TwoThreads)
+        }
+        fn resident_tail(&self) -> Option<(&[u8], &dyn PlaneExecutor)> {
+            Some((&self.data[self.suffix..], &common::TwoThreads))
+        }
+        fn overlap_reads(&self) -> bool {
+            true
+        }
+        fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
+            assert!(offset < self.suffix as u64);
+            self.data.read_at(offset, dst)
+        }
+        fn read_while(
+            &mut self,
+            offset: u64,
+            dst: &mut [u8],
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<(), Error> {
+            self.pairs.set(self.pairs.get() + 1);
+            std::thread::scope(|scope| {
+                scope.spawn(consume);
+                if self.fail.replace(false) {
+                    return Err(Error::ReadFailed);
+                }
+                self.read_at(offset, dst)
+            })
+        }
+    }
+
+    let h = Header {
+        config: Config {
+            dim: 32,
+            hidden: 64,
+            vocab: 19,
+            layers: 1,
+            heads: 2,
+            kv_heads: 1,
+            max_context: 8,
+        },
+        precision: Precision::Bf16,
+        tied: false,
+        qkv_bias: false,
+        split_rope: false,
+        theta: 10000.,
+        epsilon: 1e-5,
+    };
+    let layout = Layout::new(h).unwrap();
+    let mut data = h.encode().unwrap().to_vec();
+    data.resize(layout.size() as usize, 0);
+    let r = layout.region(Tensor::Classifier).unwrap();
+    for (i, w) in data[r.offset as usize..].chunks_exact_mut(2).enumerate() {
+        let v = ((i * 13 % 53) as f32 - 27.) / 7.;
+        w.copy_from_slice(&v.to_le_bytes()[2..]);
+    }
+    let x: Vec<_> = (0..r.cols).map(|i| (i as f32 - 11.) / 9.).collect();
+    let mut mapped = StreamWeights::mapped(&data).unwrap();
+    let mut expected = vec![0.; r.rows];
+    mapped
+        .project(Tensor::Classifier, &x, &mut expected)
+        .unwrap();
+    let row = 2 * r.cols;
+    for prefix in [
+        0,
+        row * 4,
+        row * 5 + 1,
+        row * 10,
+        data.len() - r.offset as usize,
+    ] {
+        let pairs = Cell::new(0);
+        let fail = Cell::new(prefix > row * 5);
+        let reader = File {
+            data: &data,
+            suffix: r.offset as usize + prefix,
+            pairs: &pairs,
+            fail: &fail,
+        };
+        let mut buf = vec![0u8; 1 + 5 * row + 15];
+        let mut weights = StreamWeights::open(reader, layout.size(), &mut buf[1..]).unwrap();
+        let mut out = vec![0.; r.rows];
+        if fail.get() {
+            assert_eq!(
+                weights.project(Tensor::Classifier, &x, &mut out),
+                Err(Error::ReadFailed)
+            );
+        }
+        weights.project(Tensor::Classifier, &x, &mut out).unwrap();
+        assert!(
+            out.iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(pairs.get() > 0, prefix > row * 5);
     }
 }

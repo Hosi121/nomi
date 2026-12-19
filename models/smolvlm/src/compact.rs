@@ -191,6 +191,25 @@ impl<I: ModelIo> ModelIo for ModelFile<'_, I> {
         self.io.planes()
     }
 
+    fn overlap_reads(&self) -> bool {
+        self.packed.is_none() && self.io.overlap_reads()
+    }
+
+    fn read_while(
+        &mut self,
+        file: u32,
+        offset: u64,
+        dst: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<()> {
+        if file == 0 && self.packed.is_some() {
+            consume();
+            self.read(file, offset, dst)
+        } else {
+            self.io.read_while(file, offset, dst, consume)
+        }
+    }
+
     fn read(&mut self, file: u32, offset: u64, dst: &mut [u8]) -> Result<()> {
         if file == 0
             && let Some(pages) = &mut self.packed
@@ -222,8 +241,23 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    struct Memory(Vec<u8>);
+    struct Memory(Vec<u8>, usize);
     impl ModelIo for Memory {
+        fn overlap_reads(&self) -> bool {
+            true
+        }
+        fn read_while(
+            &mut self,
+            file: u32,
+            offset: u64,
+            dst: &mut [u8],
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<()> {
+            assert_eq!(file, 0);
+            self.1 += 1;
+            consume();
+            self.read(file, offset, dst)
+        }
         fn len(&mut self, _: u32) -> Result<u64> {
             Ok(self.0.len() as u64)
         }
@@ -235,6 +269,25 @@ mod tests {
         fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<()> {
             Err(Error::Io)
         }
+    }
+
+    #[test]
+    fn plain_weights_forward_parallel_reads_and_failures() {
+        let mut memory = Memory((0..24).collect(), 0);
+        let mut store = ModelFile::open(&mut memory, &mut [0; 24]).unwrap();
+        assert!(store.overlap_reads());
+        let mut calls = 0;
+        let mut data = [0; 3];
+        store
+            .read_while(0, 8, &mut data, &mut || calls += 1)
+            .unwrap();
+        assert_eq!(data, [8, 9, 10]);
+        assert_eq!(
+            store.read_while(0, 22, &mut data, &mut || calls += 1),
+            Err(Error::Io)
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(store.io.1, 2);
     }
 
     // Mix verbatim and packed blocks. Give every nibble and every byte
@@ -282,11 +335,20 @@ mod tests {
             content.extend_from_slice(&first);
         }
         content.extend_from_slice(&last);
-        let mut src = Memory(content);
+        let mut src = Memory(content, 0);
         let mut header = [0; 24];
         src.read(0, 0, &mut header).unwrap();
         let mut store = ModelFile::open(&mut src, &mut header).unwrap();
         assert_eq!(header.as_slice(), &left[..24]);
+        assert!(!store.overlap_reads());
+        let mut data = [0; 20];
+        let mut called = 0;
+        store
+            .read_while(0, 120, &mut data, &mut || called += 1)
+            .unwrap();
+        assert_eq!(data, left[120..140]);
+        assert_eq!(called, 1);
+        assert_eq!(store.io.1, 0);
         for (at, n) in [
             (1, 3),
             (121, 268),
@@ -319,7 +381,7 @@ mod tests {
         bytes.extend_from_slice(&(page.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&page);
         for (at, value) in [(16, 1), (20, 1), (24, 121), (24, 255)] {
-            let mut src = Memory(bytes.clone());
+            let mut src = Memory(bytes.clone(), 0);
             src.0[at] = value;
             let mut header = [0; 24];
             src.read(0, 0, &mut header).unwrap();

@@ -56,6 +56,39 @@ impl<I: ModelIo> ReadAt for Section<'_, I> {
         self.parallel.then(|| self.io.planes())
     }
 
+    fn resident_tail(&self) -> Option<(&[u8], &dyn nomi::conv::PlaneExecutor)> {
+        (self.parallel
+            && self.keep > 0
+            && self.tail.len() == self.keep
+            && self.pending_phase.get().is_none())
+        .then(|| (self.tail.as_slice(), self.io.planes()))
+    }
+
+    fn overlap_reads(&self) -> bool {
+        self.parallel && self.io.overlap_reads()
+    }
+
+    fn read_while(
+        &mut self,
+        offset: u64,
+        dest: &mut [u8],
+        consume: &mut (dyn FnMut() + Send),
+    ) -> core::result::Result<(), nomi::Error> {
+        let stored = self.end - self.start - self.keep as u64;
+        if self.pending_phase.get().is_none()
+            && offset <= stored
+            && dest.len() as u64 <= stored - offset
+        {
+            return self
+                .io
+                .read_while(0, self.start + offset, dest, consume)
+                .map_err(|_| nomi::Error::ReadFailed);
+        }
+        // A phase change, partial or cached row still goes through read_at.
+        consume();
+        self.read_at(offset, dest)
+    }
+
     fn read_at(&mut self, off: u64, dst: &mut [u8]) -> core::result::Result<(), nomi::Error> {
         if let Some(phase) = self.pending_phase.take() {
             self.io.phase(phase);

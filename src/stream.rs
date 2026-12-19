@@ -331,7 +331,8 @@ pub trait ReadAt {
     fn resident_progress(&self, _bytes: usize) {}
 
     /// Opt in to BF16 projection over complete rows. The caller reads each
-    /// tile. Workers access only memory and finish before the next read.
+    /// tile. Workers access only memory. With overlap enabled a worker
+    /// can consume the previous tile while the caller reads the next one.
     fn projection_executor(&self) -> Option<&dyn PlaneExecutor> {
         None
     }
@@ -477,8 +478,8 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
 impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
     fn chunks(
         &mut self,
-        mut offset: u64,
-        mut bytes: u64,
+        offset: u64,
+        bytes: u64,
         unit: usize,
         mut f: impl FnMut(&[u8]) + Send,
     ) -> Result<(), Error> {
@@ -494,6 +495,17 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
             }
             Storage::Stream { reader, buffer } => (reader, buffer),
         };
+        Self::stream_chunks(reader, buffer, offset, bytes, unit, f)
+    }
+
+    fn stream_chunks(
+        reader: &mut R,
+        buffer: &mut [u8],
+        mut offset: u64,
+        mut bytes: u64,
+        unit: usize,
+        mut f: impl FnMut(&[u8]) + Send,
+    ) -> Result<(), Error> {
         let capacity = buffer.len() / unit * unit;
         if capacity == 0 {
             return Err(Error::ScratchTooSmall { required: unit });
@@ -773,11 +785,41 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
             if capacity == 0 {
                 return Ok(false);
             }
+            // The resident part can retain both workers. Leave any split row
+            // to the reader so it can stitch the SD prefix to the cached tail.
+            let out = if let Some((tail, executor)) = reader.resident_tail() {
+                let (first, raw) = r.resident_rows(self.layout.size(), row_bytes as u64, tail)?;
+                let (pending, direct) = out.split_at_mut(first);
+                if !direct.is_empty() {
+                    decode_bf16(raw, x, direct, executor);
+                    reader.resident_progress(raw.len());
+                }
+                pending
+            } else {
+                out
+            };
             // Use the slack after the last whole row to align the tile.
             // Never trade away a row or increase the number of reads.
             let bytes = capacity * row_bytes;
             let pad = buffer.as_ptr().align_offset(16);
             let start = if pad <= buffer.len() - bytes { pad } else { 0 };
+            // Two row-aligned tiles share the existing I/O buffer. Consume
+            // one on the worker while the calling task refills the other.
+            if reader.overlap_reads()
+                && row_bytes.is_multiple_of(16)
+                && capacity >= 2
+                && out.len() > capacity
+            {
+                let bytes = mul(out.len() as u64, row_bytes as u64)?;
+                let buffer = &mut buffer[start..][..(capacity & !1) * row_bytes];
+                let mut written = 0;
+                Self::stream_chunks(reader, buffer, r.offset, bytes, row_bytes, |raw| {
+                    let n = raw.len() / row_bytes;
+                    decode_bf16(raw, x, &mut out[written..][..n], &SerialPlanes);
+                    written += n;
+                })?;
+                return Ok(true);
+            }
             for (tile, dst) in out.chunks_mut(capacity).enumerate() {
                 let raw = &mut buffer[start..][..dst.len() * row_bytes];
                 let offset = add(r.offset, mul((tile * capacity) as u64, row_bytes as u64)?)?;
@@ -804,22 +846,74 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         let capacity = (words.len() / words_per_row.saturating_add(batch)).min(r.rows);
         let tile = capacity / strip * strip;
         if batch >= 16 && tile >= 24 && !crate::conv::POINTWISE_FMA {
+            // Once expanded, the packed bytes can hold the next tile. Fixed
+            // offsets keep a short final read valid without a second buffer.
+            let (bank, rest) = words.split_at_mut(tile * r.cols);
+            let (scratch, packed) = rest.split_at_mut(batch * tile);
+            let raw = bytemuck::cast_slice_mut::<_, u8>(packed);
+            let row = 2 * r.cols;
+            reader.read_at(r.offset, &mut raw[..tile * row])?;
             for first in (0..r.rows).step_by(tile) {
                 let count = (r.rows - first).min(tile);
-                let elements = count * r.cols;
-                let (weights, rest) = words.split_at_mut(elements);
-                let (result, packed) = rest.split_at_mut(batch * count);
-                let raw = &mut bytemuck::cast_slice_mut(packed)[..2 * elements];
-                let offset = add(r.offset, mul(2 * r.cols as u64, first as u64)?)?;
-                reader.read_at(offset, raw)?;
-                for (i, row) in raw.as_chunks::<2>().0.chunks_exact(r.cols).enumerate() {
-                    for (column, &bits) in weights.chunks_exact_mut(count).zip(row) {
+                let weights = &mut bank[..count * r.cols];
+                let result = &mut scratch[..batch * count];
+                for (i, bytes) in raw[..count * row]
+                    .as_chunks::<2>()
+                    .0
+                    .chunks_exact(r.cols)
+                    .enumerate()
+                {
+                    for (column, &bits) in weights.chunks_exact_mut(count).zip(bytes) {
                         column[i] = bf16(bits);
                     }
                 }
                 result.fill(0.);
-                let executor = reader.projection_executor().unwrap_or(&SerialPlanes);
-                crate::conv::accumulate_pointwise(weights, x, result, count, executor)?;
+                let end = first + count;
+                let mut prefix = 0;
+                if end < r.rows {
+                    let next = (r.rows - end).min(tile);
+                    let offset = add(r.offset, mul(row as u64, end as u64)?)?;
+                    let target = &mut raw[..next * row];
+                    if reader.overlap_reads() {
+                        // One worker projects ~12 S3 or ~17 P4 tokens per
+                        // sequential BF16 read. Balance the rest across both.
+                        let wave = 2 * crate::conv::pointwise_row_group(r.cols, count);
+                        let coverage = if cfg!(target_arch = "riscv32") {
+                            17
+                        } else {
+                            12
+                        };
+                        let hidden = (coverage * next + count / 2) / count;
+                        prefix = batch.saturating_sub(
+                            (batch.saturating_sub(hidden) + wave / 2) / wave * wave,
+                        );
+                    }
+                    if prefix != 0 {
+                        let mut status = Ok(());
+                        reader.read_while(offset, target, &mut || {
+                            status = crate::conv::accumulate_pointwise(
+                                weights,
+                                &x[..prefix * r.cols],
+                                &mut result[..prefix * count],
+                                count,
+                                &SerialPlanes,
+                            );
+                        })?;
+                        status?;
+                    } else {
+                        reader.read_at(offset, target)?;
+                    }
+                }
+                if prefix < batch {
+                    let executor = reader.projection_executor().unwrap_or(&SerialPlanes);
+                    crate::conv::accumulate_pointwise(
+                        weights,
+                        &x[prefix * r.cols..],
+                        &mut result[prefix * count..],
+                        count,
+                        executor,
+                    )?;
+                }
                 for (dst, y) in out.chunks_exact_mut(r.rows).zip(result.chunks_exact(count)) {
                     dst[first..first + count].copy_from_slice(y);
                 }
