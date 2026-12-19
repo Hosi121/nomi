@@ -6,11 +6,12 @@ extern crate alloc;
 mod cache;
 mod compact;
 mod vision;
+mod weights;
 use alloc::vec::Vec;
-use core::{cell::Cell, ffi::CStr};
+use core::cell::Cell;
 use nomi::{
     llm::{Config, Decoder, KvPrecision, Weights},
-    stream::{ReadAt, StreamWeights},
+    stream::StreamWeights,
 };
 use nomi_model_io::{Error, ModelIo};
 
@@ -109,32 +110,6 @@ impl Input {
     }
 }
 
-struct Section<'a, I> {
-    io: &'a mut I,
-    pending_phase: &'a Cell<Option<&'static CStr>>,
-    parallel: bool,
-    start: u64,
-    end: u64,
-}
-impl<I: ModelIo> ReadAt for Section<'_, I> {
-    fn projection_executor(&self) -> Option<&dyn nomi::conv::PlaneExecutor> {
-        self.parallel.then(|| self.io.planes())
-    }
-
-    fn read_at(&mut self, off: u64, dst: &mut [u8]) -> core::result::Result<(), nomi::Error> {
-        if let Some(phase) = self.pending_phase.take() {
-            self.io.phase(phase);
-        }
-        let at = self.start.checked_add(off).ok_or(nomi::Error::ReadFailed)?;
-        if at > self.end || dst.len() as u64 > self.end - at {
-            return Err(nomi::Error::ReadFailed);
-        }
-        self.io
-            .read(0, at, dst)
-            .map_err(|_| nomi::Error::ReadFailed)
-    }
-}
-
 #[derive(Default, Clone, Copy)]
 struct Prediction {
     id: u32,
@@ -196,14 +171,8 @@ fn generate(
     let batch = input.ids.len();
     let (work, scratch_words, read_words) =
         decoder_sizes(batch, input.limit, images.len(), parallel)?;
-    let section = Section {
-        io,
-        start,
-        end,
-        pending_phase: &pending_phase,
-        parallel,
-    };
     let length = end - start;
+    let section = weights::Section::new(io, start..end, &pending_phase, parallel, input.limit);
     let mut buffer: Vec<f32> = zeros(read_words)?;
     let model = StreamWeights::open(section, length, bytemuck::cast_slice_mut(&mut buffer))
         .map_err(|_| Error::Format)?;

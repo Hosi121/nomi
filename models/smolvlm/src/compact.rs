@@ -183,6 +183,10 @@ impl<I: ModelIo> ModelIo for ModelFile<'_, I> {
         self.io.external_ram_bytes()
     }
 
+    fn largest_external_block(&self) -> usize {
+        self.io.largest_external_block()
+    }
+
     fn planes(&self) -> &dyn PlaneExecutor {
         self.io.planes()
     }
