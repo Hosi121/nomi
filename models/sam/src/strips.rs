@@ -165,7 +165,7 @@ impl<I: ModelIo> WeightReader<'_, I> {
             let pixels = rows.len() * side;
             let hidden = &mut hidden[..spatial.desc.channels * pixels];
             spatial_layer
-                .run_band_scheduled(shuffled, rows.clone(), hidden, self.io.planes())
+                .run_band_with_scratch(shuffled, rows.clone(), hidden, phases, self.io.planes())
                 .map_err(|_| Error::Shape)?;
             let final_shape = Image {
                 height: rows.len(),

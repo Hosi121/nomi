@@ -419,7 +419,7 @@ impl<I: ModelIo> WeightReader<'_, I> {
                 CONV => layer
                     .as_ref()
                     .ok_or(Error::Format)?
-                    .run_band_scheduled(src, rows.clone(), dst, self.io.planes())
+                    .run_band_with_scratch(src, rows.clone(), dst, &mut scratch, self.io.planes())
                     .map_err(|_| Error::Shape)?,
                 ADD => {
                     maps[b as usize]
