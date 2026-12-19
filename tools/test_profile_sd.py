@@ -1035,6 +1035,40 @@ class Captures(unittest.TestCase):
         )
         self.assertEqual(bench.measurement(plain, "depth", 2)["elapsed_us"], 1000)
 
+    def test_model_stream_is_a_subset_of_model_reads(self):
+        source = "file=0"
+        stream = (
+            "file=0 calls=4 stream_buffer=8192 stream_bytes=75 stream_calls=3"
+            " stream_us=17 stream_max_us=9"
+        )
+        log = UART.replace(source, stream)
+        measured = bench.measurement(log, "depth", 2)
+        before = bench.measurement(UART, "depth", 2)
+        self.assertEqual(measured["files"][0]["read_us"], 32)
+        for sample in (before, measured):
+            sample.update(cores=2, round=1)
+        model = next(profile.file_rows(measured, before))
+        self.assertEqual(model["stream_bytes"], 75)
+        self.assertIsNone(model["delta_stream_us"])
+        fallback = "file=0 stream_buffer=0 stream_bytes=0 stream_calls=0 stream_us=0 stream_max_us=0"
+        bench.measurement(UART.replace(source, fallback), "depth", 2)
+        for change in [
+            ("stream_calls=3", "stream_calls=5"),
+            ("stream_calls=3", "stream_calls=0"),
+            ("stream_buffer=8192", "stream_buffer=0"),
+            ("stream_bytes=75", "stream_bytes=101"),
+            ("stream_us=17", "stream_us=34"),
+            ("stream_max_us=9", "stream_max_us=18"),
+            ("stream_max_us=9", "stream_max_us=5"),
+            ("stream_max_us=9", ""),
+        ]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bench.measurement(log.replace(*change), "depth", 2)
+        with self.assertRaises(ValueError):
+            bench.measurement(
+                UART.replace("file=1", fallback.replace("file=0", "file=1")), "depth", 2
+            )
+
     def test_reject_boot_faults_even_if_the_final_bytes_match(self):
         cold = "rst:0x1 (POWERON)\n" + UART
         self.assertEqual(bench.measurement(cold, "depth", 2)["elapsed_us"], 1000)

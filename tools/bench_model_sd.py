@@ -27,6 +27,29 @@ def counters(line):
     return values
 
 
+STREAM_COUNTERS = (
+    "stream_buffer",
+    "stream_bytes",
+    "stream_calls",
+    "stream_us",
+    "stream_max_us",
+)
+
+
+def _check_model_stream(f):
+    calls, total, peak = f["stream_calls"], f["stream_us"], f["stream_max_us"]
+    if (
+        f["file"] != 0
+        or bool(f["stream_buffer"]) != bool(calls)
+        or bool(f["stream_bytes"]) != bool(calls)
+        or not calls <= f["stream_bytes"] <= f["read_bytes"]
+        or calls > f.get("calls", calls)
+        or not peak <= total <= f["read_us"]
+        or peak * calls < total
+    ):
+        raise ValueError("invalid model stream counters")
+
+
 PHASE_IO = ("read_bytes", "write_bytes", "model_bytes", "model_us")
 
 
@@ -83,6 +106,9 @@ def validate_sample(sample):
             raise ValueError("file write extent disagrees with write traffic")
         if "calls" in f and f.get("seeks", 0) > f["calls"]:
             raise ValueError("file seeks exceed file calls")
+        if any(k in f for k in STREAM_COUNTERS):
+            require(f, " ".join(STREAM_COUNTERS))
+            _check_model_stream(f)
         if f["file"] in traffic:
             raise ValueError("duplicate file counters")
         traffic[f["file"]] = f

@@ -17,6 +17,7 @@ import profile_latency
 import whisper_profile
 from bench_model_sd import (
     PHASE_IO,
+    STREAM_COUNTERS,
     completed,
     fingerprint,
     load_capture,
@@ -276,6 +277,7 @@ def file_rows(sample, other):
         }
         for key in (
             "read_bytes", "write_bytes", "written_extent", "read_us", "write_us", "calls", "seeks",
+            *STREAM_COUNTERS,
         ):
             after = current.get(index, {}).get(key)
             before = old.get(index, {}).get(key)
@@ -491,6 +493,22 @@ def display(report, cores, baseline, paired=None):
             f"All timed file callbacks {io / 1e6:.3f} s ({io / total:.1%}), "
             f"2x callbacks with no overlapping compute would give {speedup(total, io):.3f}x overall"
         )
+        for file in sample["files"]:
+            if "stream_buffer" not in file:
+                continue
+            if not file["stream_buffer"]:
+                print(
+                    "The sequential model stream was unavailable. Used ordinary reads."
+                )
+                continue
+            count = file["stream_calls"]
+            print(
+                f"Sequential model reads within file 0, {file['stream_buffer']:,} B DMA buffer, "
+                f"{file['stream_bytes']:,} B in {count:,} calls, "
+                f"{file['stream_us'] / 1e6:.3f} s total, "
+                f"{file['stream_us'] / count / 1000:.3f} ms mean, "
+                f"{file['stream_max_us'] / 1000:.3f} ms max"
+            )
     rows = sorted(phase_rows(sample, other, paired), key=lambda r: -(r["outside_us"] or 0))
     if not rows:
         print("Enable NOMI_MODEL_IO_PROFILE to collect named phase timings.")

@@ -174,7 +174,14 @@ footer { color: var(--muted); padding-bottom: 20px; font-size: 13px }
   </div>
 </details>
 <details id="filesSection"><summary>ファイル別の読み書き</summary>
-  <div><div id="files" class="scroll" tabindex="0" role="region" aria-label="ファイル別の入出力"></div></div>
+  <div>
+    <div id="files" class="scroll" tabindex="0" role="region" aria-label="ファイル別の入出力"></div>
+    <div id="streamSection" hidden>
+      <h3>モデルの連続読み出し</h3>
+      <div id="streams" class="scroll" tabindex="0" role="region" aria-label="連続読み出しの内訳"></div>
+      <p class="note">転送量と時間は model.bin の内数です。DMA バッファには Rust ヒープとは別に内部 RAM を使います。通常読み出しに戻った場合はバッファを 0 B と表示します。</p>
+    </div>
+  </div>
 </details>
 <details><summary>起動ごとの記録</summary>
   <div><div id="boots" class="scroll" tabindex="0" role="region" aria-label="起動ごとの実測値"></div></div>
@@ -341,7 +348,7 @@ function chooseScratch() {
 byId("scratchRun").addEventListener("change", chooseScratch);
 byId("scratchBytes").addEventListener("input", chooseScratch);
 function counters() {
-  const files = [], boots = [];
+  const files = [], boots = [], streams = [];
   const picker = byId("scratchRun");
   picker.replaceChildren();
   for (const [title, record] of [["今回", profile.current], ["変更前", profile.baseline]]) {
@@ -354,6 +361,12 @@ function counters() {
       const name = ({0:"model.bin", 1:"input.bin", 2:"output.bin", 8:"cache.bin"})[f.file] ?? "作業用 " + f.file;
       files.push({values: [title, name, format(f.read_bytes), format(f.write_bytes), format(f.written_extent), ms(f.read_us), ms(f.write_us),
         format(f.calls), format(f.seeks)]});
+      if (f.stream_buffer != null) {
+        streams.push({values: [
+          title, format(f.stream_buffer), format(f.stream_bytes), format(f.stream_calls), ms(f.stream_us),
+          f.stream_calls ? ms(f.stream_us / f.stream_calls) : missing, f.stream_calls ? ms(f.stream_max_us) : missing
+        ]});
+      }
     }
     for (const r of record.boots) {
       const active = r.round === record.round;
@@ -369,6 +382,8 @@ function counters() {
   }
   table("files", ["計測", "ファイル", "読込 B", "書込 B", "書込終端 B", "読込 ms", "書込 ms", "呼び出し", "シーク"], files);
   byId("filesSection").hidden = !files.length;
+  table("streams", ["計測", "DMA バッファ B", "読込 B", "呼び出し", "合計 ms", "平均 ms", "最長 ms"], streams);
+  byId("streamSection").hidden = !streams.length;
   table("boots", ["計測", "起動番号", "所要時間 ms", "Rust ヒープ B", "モデル読込 B", "並列ジョブ"], boots);
 }
 function display(p) {
