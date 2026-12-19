@@ -44,9 +44,9 @@ pub fn exp_shift(x: f32) -> i32 {
     k
 }
 
-/// Replace the leading scaled differences in [-32, 0] with the same
+/// Replace the leading scaled differences in [-54, 0] with the same
 /// FP32 exponentials as libm. Return the processed count and ordered sum.
-/// Each written weight is between exp(-32) and 1.
+/// Each written weight is between exp(-54) and 1.
 pub fn prefix(row: &mut [f32], scale: f32, max: f32) -> (usize, f32) {
     prefix_strided(row, 1, scale, max)
 }
@@ -68,7 +68,7 @@ pub fn prefix_strided(row: &mut [f32], step: usize, scale: f32, max: f32) -> (us
             constants: *const u32,
         ) -> usize;
     }
-    // log2(e), -1/2, -ln2_hi, ln2_lo, libm P1 and P2, -32, and the
+    // log2(e), -1/2, -ln2_hi, ln2_lo, libm P1 and P2, -54, and the
     // first negative float beyond the small-argument branch of expf.
     static C: [u32; 8] = [
         core::f32::consts::LOG2_E.to_bits(),
@@ -77,7 +77,7 @@ pub fn prefix_strided(row: &mut [f32], step: usize, scale: f32, max: f32) -> (us
         0x35bf_be8e,
         0x3e2a_aa8f,
         0xbb35_5215,
-        0xc200_0000,
+        (-54f32).to_bits(),
         0xb900_0001,
     ];
     let mut column = Column {
@@ -102,8 +102,13 @@ pub fn prefix_strided(row: &mut [f32], step: usize, scale: f32, max: f32) -> (us
 /// Divide a complete prefix by its sum in [1, 2^24]. The two corrections
 /// use the residual of the rounded product. The first gives a faithful
 /// quotient and the second rounds it correctly (Markstein's theorem).
-/// With weights >= exp(-32) > 2^-47, even the lowest possible bit of
-/// a nonzero residual is normal (2^(-47 - 24 - 2*23) = 2^-117).
+/// For b = sum in [2^e, 2^(e+1)), both the reciprocal and its
+/// rounding are at least 2^(-e-1). With a >= exp(-54) > 2^-78,
+/// the first quotient is at least 2^(-79-e). Its correction is
+/// faithful to a/b, which has the same lower bound. Multiplying
+/// either quotient by b gives an exact multiple of 2^(-79-e-23)
+/// times 2^(e-23). Thus even the smallest nonzero fused residual
+/// a - b*q is at least 2^-125 in magnitude, still normal.
 pub fn divide_bounded(row: &mut [f32], sum: f32) {
     divide_bounded_strided(row, 1, sum)
 }

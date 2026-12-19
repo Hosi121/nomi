@@ -2256,7 +2256,7 @@ nomi_exp_prefix:
     mul.s f10, f10, f0
     sub.s f10, f10, f1
     rfr a10, f10
-    // Negative differences in [-32, -2^-13) take the main path.
+    // Negative differences in [-54, -2^-13) take the main path.
     bltu a11, a10, .Lexp_done
     bltu a10, a12, .Lexp_tiny
     // At 0xbeb17218 and 0xbf851592 this chooses the neighboring

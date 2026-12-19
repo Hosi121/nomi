@@ -152,12 +152,12 @@ fn strided_scores() {
                 let mut scores = [101.; 24 * 8];
                 let mut expected = scores;
                 let mut sum = 0.;
-                for (i, x) in [-64., 0., -1., -0., -3., -17., -25.]
+                for (i, x) in [-108., 0., -1., -0., -3., -17., -64.]
                     .into_iter()
                     .enumerate()
                 {
                     let idx = col + i * step;
-                    scores[idx] = if i == stop { -65. } else { x };
+                    scores[idx] = if i == stop { -109. } else { x };
                     expected[idx] = scores[idx];
                     if i < stop {
                         expected[idx] = libm::expf(x * 0.5);
@@ -202,14 +202,14 @@ fn exponentials() {
     }
     let mut n = 0;
     for stop in [
-        f32::from_bits(0xc2000001),
+        f32::from_bits(0xc2580001),
         -1000.,
         f32::NEG_INFINITY,
         f32::NAN,
         -f32::NAN,
         0.5,
     ] {
-        for len in 0..=13 {
+        for len in 0..=16 {
             let mut row = [
                 0.,
                 -0.,
@@ -224,6 +224,9 @@ fn exponentials() {
                 -13.,
                 -31.,
                 -32.,
+                f32::from_bits(0xc2000001),
+                -45.,
+                -54.,
                 0.,
                 5.,
             ];
@@ -252,8 +255,8 @@ fn exponentials() {
     let mut first = 0xb900_0001usize;
     let mut count: usize = 0;
     let mut row = Aligned([0.; 256]);
-    while first <= 0xc200_0000 {
-        let len = (0xc200_0001 - first).div_ceil(step).min(row.0.len());
+    while first <= 0xc258_0000 {
+        let len = (0xc258_0001 - first).div_ceil(step).min(row.0.len());
         let slice = &mut row.0[..len];
         for (i, val) in slice.iter_mut().enumerate() {
             *val = f32::from_bits((first + i * step) as u32);
@@ -300,6 +303,9 @@ fn bounded_division() {
         0x4b80_0000,
     ];
     let limits = [
+        0x1880_0000, // 2^-78
+        0x1880_0001,
+        libm::expf(-54.).to_bits(),
         0x2800_0000,
         0x2800_0001,
         0x3eaa_aaab,
@@ -321,7 +327,7 @@ fn bounded_division() {
                 limits
                     .get(i)
                     .copied()
-                    .unwrap_or(0x2800_0000 + next() % 0x1780_0001),
+                    .unwrap_or(0x1880_0000 + next() % 0x2700_0001),
             )
         }));
         let before = row.0;
