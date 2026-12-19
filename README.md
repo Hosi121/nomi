@@ -99,16 +99,16 @@ Each row shows the median over three boots per chip with I/O profiling enabled. 
 | --- | ---: | ---: |
 | FastSAM-s, 640×640 RGB to two masks | 265.85 s | 75.82 s |
 | EfficientSAM-Ti, three queries on a cached 256-side embedding | 5.66 s | 2.83 s |
-| Depth Anything V2 Small, 512×512 RGB to 512×512 relative depth (518×518 network input) | 538.78 s | 209.69 s |
+| Depth Anything V2 Small, 512×512 RGB to 512×512 relative depth (518×518 network input) | 460.11 s | 193.37 s |
 | ViLT-B/32, two questions on one 192×128 image | 82.07 s | 47.14 s |
-| Whisper tiny, Japanese JSUT clip through end of text | 242.75 s | 93.03 s |
-| SmolVLM-256M, caption from cached 512-side features | 376.44 s | 217.04 s |
+| Whisper tiny, Japanese JSUT clip through end of text | 239.47 s | 92.02 s |
+| SmolVLM-256M, caption from cached 512-side features | 259.99 s | 145.20 s |
 
-FastSAM and SmolVLM used `0e0e2d7`, EfficientSAM used `bb8b096`, Depth Anything used `fa8ab99`, ViLT used `9bac4c9` and Whisper used `bd2e8c2`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md#sd-上のモデル)
+FastSAM used `0e0e2d7`, EfficientSAM used `bb8b096`, Depth Anything used `54464b0`, ViLT and Whisper used `9bac4c9`, and SmolVLM used the weight cache change in `cc8c5ae`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md#sd-上のモデル)
 
-Depth Anything streamed the 98,847,436-byte FP32 model once per request. Attention and feed-forward layers took 62.6% of guest time on S3 and 64.1% on P4. File I/O across all phases took 5.1% on S3 and 3.9% on P4.
+Depth Anything took **14.6% less time on S3 and 7.8% less on P4** than at `fa8ab99` with identical output. Each boot read 98,847,436 bytes from the FP32 model and recorded zero temporary file I/O. Attention and feed-forward layers took 67.4% of guest time on S3 and 66.7% on P4. File I/O took 2.1% on S3 and 3.2% on P4.
 
-With 512×512 RGB input, SmolVLM produced the same 121-byte result on both chips. One boot per chip at `0e0e2d7` took 1,392.91 s on S3 and 674.07 s on P4, including the image encoder. [Prepare and compare model outputs](models/README.md) · [Measure a request](examples/model-sd/README.md#profile)
+With 512×512 RGB input, SmolVLM produced the same 121-byte result on both chips. One boot per chip at `9bac4c9` took 1,172.81 s on S3 and 592.98 s on P4, including the image encoder. The cached-feature result in the table also uses a 24 MiB weight cache on P4. [Prepare and compare model outputs](models/README.md) · [Measure a request](examples/model-sd/README.md#profile)
 
 ### Language model decoding
 
