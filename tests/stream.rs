@@ -48,6 +48,152 @@ fn resident_tail_reads_only_the_missing_prefix_at_64_bit_offsets() {
     assert_eq!(buf, tail);
 }
 
+#[test]
+fn resident_projection_skips_only_complete_rows_above_four_gib() {
+    use nomi::{conv::PlaneExecutor, llm::Weights};
+
+    struct File<'a> {
+        header: [u8; 64],
+        offset: u64,
+        classifier: &'a [u8],
+        tail: usize,
+        copied: &'a Cell<usize>,
+        direct: &'a Cell<usize>,
+        caller: std::thread::ThreadId,
+    }
+    impl ReadAt for File<'_> {
+        fn read_at(&mut self, position: u64, dst: &mut [u8]) -> Result<(), Error> {
+            if position == 0 {
+                dst.copy_from_slice(&self.header);
+                return Ok(());
+            }
+            self.copied.set(self.copied.get() + dst.len());
+            self.classifier.read_at(position - self.offset, dst)
+        }
+        fn resident_tail(&self) -> Option<(&[u8], &dyn PlaneExecutor)> {
+            let start = self.classifier.len() - self.tail;
+            Some((&self.classifier[start..], &common::TwoThreads))
+        }
+        fn resident_progress(&self, bytes: usize) {
+            assert_eq!(self.caller, std::thread::current().id());
+            self.direct.set(self.direct.get() + bytes);
+        }
+    }
+
+    for (precision, dim) in [
+        (Precision::F32, 34),
+        (Precision::Bf16, 34),
+        (Precision::W4, 34),
+        (Precision::W8, 34),
+        (Precision::W4, 64),
+        (Precision::W8, 64),
+    ] {
+        let header = Header {
+            config: Config {
+                dim,
+                hidden: 36,
+                layers: 1_000_000,
+                heads: 1,
+                kv_heads: 1,
+                vocab: 7,
+                max_context: 8,
+            },
+            precision,
+            tied: false,
+            qkv_bias: false,
+            split_rope: false,
+            theta: 10000.,
+            epsilon: 1e-5,
+        };
+        let layout = Layout::new(header).unwrap();
+        let r = layout.region(Tensor::Classifier).unwrap();
+        assert!(r.offset > u32::MAX as u64);
+        let (lanes, unit) = precision.block();
+        let stride = r.cols.div_ceil(lanes) * unit;
+        let mut data = vec![0; stride * r.rows];
+        for (i, block) in data.chunks_exact_mut(unit).enumerate() {
+            let scale = ((i as f32 - 11.) / 19.).to_le_bytes();
+            if precision == Precision::F32 {
+                block.copy_from_slice(&scale);
+            } else {
+                block[..2].copy_from_slice(&scale[2..]);
+                for (j, byte) in block[2..].iter_mut().enumerate() {
+                    *byte = (17 * i + 53 * j) as u8;
+                }
+            }
+        }
+        let x: Vec<_> = (0..r.cols).map(|i| (i as f32 - 10.) / 13.).collect();
+        let (copied, direct) = (Cell::new(0), Cell::new(0));
+        let file = |tail| {
+            copied.set(0);
+            direct.set(0);
+            File {
+                header: header.encode().unwrap(),
+                offset: r.offset,
+                classifier: &data,
+                tail,
+                copied: &copied,
+                direct: &direct,
+                caller: std::thread::current().id(),
+            }
+        };
+        for (first, count) in [(0, r.rows), (1, 4), (5, 2)] {
+            let mut expected = Vec::new();
+            for tail in [
+                0,
+                1,
+                stride - 1,
+                stride,
+                stride + 1,
+                stride * 4 - 1,
+                data.len(),
+            ] {
+                let mut io = [0; 71];
+                let mut reader = StreamWeights::open(file(tail), layout.size(), &mut io).unwrap();
+                let mut y = vec![f32::NAN; count];
+                reader.classifier_rows(&x, first, &mut y).unwrap();
+                let bits: Vec<_> = y.iter().map(|v| v.to_bits()).collect();
+                if tail == 0 {
+                    expected = bits;
+                } else {
+                    assert_eq!(bits, expected);
+                }
+                let end = first + count;
+                let resident = end.saturating_sub(r.rows - tail / stride).min(count);
+                assert_eq!(direct.get(), resident * stride);
+                assert_eq!(copied.get(), (count - resident) * stride);
+            }
+        }
+        for batch in 2..=6 {
+            let x: Vec<_> = (0..dim * batch).map(|i| (i as f32 - 31.) / 113.).collect();
+            let mut expected = Vec::new();
+            for tail in [0, 4 * stride + 1, data.len()] {
+                let mut io = [0f32; 12];
+                let mut reader = StreamWeights::open(
+                    file(tail),
+                    layout.size(),
+                    bytemuck::cast_slice_mut(&mut io),
+                )
+                .unwrap();
+                let mut y = vec![f32::NAN; r.rows * batch];
+                reader
+                    .project_many(Tensor::Classifier, &x, &mut y, batch)
+                    .unwrap();
+                let bits = bytemuck::cast_slice::<_, u32>(&y);
+                if tail == 0 {
+                    expected.extend_from_slice(bits);
+                } else {
+                    assert_eq!(bits, expected);
+                }
+                assert_eq!(direct.get() + copied.get(), data.len());
+                if dim == 64 && batch == 5 {
+                    assert_eq!(direct.get(), tail / stride * stride);
+                }
+            }
+        }
+    }
+}
+
 struct Source<'a> {
     raw: &'a [u8],
     max: usize,

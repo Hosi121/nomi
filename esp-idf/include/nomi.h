@@ -195,6 +195,18 @@ int32_t nomi_lm_generate_tiled(const nomi_lm_source_t *source, const nomi_lm_buf
 int32_t nomi_lm_generate_dual(nomi_worker_t *worker, const nomi_lm_source_t *source,
                               const nomi_lm_buffers_t *buffers, const nomi_generation_t *request,
                               const nomi_lm_batch_t *batch, uint32_t kv, const nomi_logit_tiles_t *tiles);
+// Optional read-only copy of the last bytes of source. Both cores may read it
+// until generation returns. It must match read_at and be disjoint from writable
+// buffers. The optional progress callback runs on the caller with source->user
+// and the number of bytes consumed directly since the last notification.
+typedef struct {
+    const uint8_t *data;
+    size_t bytes;
+    void (*progress)(void *user, size_t bytes);
+} nomi_lm_tail_t;
+int32_t nomi_lm_generate_cached_dual(nomi_worker_t *worker, const nomi_lm_source_t *source,
+    const nomi_lm_buffers_t *buffers, const nomi_generation_t *request, const nomi_lm_batch_t *batch,
+    uint32_t kv, const nomi_logit_tiles_t *tiles, const nomi_lm_tail_t *tail);
 int32_t nomi_lm_generate_mapped_tiled(const uint8_t *model, size_t bytes, const nomi_lm_buffers_t *buffers,
                                       const nomi_generation_t *request, const nomi_lm_batch_t *batch,
                                       uint32_t kv, const nomi_logit_tiles_t *tiles);

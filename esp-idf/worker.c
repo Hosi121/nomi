@@ -190,6 +190,21 @@ int32_t nomi_lm_generate_dual(nomi_worker_t *w, const nomi_lm_source_t *source,
     return result;
 }
 
+extern int32_t nomi_lm_generate_cached_dispatched(nomi_worker_t *, const nomi_lm_source_t *,
+    const nomi_lm_buffers_t *, const nomi_generation_t *, const nomi_lm_batch_t *,
+    uint32_t, const nomi_logit_tiles_t *, const nomi_lm_tail_t *);
+
+int32_t nomi_lm_generate_cached_dual(nomi_worker_t *w, const nomi_lm_source_t *source,
+    const nomi_lm_buffers_t *buffers, const nomi_generation_t *request, const nomi_lm_batch_t *batch,
+    uint32_t kv, const nomi_logit_tiles_t *tiles, const nomi_lm_tail_t *tail) {
+    if (!w) return -1;
+    xSemaphoreTake(w->lock, portMAX_DELAY);
+    w->calls = 0;
+    int32_t result = nomi_lm_generate_cached_dispatched(w, source, buffers, request, batch, kv, tiles, tail);
+    xSemaphoreGive(w->lock);
+    return result;
+}
+
 extern int32_t nomi_lm_generate_mapped_dispatched(nomi_worker_t *, const uint8_t *, size_t,
     const nomi_lm_buffers_t *, const nomi_generation_t *, const nomi_lm_batch_t *,
     uint32_t, const nomi_logit_tiles_t *);

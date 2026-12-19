@@ -156,6 +156,32 @@ pub struct Region {
     pub rows: usize,
     pub cols: usize,
 }
+
+impl Region {
+    // A partial first row still goes through read_at. All absolute positions
+    // stay 64-bit even on devices with a 32-bit address space.
+    fn resident_rows(self, size: u64, stride: u64, tail: &[u8]) -> Result<(usize, &[u8]), Error> {
+        let base = size.checked_sub(tail.len() as u64).ok_or(Error::Length)?;
+        let pending = if self.offset >= base {
+            0
+        } else {
+            (base - self.offset).div_ceil(stride)
+        };
+        if pending >= self.rows as u64 {
+            return Ok((self.rows, &[]));
+        }
+        let offset = add(self.offset, mul(pending, stride)?)? - base;
+        let len = mul(self.rows as u64 - pending, stride)?;
+        let start = usize::try_from(offset).map_err(|_| Error::SizeOverflow)?;
+        let len = usize::try_from(len).map_err(|_| Error::SizeOverflow)?;
+        let rows = tail
+            .get(start..)
+            .and_then(|s| s.get(..len))
+            .ok_or(Error::Length)?;
+        Ok((pending as usize, rows))
+    }
+}
+
 pub struct Layout {
     header: Header,
     first_block: u64,
@@ -294,6 +320,16 @@ impl Layout {
 
 /// Fill the complete destination from a byte address. A short read is an error.
 pub trait ReadAt {
+    /// Expose the last bytes of the same checkpoint as `read_at`. Complete
+    /// projection rows in this slice can run directly on the supplied executor.
+    /// All other reads, including a row crossing the boundary, use `read_at`.
+    fn resident_tail(&self) -> Option<(&[u8], &dyn PlaneExecutor)> {
+        None
+    }
+
+    /// Account for bytes consumed without `read_at`, on the calling task.
+    fn resident_progress(&self, _bytes: usize) {}
+
     /// Opt in to BF16 projection over complete rows. The caller reads each
     /// tile. Workers access only memory and finish before the next read.
     fn projection_executor(&self) -> Option<&dyn PlaneExecutor> {
@@ -403,6 +439,12 @@ impl<'a, R: ReadAt> StreamWeights<'a, R> {
         reader.read_at(0, &mut raw)?;
         let layout = Layout::new(Header::decode(&raw)?)?;
         if layout.size() != size {
+            return Err(Error::Length);
+        }
+        if reader
+            .resident_tail()
+            .is_some_and(|(tail, _)| tail.len() as u64 > size)
+        {
             return Err(Error::Length);
         }
         let width = layout.header.precision.block().1;
@@ -524,28 +566,108 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
             written += count;
         })
     }
+    // Compute the resident suffix independently and return the number of
+    // leading rows still to stream. Only slice-relative offsets must fit usize.
     fn mapped_rows(
         &self,
         region: Region,
         row_bytes: u64,
         out: &mut [f32],
         dot: impl Fn(&[u8]) -> f32 + Sync,
-    ) -> Result<bool, Error> {
-        let Storage::Mapped(data) = self.storage else {
-            return Ok(false);
+    ) -> Result<usize, Error> {
+        let reader = match &self.storage {
+            Storage::Mapped(data) => {
+                // Keep the executor statically dispatched for mapped flash.
+                let stride = usize::try_from(row_bytes).map_err(|_| Error::SizeOverflow)?;
+                let start = usize::try_from(region.offset).map_err(|_| Error::SizeOverflow)?;
+                let len = stride.checked_mul(region.rows).ok_or(Error::SizeOverflow)?;
+                let rows = data
+                    .get(start..)
+                    .and_then(|s| s.get(..len))
+                    .ok_or(Error::Length)?;
+                self.executor
+                    .for_each(out, 1, region.cols, &mut || {}, &|row, dest| {
+                        dest[0] = dot(&rows[row * stride..(row + 1) * stride]);
+                    });
+                return Ok(0);
+            }
+            Storage::Stream { reader, .. } => reader,
         };
-        let stride = usize::try_from(row_bytes).map_err(|_| Error::SizeOverflow)?;
-        let start = usize::try_from(region.offset).map_err(|_| Error::SizeOverflow)?;
-        let len = stride.checked_mul(region.rows).ok_or(Error::SizeOverflow)?;
-        let rows = data
-            .get(start..)
-            .and_then(|s| s.get(..len))
-            .ok_or(Error::Length)?;
-        self.executor
-            .for_each(out, 1, region.cols, &mut || {}, &|row, dest| {
-                dest[0] = dot(&rows[row * stride..(row + 1) * stride]);
+        let Some((tail, executor)) = reader.resident_tail() else {
+            return Ok(region.rows);
+        };
+        let (pending, rows) = region.resident_rows(self.layout.size(), row_bytes, tail)?;
+        if rows.is_empty() {
+            return Ok(pending);
+        }
+        let out = &mut out[pending..];
+        let stride = row_bytes as usize; // At least one complete row fits the slice.
+        // Give the reader a chance to yield even for a fully resident model.
+        let group = ((1 << 20) / stride).max(1);
+        for (dst, raw) in out.chunks_mut(group).zip(rows.chunks(group * stride)) {
+            executor.for_each(dst, 1, region.cols, &mut || {}, &|row, dest| {
+                dest[0] = dot(&raw[row * stride..(row + 1) * stride]);
             });
-        Ok(true)
+            reader.resident_progress(raw.len());
+        }
+        Ok(pending)
+    }
+    // Reuse the idle I/O buffer for [row, token] sums so that each packed
+    // weight serves the entire prompt. Scatter once to [token, row] after
+    // joining the two workers. The streamed prefix uses the same buffer later.
+    fn resident_prompt(
+        &mut self,
+        r: Region,
+        x: &[f32],
+        out: &mut [f32],
+        batch: usize,
+        row_bytes: u64,
+    ) -> Result<usize, Error> {
+        let Storage::Stream { reader, buffer } = &mut self.storage else {
+            return Ok(r.rows);
+        };
+        let Some((tail, executor)) = reader.resident_tail() else {
+            return Ok(r.rows);
+        };
+        let Ok(tile) = bytemuck::try_cast_slice_mut::<u8, f32>(buffer) else {
+            return Ok(r.rows);
+        };
+        let (first, rows) = r.resident_rows(self.layout.size(), row_bytes, tail)?;
+        if rows.is_empty() || tile.len() < batch {
+            return Ok(r.rows);
+        }
+        let dtype = self.layout.header.precision;
+        let unit = dtype.block().1;
+        let stride = row_bytes as usize; // A complete row fits the slice.
+        let capacity = (tile.len() / batch).min(((1 << 20) / stride).max(1));
+        let mut offset = first;
+        for raw in rows.chunks(capacity * stride) {
+            let count = raw.len() / stride;
+            let sums = &mut tile[..count * batch];
+            executor.for_each(
+                sums,
+                batch,
+                r.cols.saturating_mul(batch),
+                &mut || {},
+                &|row, dst| {
+                    let blocks = raw[row * stride..(row + 1) * stride].chunks_exact(unit);
+                    let inputs = x.chunks_exact(r.cols).map(|v| v.as_chunks::<32>().0);
+                    dst.fill(0.);
+                    add_prompt_blocks(batch, blocks, dtype, inputs, dst.iter_mut());
+                },
+            );
+            for (token, dst) in out.chunks_exact_mut(r.rows).enumerate() {
+                for (v, row) in dst[offset..offset + count]
+                    .iter_mut()
+                    .zip(sums.chunks_exact(batch))
+                {
+                    *v = row[token];
+                }
+            }
+            reader.resident_progress(raw.len());
+            offset += count;
+        }
+        Ok(first)
     }
     fn scheduled_bf16_rows(
         &mut self,
@@ -692,16 +814,17 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         block_dot: impl Fn(&[f32], &[u8]) -> f32 + Sync,
     ) -> Result<(), Error> {
         let row_bytes = mul(r.cols.div_ceil(32) as u64, UNIT as u64)?;
-        if self.mapped_rows(r, row_bytes, out, |raw| {
+        let pending = self.mapped_rows(r, row_bytes, out, |raw| {
             x.chunks(32)
                 .zip(raw.as_chunks::<UNIT>().0)
                 .fold(0., |sum, (values, block)| {
                     sum + block_dot(values, &block[2..]) * bf16([block[0], block[1]])
                 })
-        })? {
+        })?;
+        if pending == 0 {
             return Ok(());
         }
-        let bytes = mul(r.rows as u64, row_bytes)?;
+        let bytes = mul(pending as u64, row_bytes)?;
         let (mut row, mut col, mut sum) = (0, 0, 0.);
         self.chunks(r.offset, bytes, UNIT, |data| {
             for block in data.as_chunks::<UNIT>().0 {
@@ -726,16 +849,17 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         decode: impl Fn([u8; N]) -> f32 + Sync,
     ) -> Result<(), Error> {
         let row_bytes = mul(r.cols as u64, N as u64)?;
-        if self.mapped_rows(r, row_bytes, out, |raw| {
+        let pending = self.mapped_rows(r, row_bytes, out, |raw| {
             raw.as_chunks::<N>()
                 .0
                 .iter()
                 .zip(x)
                 .fold(0., |sum, (&v, &a)| sum + decode(v) * a)
-        })? {
+        })?;
+        if pending == 0 {
             return Ok(());
         }
-        let bytes = mul(r.rows as u64, row_bytes)?;
+        let bytes = mul(pending as u64, row_bytes)?;
         let (mut row, mut col, mut sum) = (0, 0, 0.);
         self.chunks(r.offset, bytes, N, |b| {
             let mut vals = b.as_chunks::<N>().0;
@@ -889,6 +1013,23 @@ fn decode_bf16(raw: &[u8], x: &[f32], out: &mut [f32], executor: &dyn PlaneExecu
         }
     } else {
         executor.for_each(out, 1, cols, &mut || {}, &|i, dst| dst[0] = single(i));
+    }
+}
+
+#[inline]
+fn add_prompt_blocks<'a, 'b, 'c>(
+    batch: usize,
+    blocks: impl Iterator<Item = &'a [u8]>,
+    dtype: Precision,
+    inputs: impl Iterator<Item = &'b [[f32; 32]]>,
+    outputs: impl Iterator<Item = &'c mut f32>,
+) {
+    match batch {
+        2 => add_packed_blocks::<2>(blocks, dtype, inputs, outputs),
+        3 => add_packed_blocks::<3>(blocks, dtype, inputs, outputs),
+        4 => add_packed_blocks::<4>(blocks, dtype, inputs, outputs),
+        5 => add_packed_blocks::<5>(blocks, dtype, inputs, outputs),
+        _ => unreachable!(),
     }
 }
 
@@ -1074,9 +1215,18 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
         let packed = quant
             && batch <= 5
             && !(cfg!(target_arch = "x86_64") && dtype == Precision::W8 && batch == 3);
-        let nbytes = r.rows as u64 * dtype.row_bytes(r.cols)?;
-        let (mut row, mut col) = (0, 0);
+        let row_bytes = dtype.row_bytes(r.cols)?;
         out.fill(0.);
+        let pending = if packed && r.cols.is_multiple_of(32) {
+            self.resident_prompt(r, x, out, batch, row_bytes)?
+        } else {
+            r.rows
+        };
+        if pending == 0 {
+            return self.add_bias(t, out);
+        }
+        let nbytes = mul(pending as u64, row_bytes)?;
+        let (mut row, mut col) = (0, 0);
         self.chunks(r.offset, nbytes, unit, |mut bytes| {
             while !bytes.is_empty() {
                 if packed && r.cols - col >= 32 {
@@ -1088,13 +1238,7 @@ impl<R: ReadAt, E: PlaneExecutor> Weights for StreamWeights<'_, R, E> {
                         .chunks_exact(r.cols)
                         .map(|a| a[col..end].as_chunks::<32>().0);
                     let outputs = out.chunks_exact_mut(r.rows).map(|y| &mut y[row]);
-                    match batch {
-                        2 => add_packed_blocks::<2>(blocks, dtype, inputs, outputs),
-                        3 => add_packed_blocks::<3>(blocks, dtype, inputs, outputs),
-                        4 => add_packed_blocks::<4>(blocks, dtype, inputs, outputs),
-                        5 => add_packed_blocks::<5>(blocks, dtype, inputs, outputs),
-                        _ => unreachable!(),
-                    }
+                    add_prompt_blocks(batch, blocks, dtype, inputs, outputs);
                     col = end;
                     if col == r.cols {
                         row += 1;

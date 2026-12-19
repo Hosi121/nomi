@@ -69,6 +69,24 @@ static int32_t read_storage(void *ctx, uint64_t offset, uint8_t *dest, size_t by
     return 0;
 }
 
+static void account_weights(void *ctx, size_t bytes) {
+    struct sd_reader *s = ctx;
+    s->served += bytes;
+    if (s->served >= s->next_yield) {
+        int64_t start = esp_timer_get_time();
+        vTaskDelay(1);
+        s->stats.yield_us += esp_timer_get_time() - start;
+        // Carry the remainder across large batches of directly consumed rows.
+#if CONFIG_NOMI_SD_WEIGHT_CACHE_MIB && CONFIG_NOMI_DUAL_CORE
+        if (s->tail_bytes) {
+            s->next_yield += 1024*1024;
+            return;
+        }
+#endif
+        s->next_yield = s->served + 1024*1024;
+    }
+}
+
 static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) {
     struct sd_reader *s = ctx;
     int32_t rc;
@@ -80,15 +98,8 @@ static int32_t read_at(void *ctx, uint64_t offset, uint8_t *dest, size_t bytes) 
     {
         rc = read_storage(ctx, offset, dest, bytes);
     }
-    if (rc) return rc;
-    s->served += bytes;
-    if (s->served >= s->next_yield) {
-        int64_t start = esp_timer_get_time();
-        vTaskDelay(1);
-        s->stats.yield_us += esp_timer_get_time() - start;
-        s->next_yield = s->served + 1024*1024;
-    }
-    return 0;
+    if (!rc) account_weights(s, bytes);
+    return rc;
 }
 
 // TOKEN.TOK is needed for user-supplied UTF-8. Release its encoding tables
@@ -323,7 +334,13 @@ void app_main(void) {
 #if CONFIG_NOMI_DUAL_CORE
     nomi_worker_t *worker = nomi_worker_create();
     if (!worker) { ESP_LOGE("nomi", "cannot allocate weight pipeline worker"); goto done; }
+#if CONFIG_NOMI_SD_WEIGHT_CACHE_MIB
+    const nomi_lm_tail_t tail = { .data=source.tail, .bytes=source.tail_bytes, .progress=account_weights };
+    int err = nomi_lm_generate_cached_dual(worker, &file, &b, &request, prefill, kv, logits,
+                                           source.tail_bytes ? &tail : NULL);
+#else
     int err = nomi_lm_generate_dual(worker, &file, &b, &request, prefill, kv, logits);
+#endif
     uint32_t jobs, stack;
     nomi_worker_stats(worker, &jobs, &stack);
     ESP_LOGI("nomi", "weight pipeline jobs=%" PRIu32 " free_stack=%" PRIu32, jobs, stack);

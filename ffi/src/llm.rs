@@ -207,13 +207,34 @@ impl ReadAt for &LmSource {
 }
 
 #[cfg(feature = "esp-dual-core")]
-struct Pipeline<'a> {
-    source: &'a LmSource,
-    worker: crate::rows::DeviceRows,
+#[repr(C)]
+pub(crate) struct LmTail {
+    data: *const u8,
+    bytes: usize,
+    progress: Option<unsafe extern "C" fn(*mut c_void, usize)>,
 }
 
 #[cfg(feature = "esp-dual-core")]
-impl ReadAt for Pipeline<'_> {
+struct Pipeline<'a, const CACHED: bool> {
+    source: &'a LmSource,
+    worker: crate::rows::DeviceRows,
+    tail: &'a [u8],
+    progress: Option<unsafe extern "C" fn(*mut c_void, usize)>,
+}
+
+#[cfg(feature = "esp-dual-core")]
+impl<const CACHED: bool> ReadAt for Pipeline<'_, CACHED> {
+    fn resident_tail(&self) -> Option<(&[u8], &dyn nomi::conv::PlaneExecutor)> {
+        (CACHED && !self.tail.is_empty()).then_some((self.tail, &self.worker))
+    }
+
+    fn resident_progress(&self, bytes: usize) {
+        if let Some(progress) = self.progress {
+            // SAFETY: the caller owns the source and its callbacks until generation returns.
+            unsafe { progress(self.source.user, bytes) };
+        }
+    }
+
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
         self.source.read_at(offset, dst)
     }
@@ -422,10 +443,54 @@ pub(crate) unsafe extern "C" fn nomi_lm_generate_dispatched(
     kv: u32,
     tiles: *const LogitTiles,
 ) -> i32 {
+    // Keep the cache-specific kernels out of streaming-only applications.
     unsafe {
-        stream_generation(source, b, g, batch, kv, tiles, |source| Pipeline {
+        stream_generation(source, b, g, batch, kv, tiles, |source| Pipeline::<false> {
             source,
             worker: crate::rows::DeviceRows::from_raw(worker),
+            tail: &[],
+            progress: None,
+        })
+    }
+}
+
+#[cfg(feature = "esp-dual-core")]
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nomi_lm_generate_cached_dispatched(
+    worker: *mut c_void,
+    source: *const LmSource,
+    b: *const LmBuffers,
+    g: *const Generation,
+    batch: *const LmBatch,
+    kv: u32,
+    tiles: *const LogitTiles,
+    tail: *const LmTail,
+) -> i32 {
+    let (tail, progress) = if tail.is_null() {
+        (&[][..], None)
+    } else {
+        if !tail.is_aligned() || source.is_null() || !source.is_aligned() {
+            return -1;
+        }
+        let t = unsafe { &*tail };
+        if t.data.is_null()
+            || t.bytes > isize::MAX as usize
+            || t.bytes as u64 > unsafe { (*source).file_bytes }
+        {
+            return -1;
+        }
+        // This is a byte slice, including when the cache starts mid-block.
+        (
+            unsafe { slice::from_raw_parts(t.data, t.bytes) },
+            t.progress,
+        )
+    };
+    unsafe {
+        stream_generation(source, b, g, batch, kv, tiles, |source| Pipeline::<true> {
+            source,
+            worker: crate::rows::DeviceRows::from_raw(worker),
+            tail,
+            progress,
         })
     }
 }
