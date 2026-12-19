@@ -343,9 +343,13 @@ def display(report, args):
         )
         require(stack is None or stack >= args.min_worker_stack_bytes, f"{name}: worker stack below limit")
     for key, row in report["medians"].items():
+        delta = row["candidate"] - row["baseline"]
+        # Even token counts can give half-microsecond medians. Show the
+        # difference explicitly when a strict gate can reject a printed 0.00%.
+        detail = f" ({delta:+,} us)" if delta and abs(row["change_pct"]) < 0.005 else ""
         print(
             f"{key[:-3]}  {row['baseline'] / 1e6:.6f} -> {row['candidate'] / 1e6:.6f} s"
-            f"  {row['speedup']:.3f}x  {row['change_pct']:+.2f}%"
+            f"  {row['speedup']:.3f}x  {row['change_pct']:+.2f}%{detail}"
         )
     if args.breakdown:
         display_breakdown(report["runs"])

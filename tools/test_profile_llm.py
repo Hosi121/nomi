@@ -255,9 +255,11 @@ class LlmProfileTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stack"):
                 profile.display(report, args)
             args.min_worker_stack_bytes = 512
-            stored["medians"]["decode_us"]["change_pct"] = 1
+            timing = stored["medians"]["decode_us"]
+            timing.update(baseline=1_074_567, candidate=1_074_567.5, change_pct=0.00004653)
             with self.assertRaisesRegex(ValueError, "decode_us"):
                 profile.display(stored, args)
+            self.assertIn("+0.00% (+0.5 us)", output.getvalue())
         self.assertEqual(len((self.folder / "steps.csv").read_text().splitlines()), 13)
         for filename in ("candidate/boot-2/verification.log", "baseline/merged-binary.bin", "manifest.json"):
             path = args.folder / filename
