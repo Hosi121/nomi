@@ -144,7 +144,7 @@ In Rust, use `Predictor::predict_many` when all queries are known. For interacti
 
 Use a 16 kHz mono PCM16 clip of up to 30 seconds. Allow 76.2 MB for the weights and 24 MiB for scratch. The examples use JFK and JSUT audio. For your own audio add `--wav FILE`. [JSUT audio terms](https://huggingface.co/datasets/FluidInference/JSUT-basic5000/blob/cd13cc9c9fe70d8d4f62ffe6fbbb872aef79835c/README_en.txt)
 
-The Japanese benchmark uses JSUT `BASIC5000_4622`. After resampling, `input.bin` contains 33,269 mono samples (2.0793125 seconds). The frontend skips the Fourier transform on all-zero padding and reuses constant convolution results. Positional embeddings make the padded positions distinct, so encoder attention still covers 1,500 positions in a 30-second window.
+The Japanese tiny benchmark uses JSUT `BASIC5000_4622` (33,269 samples, 2.0793125 s). The English tiny.en benchmark uses JFK (176,000 samples, 11 s). Both clips use the full 30-second window. The frontend skips Fourier transforms on zero padding and reuses identical convolution results. Positional embeddings make the padded positions distinct, so all 1,500 positions participate in attention.
 
 ```sh
 python3 -m pip install openai-whisper==20250625 scipy
@@ -156,9 +156,13 @@ for d in target/whisper-en target/whisper-ja; do
 done
 ```
 
-Whisper reserves 8 MiB of the planning budget for live tensors. The encoder processes two attention heads at a time and reuses their key and value buffers. The last decoder layer keeps its cross-attention keys and values in RAM throughout decoding, using 4,608,000 bytes of the working set.
+Whisper reserves 8 MiB of the planning budget for live tensors. The frontend streams both convolutions without a temporary file. The encoder shares normalization statistics across head pairs on the 8 MiB plan. When the full workspace fits, it projects all six heads together. Each position still sees the same keys in the same order.
 
-The remaining budget can hold complete temporary files. The first three decoder layers share one file for cross-attention keys and one for values, each up to 6,912,000 bytes. The audio frontend uses the first file before the decoder projections overwrite it. A third file holds up to 2,801,664 bytes of decoder history. Files that exceed the budget or fail allocation stay on SD.
+In a sparse encoder MLP, an integer upper bound can prove that eight consecutive GELU results are exactly negative zero. Uncertain groups use the ordered FP32 projection. The following projection can skip an input channel when every position in its tile is zero. The [Whisper verifier](../docs/profile-sd.ja.md#whisper-の-ffn-をビット単位で照合する) recomputes both projections and compares every GELU value and residual against the dense path.
+
+The decoder keeps the last layer’s audio keys and values in RAM (4,608,000 bytes). Temporary files 3 and 4 hold the other three layers’ keys and values (6,912,000 bytes each). A file can stay in PSRAM if the remaining budget covers it. On the small plan the decoder can score a query while it reads the corresponding values from SD.
+
+When memory permits, the decoder caches the first 32 positions of self-attention history across all four layers (393,216 bytes). File 5 holds the remaining history, or the entire history if the prefix allocation fails. The decoder also keeps frequently reused binary16 weights in their original representation and streams uncached matrices in tiles. Its optional 256 KiB table widens binary16 values to FP32 before multiplication.
 
 Use `--psram-mib 8` or `--psram-mib 32` with `--profile-io` before the directory argument in the host command to compare file traffic. The [SD verifier](../docs/profile-sd.ja.md#一時ファイルを-ram-に置く候補を調べる) also measures time spent on each temporary file in ESP-EMU.
 

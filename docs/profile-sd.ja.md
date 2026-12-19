@@ -315,9 +315,31 @@ RTF は処理時間の中央値をゼロ埋め前の音声長で割った値。1
 python3 tools/profile_sd.py target/whisper-pair --cores 2 --whisper-work
 ```
 
-Whisper tiny と tiny.en では、エンコーダーの射影、Attention、MLP と、デコーダー用の音声 K/V 射影を合わせて **19,298,304,000 MAC** になる。表の MMAC/s は各工程の行列積の積和数を、その工程のゲスト時間で割った値。時間には活性化関数や読み書きも含む。同じチップで測った [FP32 の対照実験](profile-kernels.ja.md#積和とデータ移動のコストを分ける) のログを `--fp32-rates` に渡すと、同じ積和数を対照実験の速度で実行した場合の秒数も表示する。
+Whisper tiny と tiny.en では、エンコーダーの射影、Attention、MLP と、デコーダー用の音声 K/V 射影を密行列で実行すると **19,298,304,000 MAC** になる。表の MMAC/s は省略した積和も含めて各工程の計算量を換算し、その工程のゲスト時間で割った値。時間には活性化関数や読み書きも含む。同じチップで測った [FP32 の対照実験](profile-kernels.ja.md#積和とデータ移動のコストを分ける) のログを `--fp32-rates` に渡すと、同じ積和数を対照実験の速度で実行した場合の秒数も表示する。
 
 `guest.bin` の予測数と、各起動の `vocabulary` の実行回数が一致することを検査する。終端を予測した場合はその 1 回も数える。予測あたりのデコーダー時間には最初のプロンプトの処理も含むため、2 トークン目以降だけの速度を表す値とは異なる。
+
+### Whisper の FFN をビット単位で照合する
+
+[日本語または英語の入力と期待出力](../models/README.md#whisper-tiny-and-tinyen) を用意する。次の例では、日本語の 30 秒窓を ESP32-S3 向けに検査する。P4 では `chip=esp32p4` に変更する。ビルド時に `whisper-verify` を指定し、起動するモデル名は `whisper` のままにする。
+
+```bash
+chip=esp32s3
+build="$PWD/target/whisper-verify-$chip"
+capture="$PWD/target/whisper-verify-$chip-run"
+idf.py -C examples/model-sd -B "$build" -D IDF_TARGET="$chip" \
+  -D SDKCONFIG="$build/sdkconfig" -D NOMI_MODELS=whisper-verify \
+  -D NOMI_MODEL_IO_PROFILE=ON build merge-bin
+python3 tools/bench_model_sd.py whisper target/whisper-ja "$chip" "$build" \
+  --cores 2 --rounds 1 --timeout 43200 --capture "$capture" > "$capture.json"
+python3 tools/profile_sd.py "$capture" --cores 2 --whisper-work --reject-allocation-failures
+```
+
+エンコーダーの FFN は、直前のタイルでゼロが多ければ整数の上界で GELU の結果を判定する。誤差を含めた上界から負のゼロを保証できる場合だけ、8 位置の積和を省く。後段はタイル全体がゼロのチャネルをまとめて除外し、残る積和の順序を保つ。
+
+検査用ビルドは各タイルで同じ入力から密行列の結果も計算し、4 層分の GELU 出力 **9,216,000 個** と残差加算後の出力 **2,304,000 個** を FP32 のビット単位で照合する。不一致があれば推論が失敗する。照合回数が不足したログや通常ビルドと検査用ビルドを混ぜた比較は `profile_sd.py` が拒否する。
+
+`Up and GELU` と `Down and add` は同じ起動内の各処理時間を比較する。全体の時間とヒープには再計算と照合のコストが入るため、速度や必要メモリの公表値は通常ビルドの `whisper` で別に測る。
 
 ## 一時ファイルを RAM に置く候補を調べる
 
