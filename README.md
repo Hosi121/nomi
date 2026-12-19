@@ -112,9 +112,11 @@ With 512×512 RGB input, SmolVLM produced the same 121-byte result on both chips
 
 ### Language model decoding
 
+The SD benchmarks below stream weights from `/sd/MODEL.LM` through an 8 KiB internal SRAM buffer. PSRAM holds the KV cache and working tensors. With weight caching off, SmolLM2 W4 reads about 75.8 MB per token after the prompt. [Weight placement and caching options (日本語)](docs/llm-profile.ja.md#重みを置く場所)
+
 TinyStories 15M used a five-token prompt, two cores, FP32 KV and no weight cache. Sharing weight expansion and normalization reads across the prompt, tuning SD buffering and reusing projection buffers cut median inference time for five generated tokens by **30.67–32.04%** across W4 and W8. All 24 ESP-EMU boots in the comparison matched all 160,000 host logits per boot.
 
-On SmolLM2-135M-Instruct W4 the earlier changes to weight expansion, attention and SD buffering cut inference time by **29.8% on S3 and 31.8% on P4**. All 12 boots matched all 245,760 host logits per boot. Both comparisons started at `59ab880` with a fixed SD image per model. TinyStories ended at `b2ff441` and SmolLM2 at `d4ee632`.
+On SmolLM2-135M-Instruct the earlier changes to weight expansion, attention and SD buffering cut inference time by **29.8% on S3 and 31.8% on P4** for W4 and **28.5% and 32.5%** for W8. Each of the 24 boots matched all 245,760 host logits. Both comparisons started at `59ab880` with a fixed SD image per model and weight format. TinyStories ended at `b2ff441` and SmolLM2 at `d4ee632`.
 
 | W4 from SD | Chip | First token | Per later token | Five tokens |
 | --- | --- | ---: | ---: | ---: |
@@ -127,4 +129,4 @@ First-token latency includes setup. The later-token column gives the median for 
 
 SmolLM2-135M W8 ran from SD with one inference task and FP32 KV. Caching 4 MiB of weights on S3 reduced median time per token after the first from 33.64 to 32.96 s. On P4 a 16 MiB cache reduced it from 16.29 to 14.85 s. All logits matched the host. For Qwen2.5-0.5B W4 on P4, batching prompt projections reduced time to the first token on the Japanese capital question from 302.16 to 228.36 s. [Qwen benchmark and expected tokens](tools/bench_llm_qa.py) · [Test prompts](tests/fixtures/qwen_qa.json)
 
-TinyStories ran from flash and SmolLM2-135M streamed from SD on both emulated chips. Qwen2.5-0.5B W4 was verified on P4 rev3. [SD language-model example](examples/llm-sd)
+TinyStories also runs [directly from memory-mapped flash](examples/esp-idf/main/llm_flash.c) on both emulated chips. Qwen2.5-0.5B W4 was verified on P4 rev3. [SD language-model example](examples/llm-sd)
