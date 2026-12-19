@@ -50,6 +50,21 @@ Linux で `/proc/self/fd` が使える場合、SD イメージは匿名の一時
 
 タイムアウト、再起動、ウォッチドッグ警告、出力の不一致があった回は失敗として扱う。保存できた試行は `failed-round-<回>-<コア数>c-*` に残る。`failure.json` に失敗理由と保存ファイルの SHA-256、`guest.log` に UART、`runner.log` に標準エラー、`guest.bin` に出力が入る。再開時は失敗した回と未完了の回を再実行し、検証を通った `round-*` だけを集計する。
 
+## 変更前後のファームを交互に起動する
+
+同じ入力で実装を比較するには、変更前後を別のビルド先に残して `--baseline-build` に変更前を指定する。両方に同じ `sdkconfig` と `NOMI_MODEL*` の設定が必要になる。各回、各コア数で変更前、変更後の順に起動する。以下では計 6 回起動し、変更後の中央値が遅くなったら比較コマンドが失敗する。
+
+```sh
+pair="target/depth-$chip-pair"
+python3 tools/bench_model_sd.py depth target/depth "$chip" "$build" \
+  --baseline-build "$build-before" --cores 2 --rounds 3 --timeout 43200 \
+  --capture "$pair" > "$pair.json"
+python3 tools/profile_sd.py "$pair/candidate" --baseline "$pair/baseline" \
+  --cores 2 --depth-input target/depth/input.bin --max-regression-pct 0
+```
+
+`--capture` の下に `baseline` と `candidate` の 2 組の記録を残す。標準出力の JSON と任意の `--pc-elf` は変更後のビルドが対象。両方の記録に 2 つのファームの SHA-256 を保存し、どちらか一方でも変わったら再開を拒否する。変更前の照合が済んだところで中断した場合も、同じコマンドでその出力と UART を再検証し、変更後の起動から続行できる。
+
 ## 工程別にヒープのピークを調べる
 
 `NOMI_MODEL_IO_PROFILE=ON` でビルドすると、工程ごとに使用中の Rust ヒープの最大値を記録する。工程の開始時に残っているバッファも含め、同じ工程を何度も通る場合は一番大きい値を残す。工程間で使用期間が重なるため合計はできない。スタックやアロケータの管理領域、断片化による空きの損失は含まない。

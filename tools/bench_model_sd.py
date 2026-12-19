@@ -1,4 +1,4 @@
-"""Compare one and two cores on an SD fixture and verify every output against the host."""
+"""Compare SD firmware or core counts and verify every boot against the host."""
 
 import argparse
 import hashlib
@@ -313,6 +313,45 @@ def settings(build):
     }
 
 
+def collect_boot(args, info, work, emulator, number, cores, capture):
+    if capture:
+        folder = capture / f"round-{number}-{cores}c"
+        if folder.exists():
+            sample = replay(folder, info, cores, number)
+            print(f"reused verified {folder.name}", file=sys.stderr)
+            return sample
+        failures = sum(1 for _ in capture.glob(f"failed-{folder.name}-*"))
+        if failures:
+            print(
+                f"retrying {folder.name} after {failures} failed boot(s)",
+                file=sys.stderr,
+            )
+    base = work / (args.chip if cores == 1 else f"{args.chip}-2c")
+    # run_model_sd preserves an older output if the next boot fails.
+    # This scratch directory may contain a previous round on that core.
+    for ext in (".log", ".bin"):
+        base.with_suffix(ext).unlink(missing_ok=True)
+    try:
+        sample = run_boot(args, info, work, emulator, number, cores, base)
+    except (
+        OSError,
+        ValueError,
+        subprocess.CalledProcessError,
+        KeyboardInterrupt,
+    ) as exc:
+        if capture:
+            try:
+                save_failure(folder, base, info, number, cores, exc)
+            except OSError as save_error:
+                print(
+                    f"cannot save failed SD boot ({save_error})", file=sys.stderr
+                )
+        raise
+    if capture:
+        save_boot(folder, base, sample)
+    return sample
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model")
@@ -337,7 +376,13 @@ def main():
         type=Path,
         help="retain logs and outputs, isolating failed boots and reusing verified ones",
     )
+    p.add_argument(
+        "--baseline-build", type=Path,
+        help="boot this build before the candidate for each sample, saving both under --capture",
+    )
     args = p.parse_args()
+    if args.baseline_build and not args.capture:
+        p.error("--baseline-build needs --capture")
     if args.pc_elf and (not args.capture or not args.pc_elf.is_file()):
         p.error("--pc-elf needs an application ELF file and --capture")
     if args.pc_period is not None and (not args.pc_elf or args.pc_period <= 0):
@@ -353,6 +398,7 @@ def main():
     if (fixture / "cache.bin").is_file():
         inputs.append("cache.bin")
     files = [*inputs, "output.bin"]
+    config = settings(args.build)
     info = {
         "format": "nomi-sd-profile-v1",
         "model": args.model,
@@ -360,69 +406,61 @@ def main():
         "rounds": args.rounds,
         "cores": args.cores,
         "emulator_sha256": digest(emulator),
-        **settings(args.build),
+        **config,
         "bytes": {f: (fixture / f).stat().st_size for f in files},
         "sha256": {f: digest(fixture / f) for f in files},
     }
-    samples = []
+    builds = {"candidate": args.build}
+    if args.baseline_build:
+        if not config["sdkconfig_sha256"] or settings(args.baseline_build) != config:
+            p.error("paired builds need the same sdkconfig and NOMI_MODEL settings")
+        builds = {"baseline": args.baseline_build, **builds}
     with tempfile.TemporaryDirectory(prefix=".nomi-bench-", dir=fixture) as temp:
-        work = Path(temp)
-        for name in inputs:
-            (work / name).symlink_to(fixture / name)
-        fw = work / "merged-binary.bin"
-        shutil.copyfile(args.build / fw.name, fw)
-        info["firmware_sha256"] = digest(fw)
-        if args.capture:
-            manifest = args.capture / "manifest.json"
-            if args.capture.exists():
-                if not manifest.is_file() or json.loads(manifest.read_text()) != info:
-                    p.error("capture does not match this run, choose a fresh directory")
-            else:
-                args.capture.mkdir(parents=True)
-                publish_record(manifest, json.dumps(info, indent=2) + "\n")
-        for number, cores in schedule(info):
-            if args.capture:
-                folder = args.capture / f"round-{number}-{cores}c"
-                if folder.exists():
-                    samples.append(replay(folder, info, cores, number))
-                    print(f"reused verified {folder.name}", file=sys.stderr)
-                    continue
-                failures = sum(1 for _ in args.capture.glob(f"failed-{folder.name}-*"))
-                if failures:
-                    print(
-                        f"retrying {folder.name} after {failures} failed boot(s)",
-                        file=sys.stderr,
-                    )
-            base = work / (args.chip if cores == 1 else f"{args.chip}-2c")
-            # run_model_sd preserves an older output if the next boot fails.
-            # This scratch directory may contain a previous round on that core.
-            for ext in (".log", ".bin"):
-                base.with_suffix(ext).unlink(missing_ok=True)
-            try:
-                sample = run_boot(args, info, work, emulator, number, cores, base)
-            except (
-                OSError,
-                ValueError,
-                subprocess.CalledProcessError,
-                KeyboardInterrupt,
-            ) as exc:
-                if args.capture:
-                    try:
-                        save_failure(folder, base, info, number, cores, exc)
-                    except OSError as save_error:
-                        print(
-                            f"cannot save failed SD boot ({save_error})", file=sys.stderr
-                        )
-                raise
-            if args.capture:
-                save_boot(folder, base, sample)
-            samples.append(sample)
-            print(
-                f"verified {len(samples)}/{args.rounds * len(args.cores)} "
-                f"round-{number}-{cores}c {sample['elapsed_us'] / 1e6:.6f} s "
-                f"heap {sample['peak_rust_heap']:,} B",
-                file=sys.stderr,
-            )
+        variants = {}
+        for label, build in builds.items():
+            work = Path(temp) / label
+            work.mkdir()
+            for name in inputs:
+                (work / name).symlink_to(fixture / name)
+            fw = work / "merged-binary.bin"
+            shutil.copyfile(build / fw.name, fw)
+            variants[label] = {**info, "firmware_sha256": digest(fw)}
+        captures = {}
+        for label, record in variants.items():
+            capture = args.capture
+            if args.baseline_build:
+                # Bind each side to its partner, including on resume.
+                capture = capture / label
+                record["paired_firmware"] = {
+                    side: v["firmware_sha256"] for side, v in variants.items()
+                }
+            captures[label] = capture
+            if capture:
+                manifest = capture / "manifest.json"
+                if capture.exists():
+                    if not manifest.is_file() or json.loads(manifest.read_text()) != record:
+                        p.error("capture does not match this run, choose a fresh directory")
+                else:
+                    capture.mkdir(parents=True)
+                    publish_record(manifest, json.dumps(record, indent=2) + "\n")
+        samples = []
+        for index, (number, cores) in enumerate(schedule(info), 1):
+            for label, record in variants.items():
+                sample = collect_boot(
+                    args, record, Path(temp) / label, emulator, number, cores, captures[label]
+                )
+                if label == "candidate":
+                    samples.append(sample)
+                prefix = f"{label} " if args.baseline_build else ""
+                print(
+                    f"{prefix}verified {index}/{args.rounds * len(args.cores)} "
+                    f"round-{number}-{cores}c {sample['elapsed_us'] / 1e6:.6f} s "
+                    f"heap {sample['peak_rust_heap']:,} B",
+                    file=sys.stderr,
+                )
+        info = variants["candidate"]
+        work = Path(temp) / "candidate"
+        args.capture = captures["candidate"]
         if args.pc_elf:
             from profile_sd_pc import sample_boot
 

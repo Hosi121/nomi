@@ -150,6 +150,43 @@ class Captures(unittest.TestCase):
             bench.main()
         return json.loads(stdout.getvalue())
 
+    def test_alternate_firmware_and_resume_each_verified_boot(self):
+        baseline = self.root / "original"
+        baseline.mkdir()
+        (baseline / "merged-binary.bin").write_bytes(b"before")
+        (baseline / "sdkconfig").write_bytes(b"different")
+        extra = ["--baseline-build", baseline]
+        with self.assertRaises(SystemExit):
+            self.run_bench(extra=extra)
+        self.assertEqual(self.calls, [])
+        (baseline / "sdkconfig").write_bytes((self.root / "sdkconfig").read_bytes())
+        order = []
+
+        def run(args, **kwargs):
+            order.append((Path(args[3]) / "merged-binary.bin").read_bytes())
+            if len(order) == 4:
+                raise subprocess.CalledProcessError(1, args)
+            return self.emulate(args, **kwargs)
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_bench(run, extra)
+        saved = self.capture / "candidate"
+        self.assertEqual(len(list(saved.glob("failed-round-1-2c-*"))), 1)
+        result = self.run_bench(run, extra)
+        self.assertEqual(order, [b"before", b"merged"] * 2 + [b"merged"] + [b"before", b"merged"] * 2)
+        self.assertEqual(self.calls, [1, 1, 2, 2, 2, 2, 1, 1])
+        self.assertEqual(result, bench.load_capture(saved))
+        before = bench.load_capture(self.capture / "baseline")
+        profile.compare_inputs(before, result)
+        self.assertEqual(before["paired_firmware"], result["paired_firmware"])
+        self.assertNotEqual(before["firmware_sha256"], result["firmware_sha256"])
+        # Even if a build changes on just one side, never mix old samples
+        # from a different pair with the replacement.
+        (self.root / "merged-binary.bin").write_bytes(b"new")
+        with self.assertRaises(SystemExit):
+            self.run_bench(extra=extra)
+        self.assertEqual(len(self.calls), 8)
+
     def test_pc_replays_are_separate_and_require_matching_firmware_and_output(self):
         clean = self.run_bench()
         elf = self.root / "app.elf"
