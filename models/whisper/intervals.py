@@ -1,4 +1,4 @@
-"""Repack binary16 Whisper weights with six-bit intervals and ten-bit offsets."""
+"""Repack Whisper binary16 vocabulary rows and optional decoder matrices losslessly."""
 
 import argparse
 import struct
@@ -11,6 +11,22 @@ TILE = 128
 TABLE = b"decoder.token_embedding.intervals"
 EMBED = b"decoder.token_embedding.weight"
 ENTRY = struct.Struct("<64sII")
+DECODER = {
+    f"decoder.blocks.{layer}.{name}.weight".encode(): D
+    * D
+    * (4 if name.startswith("mlp.") else 1)
+    for layer in range(4)
+    for name in (
+        "attn.query",
+        "attn.key",
+        "attn.value",
+        "attn.out",
+        "cross_attn.query",
+        "cross_attn.out",
+        "mlp.0",
+        "mlp.2",
+    )
+}
 
 
 def archive(data, magic):
@@ -106,13 +122,56 @@ def encode(bits, edges):
     return bytes(high) + low.tobytes()
 
 
+def compact(raw):
+    """Remove the known zero at bit 14, including for negative zero."""
+    if not len(raw) or len(raw) % 32:
+        raise ValueError("incomplete decoder group")
+    words = np.frombuffer(raw, "<u2").reshape(-1, 16)
+    if np.any(words & 0x4000):
+        raise ValueError("decoder matrix requires magnitudes below two")
+    code = (words & 0x3FFF) | ((words >> 15) << 14)
+    result = np.empty((len(words), 15), dtype="<u2")
+    for i in range(15):
+        result[:, i] = (code[:, i] >> i) | (code[:, i + 1] << (15 - i))
+    return result.tobytes()
+
+
+def verify_matrix(raw, packed):
+    # Decode a bit at a time, independently of both the packer and firmware.
+    if not len(raw) or len(raw) % 32 or len(packed) != len(raw) // 32 * 30:
+        raise ValueError("wrong decoder matrix size")
+    bits = np.unpackbits(np.frombuffer(packed, "u1"), bitorder="little").reshape(-1, 15)
+    restored = np.zeros((len(bits), 16), dtype="u1")
+    restored[:, :14] = bits[:, :14]
+    restored[:, 15] = bits[:, 14]
+    if np.packbits(restored, bitorder="little").tobytes() != raw:
+        raise ValueError("changed decoder matrix")
+    return len(bits)
+
+
+def decoder_matrices(records):
+    for name, count in DECODER.items():
+        if name not in records or len(records[name]) != 2 * count:
+            raise ValueError(f"missing or malformed matrix {name!r}")
+        yield name
+
+
 def verify(source, packed):
     old = archive(source, b"NWHISP03")
-    new = archive(packed, b"NWHISP04")
+    decoder = packed[:8] == b"NWHISP05"
+    new = archive(packed, b"NWHISP05" if decoder else b"NWHISP04")
     if set(old) | {TABLE} != set(new) or TABLE in old:
         raise ValueError("archive members differ")
+    count_matrix = 0
+    if decoder:
+        for name in decoder_matrices(old):
+            count_matrix += verify_matrix(old[name], new[name])
     for name in old:
-        if name != EMBED and old[name] != new[name]:
+        if (
+            name != EMBED
+            and not (decoder and name in DECODER)
+            and old[name] != new[name]
+        ):
             raise ValueError("non-embedding weights changed")
     edges = np.frombuffer(new[TABLE], "<u2").astype(np.int32)
     if (
@@ -147,10 +206,10 @@ def verify(source, packed):
             raw = decoded | ((code >> 5) << 15)
             if not np.array_equal(raw, bits[i : i + TILE, j::4]):
                 raise ValueError("changed binary16 value")
-    return bits.size
+    return bits.size + count_matrix
 
 
-def convert(source):
+def convert(source, pack_decoder=False):
     records = archive(source, b"NWHISP03")
     if TABLE in records or len(records) >= 512:
         raise ValueError("cannot append intervals")
@@ -158,7 +217,11 @@ def convert(source):
     edges = intervals(bits)
     records[EMBED] = encode(bits, edges)
     records[TABLE] = edges.tobytes()
-    header = bytearray(struct.pack("<8sI", b"NWHISP04", len(records)))
+    if pack_decoder:
+        for name in decoder_matrices(records):
+            records[name] = compact(records[name])
+    magic = b"NWHISP05" if pack_decoder else b"NWHISP04"
+    header = bytearray(struct.pack("<8sI", magic, len(records)))
     at = 12 + len(records) * ENTRY.size
     for name, data in records.items():
         header.extend(ENTRY.pack(name, at, len(data)))
@@ -170,10 +233,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("original", type=Path)
     parser.add_argument("packed", type=Path)
-    parser.add_argument("--verify", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--verify", action="store_true", help="check an existing packed archive"
+    )
+    mode.add_argument(
+        "--pack-decoder",
+        action="store_true",
+        help="also pack the 32 recurring decoder matrices into 15 bits per weight",
+    )
     args = parser.parse_args()
     source = args.original.read_bytes()
-    packed = args.packed.read_bytes() if args.verify else convert(source)
+    packed = (
+        args.packed.read_bytes() if args.verify else convert(source, args.pack_decoder)
+    )
     compared = verify(source, packed)
     if not args.verify:
         with args.packed.open("xb") as writer:

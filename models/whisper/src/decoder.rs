@@ -1,12 +1,12 @@
-//! A prompt has at most four rows. Keep repeated matrices in their original
-//! binary16 representation, or consume each tile during the following read.
+//! Retain recurring matrices in the archive encoding, or consume a tile
+//! during the following read. Each weight feeds up to four tokens.
 use alloc::{format, vec, vec::Vec};
 use nomi::conv::{self, PlaneExecutor, SerialPlanes};
 use nomi_model_io::{Error, ModelIo, binary16::widen};
 
 use crate::{
     D, FF,
-    archive::Archive,
+    archive::{Archive, Weights, packed},
     layers::{Linear, Norm, add, gelu, transpose},
 };
 
@@ -27,10 +27,10 @@ impl State {
     pub(super) fn new(archive: &Archive, io: &impl ModelIo) -> Self {
         // Scratch deducted its reservations. The six MiB include the last
         // audio K/V pair, the prefix and temporary storage. Charge a separate
-        // 256 KiB for the optional binary16 conversion table.
+        // 128 or 256 KiB for the optional conversion table.
         let remaining = io
             .external_ram_bytes()
-            .saturating_sub((6 << 20) + HALF_VALUES * 4);
+            .saturating_sub((6 << 20) + table_len(archive.weights) * 4);
         // Keep a prefix of the history and spill only a long suffix.
         // The saved memory can retain multiple frequently used matrices.
         let mut history = Vec::new();
@@ -43,8 +43,8 @@ impl State {
         Self {
             resident: Vec::new(),
             history,
-            table: if archive.binary16_weights && !conv::POINTWISE_FMA {
-                lookup(io)
+            table: if archive.weights != Weights::Float && !conv::POINTWISE_FMA {
+                lookup(io, archive.weights)
             } else {
                 Vec::new()
             },
@@ -82,6 +82,7 @@ impl State {
             x
         };
         let source = Projection {
+            packed: weight.packed(),
             table: &self.table,
             x,
             biases: &biases,
@@ -91,6 +92,7 @@ impl State {
         if let Some((_, values)) = self.resident.iter().find(|(at, _)| *at == start) {
             source.run(values, &mut y, io.planes());
         } else {
+            let elements = source.words_per_row() * output;
             let bytes = elements * 2;
             let mut values = Vec::new();
             if bytes <= self.remaining
@@ -131,17 +133,35 @@ impl State {
     }
 }
 
-fn lookup(io: &impl ModelIo) -> Vec<f32> {
+fn table_len(weights: Weights) -> usize {
+    if weights == Weights::Packed15 {
+        packed::VALUES
+    } else {
+        HALF_VALUES
+    }
+}
+
+fn lookup(io: &impl ModelIo, weights: Weights) -> Vec<f32> {
     let mut table = Vec::new();
-    if io.largest_external_block() >= TEMPORARY + HALF_VALUES * 4
-        && table.try_reserve_exact(HALF_VALUES).is_ok()
+    let packed = weights == Weights::Packed15;
+    let count = table_len(weights);
+    if io.largest_external_block() >= TEMPORARY + count * 4
+        && table.try_reserve_exact(count).is_ok()
     {
-        table.extend((0..=u16::MAX).map(|bits| f32::from_bits(widen(bits))));
+        table.extend((0..count).map(|code| {
+            let word = if packed {
+                packed::bits(code as u16)
+            } else {
+                code as u16
+            };
+            f32::from_bits(widen(word))
+        }));
     }
     table
 }
 
 struct Projection<'a> {
+    packed: bool,
     table: &'a [f32],
     x: &'a [f32], // [input, positions]
     biases: &'a [f32],
@@ -150,6 +170,14 @@ struct Projection<'a> {
 }
 
 impl Projection<'_> {
+    fn words_per_row(&self) -> usize {
+        if self.packed {
+            self.input / 16 * 15
+        } else {
+            self.input
+        }
+    }
+
     fn run(&self, weights: &[u16], y: &mut [f32], planes: &dyn PlaneExecutor) {
         match self.positions {
             1 => self.rows::<1>(weights, y, planes),
@@ -161,11 +189,47 @@ impl Projection<'_> {
     }
 
     fn rows<const N: usize>(&self, weights: &[u16], y: &mut [f32], planes: &dyn PlaneExecutor) {
-        if let Ok(table) = <&[f32; HALF_VALUES]>::try_from(self.table) {
+        if self.packed {
+            if let Ok(table) = <&[f32; packed::VALUES]>::try_from(self.table) {
+                self.compact::<N>(weights, y, planes, |code| table[code as usize]);
+            } else {
+                self.compact::<N>(weights, y, planes, |code| {
+                    f32::from_bits(widen(packed::bits(code)))
+                });
+            }
+        } else if let Ok(table) = <&[f32; HALF_VALUES]>::try_from(self.table) {
             self.accumulate::<N>(weights, y, planes, |bits| table[bits as usize]);
         } else {
             self.accumulate::<N>(weights, y, planes, |bits| f32::from_bits(widen(bits)));
         }
+    }
+
+    fn compact<const N: usize>(
+        &self,
+        weights: &[u16],
+        y: &mut [f32],
+        planes: &dyn PlaneExecutor,
+        decode: impl Fn(u16) -> f32 + Sync,
+    ) {
+        let width = self.words_per_row();
+        planes.for_each(y, N, self.x.len(), &mut || {}, &|row, out| {
+            let mut sums = [self.biases[row]; N];
+            let rows = self.x.as_chunks::<N>().0.as_chunks::<16>().0;
+            for (line, x) in weights[row * width..][..width]
+                .as_chunks::<15>()
+                .0
+                .iter()
+                .zip(rows)
+            {
+                packed::visit(line, |i, code| {
+                    let w = decode(code);
+                    for (sum, &v) in sums.iter_mut().zip(&x[i]) {
+                        *sum += w * v;
+                    }
+                });
+            }
+            out.copy_from_slice(&sums);
+        });
     }
 
     fn accumulate<const N: usize>(
@@ -195,12 +259,20 @@ impl Projection<'_> {
     }
 
     fn stream(&self, io: &mut impl ModelIo, start: u64, y: &mut [f32]) -> Result<(), Error> {
-        let rows = 32 * D / self.input;
+        // One packed 16-row tile is 11,520 bytes. S3 can stage that in a
+        // single 16 KiB DMA block after a short alignment read. A second
+        // DMA request outlasted the work for one token in the S3 replay.
+        let rows = if cfg!(target_arch = "xtensa") && self.packed && self.positions == 1 {
+            16 * D / self.input
+        } else {
+            32 * D / self.input
+        };
         let count = self.biases.len();
-        let elements = rows * self.input;
+        let stride = self.words_per_row();
+        let elements = rows * stride;
         let mut weights = vec![0u16; elements];
         let mut next = vec![0u16; elements];
-        let size = |at: usize| (count - at).min(rows) * self.input;
+        let size = |at: usize| (count - at).min(rows) * stride;
         io.read(0, start, bytemuck::cast_slice_mut(&mut weights[..size(0)]))?;
         for (i, out) in y.chunks_mut(rows * self.positions).enumerate() {
             let at = i * rows;
@@ -210,14 +282,14 @@ impl Projection<'_> {
             };
             let after = at + rows;
             if after < count {
-                let offset = start + (after * self.input * 2) as u64;
-                // A binary16 tile leaves less work to overlap than a full
-                // audio head. Return to a direct read after the first burst.
+                let offset = start + (after * stride * 2) as u64;
+                // A multi-token batch can cover the longer packed tile.
+                // Limit ordinary rows to a single S3 DMA burst.
                 io.read_staged_while(
                     0,
                     offset,
                     bytemuck::cast_slice_mut(&mut next[..size(after)]),
-                    16 * 1024,
+                    if self.packed { elements * 2 } else { 16 * 1024 },
                     &mut || {
                         group.run(&weights, out, &SerialPlanes);
                     },
@@ -245,7 +317,7 @@ mod tests {
         let mut streamed = State {
             resident: Vec::new(),
             remaining: 0,
-            table: lookup(&io),
+            table: lookup(&io, archive.weights),
             history: Vec::new(),
         };
         for (suffix, input, output) in [
@@ -321,9 +393,17 @@ mod tests {
 
     #[test]
     fn streamed_tail_and_failed_prefetch() {
-        let input = D;
-        let count = 67;
-        let words: Vec<u16> = (0..count * input)
+        for weights in [Weights::Half, Weights::Packed15] {
+            for input in [D, FF] {
+                check_tail(weights, input);
+            }
+        }
+    }
+
+    fn check_tail(weights: Weights, input: usize) {
+        let count = 2 * (32 * D / input) + 3;
+        let packed = weights == Weights::Packed15;
+        let mut words: Vec<u16> = (0..count * input)
             .map(|i| ((47 * i) % 0x7c00) as u16)
             .collect();
         let mut io = File {
@@ -331,15 +411,25 @@ mod tests {
             calls: 0,
             fail: false,
         };
-        io.bytes.extend_from_slice(bytemuck::cast_slice(&words));
+        if packed {
+            let codes: Vec<_> = words.iter().map(|&x| x & 0x7fff).collect();
+            packed::push(&codes, &mut io.bytes);
+            for (word, code) in words.iter_mut().zip(codes) {
+                *word = packed::bits(code);
+            }
+        } else {
+            io.bytes.extend_from_slice(bytemuck::cast_slice(&words));
+        }
+        let table = lookup(&io, weights);
+        assert_eq!(table.len(), table_len(weights));
         for n in 1..=4 {
             let x: Vec<_> = (0..n * input)
                 .map(|i| (i % 103) as f32 / 81. - 0.75)
                 .collect();
             let b: Vec<_> = (0..count).map(|i| i as f32 + 0.125).collect();
-            let table = lookup(&io);
             let transposed = transpose(&x, input);
             let projection = Projection {
+                packed,
                 table: &table,
                 x: &transposed,
                 biases: &b,
@@ -365,8 +455,12 @@ mod tests {
                 ..projection
             };
             let mut from_bits = vec![0.; out.len()];
-            plain.run(&words, &mut from_bits, &SerialPlanes);
-            assert_eq!(out, from_bits);
+            let mut encoded = vec![0u16; (io.bytes.len() - 11) / 2];
+            bytemuck::cast_slice_mut(&mut encoded).copy_from_slice(&io.bytes[11..]);
+            plain.run(&encoded, &mut from_bits, &SerialPlanes);
+            for (a, b) in out.iter().zip(&from_bits) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
             io.fail = true;
             assert_eq!(projection.stream(&mut io, 11, &mut out), Err(Error::Io));
             assert_eq!(io.calls, 3);

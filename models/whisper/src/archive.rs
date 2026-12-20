@@ -1,6 +1,15 @@
 use alloc::{string::String, vec, vec::Vec};
 use nomi_model_io::{Error, ModelIo};
 
+pub(super) mod packed;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Weights {
+    Float,
+    Half,
+    Packed15,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum EmbeddingLayout {
     Dense,
@@ -10,7 +19,7 @@ pub(super) enum EmbeddingLayout {
 
 pub(crate) struct Archive {
     entries: Vec<(String, u64, u32)>,
-    pub(super) binary16_weights: bool,
+    pub(super) weights: Weights,
     pub(super) embedding: EmbeddingLayout,
 }
 
@@ -20,11 +29,12 @@ impl Archive {
         let mut header = [0; 12];
         io.read(0, 0, &mut header)?;
         let count = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
-        let (binary16_weights, embedding) = match &header[..8] {
-            b"NWHISP01" => (false, EmbeddingLayout::Dense),
-            b"NWHISP02" => (true, EmbeddingLayout::Dense),
-            b"NWHISP03" => (true, EmbeddingLayout::Split),
-            b"NWHISP04" => (true, EmbeddingLayout::Intervals),
+        let (weights, embedding) = match &header[..8] {
+            b"NWHISP01" => (Weights::Float, EmbeddingLayout::Dense),
+            b"NWHISP02" => (Weights::Half, EmbeddingLayout::Dense),
+            b"NWHISP03" => (Weights::Half, EmbeddingLayout::Split),
+            b"NWHISP04" => (Weights::Half, EmbeddingLayout::Intervals),
+            b"NWHISP05" => (Weights::Packed15, EmbeddingLayout::Intervals),
             _ => return Err(Error::Format),
         };
         if !(1..=512).contains(&count) {
@@ -53,7 +63,7 @@ impl Archive {
         }
         Ok(Self {
             entries,
-            binary16_weights,
+            weights,
             embedding,
         })
     }
@@ -80,11 +90,22 @@ impl Archive {
     pub fn tensor(&self, name: &str, len: usize) -> Result<Tensor, Error> {
         let (offset, bytes) = self.region(name)?;
         // The mel filterbank comes from the reference package's FP32 asset.
-        let half = self.binary16_weights && name != "mel";
-        if bytes != len * if half { 2 } else { 4 } {
+        let weights = match self.weights {
+            Weights::Float => Weights::Float,
+            _ if name == "mel" => Weights::Float,
+            Weights::Packed15 if packed::matrix(name) => Weights::Packed15,
+            _ => Weights::Half,
+        };
+        let size = match weights {
+            Weights::Float => len.checked_mul(4),
+            Weights::Half => len.checked_mul(2),
+            Weights::Packed15 if len.is_multiple_of(16) => (len / 16).checked_mul(30),
+            Weights::Packed15 => None,
+        };
+        if size != Some(bytes) {
             return Err(Error::Shape);
         }
-        Ok(Tensor { offset, half })
+        Ok(Tensor { offset, weights })
     }
 
     pub fn floats(&self, io: &mut impl ModelIo, name: &str, len: usize) -> Result<Vec<f32>, Error> {
@@ -98,19 +119,26 @@ impl Archive {
 #[derive(Clone, Copy)]
 pub struct Tensor {
     offset: u64,
-    half: bool,
+    weights: Weights,
 }
 
 impl Tensor {
     pub(super) fn half_offset(self) -> Option<u64> {
-        self.half.then_some(self.offset)
+        (self.weights != Weights::Float).then_some(self.offset)
+    }
+
+    pub(super) fn packed(self) -> bool {
+        self.weights == Weights::Packed15
     }
 
     pub fn read(self, io: &mut impl ModelIo, first: usize, out: &mut [f32]) -> Result<(), Error> {
-        if !self.half {
-            return read_floats(io, 0, self.offset + (first * 4) as u64, out);
+        match self.weights {
+            Weights::Float => read_floats(io, 0, self.offset + (first * 4) as u64, out),
+            Weights::Half => {
+                nomi_model_io::binary16::read(io, 0, self.offset + (first * 2) as u64, out)
+            }
+            Weights::Packed15 => packed::read(io, self.offset, first, out),
         }
-        nomi_model_io::binary16::read(io, 0, self.offset + (first * 2) as u64, out)
     }
 }
 

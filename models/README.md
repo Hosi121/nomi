@@ -184,7 +184,22 @@ cargo run --release --locked --manifest-path models/runner/Cargo.toml --features
 cmp "$dst/reference.bin" "$dst/output.bin"
 ```
 
-The converter checks every binary16 encoding and every other archive member before writing `NWHISP04`. Add `--verify` to check an existing conversion. The embedding must have magnitudes below two. A six-bit code specifies the sign and one of 32 intervals chosen from the weight histogram. The ten remaining bits recover the exact magnitude. Each vocabulary scan reads 288 bytes per token, down from 384, then reads 480 bytes for each candidate that still has a chance to win. The directory and interval boundaries add 138 bytes to the model. Use [paired archive profiling](../docs/profile-sd.ja.md#重みの格納形式を交互に比較する) to measure the effect on total latency.
+The converter checks every binary16 encoding and every other archive member before writing `NWHISP04`. The embedding must have magnitudes below two. A six-bit code specifies the sign and one of 32 intervals chosen from the weight histogram. The remaining ten bits recover the exact magnitude. Each vocabulary scan reads 288 bytes per token, down from 384, then reads 480 bytes for each candidate that still has a chance to win. The directory and interval boundaries add 138 bytes to the model.
+
+To reduce repeated decoder reads as well, use `--pack-decoder` on the original `NWHISP03` file. The following commands create and recheck an `NWHISP05` archive. Both conversions require NumPy. The destination file must be new.
+
+```sh
+src=target/whisper-en
+dst=target/whisper-en-packed
+mkdir "$dst"
+python3 models/whisper/intervals.py "$src/model.bin" "$dst/model.bin" --pack-decoder
+python3 models/whisper/intervals.py "$src/model.bin" "$dst/model.bin" --verify
+cp "$src/input.bin" "$src/reference.bin" "$dst/"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features whisper -- "$dst"
+cmp "$dst/reference.bin" "$dst/output.bin"
+```
+
+In the two tiny checkpoints the 8,257,536 weights in the 32 recurring decoder matrices all have magnitude below two. This leaves bit 14 of their binary16 representation clear. Packing the other 15 bits preserves the original values, including signed zeros, and saves 1,032,054 bytes relative to `NWHISP03` after accounting for the interval table. The one-time audio key and value projections retain their original layout. If any selected matrix uses bit 14, conversion stops. Use `--verify` to check either archive format against its source and [paired archive profiling](../docs/profile-sd.ja.md#重みの格納形式を交互に比較する) to measure total latency.
 
 ## ViLT-B/32
 
