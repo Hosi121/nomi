@@ -483,7 +483,16 @@ fn parallel_attention_covers_partial_query_tiles_and_odd_work_groups() {
             common::TwoThreads.for_each(dst, plane, 0, &mut || {}, job);
         }
     }
-    for (heads, keys) in [(1, 7), (2, 7), (2, 16), (2, 17), (3, 7), (8, 11)] {
+    for (heads, keys) in [
+        (1, 7),
+        (2, 7),
+        (2, 16),
+        (2, 17),
+        (3, 7),
+        (8, 11),
+        (6, 1500),
+        (11, 17),
+    ] {
         for queries in [1, 4, 5, 7, 28, 33, 37] {
             let shape = Shape {
                 heads,
@@ -509,6 +518,11 @@ fn parallel_attention_covers_partial_query_tiles_and_odd_work_groups() {
                 .run(qkv, &mut expected, &mut serial, 0.3, || {})
                 .unwrap();
             let need = shape.scratch_elements(&Two).unwrap();
+            if queries == 1 && keys > 16 && heads > 1 {
+                // Each worker keeps one score per key and one output
+                // per channel of up to four complete heads.
+                assert_eq!(need, 2 * (keys + (heads / 2).min(4) * shape.channels));
+            }
             let mut storage = vec![f32::INFINITY; need + 2];
             assert_eq!(need == 0, heads % 2 == 0 && keys <= 16);
             if need > 0 {

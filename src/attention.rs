@@ -150,6 +150,11 @@ pub fn query_weights(
     if query.len().checked_mul(scores.len()) != Some(keys.len()) {
         return Err(Error::Length);
     }
+    score_query(query, keys, scores, scale);
+    Ok(())
+}
+
+fn score_query(query: &[f32], keys: &[f32], scores: &mut [f32], scale: f32) {
     scores.fill(0.);
     // The projection has a single output channel. Attention always rounds
     // the product before the addition, even in a fused convolution build.
@@ -166,7 +171,6 @@ pub fn query_weights(
     projected::normalize_columns::<1>(scores, scores.len(), 1, scale);
     #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
     normalize(scores.as_chunks_mut::<1>().0, scale);
-    Ok(())
 }
 
 /// Compute the output channels of a single query. Values are laid out as
@@ -178,6 +182,11 @@ pub fn mix_values(weights: &[f32], values: &[f32], output: &mut [f32]) -> Result
     if weights.len().checked_mul(output.len()) != Some(values.len()) {
         return Err(Error::Length);
     }
+    mix_query(weights, values, output);
+    Ok(())
+}
+
+fn mix_query(weights: &[f32], values: &[f32], output: &mut [f32]) {
     let keys = weights.len();
     let (rows, tail) = output.as_chunks_mut::<4>();
     let start = rows.len() * 4 * keys;
@@ -196,7 +205,6 @@ pub fn mix_values(weights: &[f32], values: &[f32], output: &mut [f32]) -> Result
             .zip(weights)
             .fold(0., |sum, (&x, &w)| sum + x * w);
     }
-    Ok(())
 }
 
 enum Plan {
@@ -280,27 +288,22 @@ impl Shape {
                 return Ok(Plan::Heads { cost });
             }
         }
+        let width = if self.queries == 1 { 1 } else { QUERY_TILE };
         let tiles = self.heads * self.queries.div_ceil(QUERY_TILE);
         let per_job = (tiles / 2).min(TILES_PER_JOB);
         let cost = self
             .keys
-            .saturating_mul(QUERY_TILE)
+            .saturating_mul(width)
             .saturating_mul(self.depth.saturating_add(self.channels))
             .saturating_mul(per_job);
         let serial = per_job == 0 || executor.parallelism(2, cost) < 2;
-        if serial && self.queries == 1 {
-            return Ok(Plan::Serial { scores: self.keys });
-        }
-        let scores = self
-            .keys
-            .checked_mul(QUERY_TILE)
-            .ok_or(Error::SizeOverflow)?;
+        let scores = self.keys.checked_mul(width).ok_or(Error::SizeOverflow)?;
         if serial {
             return Ok(Plan::Serial { scores });
         }
         let worker = self
             .channels
-            .checked_mul(QUERY_TILE * per_job)
+            .checked_mul(width * per_job)
             .and_then(|n| scores.checked_add(n))
             .ok_or(Error::SizeOverflow)?;
         let scratch = worker.checked_mul(2).ok_or(Error::SizeOverflow)?;
@@ -314,7 +317,7 @@ impl Shape {
         }))
     }
 
-    /// Number of FP32 elements needed by run_scheduled. Serial execution needs
+    /// Number of FP32 elements needed by run_scheduled. Each score tile holds
     /// one score per key for a single query and QUERY_TILE per key otherwise. The
     /// short-key head schedule uses 256 stack bytes per worker and no arena.
     pub fn scratch_elements(self, executor: &dyn PlaneExecutor) -> Result<usize, Error> {
@@ -341,8 +344,8 @@ impl Shape {
             for (h, dst) in out.chunks_exact_mut(self.channels).enumerate() {
                 checkpoint();
                 let head = self.head(qkv, h);
-                query_weights(head.q, head.k, scores, scale)?;
-                mix_values(scores, head.v, dst)?;
+                score_query(head.q, head.k, scores, scale);
+                mix_query(scores, head.v, dst);
             }
             return Ok(());
         }
@@ -406,7 +409,8 @@ impl Shape {
             required: p.scratch,
         })?;
         let per_head = self.queries.div_ceil(QUERY_TILE);
-        let output_tile = self.channels * QUERY_TILE;
+        let width = if self.queries == 1 { 1 } else { QUERY_TILE };
+        let output_tile = self.channels * width;
         for base in (0..p.tiles).step_by(2 * p.per_job) {
             let count = (p.tiles - base).min(2 * p.per_job);
             let half = count.div_ceil(2);
@@ -414,7 +418,6 @@ impl Shape {
             executor.for_each(work, p.worker, p.cost, checkpoint, &|job, slot| {
                 let start = job * half;
                 let (scores, results) = slot.split_at_mut(p.scores);
-                let rows = scores.as_chunks_mut::<QUERY_TILE>().0;
                 for (i, dest) in results
                     .chunks_exact_mut(output_tile)
                     .take((count - start).min(half))
@@ -422,8 +425,15 @@ impl Shape {
                 {
                     let tile = base + start + i;
                     let col = (tile % per_head) * QUERY_TILE;
-                    self.head(qkv, tile / per_head)
-                        .tile(col, rows, scale, dest, QUERY_TILE);
+                    let head = self.head(qkv, tile / per_head);
+                    if self.queries == 1 {
+                        // Buffers and scratch were checked before dispatch.
+                        score_query(head.q, head.k, scores, scale);
+                        mix_query(scores, head.v, dest);
+                    } else {
+                        let rows = scores.as_chunks_mut::<QUERY_TILE>().0;
+                        head.tile(col, rows, scale, dest, QUERY_TILE);
+                    }
                 }
             });
             for i in 0..count {
@@ -432,6 +442,10 @@ impl Shape {
                 let n = (self.queries - col).min(QUERY_TILE);
                 let src = (i / half) * p.worker + p.scores + (i % half) * output_tile;
                 let dest = (tile / per_head) * self.channels * self.queries + col;
+                if self.queries == 1 {
+                    out[dest..][..self.channels].copy_from_slice(&work[src..][..self.channels]);
+                    continue;
+                }
                 for c in 0..self.channels {
                     out[dest + c * self.queries..][..n]
                         .copy_from_slice(&work[src + c * QUERY_TILE..][..n]);
