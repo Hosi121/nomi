@@ -1,10 +1,17 @@
 use alloc::{string::String, vec, vec::Vec};
 use nomi_model_io::{Error, ModelIo};
 
+#[derive(Clone, Copy)]
+pub(super) enum EmbeddingLayout {
+    Dense,
+    Split,
+    Intervals,
+}
+
 pub(crate) struct Archive {
     entries: Vec<(String, u64, u32)>,
     pub(super) binary16_weights: bool,
-    pub split_embedding: bool,
+    pub(super) embedding: EmbeddingLayout,
 }
 
 impl Archive {
@@ -13,9 +20,11 @@ impl Archive {
         let mut header = [0; 12];
         io.read(0, 0, &mut header)?;
         let count = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
-        let binary16_weights = match &header[..8] {
-            b"NWHISP01" => false,
-            b"NWHISP02" | b"NWHISP03" => true,
+        let (binary16_weights, embedding) = match &header[..8] {
+            b"NWHISP01" => (false, EmbeddingLayout::Dense),
+            b"NWHISP02" => (true, EmbeddingLayout::Dense),
+            b"NWHISP03" => (true, EmbeddingLayout::Split),
+            b"NWHISP04" => (true, EmbeddingLayout::Intervals),
             _ => return Err(Error::Format),
         };
         if !(1..=512).contains(&count) {
@@ -45,7 +54,7 @@ impl Archive {
         Ok(Self {
             entries,
             binary16_weights,
-            split_embedding: &header[..8] == b"NWHISP03",
+            embedding,
         })
     }
 

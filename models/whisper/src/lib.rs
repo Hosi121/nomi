@@ -193,7 +193,7 @@ fn transcribe(io: &mut impl ModelIo, input: Input) -> Result<(), Error> {
     }
     let archive = Archive::open(io)?;
     let decoding = Decoding::read(&archive, io)?;
-    let embedding = Embedding::open(&archive, decoding.vocab)?;
+    let embedding = Embedding::open(&archive, io, decoding.vocab)?;
     #[cfg(feature = "classifier-bench")]
     if matches!(input, Input::Pcm) && io.len(1)? >= 8 {
         let mut magic = [0; 8];
@@ -293,7 +293,7 @@ mod tests {
         let source = transformer::encode(&archive, &mut io, audio).unwrap();
         let last = transformer::project_audio(&archive, &mut io, source).unwrap();
 
-        let embedding = Embedding::open(&archive, decoding.vocab).unwrap();
+        let embedding = Embedding::open(&archive, &mut io, decoding.vocab).unwrap();
         let positional = archive
             .tensor("decoder.positional_embedding", TEXT_CTX * D)
             .unwrap();
