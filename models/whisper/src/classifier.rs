@@ -22,7 +22,7 @@ struct Winner {
 }
 
 impl Winner {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             score: f32::NEG_INFINITY,
             id: None,
@@ -169,6 +169,44 @@ fn select_split(
             *v = product_bound(q, high as u8);
         }
     }
+    let mut weight = vec![0.; D];
+    visit_tiles(
+        io,
+        start,
+        vocab,
+        &mut [0.; BATCH],
+        |bounds, tile, rows| {
+            let sums = &mut bounds[..rows];
+            sums.fill(0.);
+            const LANES: usize = if cfg!(target_arch = "xtensa") { 8 } else { 2 };
+            for (plane, table) in tile.chunks_exact(rows).zip(products.as_chunks::<256>().0) {
+                add_column::<LANES>(sums, plane, table);
+            }
+        },
+        |io, bounds, tile, base, rows| {
+            let sums = &bounds[..rows];
+            for (r, &bound) in sums.iter().enumerate() {
+                let id = base + r;
+                // NaN bounds must fall through to the exact evaluation.
+                if mask.blocked(id, first) || bound <= best.score {
+                    continue;
+                }
+                read_row(io, start + (vocab * D) as u64, id, tile, rows, &mut weight)?;
+                best.visit(id, dot(&weight, x));
+            }
+            Ok(())
+        },
+    )
+}
+
+fn visit_tiles<I: ModelIo, B: Send>(
+    io: &mut I,
+    start: u64,
+    vocab: usize,
+    bounds: &mut B,
+    reduce: impl Fn(&mut B, &[u8], usize) + Sync,
+    mut visit: impl FnMut(&mut I, &B, &[u8], usize, usize) -> Result<(), Error>,
+) -> Result<(), Error> {
     // File reads stay on the caller. Only the ordered sums for the previous
     // tile are sent to the worker. Exact candidates are still visited by ID.
     // A whole vocabulary tile occupies 96 sectors. Carry the next
@@ -185,19 +223,10 @@ fn select_split(
     let mut high = vec![0; BATCH * D + extra];
     let mut next = vec![0; BATCH * D + extra];
     io.read(0, start, &mut high[..end(BATCH)])?;
-    let mut bounds = [0.; BATCH];
-    let mut weight = vec![0.; D];
     for base in (0..vocab).step_by(BATCH) {
         let rows = BATCH.min(vocab - base);
         let tile = &high[..rows * D];
-        let sums = &mut bounds[..rows];
-        let mut accumulate = || {
-            sums.fill(0.);
-            const LANES: usize = if cfg!(target_arch = "xtensa") { 8 } else { 2 };
-            for (plane, table) in tile.chunks_exact(rows).zip(products.as_chunks::<256>().0) {
-                add_column::<LANES>(sums, plane, table);
-            }
-        };
+        let mut accumulate = || reduce(bounds, tile, rows);
         let after = base + rows;
         let at = end(after);
         let carry = at - after * D;
@@ -212,18 +241,102 @@ fn select_split(
         } else {
             accumulate();
         }
-        for (r, &bound) in sums.iter().enumerate() {
-            let id = base + r;
-            // NaN bounds must fall through to the exact evaluation.
-            if mask.blocked(id, first) || bound <= best.score {
-                continue;
-            }
-            read_row(io, start + (vocab * D) as u64, id, tile, rows, &mut weight)?;
-            best.visit(id, dot(&weight, x));
-        }
+        visit(io, bounds, tile, base, rows)?;
         core::mem::swap(&mut high, &mut next);
     }
     Ok(())
+}
+
+// The four rows belong to the same causal chunk. A row is consumed only
+// after its input token has been confirmed by the previous winner.
+type Group = [f32; crate::MAX_PREFIX];
+type Products = [Group; 256];
+
+impl Embedding {
+    pub(super) fn select_group(
+        &self,
+        io: &mut impl ModelIo,
+        x: &[f32],
+        mask: &Mask,
+        tokens: &[usize],
+    ) -> Result<Option<[Option<usize>; crate::MAX_PREFIX]>, Error> {
+        let Self::Split { start, vocab } = *self else {
+            return Ok(None);
+        };
+        debug_assert_eq!(x.len(), tokens.len() * D);
+        let count = tokens.len();
+        // Keep only the prefixes for |w| < 2 in the table. Other values
+        // force the row through the original FP32 dot product.
+        const { assert!(D.is_multiple_of(2)) }
+        const WORDS: usize = D / 2 * size_of::<Products>() / 4;
+        if io.largest_external_block() < WORDS * 4 + (128 << 10) {
+            return Ok(None);
+        }
+        let Ok(mut memory) = nomi_model_io::FeatureValues::zeros(WORDS + 3) else {
+            return Ok(None);
+        };
+        io.phase(c"vocabulary_group");
+        let skip = memory.as_ptr().align_offset(16);
+        let lanes = memory[skip..][..WORDS].as_chunks_mut::<4>().0;
+        let products = lanes.as_chunks_mut::<256>().0;
+        // Bit 6 is free in all the prefixes we need. Use it to select
+        // either column, so both lookup indices retain their sign bit.
+        for (pair, table) in products.iter_mut().enumerate() {
+            for (code, row) in table.iter_mut().enumerate() {
+                let d = pair * 2 + ((code >> 6) & 1);
+                for (dst, query) in row.iter_mut().zip(x.chunks_exact(D)) {
+                    *dst = product_bound(query[d], code as u8 & !64);
+                }
+            }
+        }
+        let mut weight = vec![0.; D];
+        let mut best = [const { Winner::new() }; crate::MAX_PREFIX];
+        // Test known hypotheses early. A later visit with an equal score
+        // and a lower ID must still take precedence.
+        for ((winner, query), &id) in best.iter_mut().zip(x.chunks_exact(D)).zip(&tokens[1..]) {
+            if !mask.blocked(id, false) {
+                self.row(io, id, &mut weight)?;
+                winner.visit(id, dot(&weight, query));
+            }
+        }
+        #[repr(align(16))]
+        struct Bounds([Group; BATCH]);
+        let mut sums = Bounds([[0.; crate::MAX_PREFIX]; BATCH]);
+        visit_tiles(
+            io,
+            start,
+            vocab,
+            &mut sums.0,
+            |bounds, tile, rows| {
+                nomi::quant::half_prefix_sums4(&mut bounds[..rows], tile, products)
+                    .expect("complete paired features");
+            },
+            |io, bounds, tile, base, rows| {
+                for (r, bound) in bounds[..rows].iter().enumerate() {
+                    let id = base + r;
+                    if mask.blocked(id, false)
+                        || best[..count].iter().zip(bound).all(|(w, &b)| {
+                            b < w.score || (b == w.score && w.id.is_none_or(|old| old <= id))
+                        })
+                    {
+                        continue;
+                    }
+                    read_row(io, start + (vocab * D) as u64, id, tile, rows, &mut weight)?;
+                    for (winner, query) in best.iter_mut().zip(x.chunks_exact(D)) {
+                        let value = dot(&weight, query);
+                        if value > winner.score
+                            || (value == winner.score && winner.id.is_some_and(|old| id < old))
+                        {
+                            winner.score = value;
+                            winner.id = Some(id);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Some(best.map(|w| w.id)))
+    }
 }
 
 /// The profiling firmware accepts rows captured from the independent decoder.
@@ -411,5 +524,75 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn shared_scan_matches_ordered_winners_including_earlier_ties() {
+        let rows = 2 * BATCH + 1;
+        let mut words = vec![0u16; D * rows];
+        for (r, word) in words.chunks_exact_mut(D).enumerate() {
+            for (i, v) in word.iter_mut().enumerate().skip(3) {
+                *v = ((r * 1597 + i * 437) & 0xbfff) as u16;
+            }
+        }
+        words[0] = 0x7e01;
+        words[7 * D] = 0x3e00;
+        words[180 * D] = 0x3e00;
+        words[185 * D] = 0x4400;
+        words[(rows - 1) * D + 2] = 0xc001;
+        let mut bytes = vec![0; 511];
+        for tile in words.chunks(BATCH * D) {
+            for c in 0..D {
+                bytes.extend(tile.chunks_exact(D).map(|row| (row[c] >> 8) as u8));
+            }
+        }
+        bytes.extend(words.iter().map(|&v| v as u8));
+        let mut io = Memory(bytes, true);
+        let embedding = Embedding::Split {
+            start: 511,
+            vocab: rows,
+        };
+        let mut mask = Mask {
+            always: vec![false; rows],
+            first_only: [180, 7],
+        };
+        mask.always[185] = true;
+        let tokens = [7, 180, 256, 128];
+        let mut x = vec![0.; 4 * D];
+        x[0] = 1.;
+        x[D + 2] = -1.;
+        for (i, v) in x[3 * D..].iter_mut().enumerate() {
+            *v = ((i * 7) % 31) as f32 * 0.015625 - 0.25;
+        }
+        for count in 2..=4 {
+            let got = embedding
+                .select_group(&mut io, &x[..count * D], &mask, &tokens[..count])
+                .unwrap()
+                .unwrap();
+            assert_eq!(got[0], Some(7));
+            assert_eq!(got[1], Some(rows - 1));
+            for (i, query) in x.chunks_exact(D).enumerate().take(count) {
+                let mut dense = Winner::new();
+                for (id, row) in words.chunks_exact(D).enumerate() {
+                    if mask.blocked(id, false) {
+                        continue;
+                    }
+                    let score = row
+                        .iter()
+                        .zip(query)
+                        .map(|(&h, &q)| f32::from_bits(widen(h)) * q)
+                        .sum();
+                    dense.visit(id, score);
+                }
+                assert_eq!(got[i], dense.id);
+            }
+            assert!(got[count..].iter().all(Option::is_none));
+        }
+        x[D] = f32::NAN;
+        let invalid = embedding
+            .select_group(&mut io, &x, &mask, &tokens)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invalid[0], Some(7));
+        assert_eq!(invalid[1], None);
     }
 }

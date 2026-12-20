@@ -231,7 +231,8 @@ fn transcribe(io: &mut impl ModelIo, input: Input) -> Result<(), Error> {
         } else {
             continuation(&ids, &mut next)
         };
-        io.phase(if !first && tokens.len() > 1 {
+        let repeated = !first && tokens.len() > 1;
+        io.phase(if repeated {
             c"decoder_repeat"
         } else {
             c"decoder"
@@ -248,12 +249,21 @@ fn transcribe(io: &mut impl ModelIo, input: Input) -> Result<(), Error> {
         // only after its input has won the preceding greedy classification.
         // Self-attention reads through the current position. Any rejected
         // suffix is overwritten, layer by layer, before it can be read.
+        let group = if repeated {
+            embedding.select_group(io, &x, &mask, tokens)?
+        } else {
+            None
+        };
         let skip = if first { tokens.len() - 1 } else { 0 };
         pos += skip;
         for (i, row) in x.chunks_exact(D).enumerate().skip(skip) {
             pos += 1;
             io.phase(c"vocabulary");
-            let winner = embedding.select(io, row, &mask, first)?;
+            let winner = if let Some(group) = &group {
+                group[i].ok_or(Error::Format)?
+            } else {
+                embedding.select(io, row, &mask, first)?
+            };
             ids.push(winner as u32);
             if winner == decoding.eot {
                 break 'steps;
