@@ -2500,3 +2500,55 @@ nomi_screen8:
     .endr
     retw
     .size nomi_screen8, .-nomi_screen8
+
+// Each pair table packs the positive and negative values of its even
+// column at 0/128 and its odd column at 64/192. Nonmembers get a quiet NaN.
+    .section .text.nomi_add_pair_prefixes, "ax", @progbits
+    .p2align 2
+    .global nomi_add_pair_prefixes
+    .type nomi_add_pair_prefixes, @function
+nomi_add_pair_prefixes:
+    entry sp, 16
+    movi a15, 511
+    slli a15, a15, 22
+.Lpair_outer:
+    mov a7, a2
+    add a9, a4, a5
+    addmi a10, a3, 1024
+    loop a5, .Lpair_end
+    l8ui a11, a4, 0
+    l8ui a12, a9, 0
+    addi a4, a4, 1
+    addi a9, a9, 1
+    or a13, a11, a12
+    bbci a13, 6, .Lpair_known
+    wfr f0, a15
+    wfr f1, a15
+    wfr f2, a15
+    wfr f3, a15
+    j .Lpair_write
+.Lpair_known:
+    slli a11, a11, 4
+    slli a12, a12, 4
+    add a11, a11, a3
+    add a12, a12, a10
+    ee.ldf.128.ip f3, f2, f1, f0, a7, 0
+    ee.ldf.128.ip f7, f6, f5, f4, a11, 0
+    ee.ldf.128.ip f11, f10, f9, f8, a12, 0
+    add.s f0, f0, f4
+    add.s f1, f1, f5
+    add.s f2, f2, f6
+    add.s f3, f3, f7
+    add.s f0, f0, f8
+    add.s f1, f1, f9
+    add.s f2, f2, f10
+    add.s f3, f3, f11
+.Lpair_write:
+    ee.stf.128.ip f3, f2, f1, f0, a7, 16
+.Lpair_end:
+    mov a4, a9
+    addmi a3, a3, 4096
+    addi a6, a6, -1
+    bnez a6, .Lpair_outer
+    retw
+    .size nomi_add_pair_prefixes, .-nomi_add_pair_prefixes

@@ -400,3 +400,42 @@ fn accumulator_rounds_once() {
 mod spatial;
 #[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
 pub use spatial::Spatial3;
+
+#[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
+/// Add two products per table. Buffers are feature-major and scores
+/// are initialized by the caller. A special value forces exact refinement.
+pub fn half_prefix_sums4(sums: &mut [[f32; 4]], codes: &[u8], pairs: &[[[f32; 4]; 256]]) -> bool {
+    if sums.is_empty()
+        || pairs.is_empty()
+        || sums
+            .len()
+            .checked_mul(pairs.len())
+            .and_then(|n| n.checked_mul(2))
+            != Some(codes.len())
+        || (sums.as_ptr().addr() | pairs.as_ptr().addr()) & 15 != 0
+    {
+        return false;
+    }
+    unsafe extern "C" {
+        fn nomi_add_pair_prefixes(
+            dst: *mut f32,
+            products: *const f32,
+            codes: *const u8,
+            rows: usize,
+            pairs: usize,
+        );
+    }
+    // Every input pair is a complete table. Out-of-range bytes skip both
+    // loads. The remaining offsets are in 0..64 and 128..192, plus an
+    // extra 64 for the second column. Scores cannot alias the tables.
+    unsafe {
+        nomi_add_pair_prefixes(
+            sums.as_mut_ptr().cast(),
+            pairs.as_ptr().cast(),
+            codes.as_ptr(),
+            sums.len(),
+            pairs.len(),
+        )
+    }
+    true
+}

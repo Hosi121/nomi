@@ -2827,3 +2827,51 @@ nomi_active8:
     ret
     .size nomi_active8, .-nomi_active8
     .option pop
+
+// Direct addressing into the two halves of an interleaved table.
+    .section .text.nomi_add_pair_prefixes, "ax", @progbits
+    .p2align 2
+    .global nomi_add_pair_prefixes
+    .type nomi_add_pair_prefixes, @function
+nomi_add_pair_prefixes:
+    li t5, 4096
+    li t6, 0x7fc00000
+.Lpair_outer:
+    mv a5, a0
+    add a6, a2, a3
+    mv a7, a6
+.Lpair_row:
+    lbu t0, 0(a2)
+    lbu t1, 0(a6)
+    addi a2, a2, 1
+    addi a6, a6, 1
+    or t2, t0, t1
+    andi t2, t2, 64
+    bnez t2, .Lpair_special
+    slli t0, t0, 4
+    slli t1, t1, 4
+    add t0, t0, a1
+    add t1, t1, a1
+    .irp n,0,1,2,3
+        flw ft\n, 4*\n(a5)
+        flw fa\n, 4*\n(t0)
+        fadd.s ft\n, ft\n, fa\n
+        flw fa\n, 1024+4*\n(t1)
+        fadd.s ft\n, ft\n, fa\n
+        fsw ft\n, 4*\n(a5)
+    .endr
+.Lpair_next:
+    addi a5, a5, 16
+    bne a2, a7, .Lpair_row
+    mv a2, a6
+    add a1, a1, t5
+    addi a4, a4, -1
+    bnez a4, .Lpair_outer
+    ret
+.Lpair_special:
+    sw t6, 0(a5)
+    sw t6, 4(a5)
+    sw t6, 8(a5)
+    sw t6, 12(a5)
+    j .Lpair_next
+    .size nomi_add_pair_prefixes, .-nomi_add_pair_prefixes

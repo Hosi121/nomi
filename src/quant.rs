@@ -1,5 +1,56 @@
-//! Power-of-two requantization for symmetric INT8 convolutions.
+//! INT8 convolution requantization and binary16 lookup operations.
 use crate::Error;
+
+/// Add the two binary16 prefix products in each table, in feature order.
+///
+/// `codes` holds consecutive feature planes, one byte per output row.
+/// For each pair of planes, add `table[first]` followed by
+/// `table[second | 64]` to each row, starting from zero. Bit 6 of either
+/// binary16 high byte is clear for absolute values below two. If it is
+/// set, return NaNs in all four lanes of that row to request an exact dot.
+///
+/// Reject empty or inconsistent shapes without modifying `sums`.
+pub fn half_prefix_sums4(
+    sums: &mut [[f32; 4]],
+    codes: &[u8],
+    pairs: &[[[f32; 4]; 256]],
+) -> Result<(), crate::Error> {
+    if sums.is_empty()
+        || pairs.is_empty()
+        || sums
+            .len()
+            .checked_mul(pairs.len())
+            .and_then(|n| n.checked_mul(2))
+            != Some(codes.len())
+    {
+        return Err(crate::Error::Length);
+    }
+    sums.fill([0.; 4]);
+    #[cfg(any(
+        all(feature = "esp32s3-fp", target_arch = "xtensa"),
+        all(feature = "esp32p4-fp", target_arch = "riscv32")
+    ))]
+    if nomi_esp_kernels::half_prefix_sums4(sums, codes, pairs) {
+        return Ok(());
+    }
+    let n = sums.len();
+    for (block, table) in codes.chunks_exact(n * 2).zip(pairs) {
+        let (left, right) = block.split_at(n);
+        for ((sum, &a), &b) in sums.iter_mut().zip(left).zip(right) {
+            if (a | b) & 64 != 0 {
+                *sum = [f32::NAN; 4];
+                continue;
+            }
+            let lo = &table[a as usize];
+            let hi = &table[(b | 64) as usize];
+            for lane in 0..4 {
+                sum[lane] += lo[lane];
+                sum[lane] += hi[lane];
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Rounding {
