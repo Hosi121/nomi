@@ -109,9 +109,30 @@ def representative(report, cores):
     return sample, median, len(samples)
 
 
+def classifier_queries(report):
+    """NWHQRY01 stores one mask flag and 384 FP32 values per output ID."""
+    if report.get("model") != "whisper":
+        return None
+    features = report.get("options", {}).get("NOMI_MODELS", "")
+    if "nomi-whisper/classifier-bench" not in re.split(r"[,\s]+", features):
+        return None
+    size = report["bytes"]["input.bin"]
+    count, tail = divmod(size - 8, 1 + 384 * 4)
+    if tail or not 1 <= count <= 224 or report["bytes"].get("output.bin") != count * 4:
+        return None
+    # A classifier-enabled build can also run normal speech. It probes
+    # the magic once, then rereads the whole input only for PCM.
+    runs = report.get("samples", [])
+    if not any(run.get("input_read") == size for run in runs):
+        return None
+    if not all(run.get("input_read") == size for run in runs):
+        raise ValueError("inconsistent Whisper classifier reads across boots")
+    return count
+
+
 def whisper_audio(report, elapsed_us):
     """The SD runner consumes headerless, mono, 16 kHz PCM16 before padding."""
-    if report.get("model") != "whisper":
+    if report.get("model") != "whisper" or classifier_queries(report):
         return None
     rate = 16_000
     samples, partial = divmod(report["bytes"]["input.bin"], 2)
@@ -167,6 +188,8 @@ def compare_inputs(before, after, allow_model_change=False, prompt_inputs=None):
     for key in ("model", "chip", "emulator_sha256", "sdkconfig_sha256", "options"):
         if before.get(key) != after.get(key):
             raise ValueError(f"baseline uses a different {key}")
+    if classifier_queries(before) != classifier_queries(after):
+        raise ValueError("baseline uses a different Whisper classifier workload")
     budgets = None
     if prompt_inputs is not None:
         if allow_model_change:
@@ -386,6 +409,8 @@ def overview(report, cores):
     }
     if audio := whisper_audio(report, middle):
         summary["audio"] = audio
+    elif queries := classifier_queries(report):
+        summary["classifier_queries"] = queries
     return summary
 
 
@@ -490,6 +515,11 @@ def display(report, cores, baseline, paired=None):
         print(
             f"Audio {audio['seconds']:.7f} s ({audio['samples']:,} samples at 16 kHz), "
             f"30 s encoder window, RTF {before}{audio['rtf']:.3f} (median time / audio duration)"
+        )
+    elif queries := classifier_queries(report):
+        print(
+            f"Whisper vocabulary only, {queries} queries, "
+            f"{median / queries / 1000:.3f} ms/query including setup"
         )
     print(f"Profile from round {sample['round']}, elapsed {total / 1e6:.3f} s")
     if "files" in sample:
@@ -635,7 +665,7 @@ def progress(path):
         f"{len(samples)}/{len(order)} verified  {failed} failed attempts"
     )
     for sample in samples:
-        audio = whisper_audio(info, sample["elapsed_us"])
+        audio = whisper_audio({**info, "samples": [sample]}, sample["elapsed_us"])
         note = (
             f"  audio {audio['seconds']:.7f} s  RTF {audio['rtf']:.3f}" if audio else ""
         )

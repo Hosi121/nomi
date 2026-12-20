@@ -469,7 +469,11 @@ function display(p) {
     button.setAttribute("aria-pressed", String(button.value === String(p.cores)));
   }
   show("median", time(now.median_us));
-  byId("audio").hidden = !now.audio;
+  byId("audio").hidden = !now.audio && !now.classifier_queries;
+  if (now.classifier_queries) {
+    show("audio", "Whisper の語彙探索だけを計測。クエリ " + format(now.classifier_queries) +
+      " 件、初期化を含めて 1 件あたり " + format(now.median_us / now.classifier_queries / 1000, 3) + " ms。");
+  }
   if (now.audio) {
     const old = before ? format(before.audio.rtf, 3) + " → " : "";
     show("audio", "入力音声 " + now.audio.seconds + " 秒（16 kHz、" + format(now.audio.samples) +

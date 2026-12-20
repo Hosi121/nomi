@@ -790,6 +790,34 @@ class Captures(unittest.TestCase):
         self.assertIn("Audio 2.0793125 s (33,269 samples at 16 kHz)", output.getvalue())
         self.assertIn("30 s encoder window, RTF 4.000 -> 2.000", output.getvalue())
 
+    def test_whisper_vocabulary_queries_do_not_count_as_audio(self):
+        report = self.run_bench()
+        report["model"] = "whisper"
+        report["options"] = {"NOMI_MODELS": "whisper,nomi-whisper/classifier-bench"}
+        for n in (25, 6):
+            size = 8 + n * (1 + 384 * 4)
+            report["bytes"].update({"input.bin": size, "output.bin": n * 4})
+            for run in report["samples"]:
+                run["input_read"] = size
+            summary = profile.overview(report, 2)
+            self.assertNotIn("audio", summary)
+            self.assertEqual(summary["classifier_queries"], n)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                profile.display(report, 2, None)
+            self.assertIn(f"vocabulary only, {n} queries", output.getvalue())
+            self.assertNotIn("RTF", output.getvalue())
+        # A speech recording may have these same input and output sizes.
+        classifier = deepcopy(report)
+        report["samples"][0]["input_read"] += 8
+        with self.assertRaisesRegex(ValueError, "classifier reads"):
+            profile.overview(report, 2)
+        for run in report["samples"]:
+            run["input_read"] = size + 8
+        self.assertEqual(profile.overview(report, 2)["audio"]["samples"], size // 2)
+        with self.assertRaisesRegex(ValueError, "classifier workload"):
+            profile.compare_inputs(classifier, report)
+
     def test_whisper_duration_matches_pcm16_limits(self):
         report = {"model": "whisper", "bytes": {"input.bin": 960_000}}
         self.assertEqual(profile.whisper_audio(report, 30_000_000)["rtf"], 1)
