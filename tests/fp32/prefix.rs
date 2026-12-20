@@ -67,17 +67,22 @@ fn invalid_shapes_do_not_modify_outputs() {
     assert_eq!(sums, [[1.; 4]; 2]);
 }
 
-#[inline(never)]
 pub(super) fn intervals() -> usize {
-    use nomi::quant::interval_sums4;
-    let mut products = Aligned([[[0.; 4]; 256]; 2]);
+    interval_lanes::<4>() + interval_lanes::<8>()
+}
+
+// Keep the two product tables in separate task stack frames.
+#[inline(never)]
+fn interval_lanes<const N: usize>() -> usize {
+    use nomi::quant::interval_sums;
+    let mut products = Aligned([[[0.; N]; 256]; 2]);
     for (i, row) in products.0.iter_mut().flatten().enumerate() {
         for (lane, dst) in row.iter_mut().enumerate() {
             *dst = (((i * 381 + lane * 517) % 813) as f32 - 409.) * 0.0137;
         }
     }
     let mut codes = Aligned([0u8; 6 * 128 + 4]);
-    let mut out = Aligned([[0.; 4]; 129]);
+    let mut out = Aligned([[0.; N]; 129]);
     let mut total = 0;
     for rows in [1, 3, 4, 5, 16, 63, 96, 128] {
         for seed in 0..128 {
@@ -87,10 +92,10 @@ pub(super) fn intervals() -> usize {
             for (i, b) in packed.iter_mut().enumerate() {
                 *b = ((i * 337 + seed * 59) ^ ((i * 13) >> 2)) as u8;
             }
-            out.0[rows] = [9.; 4];
-            interval_sums4(&mut out.0[..rows], packed, &products.0).unwrap();
+            out.0[rows] = [9.; N];
+            interval_sums(&mut out.0[..rows], packed, &products.0).unwrap();
             for (r, got) in out.0[..rows].iter().enumerate() {
-                let mut expected = [0.; 4];
+                let mut expected = [0.; N];
                 for d in 0..8 {
                     let i = 3 * ((d / 4) * rows + r);
                     let q = &packed[i..];
@@ -118,7 +123,17 @@ pub(super) fn intervals() -> usize {
 #[test]
 fn intervals_match_each_ordered_lane_and_reject_incomplete_inputs() {
     use nomi::{Error, quant::interval_sums4};
-    assert_eq!(intervals(), 40448);
+    assert_eq!(intervals(), 2 * 40448);
+    assert_eq!(
+        nomi::quant::interval_sums(&mut [[]; 1], &[0; 3], &[[[]; 256]]),
+        Err(Error::Length)
+    );
+    let mut wide = [[1.; 8]; 4];
+    assert_eq!(
+        nomi::quant::interval_sums(&mut wide, &[0; 11], &[[[0.; 8]; 256]]),
+        Err(Error::Length)
+    );
+    assert_eq!(wide, [[1.; 8]; 4]);
     let mut dst = [[1.; 4]; 4];
     let table = [[[0.; 4]; 256]];
     for len in [0, 11, 13] {

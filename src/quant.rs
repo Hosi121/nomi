@@ -53,16 +53,30 @@ pub fn half_prefix_sums4(
 }
 
 /// Accumulate four independent queries over packed six-bit lookup indices.
-///
-/// Each group contains a three-byte little-endian word per row. Its four
-/// indices, low bits first, address consecutive 64-entry columns in one
-/// product table. Addition order is the original feature order.
+/// See [`interval_sums`] for the table layout.
 pub fn interval_sums4(
     sums: &mut [[f32; 4]],
     codes: &[u8],
     products: &[[[f32; 4]; 256]],
 ) -> Result<(), Error> {
-    if sums.is_empty()
+    interval_sums(sums, codes, products)
+}
+
+/// Accumulate independent queries over packed six-bit lookup indices.
+///
+/// Each group contains a three-byte little-endian word per row. Its four
+/// indices, low bits first, address consecutive 64-entry columns in one
+/// product table. Addition order is the original feature order.
+///
+/// The ESP kernels handle four or eight lanes. Other widths and short
+/// or unaligned rows use the same ordered additions on the scalar path.
+pub fn interval_sums<const N: usize>(
+    sums: &mut [[f32; N]],
+    codes: &[u8],
+    products: &[[[f32; N]; 256]],
+) -> Result<(), Error> {
+    if N == 0
+        || sums.is_empty()
         || products.is_empty()
         || sums
             .len()
@@ -72,12 +86,12 @@ pub fn interval_sums4(
     {
         return Err(Error::Length);
     }
-    sums.fill([0.; 4]);
+    sums.fill([0.; N]);
     #[cfg(any(
         all(feature = "esp32s3-fp", target_arch = "xtensa"),
         all(feature = "esp32p4-fp", target_arch = "riscv32")
     ))]
-    if nomi_esp_kernels::interval_sums4(sums, codes, products) {
+    if nomi_esp_kernels::interval_sums(sums, codes, products) {
         return Ok(());
     }
     let n = sums.len();

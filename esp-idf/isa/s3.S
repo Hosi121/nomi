@@ -2553,61 +2553,92 @@ nomi_add_pair_prefixes:
     retw
     .size nomi_add_pair_prefixes, .-nomi_add_pair_prefixes
 
-// Four 6-bit indices per row select four vectors of ordered bounds.
-// The table for one four-feature group has four 1024-byte columns.
-    .section .text.nomi_interval_groups, "ax", @progbits
-    .p2align 2
-    .global nomi_interval_groups
-    .type nomi_interval_groups, @function
-    .macro nomi_add_interval source, bit, base
+// Each row packs four 6-bit table indices. A product vector holds one
+// value per query. Keep each lane's four additions in feature order.
+    .macro nomi_add_interval source, bit, base, lanes
     extui a14, \source, \bit, 6
-    slli a14, a14, 4
-    add a14, a14, \base
-    ee.ldf.128.ip f7, f6, f5, f4, a14, 0
-    add.s f0, f0, f4
-    add.s f1, f1, f5
-    add.s f2, f2, f6
-    add.s f3, f3, f7
+    .if \lanes == 4
+        slli a14, a14, 4
+        add a14, a14, \base
+        ee.ldf.128.ip f7, f6, f5, f4, a14, 0
+        add.s f0, f0, f4
+        add.s f1, f1, f5
+        add.s f2, f2, f6
+        add.s f3, f3, f7
+    .else
+        slli a14, a14, 5
+        add a14, a14, \base
+        ee.ldf.128.ip f11, f10, f9, f8, a14, 16
+        ee.ldf.128.ip f15, f14, f13, f12, a14, 0
+        add.s f0, f0, f8
+        add.s f1, f1, f9
+        add.s f2, f2, f10
+        add.s f3, f3, f11
+        add.s f4, f4, f12
+        add.s f5, f5, f13
+        add.s f6, f6, f14
+        add.s f7, f7, f15
+    .endif
     .endm
-    .macro nomi_interval_row source, bit
+    .macro nomi_interval_row source, bit, lanes
     ee.ldf.128.ip f3, f2, f1, f0, a7, 0
-    nomi_add_interval \source, \bit, a3
-    nomi_add_interval \source, \bit+6, a8
-    nomi_add_interval \source, \bit+12, a9
-    nomi_add_interval \source, \bit+18, a10
+    .if \lanes == 8
+        addi a14, a7, 16
+        ee.ldf.128.ip f7, f6, f5, f4, a14, 0
+    .endif
+    nomi_add_interval \source, \bit, a3, \lanes
+    nomi_add_interval \source, \bit+6, a8, \lanes
+    nomi_add_interval \source, \bit+12, a9, \lanes
+    nomi_add_interval \source, \bit+18, a10, \lanes
     ee.stf.128.ip f3, f2, f1, f0, a7, 16
+    .if \lanes == 8
+        ee.stf.128.ip f7, f6, f5, f4, a7, 16
+    .endif
     .endm
-nomi_interval_groups:
+    .macro nomi_intervals name, lanes
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
     entry sp, 16
-    slli a15, a5, 6
+    .if \lanes == 4
+        slli a15, a5, 6
+    .else
+        slli a15, a5, 7
+    .endif
     add a15, a15, a2
-.Linterval_features:
+.Linterval_features\@:
     mov a7, a2
-    addmi a8, a3, 1024
-    addmi a9, a3, 2048
-    addmi a10, a3, 3072
-.Linterval_four:
+    addmi a8, a3, 256*\lanes
+    addmi a9, a3, 512*\lanes
+    addmi a10, a3, 768*\lanes
+.Linterval_four\@:
     l32i a11, a4, 0
     l32i a12, a4, 4
     l32i a13, a4, 8
     addi a4, a4, 12
-    nomi_interval_row a11, 0
+    nomi_interval_row a11, 0, \lanes
     ssai 24
     src a11, a12, a11
-    nomi_interval_row a11, 0
+    nomi_interval_row a11, 0, \lanes
     ssai 16
     src a12, a13, a12
-    nomi_interval_row a12, 0
-    nomi_interval_row a13, 8
-    beq a7, a15, .Linterval_next
-    j .Linterval_four
-.Linterval_next:
-    addmi a3, a3, 4096
+    nomi_interval_row a12, 0, \lanes
+    nomi_interval_row a13, 8, \lanes
+    beq a7, a15, .Linterval_next\@
+    j .Linterval_four\@
+.Linterval_next\@:
+    addmi a3, a3, 1024*\lanes
     addi a6, a6, -1
-    beqz a6, .Linterval_done
-    j .Linterval_features
-.Linterval_done:
+    beqz a6, .Linterval_done\@
+    j .Linterval_features\@
+.Linterval_done\@:
     retw
-    .size nomi_interval_groups, .-nomi_interval_groups
+    .size \name, .-\name
+    .endm
+    nomi_intervals nomi_interval_groups, 4
+    nomi_intervals nomi_interval_groups8, 8
+    .purgem nomi_intervals
     .purgem nomi_interval_row
     .purgem nomi_add_interval

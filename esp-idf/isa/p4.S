@@ -2876,66 +2876,89 @@ nomi_add_pair_prefixes:
     j .Lpair_next
     .size nomi_add_pair_prefixes, .-nomi_add_pair_prefixes
 
-// Four tokens in three aligned words. Each product table contains four
-// 1024-byte columns. Bias the last two pointers for signed flw offsets.
-    .section .text.nomi_interval_groups, "ax", @progbits
-    .p2align 2
-    .global nomi_interval_groups
-    .type nomi_interval_groups, @function
-    .macro nomi_interval_row data
-    slli t3, \data, 4
-    srli t4, \data, 2
-    srli t5, \data, 8
-    srli t6, \data, 14
-    andi t3, t3, 1008
-    andi t4, t4, 1008
-    andi t5, t5, 1008
-    andi t6, t6, 1008
+// Four rows in three aligned words. A column has 64 vectors of 16 or
+// 32 bytes. Bias the pointers to keep every load within signed flw range.
+    .macro nomi_interval_lane n, sum, first, second, third, fourth
+    flw \sum, 4*\n(a5)
+    flw ft4, \first+4*\n(t3)
+    flw ft5, \second+4*\n(t4)
+    flw ft6, \third+4*\n(t5)
+    flw ft7, \fourth+4*\n(t6)
+    fadd.s \sum, \sum, ft4
+    fadd.s \sum, \sum, ft5
+    fadd.s \sum, \sum, ft6
+    fadd.s \sum, \sum, ft7
+    fsw \sum, 4*\n(a5)
+    .endm
+    .macro nomi_interval_row data, shift
+    slli t3, \data, \shift
+    srli t4, \data, 6-\shift
+    srli t5, \data, 12-\shift
+    srli t6, \data, 18-\shift
+    andi t3, t3, 63<<\shift
+    andi t4, t4, 63<<\shift
+    andi t5, t5, 63<<\shift
+    andi t6, t6, 63<<\shift
     add t3, t3, a1
     add t4, t4, a1
     add t5, t5, a6
     add t6, t6, a6
-    .irp n,0,1,2,3
-        flw ft\n, 4*\n(a5)
-        flw ft4, 4*\n(t3)
-        flw ft5, 1024+4*\n(t4)
-        flw ft6, -2048+4*\n(t5)
-        flw ft7, -1024+4*\n(t6)
-        fadd.s ft\n, ft\n, ft4
-        fadd.s ft\n, ft\n, ft5
-        fadd.s ft\n, ft\n, ft6
-        fadd.s ft\n, ft\n, ft7
-        fsw ft\n, 4*\n(a5)
-    .endr
-    addi a5, a5, 16
+    .if \shift == 4
+        .irp n,0,1,2,3
+            nomi_interval_lane \n, ft\n, 0, 1024, -2048, -1024
+        .endr
+    .else
+        .irp n,0,1,2,3,4,5,6,7
+            nomi_interval_lane \n, ft0, -2048, 0, -2048, 0
+        .endr
+    .endif
+    addi a5, a5, 1<<\shift
     .endm
-nomi_interval_groups:
-    slli a3, a3, 6
+    .macro nomi_intervals name, shift
+    .section .text.\name, "ax", @progbits
+    .p2align 2
+    .global \name
+    .type \name, @function
+\name:
+    slli a3, a3, 2+\shift
     add a3, a3, a0
+    .if \shift == 5
+        li a7, 2048
+        add a1, a1, a7
+    .endif
     li a7, 4096
-.Linterval_features:
+.Linterval_features\@:
     mv a5, a0
     add a6, a1, a7
-.Linterval_four:
+.Linterval_four\@:
     lw t0, 0(a2)
     lw t1, 4(a2)
     lw t2, 8(a2)
     addi a2, a2, 12
-    nomi_interval_row t0
+    nomi_interval_row t0, \shift
     srli t0, t0, 24
     slli t3, t1, 8
     or t0, t0, t3
-    nomi_interval_row t0
+    nomi_interval_row t0, \shift
     srli t1, t1, 16
     slli t3, t2, 16
     or t1, t1, t3
-    nomi_interval_row t1
+    nomi_interval_row t1, \shift
     srli t2, t2, 8
-    nomi_interval_row t2
-    bne a5, a3, .Linterval_four
-    mv a1, a6
+    nomi_interval_row t2, \shift
+    bne a5, a3, .Linterval_four\@
+    .if \shift == 4
+        mv a1, a6
+    .else
+        add a1, a6, a7
+    .endif
     addi a4, a4, -1
-    bnez a4, .Linterval_features
+    bnez a4, .Linterval_features\@
     ret
-    .size nomi_interval_groups, .-nomi_interval_groups
+    .size \name, .-\name
+    .endm
+    nomi_intervals nomi_interval_groups, 4
+    nomi_intervals nomi_interval_groups8, 5
+    .purgem nomi_intervals
     .purgem nomi_interval_row
+    .purgem nomi_interval_lane
