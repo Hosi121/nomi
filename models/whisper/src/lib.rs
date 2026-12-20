@@ -164,6 +164,29 @@ pub fn run(io: &mut impl ModelIo) -> Result<(), Error> {
     transcribe(io, Input::Pcm)
 }
 
+// Look for a repeated phrase in the predictions already emitted. The
+// suffix can suggest inputs to evaluate, never a replacement prediction.
+fn continuation<'a>(ids: &[u32], buf: &'a mut [usize; MAX_PREFIX]) -> &'a [usize] {
+    const MATCH: usize = 4;
+    let n = ids.len();
+    buf[0] = ids[n - 1] as usize;
+    // Projection and attention share four lanes. Prefer the most
+    // recent prior occurrence with a complete continuation for the tile.
+    let len = MAX_PREFIX.min(MAX_TOKENS - n);
+    if len == 1 || n < MATCH + len - 1 {
+        return &buf[..1];
+    }
+    let phrase = &ids[n - MATCH..];
+    let Some(start) = ids[..n + 1 - len].windows(MATCH).rposition(|p| p == phrase) else {
+        return &buf[..1];
+    };
+    let more = &ids[start + MATCH..];
+    for (token, &id) in buf[1..len].iter_mut().zip(more) {
+        *token = id as usize;
+    }
+    &buf[..len]
+}
+
 fn transcribe(io: &mut impl ModelIo, input: Input) -> Result<(), Error> {
     if cfg!(target_endian = "big") {
         return Err(Error::Format);
@@ -198,18 +221,21 @@ fn transcribe(io: &mut impl ModelIo, input: Input) -> Result<(), Error> {
     let mask = suppress(&archive, io, &decoding)?;
     let positional = archive.tensor("decoder.positional_embedding", TEXT_CTX * D)?;
     let mut ids = Vec::new();
-    let mut next = [0usize];
+    let mut next = [0usize; MAX_PREFIX];
     let mut pos = 0;
     let mut state = decoder::State::new(&archive, io);
-    for step in 0..MAX_TOKENS {
-        io.phase(c"decoder");
-        // The entire fixed prompt is known before the first prediction. Later
-        // tokens are chosen from the preceding logits and run one at a time.
-        let tokens = if step == 0 {
+    'steps: while ids.len() < MAX_TOKENS {
+        let first = ids.is_empty();
+        let tokens = if first {
             &decoding.prefix[..]
         } else {
-            &next
+            continuation(&ids, &mut next)
         };
+        io.phase(if !first && tokens.len() > 1 {
+            c"decoder_repeat"
+        } else {
+            c"decoder"
+        });
         let mut x = vec![0.; tokens.len() * D];
         let mut p = vec![0.; D];
         for (i, (&token, row)) in tokens.iter().zip(x.chunks_exact_mut(D)).enumerate() {
@@ -218,12 +244,23 @@ fn transcribe(io: &mut impl ModelIo, input: Input) -> Result<(), Error> {
             layers::add(row, &p);
         }
         let x = transformer::decoder_step(&archive, io, x, pos, &last, &mut state)?;
-        pos += tokens.len();
-        io.phase(c"vocabulary");
-        next[0] = embedding.select(io, &x[x.len() - D..], &mask, step == 0)?;
-        ids.push(next[0] as u32);
-        if next[0] == decoding.eot {
-            break;
+        // The prompt is fixed. For subsequent batches, consume a row
+        // only after its input has won the preceding greedy classification.
+        // Self-attention reads through the current position. Any rejected
+        // suffix is overwritten, layer by layer, before it can be read.
+        let skip = if first { tokens.len() - 1 } else { 0 };
+        pos += skip;
+        for (i, row) in x.chunks_exact(D).enumerate().skip(skip) {
+            pos += 1;
+            io.phase(c"vocabulary");
+            let winner = embedding.select(io, row, &mask, first)?;
+            ids.push(winner as u32);
+            if winner == decoding.eot {
+                break 'steps;
+            }
+            if tokens.get(i + 1) != Some(&winner) {
+                break;
+            }
         }
     }
     // If 224 predictions exhausted the budget, return the actual predictions.
@@ -287,5 +324,101 @@ mod tests {
             bytemuck::cast_slice::<_, u8>(&state.history),
             bytemuck::cast_slice::<_, u8>(&sequential_history)
         );
+    }
+
+    #[test]
+    fn continuation_is_causal_and_limited_to_the_remaining_budget() {
+        let mut buf = [0; MAX_PREFIX];
+        assert_eq!(continuation(&[17], &mut buf), &[17]);
+        assert_eq!(
+            continuation(&[0, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4], &mut buf),
+            &[4, 5, 6, 1]
+        );
+        assert_eq!(
+            continuation(&[0, 1, 2, 3, 4, 5, 6, 9, 2, 3, 4], &mut buf),
+            &[4]
+        );
+        assert_eq!(
+            continuation(&[1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4], &mut buf),
+            &[4, 5, 6, 7]
+        );
+        assert_eq!(
+            continuation(
+                &[1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 8, 9, 10, 1, 2, 3, 4],
+                &mut buf
+            ),
+            &[4, 8, 9, 10]
+        );
+        for n in 1..=4 {
+            assert_eq!(
+                continuation(&vec![5; MAX_TOKENS - n], &mut buf),
+                &vec![5; n]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NOMI_WHISPER_MODEL"]
+    fn rejected_suffix_is_overwritten_before_reuse_on_both_sides_of_the_spill() {
+        const N: usize = 6;
+        let mut io = test_io::Memory::trained(false);
+        let archive = Archive::open(&mut io).unwrap();
+        let source = nomi_model_io::FeatureValues::zeros(POSITIONS * D).unwrap();
+        let last = transformer::project_audio(&archive, &mut io, source).unwrap();
+        let input: Vec<_> = (0..N * D)
+            .map(|i| (i * 13 % 113) as f32 * 0.125 - 5.)
+            .collect();
+        for start in [0, 30, 33] {
+            io.files[5] = vec![0; MAX_STEPS * LAYERS * 2 * D * 4];
+            let mut state = decoder::State::new(&archive, &io);
+            let mut expected = Vec::new();
+            for (pos, row) in input.chunks_exact(D).enumerate() {
+                expected.extend(
+                    transformer::decoder_step(
+                        &archive,
+                        &mut io,
+                        row.to_vec(),
+                        start + pos,
+                        &last,
+                        &mut state,
+                    )
+                    .unwrap(),
+                );
+            }
+            let cache = io.files[5].clone();
+            let history = state.history.clone();
+            for keep in 1..=3 {
+                state.history.fill(0.);
+                io.files[5].fill(0);
+                let mut draft = input[..4 * D].to_vec();
+                draft[keep * D..].fill(-100.);
+                let result =
+                    transformer::decoder_step(&archive, &mut io, draft, start, &last, &mut state)
+                        .unwrap();
+                let mut actual = result[..keep * D].to_vec();
+                for (pos, row) in input.chunks_exact(D).enumerate().skip(keep) {
+                    actual.extend(
+                        transformer::decoder_step(
+                            &archive,
+                            &mut io,
+                            row.to_vec(),
+                            start + pos,
+                            &last,
+                            &mut state,
+                        )
+                        .unwrap(),
+                    );
+                }
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&actual),
+                    bytemuck::cast_slice::<_, u8>(&expected)
+                );
+                assert!(cache == io.files[5]);
+                assert!(
+                    bytemuck::cast_slice::<_, u8>(&history)
+                        == bytemuck::cast_slice::<_, u8>(&state.history)
+                );
+            }
+        }
     }
 }
