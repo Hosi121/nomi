@@ -43,12 +43,22 @@ pub(super) fn attend(
     v: &[f32],
     planes: &dyn PlaneExecutor,
 ) -> Result<Vec<f32>, Error> {
+    attend_heads(1, q, k, v, planes)
+}
+
+fn attend_heads(
+    heads: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    planes: &dyn PlaneExecutor,
+) -> Result<Vec<f32>, Error> {
     let shape = Shape {
-        heads: 1,
+        heads,
         depth: HEAD,
         channels: HEAD,
-        queries: q.len() / HEAD,
-        keys: k.len() / HEAD,
+        queries: q.len() / (heads * HEAD),
+        keys: k.len() / (heads * HEAD),
     };
     let mut out = vec![0.; q.len()];
     let mut scratch = vec![0.; shape.scratch_elements(planes).map_err(|_| Error::Shape)?];
@@ -340,6 +350,19 @@ fn stream_cross(io: &mut impl ModelIo, layer: usize, q: &[f32]) -> Result<Vec<f3
     Ok(joined)
 }
 
+// Keep the PSRAM file borrowed through the projection. A buffered file
+// or byte slice without FP32 alignment instead takes the ordinary read path.
+fn resident_audio(io: &impl ModelIo, layer: usize) -> Option<[&[f32]; 2]> {
+    let start = layer * LAYER_BYTES as usize;
+    let matrix = |file| {
+        let raw = io
+            .resident_bytes(file)?
+            .get(start..start + LAYER_BYTES as usize)?;
+        bytemuck::try_cast_slice(raw).ok()
+    };
+    Some([matrix(3)?, matrix(4)?])
+}
+
 fn cached_cross(
     io: &mut impl ModelIo,
     layer: usize,
@@ -347,41 +370,40 @@ fn cached_cross(
     last: &[FeatureValues; 2],
 ) -> Result<Vec<f32>, Error> {
     let count = q.len() / D;
-    if count == 1 && layer + 1 < LAYERS {
+    let pair = if layer + 1 == LAYERS {
+        Some(last.each_ref().map(|x| &x[..]))
+    } else {
+        resident_audio(io, layer)
+    };
+    if let Some([k, v]) = pair {
+        if count == 1 {
+            return attend_heads(HEADS, q, k, v, io.planes());
+        }
+        let query = crate::layers::transpose(q, D);
+        let out = attend_heads(HEADS, &query, k, v, io.planes())?;
+        return Ok(crate::layers::transpose(&out, count));
+    }
+    if count == 1 {
         return stream_cross(io, layer, q);
     }
     let mut joined = vec![0.; q.len()];
+    let start = layer as u64 * LAYER_BYTES;
     for h in 0..HEADS {
-        let start = layer as u64 * LAYER_BYTES;
-        let raw;
-        let [k, v] = if layer + 1 == LAYERS {
-            last.each_ref()
-                .map(|values| &values[h * HEAD * POSITIONS..][..HEAD * POSITIONS])
-        } else {
-            raw = [
-                read_head(io, 3, start, h, POSITIONS)?,
-                read_head(io, 4, start, h, POSITIONS)?,
-            ];
-            raw.each_ref().map(|values| &values[..])
-        };
+        let k = read_head(io, 3, start, h, POSITIONS)?;
+        let v = read_head(io, 4, start, h, POSITIONS)?;
         let part = h * HEAD..(h + 1) * HEAD;
-        if count == 1 {
-            let result = attend(&q[part.clone()], k, v, io.planes())?;
-            joined[part].copy_from_slice(&result);
-        } else {
-            // The known prompt queries all attend to exactly the same audio.
-            // Channel-major packing lets each head read its K/V only once.
-            let mut queries = vec![0.; count * HEAD];
-            for (t, row) in q.chunks_exact(D).enumerate() {
-                for (d, &val) in row[part.clone()].iter().enumerate() {
-                    queries[d * count + t] = val;
-                }
+        // The known prompt queries all attend to exactly the same audio.
+        // Channel-major packing lets each head read its K/V only once.
+        let mut queries = vec![0.; count * HEAD];
+        for (t, row) in q.chunks_exact(D).enumerate() {
+            for (d, &val) in row[part.clone()].iter().enumerate() {
+                queries[d * count + t] = val;
             }
-            let result = attend(&queries, k, v, io.planes())?;
-            for (t, row) in joined.chunks_exact_mut(D).enumerate() {
-                for (d, val) in row[part.clone()].iter_mut().enumerate() {
-                    *val = result[d * count + t];
-                }
+        }
+        let result = attend(&queries, &k, &v, io.planes())?;
+        for (t, row) in joined.chunks_exact_mut(D).enumerate() {
+            for (d, val) in row[part.clone()].iter_mut().enumerate() {
+                *val = result[d * count + t];
             }
         }
     }

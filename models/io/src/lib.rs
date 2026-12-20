@@ -137,6 +137,12 @@ pub trait ModelIo {
     fn len(&mut self, file: u32) -> Result<u64, Error>;
     fn read(&mut self, file: u32, offset: u64, out: &mut [u8]) -> Result<(), Error>;
 
+    /// Borrow the current contents of a resident file while no writes
+    /// can run. Readers may fall back to copying for alignment or storage.
+    fn resident_bytes(&self, _file: u32) -> Option<&[u8]> {
+        None
+    }
+
     /// Whether reads from the model can run concurrently with arithmetic.
     /// A wrapper that decodes or caches bytes can keep the serial default.
     fn overlap_reads(&self) -> bool {

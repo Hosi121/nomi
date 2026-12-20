@@ -44,6 +44,12 @@ impl<'a, I: ModelIo, const N: usize> Scratch<'a, I, N> {
 }
 
 impl<I: ModelIo, const N: usize> ModelIo for Scratch<'_, I, N> {
+    fn resident_bytes(&self, file: u32) -> Option<&[u8]> {
+        let index = file.checked_sub(FIRST)? as usize;
+        let (bytes, limit) = self.files.get(index)?;
+        (*limit != 0).then_some(bytes)
+    }
+
     fn overlap_reads(&self) -> bool {
         self.io.overlap_reads()
     }
@@ -218,13 +224,16 @@ mod tests {
         assert_eq!(io.len(3), Ok(0));
         assert_eq!(io.len(4), Ok(104));
         assert_eq!(io.len(5), Ok(0));
+        assert_eq!(io.resident_bytes(3), Some(&[][..]));
         for file in [0, 1, 2, 4, 6, CACHE_FILE] {
+            assert_eq!(io.resident_bytes(file), None);
             let mut x = [0; 2];
             io.read(file, 7, &mut x).unwrap();
             assert_eq!(x, [7 + file as u8; 2]);
         }
         io.write(4, 0, &[1]).unwrap();
         io.write(5, 0, &[2; 4]).unwrap();
+        assert_eq!(io.resident_bytes(5), Some(&[2; 4][..]));
         io.phase(c"attention");
         assert_eq!(source.file, 4);
         assert_eq!(source.phase, c"attention");
@@ -251,6 +260,7 @@ mod tests {
         let mut x = vec![9; 7];
         io.read(4, 0, &mut x).unwrap();
         assert_eq!(x, [0, 0, 0, 5, 6, 2, 3]);
+        assert_eq!(io.resident_bytes(4), Some(x.as_slice()));
         assert_eq!(source.file, 0);
     }
 
@@ -263,6 +273,7 @@ mod tests {
         };
         let mut io = Scratch::new(&mut source, 0, [usize::MAX, 8]);
         assert_eq!(io.external_ram_bytes(), usize::MAX - 8);
+        assert_eq!(io.resident_bytes(3), None);
         assert_eq!(io.len(3), Ok(103));
         assert_eq!(io.len(4), Ok(0));
         let mut io = Scratch::new(&mut source, usize::MAX, [1]);
