@@ -1,8 +1,8 @@
 //! Retain recurring matrices in the archive encoding, or consume a tile
-//! during the following read. Each weight feeds up to four tokens.
+//! during the following read. Share each tile across verified proposals.
 use alloc::{format, vec, vec::Vec};
 use nomi::conv::{self, PlaneExecutor, SerialPlanes};
-use nomi_model_io::{Error, ModelIo, binary16::widen};
+use nomi_model_io::{Error, FeatureValues, ModelIo, binary16::widen};
 
 use crate::{
     D, FF,
@@ -90,7 +90,7 @@ impl State {
             input,
         };
         if let Some((_, values)) = self.resident.iter().find(|(at, _)| *at == start) {
-            source.run(values, &mut y, io.planes());
+            source.run(values, &mut y, io.planes(), &mut source.scratch())?;
         } else {
             let elements = source.words_per_row() * output;
             let bytes = elements * 2;
@@ -101,7 +101,7 @@ impl State {
             {
                 values.resize_with(elements, u16::default);
                 io.read(0, start, bytemuck::cast_slice_mut(&mut values))?;
-                source.run(&values, &mut y, io.planes());
+                source.run(&values, &mut y, io.planes(), &mut source.scratch())?;
                 self.resident.push((start, values));
                 self.remaining -= bytes;
             } else {
@@ -178,14 +178,104 @@ impl Projection<'_> {
         }
     }
 
-    fn run(&self, weights: &[u16], y: &mut [f32], planes: &dyn PlaneExecutor) {
+    // Use the ordered CHW kernel when a longer batch amortizes expanding
+    // a tile. Reuse the same 48 KiB while prefetching the next weights.
+    fn scratch(&self) -> FeatureValues {
+        if self.positions > 4 && !conv::POINTWISE_FMA {
+            FeatureValues::zeros(32 * D).unwrap_or_default()
+        } else {
+            FeatureValues::default()
+        }
+    }
+
+    fn run(
+        &self,
+        weights: &[u16],
+        y: &mut [f32],
+        planes: &dyn PlaneExecutor,
+        tile: &mut [f32],
+    ) -> Result<(), Error> {
         match self.positions {
             1 => self.rows::<1>(weights, y, planes),
             2 => self.rows::<2>(weights, y, planes),
             3 => self.rows::<3>(weights, y, planes),
             4 => self.rows::<4>(weights, y, planes),
-            _ => unreachable!(),
+            _ => return self.project(weights, y, planes, tile),
         }
+        Ok(())
+    }
+
+    fn expand(&self, words: &[u16], values: &mut [f32]) {
+        let decode = |code: u16| {
+            if self.table.is_empty() {
+                let word = if self.packed {
+                    packed::bits(code)
+                } else {
+                    code
+                };
+                f32::from_bits(widen(word))
+            } else {
+                self.table[usize::from(code)]
+            }
+        };
+        if self.packed {
+            for (src, dst) in words
+                .as_chunks::<15>()
+                .0
+                .iter()
+                .zip(values.as_chunks_mut::<16>().0)
+            {
+                packed::visit(src, |i, code| dst[i] = decode(code));
+            }
+        } else {
+            for (&word, dst) in words.iter().zip(values) {
+                *dst = decode(word);
+            }
+        }
+    }
+
+    fn project(
+        &self,
+        weights: &[u16],
+        y: &mut [f32],
+        planes: &dyn PlaneExecutor,
+        tile: &mut [f32],
+    ) -> Result<(), Error> {
+        let stride = self.words_per_row();
+        if tile.is_empty() {
+            // Fall back to one group of 16 features on the stack. This
+            // keeps a single ordered loop for all the long batch widths.
+            let width = if self.packed { 15 } else { 16 };
+            planes.for_each(y, self.positions, self.x.len(), &mut || {}, &|row, out| {
+                out.fill(self.biases[row]);
+                let mut values = [0.; 16];
+                let mut input = self.x.chunks_exact(self.positions);
+                for words in weights[row * stride..][..stride].chunks_exact(width) {
+                    self.expand(words, &mut values);
+                    for (&w, x) in values.iter().zip(&mut input) {
+                        for (sum, &v) in out.iter_mut().zip(x) {
+                            *sum += w * v;
+                        }
+                    }
+                }
+            });
+            return Ok(());
+        }
+        let rows = tile.len() / self.input;
+        for ((words, biases), out) in weights
+            .chunks(rows * stride)
+            .zip(self.biases.chunks(rows))
+            .zip(y.chunks_mut(rows * self.positions))
+        {
+            let values = &mut tile[..biases.len() * self.input];
+            self.expand(words, values);
+            for (&bias, dst) in biases.iter().zip(out.chunks_exact_mut(self.positions)) {
+                dst.fill(bias);
+            }
+            conv::accumulate_pointwise(self.x, values, out, self.positions, planes)
+                .map_err(|_| Error::Shape)?;
+        }
+        Ok(())
     }
 
     fn rows<const N: usize>(&self, weights: &[u16], y: &mut [f32], planes: &dyn PlaneExecutor) {
@@ -270,6 +360,7 @@ impl Projection<'_> {
         let count = self.biases.len();
         let stride = self.words_per_row();
         let elements = rows * stride;
+        let mut tile = self.scratch();
         let mut weights = vec![0u16; elements];
         let mut next = vec![0u16; elements];
         let size = |at: usize| (count - at).min(rows) * stride;
@@ -277,7 +368,7 @@ impl Projection<'_> {
         for (i, out) in y.chunks_mut(rows * self.positions).enumerate() {
             let at = i * rows;
             let group = Projection {
-                biases: &self.biases[at..],
+                biases: &self.biases[at..(at + rows).min(count)],
                 ..*self
             };
             let after = at + rows;
@@ -285,18 +376,20 @@ impl Projection<'_> {
                 let offset = start + (after * stride * 2) as u64;
                 // A multi-token batch can cover the longer packed tile.
                 // Limit ordinary rows to a single S3 DMA burst.
+                let mut status = Ok(());
                 io.read_staged_while(
                     0,
                     offset,
                     bytemuck::cast_slice_mut(&mut next[..size(after)]),
                     if self.packed { elements * 2 } else { 16 * 1024 },
                     &mut || {
-                        group.run(&weights, out, &SerialPlanes);
+                        status = group.run(&weights, out, &SerialPlanes, &mut tile);
                     },
                 )?;
+                status?;
                 core::mem::swap(&mut weights, &mut next);
             } else {
-                group.run(&weights, out, io.planes());
+                group.run(&weights[..size(at)], out, io.planes(), &mut tile)?;
             }
         }
         Ok(())
@@ -329,7 +422,7 @@ mod tests {
         ] {
             let name = format!("decoder.blocks.0.{suffix}");
             let full = Linear::load(&archive, &mut io, &name, input, output).unwrap();
-            for n in 1..=4 {
+            for n in [1, 2, 3, 4, 12, 16, 24] {
                 let x: Vec<_> = (0..n * input)
                     .map(|i| (i * 541 % 313) as f32 / 19. - 7.)
                     .collect();
@@ -422,7 +515,7 @@ mod tests {
         }
         let table = lookup(&io, weights);
         assert_eq!(table.len(), table_len(weights));
-        for n in 1..=4 {
+        for n in [1, 2, 3, 4, 12, 16, 24] {
             let x: Vec<_> = (0..n * input)
                 .map(|i| (i % 103) as f32 / 81. - 0.75)
                 .collect();
@@ -457,9 +550,14 @@ mod tests {
             let mut from_bits = vec![0.; out.len()];
             let mut encoded = vec![0u16; (io.bytes.len() - 11) / 2];
             bytemuck::cast_slice_mut(&mut encoded).copy_from_slice(&io.bytes[11..]);
-            plain.run(&encoded, &mut from_bits, &SerialPlanes);
-            for (a, b) in out.iter().zip(&from_bits) {
-                assert_eq!(a.to_bits(), b.to_bits());
+            for mut scratch in [plain.scratch(), FeatureValues::default()] {
+                from_bits.fill(f32::NAN);
+                plain
+                    .run(&encoded, &mut from_bits, &SerialPlanes, &mut scratch)
+                    .unwrap();
+                for (a, b) in out.iter().zip(&from_bits) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
             }
             io.fail = true;
             assert_eq!(projection.stream(&mut io, 11, &mut out), Err(Error::Io));

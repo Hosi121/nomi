@@ -253,39 +253,70 @@ fn visit_tiles<const WIDTH: usize, I: ModelIo, B: Send>(
     Ok(())
 }
 
-// The four rows belong to the same causal chunk. A row is consumed only
-// after its input token has been confirmed by the previous winner.
-type Group = [f32; crate::MAX_PREFIX];
-type Products = [Group; 256];
+// The decoder consumes a winner only after the preceding row confirmed its input.
+pub(super) const LANES: usize = 8;
 
 impl Embedding {
-    pub(super) fn select_group<I: ModelIo>(
+    // Use an eight-lane lookup only for complete groups. The older split
+    // format uses twice as many product tables per lane, so retain its
+    // four-lane bound. A tight heap can still select each row independently.
+    pub(super) fn scan(
         &self,
-        io: &mut I,
+        io: &mut impl ModelIo,
         x: &[f32],
         mask: &Mask,
         tokens: &[usize],
-    ) -> Result<Option<[Option<usize>; crate::MAX_PREFIX]>, Error> {
+        winners: &mut [Option<usize>; LANES],
+    ) -> Result<usize, Error> {
+        if tokens.len() >= LANES
+            && matches!(self, Self::Intervals(_))
+            && let Some(ids) =
+                self.select_group::<LANES>(io, &x[..LANES * D], mask, &tokens[..LANES])?
+        {
+            *winners = ids;
+            return Ok(LANES);
+        }
+        let n = tokens.len().min(4);
+        if n > 1
+            && let Some(ids) = self.select_group::<4>(io, &x[..n * D], mask, &tokens[..n])?
+        {
+            winners[..n].copy_from_slice(&ids[..n]);
+            return Ok(n);
+        }
+        Ok(0)
+    }
+
+    fn select_group<const N: usize>(
+        &self,
+        io: &mut impl ModelIo,
+        x: &[f32],
+        mask: &Mask,
+        tokens: &[usize],
+    ) -> Result<Option<[Option<usize>; N]>, Error> {
         let tables = match self {
             Self::Dense(_) => return Ok(None),
-            Self::Split { .. } => D / 2,
+            Self::Split { .. } if N == 4 => D / 2,
+            Self::Split { .. } => return Ok(None),
             Self::Intervals(_) => D / 4,
         };
         debug_assert_eq!(x.len(), tokens.len() * D);
         let count = tokens.len();
-        let words = tables * size_of::<Products>() / 4;
-        if io.largest_external_block() < words * 4 + (128 << 10) {
+        debug_assert!((2..=N).contains(&count));
+        let words = tables * 256 * N;
+        // Keep the aligned accumulators off the worker stack.
+        let total = words + BATCH * N + 3;
+        if io.largest_external_block() < total * 4 + (128 << 10) {
             return Ok(None);
         }
-        let Ok(mut memory) = nomi_model_io::FeatureValues::zeros(words + 3) else {
+        let Ok(mut memory) = nomi_model_io::FeatureValues::zeros(total) else {
             return Ok(None);
         };
         io.phase(c"vocabulary_group");
         let skip = memory.as_ptr().align_offset(16);
-        let lanes = memory[skip..][..words].as_chunks_mut::<4>().0;
-        let products = lanes.as_chunks_mut::<256>().0;
+        let (table, rest) = memory[skip..].split_at_mut(words);
+        let sums = &mut rest.as_chunks_mut::<N>().0.as_chunks_mut::<BATCH>().0[0];
         let mut weight = vec![0.; D];
-        let mut best = [const { Winner::new() }; crate::MAX_PREFIX];
+        let mut best = [const { Winner::new() }; N];
         // Test known hypotheses early. A later visit with an equal score
         // and a lower ID must still take precedence.
         for ((winner, query), &id) in best.iter_mut().zip(x.chunks_exact(D)).zip(&tokens[1..]) {
@@ -294,11 +325,8 @@ impl Embedding {
                 winner.visit(id, dot(&weight, query));
             }
         }
-        #[repr(align(16))]
-        struct Bounds([Group; BATCH]);
-        let mut sums = Bounds([[0.; crate::MAX_PREFIX]; BATCH]);
         let mut refine =
-            |io: &mut I, bounds: &[Group; BATCH], tile: &[u8], base: usize, rows: usize| {
+            |io: &mut _, bounds: &[[f32; N]; BATCH], tile: &[u8], base: usize, rows: usize| {
                 for (r, bound) in bounds[..rows].iter().enumerate() {
                     let id = base + r;
                     if mask.blocked(id, false)
@@ -330,6 +358,7 @@ impl Embedding {
         match self {
             Self::Dense(_) => unreachable!(),
             Self::Split { start, vocab } => {
+                let products = table.as_chunks_mut::<4>().0.as_chunks_mut::<256>().0;
                 // Prefixes with |w| >= 2 take the exact path. Their bit 6
                 // selects one of two columns without losing the sign bit.
                 for (pair, table) in products.iter_mut().enumerate() {
@@ -344,15 +373,19 @@ impl Embedding {
                     io,
                     *start,
                     *vocab,
-                    &mut sums.0,
+                    sums,
                     |bounds, tile, rows| {
-                        nomi::quant::half_prefix_sums4(&mut bounds[..rows], tile, products)
+                        let lanes = bounds[..rows].as_flattened_mut().as_chunks_mut::<4>().0;
+                        nomi::quant::half_prefix_sums4(lanes, tile, products)
                             .expect("complete paired features");
                     },
                     &mut refine,
                 )?;
             }
-            Self::Intervals(bins) => bins.shared(io, x, products, &mut sums.0, &mut refine)?,
+            Self::Intervals(bins) => {
+                let products = table.as_chunks_mut::<N>().0.as_chunks_mut::<256>().0;
+                bins.shared(io, x, products, sums, &mut refine)?
+            }
         }
         Ok(Some(best.map(|w| w.id)))
     }
@@ -389,8 +422,11 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
-    pub(super) struct Memory(pub(super) Vec<u8>, pub(super) bool);
+    pub(super) struct Memory(pub(super) Vec<u8>, pub(super) bool, pub(super) usize);
     impl ModelIo for Memory {
+        fn largest_external_block(&self) -> usize {
+            self.2
+        }
         fn overlap_reads(&self) -> bool {
             self.1
         }
@@ -430,7 +466,7 @@ mod tests {
                 first_only: [0, 1],
             };
             for start in [0, 1, 36, 108, 128, 511] {
-                let mut io = Memory(vec![0u8; start + rows * D * 2], false);
+                let mut io = Memory(vec![0u8; start + rows * D * 2], false, usize::MAX);
                 io.0[start + rows * D - 1] = 0x3c;
                 *io.0.last_mut().unwrap() = 1;
                 for concurrent in [false, true] {
@@ -504,7 +540,7 @@ mod tests {
             }
         }
         packed.extend(words.iter().map(|&v| v as u8));
-        let mut io = Memory(packed, true);
+        let mut io = Memory(packed, true, usize::MAX);
         let mut mask = Mask {
             always: vec![false; rows],
             first_only: [50256, 220],
@@ -565,7 +601,7 @@ mod tests {
             }
         }
         bytes.extend(words.iter().map(|&v| v as u8));
-        let mut io = Memory(bytes, true);
+        let mut io = Memory(bytes, true, usize::MAX);
         let embedding = Embedding::Split {
             start: 511,
             vocab: rows,
@@ -584,7 +620,7 @@ mod tests {
         }
         for count in 2..=4 {
             let got = embedding
-                .select_group(&mut io, &x[..count * D], &mask, &tokens[..count])
+                .select_group::<4>(&mut io, &x[..count * D], &mask, &tokens[..count])
                 .unwrap()
                 .unwrap();
             assert_eq!(got[0], Some(7));
@@ -608,7 +644,7 @@ mod tests {
         }
         x[D] = f32::NAN;
         let invalid = embedding
-            .select_group(&mut io, &x, &mask, &tokens)
+            .select_group::<4>(&mut io, &x, &mask, &tokens)
             .unwrap()
             .unwrap();
         assert_eq!(invalid[0], Some(7));

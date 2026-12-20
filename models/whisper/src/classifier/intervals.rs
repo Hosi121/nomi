@@ -1,6 +1,6 @@
 //! Search over a six-bit signed interval and a ten-bit remainder. Each
 //! original binary16 encoding is recovered by integer addition.
-use super::{BATCH, D, Error, Group, Mask, ModelIo, Products, Winner, dot, visit_tiles, widen};
+use super::{BATCH, D, Error, Mask, ModelIo, Winner, dot, visit_tiles, widen};
 use crate::archive::Archive;
 use alloc::vec;
 
@@ -147,15 +147,15 @@ impl Intervals {
         self.refine(io, id, &codes, rows, out)
     }
 
-    pub(super) fn shared<I: ModelIo>(
+    pub(super) fn shared<I: ModelIo, const N: usize>(
         &self,
         io: &mut I,
         x: &[f32],
-        products: &mut [Products],
-        bounds: &mut [Group; BATCH],
-        visit: impl FnMut(&mut I, &[Group; BATCH], &[u8], usize, usize) -> Result<(), Error>,
+        products: &mut [[[f32; N]; 256]],
+        bounds: &mut [[f32; N]; BATCH],
+        visit: impl FnMut(&mut I, &[[f32; N]; BATCH], &[u8], usize, usize) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        // One table for four adjacent features, with a four-query vector
+        // One table for four adjacent features, with a query vector
         // per code. Each lane visits features in the scalar dot order.
         for (g, table) in products.iter_mut().enumerate() {
             for (offset, row) in table.iter_mut().enumerate() {
@@ -171,7 +171,7 @@ impl Intervals {
             self.vocab,
             bounds,
             |bounds, tile, rows| {
-                nomi::quant::interval_sums4(&mut bounds[..rows], tile, products)
+                nomi::quant::interval_sums(&mut bounds[..rows], tile, products)
                     .expect("complete four-feature columns");
             },
             visit,
@@ -259,7 +259,7 @@ mod tests {
         for i in 0..=32u16 {
             bytes.extend((i * 512).to_le_bytes());
         }
-        Memory(bytes, true)
+        Memory(bytes, true, usize::MAX)
     }
 
     #[test]
@@ -324,13 +324,13 @@ mod tests {
             first_only: [3, 0],
         };
         mask.always[5] = true;
-        let mut queries = vec![0.; 4 * D];
+        let mut queries = vec![0.; 8 * D];
         queries[0] = 1.;
         queries[D + 1] = -1.;
         for (j, x) in queries[2 * D..].iter_mut().enumerate() {
             *x = ((j % 31) as f32 - 15.) / 11.;
         }
-        let mut best = [const { Winner::new() }; 4];
+        let mut best = [const { Winner::new() }; 8];
         for (id, row) in words.chunks_exact(D).enumerate() {
             let mut w = [0.; D];
             embedding.row(&mut io, id, &mut w).unwrap();
@@ -360,9 +360,21 @@ mod tests {
                     winner.id
                 );
             }
+            let hints = [9, 131, n - 1, 5, n - 1, 2, 131, 6];
+            for (free, expected) in [(0, 0), (640 << 10, 4), (1 << 20, 8)] {
+                io.2 = free;
+                let mut winners = [None; 8];
+                let count = embedding
+                    .scan(&mut io, &queries, &mask, &hints, &mut winners)
+                    .unwrap();
+                assert_eq!(count, expected);
+                for (lane, id) in winners.into_iter().enumerate() {
+                    assert_eq!(id, if lane < count { best[lane].id } else { None });
+                }
+            }
             for count in 2..=4 {
                 let ids = embedding
-                    .select_group(&mut io, &queries[..count * D], &mask, &tokens[..count])
+                    .select_group::<4>(&mut io, &queries[..count * D], &mask, &tokens[..count])
                     .unwrap()
                     .unwrap();
                 for (lane, &id) in ids.iter().enumerate() {
