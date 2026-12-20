@@ -2552,3 +2552,62 @@ nomi_add_pair_prefixes:
     bnez a6, .Lpair_outer
     retw
     .size nomi_add_pair_prefixes, .-nomi_add_pair_prefixes
+
+// Four 6-bit indices per row select four vectors of ordered bounds.
+// The table for one four-feature group has four 1024-byte columns.
+    .section .text.nomi_interval_groups, "ax", @progbits
+    .p2align 2
+    .global nomi_interval_groups
+    .type nomi_interval_groups, @function
+    .macro nomi_add_interval source, bit, base
+    extui a14, \source, \bit, 6
+    slli a14, a14, 4
+    add a14, a14, \base
+    ee.ldf.128.ip f7, f6, f5, f4, a14, 0
+    add.s f0, f0, f4
+    add.s f1, f1, f5
+    add.s f2, f2, f6
+    add.s f3, f3, f7
+    .endm
+    .macro nomi_interval_row source, bit
+    ee.ldf.128.ip f3, f2, f1, f0, a7, 0
+    nomi_add_interval \source, \bit, a3
+    nomi_add_interval \source, \bit+6, a8
+    nomi_add_interval \source, \bit+12, a9
+    nomi_add_interval \source, \bit+18, a10
+    ee.stf.128.ip f3, f2, f1, f0, a7, 16
+    .endm
+nomi_interval_groups:
+    entry sp, 16
+    slli a15, a5, 6
+    add a15, a15, a2
+.Linterval_features:
+    mov a7, a2
+    addmi a8, a3, 1024
+    addmi a9, a3, 2048
+    addmi a10, a3, 3072
+.Linterval_four:
+    l32i a11, a4, 0
+    l32i a12, a4, 4
+    l32i a13, a4, 8
+    addi a4, a4, 12
+    nomi_interval_row a11, 0
+    ssai 24
+    src a11, a12, a11
+    nomi_interval_row a11, 0
+    ssai 16
+    src a12, a13, a12
+    nomi_interval_row a12, 0
+    nomi_interval_row a13, 8
+    beq a7, a15, .Linterval_next
+    j .Linterval_four
+.Linterval_next:
+    addmi a3, a3, 4096
+    addi a6, a6, -1
+    beqz a6, .Linterval_done
+    j .Linterval_features
+.Linterval_done:
+    retw
+    .size nomi_interval_groups, .-nomi_interval_groups
+    .purgem nomi_interval_row
+    .purgem nomi_add_interval

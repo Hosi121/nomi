@@ -66,3 +66,68 @@ fn invalid_shapes_do_not_modify_outputs() {
     assert!(half_prefix_sums4(&mut sums, &[], &[]).is_err());
     assert_eq!(sums, [[1.; 4]; 2]);
 }
+
+#[inline(never)]
+pub(super) fn intervals() -> usize {
+    use nomi::quant::interval_sums4;
+    let mut products = Aligned([[[0.; 4]; 256]; 2]);
+    for (i, row) in products.0.iter_mut().flatten().enumerate() {
+        for (lane, dst) in row.iter_mut().enumerate() {
+            *dst = (((i * 381 + lane * 517) % 813) as f32 - 409.) * 0.0137;
+        }
+    }
+    let mut codes = Aligned([0u8; 6 * 128 + 4]);
+    let mut out = Aligned([[0.; 4]; 129]);
+    let mut total = 0;
+    for rows in [1, 3, 4, 5, 16, 63, 96, 128] {
+        for seed in 0..128 {
+            // Both word-aligned and unaligned records, including a final short tile.
+            let start = seed / 64;
+            let packed = &mut codes.0[start..][..6 * rows];
+            for (i, b) in packed.iter_mut().enumerate() {
+                *b = ((i * 337 + seed * 59) ^ ((i * 13) >> 2)) as u8;
+            }
+            out.0[rows] = [9.; 4];
+            interval_sums4(&mut out.0[..rows], packed, &products.0).unwrap();
+            for (r, got) in out.0[..rows].iter().enumerate() {
+                let mut expected = [0.; 4];
+                for d in 0..8 {
+                    let i = 3 * ((d / 4) * rows + r);
+                    let q = &packed[i..];
+                    let word =
+                        usize::from(q[0]) | (usize::from(q[1]) << 8) | (usize::from(q[2]) << 16);
+                    let col = d % 4;
+                    let idx = 64 * col + ((word >> (6 * col)) & 63);
+                    for (s, &p) in expected.iter_mut().zip(&products.0[d / 4][idx]) {
+                        *s += p;
+                    }
+                }
+                for (lane, (&want, &value)) in expected.iter().zip(got).enumerate() {
+                    check(c"interval_sums", total, lane, want, value);
+                }
+                total += 1;
+            }
+            for &v in &out.0[rows] {
+                check(c"interval_guard", total, rows, 9., v);
+            }
+        }
+    }
+    total
+}
+
+#[test]
+fn intervals_match_each_ordered_lane_and_reject_incomplete_inputs() {
+    use nomi::{Error, quant::interval_sums4};
+    assert_eq!(intervals(), 40448);
+    let mut dst = [[1.; 4]; 4];
+    let table = [[[0.; 4]; 256]];
+    for len in [0, 11, 13] {
+        assert_eq!(
+            interval_sums4(&mut dst, &[0; 13][..len], &table),
+            Err(Error::Length)
+        );
+    }
+    assert_eq!(interval_sums4(&mut [], &[], &table), Err(Error::Length));
+    assert_eq!(interval_sums4(&mut dst, &[], &[]), Err(Error::Length));
+    assert_eq!(dst, [[1.; 4]; 4]);
+}

@@ -171,19 +171,8 @@ impl Intervals {
             self.vocab,
             bounds,
             |bounds, tile, rows| {
-                let sums = &mut bounds[..rows];
-                sums.fill([0.; 4]);
-                for (codes, table) in tile.chunks_exact(3 * rows).zip(products.iter()) {
-                    for (dst, code) in sums.iter_mut().zip(codes.as_chunks::<3>().0) {
-                        let packed = word(code);
-                        for (j, column) in table.as_chunks::<64>().0.iter().enumerate() {
-                            let row = &column[(packed >> (j * 6)) & 63];
-                            for (a, &b) in dst.iter_mut().zip(row) {
-                                *a += b;
-                            }
-                        }
-                    }
-                }
+                nomi::quant::interval_sums4(&mut bounds[..rows], tile, products)
+                    .expect("complete four-feature columns");
             },
             visit,
         )

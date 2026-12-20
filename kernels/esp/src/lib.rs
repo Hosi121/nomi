@@ -439,3 +439,44 @@ pub fn half_prefix_sums4(sums: &mut [[f32; 4]], codes: &[u8], pairs: &[[[f32; 4]
     }
     true
 }
+
+#[cfg(any(target_arch = "xtensa", all(feature = "p4", target_arch = "riscv32")))]
+/// Add packed lookup products into four lanes per row. Return false
+/// before any writes for layouts that need the scalar implementation.
+pub fn interval_sums4(sums: &mut [[f32; 4]], codes: &[u8], products: &[[[f32; 4]; 256]]) -> bool {
+    if sums.is_empty()
+        || !sums.len().is_multiple_of(4)
+        || products.is_empty()
+        || sums
+            .len()
+            .checked_mul(products.len())
+            .and_then(|n| n.checked_mul(3))
+            != Some(codes.len())
+        || codes.as_ptr().addr() & 3 != 0
+        || (sums.as_ptr().addr() | products.as_ptr().addr()) & 15 != 0
+    {
+        return false;
+    }
+    unsafe extern "C" {
+        fn nomi_interval_groups(
+            sums: *mut f32,
+            products: *const f32,
+            codes: *const u8,
+            quads: usize,
+            groups: usize,
+        );
+    }
+    // SAFETY: Each iteration reads three aligned words and updates four
+    // aligned, disjoint output rows. Every index is masked to six bits.
+    // The length check covers the last group, including the final load.
+    unsafe {
+        nomi_interval_groups(
+            sums.as_mut_ptr().cast(),
+            products.as_ptr().cast(),
+            codes.as_ptr(),
+            sums.len() / 4,
+            products.len(),
+        );
+    }
+    true
+}

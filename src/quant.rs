@@ -52,6 +52,49 @@ pub fn half_prefix_sums4(
     Ok(())
 }
 
+/// Accumulate four independent queries over packed six-bit lookup indices.
+///
+/// Each group contains a three-byte little-endian word per row. Its four
+/// indices, low bits first, address consecutive 64-entry columns in one
+/// product table. Addition order is the original feature order.
+pub fn interval_sums4(
+    sums: &mut [[f32; 4]],
+    codes: &[u8],
+    products: &[[[f32; 4]; 256]],
+) -> Result<(), Error> {
+    if sums.is_empty()
+        || products.is_empty()
+        || sums
+            .len()
+            .checked_mul(products.len())
+            .and_then(|n| n.checked_mul(3))
+            != Some(codes.len())
+    {
+        return Err(Error::Length);
+    }
+    sums.fill([0.; 4]);
+    #[cfg(any(
+        all(feature = "esp32s3-fp", target_arch = "xtensa"),
+        all(feature = "esp32p4-fp", target_arch = "riscv32")
+    ))]
+    if nomi_esp_kernels::interval_sums4(sums, codes, products) {
+        return Ok(());
+    }
+    let n = sums.len();
+    for (plane, table) in codes.chunks_exact(3 * n).zip(products) {
+        for (dst, &[a, b, c]) in sums.iter_mut().zip(plane.as_chunks::<3>().0) {
+            let packed = u32::from_le_bytes([a, b, c, 0]);
+            for (j, column) in table.as_chunks::<64>().0.iter().enumerate() {
+                let row = &column[((packed >> (j * 6)) & 63) as usize];
+                for (a, &b) in dst.iter_mut().zip(row) {
+                    *a += b;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Rounding {
     /// Ties go towards positive infinity (ESP32-S3).

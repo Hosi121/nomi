@@ -449,6 +449,7 @@ pub extern "C" fn run_fp32_checks() {
         fp32_checked(c"relu".as_ptr(), relu::run())
     };
     unsafe { fp32_checked(c"half_prefix".as_ptr(), prefix::run()) };
+    unsafe { fp32_checked(c"interval_sums".as_ptr(), prefix::intervals()) };
     unsafe { fp32_checked(c"causal".as_ptr(), causal()) };
     unsafe { fp32_checked(c"gelu".as_ptr(), gelu::run()) };
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
