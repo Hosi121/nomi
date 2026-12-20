@@ -182,6 +182,31 @@ class Captures(unittest.TestCase):
             bench.main()
         return json.loads(stdout.getvalue())
 
+    def test_saved_build_keeps_its_config_after_the_build_directory_moves(self):
+        source = self.root / "original"
+        source.mkdir()
+        config = source / "sdkconfig"
+        config.write_bytes((self.root / "sdkconfig").read_bytes())
+        (source / "merged-binary.bin").write_bytes(b"before")
+        options = "NOMI_MODELS:STRING=depth\nNOMI_MODEL_IO_PROFILE:BOOL=ON\n"
+        (self.root / "CMakeCache.txt").write_text(options)
+        (source / "CMakeCache.txt").write_text(f"SDKCONFIG:FILEPATH={config}\n" + options)
+        expected = bench.settings(source)
+
+        saved = source.rename(self.root / "archived")
+        extra = ["--baseline-build", saved]
+        with self.assertRaises(SystemExit):
+            self.run_bench(extra=extra)
+        self.assertIn(str(config), self.stderr.getvalue())
+        self.assertFalse(self.calls)
+        self.assertFalse(self.capture.exists())
+
+        (saved / "CMakeCache.txt").write_text(options)
+        self.assertEqual(bench.settings(saved), expected)
+        report = self.run_bench(extra=extra)
+        self.assertEqual(report["sdkconfig_sha256"], expected["sdkconfig_sha256"])
+        self.assertEqual(profile.load(self.capture / "baseline")["options"], expected["options"])
+
     def test_alternate_firmware_and_resume_each_verified_boot(self):
         baseline = self.root / "original"
         baseline.mkdir()

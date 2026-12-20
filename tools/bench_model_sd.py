@@ -395,6 +395,13 @@ def settings(build):
                 options[key] = value
             if key == "SDKCONFIG" and value:
                 config = build / value
+                if not config.is_file():
+                    # An adjacent sdkconfig may belong to a different build.
+                    print(
+                        f"warning: {cache} points to missing SDKCONFIG {config}. "
+                        "Without its hash this run cannot be used for paired comparisons.",
+                        file=sys.stderr,
+                    )
     return {
         "sdkconfig_sha256": digest(config) if config.is_file() else None,
         "options": options,

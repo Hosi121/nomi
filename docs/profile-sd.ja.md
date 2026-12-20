@@ -56,7 +56,23 @@ Linux で `/proc/self/fd` が使える場合、SD イメージは匿名の一時
 
 ## 変更前後のファームを交互に起動する
 
-同じ入力で実装を比較するには、変更前後を別のビルド先に残して `--baseline-build` に変更前を指定する。両方に同じ `sdkconfig` と `NOMI_MODEL*` の設定が必要になる。各回、各コア数で変更前、変更後の順に起動する。以下では計 6 回起動し、変更後の中央値が遅くなったら比較コマンドが失敗する。
+同じ入力で実装を比較するには、`--baseline-build` に変更前のファームを指定する。両方に同じ `sdkconfig` と `NOMI_MODEL*` の設定が必要になる。
+
+前節のように `-D SDKCONFIG="$build/sdkconfig"` でビルドした場合、通常の再計測に必要なファイルは 3 個だけ。変更前のビルドを片付ける前に、新しいディレクトリへ保存する。
+
+```sh
+(
+  set -eu
+  saved="$build-before"
+  mkdir "$saved"
+  cp "$build/merged-binary.bin" "$build/sdkconfig" "$saved/"
+  grep '^NOMI_MODEL' "$build/CMakeCache.txt" > "$saved/CMakeCache.txt"
+)
+```
+
+元の `CMakeCache.txt` には `SDKCONFIG` の絶対パスが入ることがある。上の手順で計測用の設定だけを抜き出すと、移動後もファームと同じ場所の `sdkconfig` を照合できる。別の場所に `SDKCONFIG` を指定した場合は、ビルドに使ったファイルを `$build-before/sdkconfig` にコピーする。PC サンプリングを行うファームは対応する ELF も残す。
+
+変更後のファームを `$build` にビルドしてから、各回、各コア数で変更前、変更後の順に起動する。以下では計 6 回起動し、変更後の中央値が遅くなったら比較コマンドが失敗する。
 
 ```sh
 pair="target/depth-$chip-pair"
