@@ -109,13 +109,13 @@ Each row shows the median over three boots per chip with I/O profiling enabled. 
 | EfficientSAM-Ti, three queries on a cached 256-side embedding | 5.66 s | 2.83 s |
 | Depth Anything V2 Small, 512×512 RGB to 512×512 relative depth (518×518 network input) | 460.11 s | 193.37 s |
 | ViLT-B/32, two questions on one 192×128 image | 67.54 s | 34.33 s |
-| Whisper tiny, 2.08 s of Japanese speech (JSUT), 6 predictions | 179.15 s | 71.20 s |
-| Whisper tiny.en, 11 s of English speech (JFK), 25 predictions | 253.58 s | 88.68 s |
+| Whisper tiny, 2.08 s of Japanese speech (JSUT), 6 predictions | 171.21 s | 69.35 s |
+| Whisper tiny.en, 11 s of English speech (JFK), 25 predictions | 223.04 s | 83.60 s |
 | SmolVLM-256M, caption from cached 512-side features | 243.07 s | 132.54 s |
 
-[FastSAM](docs/benchmarks.ja.md#fastsam-s) used `b00e031`, EfficientSAM used `bb8b096`, Depth Anything used `54464b0`, ViLT used the projection changes through `8a11fc2`, Whisper used `6178fad`, and SmolVLM used the BF16 projection changes in `f01e575`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md#sd-上のモデル)
+[FastSAM](docs/benchmarks.ja.md#fastsam-s) used `b00e031`, EfficientSAM used `bb8b096`, Depth Anything used `54464b0`, ViLT used the projection changes through `8a11fc2`, Whisper used `f3d5121`, and SmolVLM used the BF16 projection changes in `f01e575`. [Build details and reproduction steps (日本語)](docs/benchmarks.ja.md#sd-上のモデル)
 
-Both [Whisper runs](docs/benchmarks.ja.md#whisper-tiny) process the full 30-second window and include the end-of-text prediction. Compared with the previous SD build, Japanese took 13.5% less time on S3 and 17.6% less on P4. English took 24.8% and 38.5% less, respectively. The decoder uses more PSRAM and a separate internal DMA buffer of 16 KiB on S3 or 24 KiB on P4.
+Both Whisper rows use the [lossless `NWHISP05` layout](models/README.md#repack-a-whisper-vocabulary) and include all 1,500 positions in the 30-second window through the end-of-text prediction. Compared with `6178fad`, the Japanese clip took 4.4% less time on S3 and 2.6% less on P4. The English clip took 12.0% and 5.7% less, respectively. [Timings with the original `NWHISP03` files](docs/benchmarks.ja.md#whisper-tiny) also improved on both chips.
 
 Depth Anything took **14.6% less time on S3 and 7.8% less on P4** than at `fa8ab99` with identical output. Each boot read 98,847,436 bytes from the FP32 model and recorded zero temporary file I/O. Attention and feed-forward layers took 67.4% of guest time on S3 and 66.7% on P4. File I/O took 2.1% on S3 and 3.2% on P4.
 
