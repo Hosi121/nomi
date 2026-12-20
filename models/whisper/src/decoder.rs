@@ -72,6 +72,15 @@ impl State {
         };
         let positions = x.len() / input;
         let mut y = vec![0.; positions * output];
+        // Lay out the prompts as [feature, token]. Each row of weights
+        // then reads adjacent activations in the original feature order.
+        let transposed;
+        let x = if positions > 1 {
+            transposed = transpose(x, input);
+            &transposed[..]
+        } else {
+            x
+        };
         let source = Projection {
             table: &self.table,
             x,
@@ -134,7 +143,7 @@ fn lookup(io: &impl ModelIo) -> Vec<f32> {
 
 struct Projection<'a> {
     table: &'a [f32],
-    x: &'a [f32],
+    x: &'a [f32], // [input, positions]
     biases: &'a [f32],
     positions: usize,
     input: usize,
@@ -169,10 +178,16 @@ impl Projection<'_> {
         let input = self.input;
         planes.for_each(y, N, self.x.len(), &mut || {}, &|row, out| {
             let mut sums = [self.biases[row]; N];
-            for (i, &bits) in weights[row * input..][..input].iter().enumerate() {
+            for (x, &bits) in self
+                .x
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .zip(&weights[row * input..][..input])
+            {
                 let w = decode(bits);
-                for (t, sum) in sums.iter_mut().enumerate() {
-                    *sum += w * self.x[t * input + i];
+                for (sum, &v) in sums.iter_mut().zip(x) {
+                    *sum += w * v;
                 }
             }
             out.copy_from_slice(&sums);
@@ -323,9 +338,10 @@ mod tests {
                 .collect();
             let b: Vec<_> = (0..count).map(|i| i as f32 + 0.125).collect();
             let table = lookup(&io);
+            let transposed = transpose(&x, input);
             let projection = Projection {
                 table: &table,
-                x: &x,
+                x: &transposed,
                 biases: &b,
                 positions: n,
                 input,
