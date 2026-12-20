@@ -196,10 +196,13 @@ impl Projection<'_> {
             let after = at + rows;
             if after < count {
                 let offset = start + (after * self.input * 2) as u64;
-                io.read_while(
+                // A binary16 tile leaves less work to overlap than a full
+                // audio head. Return to a direct read after the first burst.
+                io.read_staged_while(
                     0,
                     offset,
                     bytemuck::cast_slice_mut(&mut next[..size(after)]),
+                    16 * 1024,
                     &mut || {
                         group.run(&weights, out, &SerialPlanes);
                     },

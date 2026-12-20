@@ -329,15 +329,25 @@ fn stream_cross(io: &mut impl ModelIo, layer: usize, q: &[f32]) -> Result<Vec<f3
     {
         let offset = start + (h * ELEMENTS * 4) as u64;
         let mut status = Ok(());
-        io.read_while(4, offset, bytemuck::cast_slice_mut(&mut v), &mut || {
-            status = query_weights(query, &k, &mut scores, 0.125);
-        })?;
+        // Both reductions consume one head. Stage only the prefix that
+        // can be transferred while the worker is computing that reduction.
+        const HEAD_PREFIX: usize = 32 * 1024;
+        io.read_staged_while(
+            4,
+            offset,
+            bytemuck::cast_slice_mut(&mut v),
+            HEAD_PREFIX,
+            &mut || {
+                status = query_weights(query, &k, &mut scores, 0.125);
+            },
+        )?;
         status.map_err(|_| Error::Shape)?;
         if h + 1 < HEADS {
-            io.read_while(
+            io.read_staged_while(
                 3,
                 offset + (ELEMENTS * 4) as u64,
                 bytemuck::cast_slice_mut(&mut k),
+                HEAD_PREFIX,
                 &mut || {
                     status = mix_values(&scores, &v, dst);
                 },

@@ -104,6 +104,22 @@ impl<I: ModelIo, const N: usize> ModelIo for Scratch<'_, I, N> {
         self.read(file, offset, out)
     }
 
+    fn read_staged_while(
+        &mut self,
+        file: u32,
+        offset: u64,
+        out: &mut [u8],
+        prefix: usize,
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        if self.resident(file).is_none() {
+            return self
+                .io
+                .read_staged_while(file, offset, out, prefix, consume);
+        }
+        self.read_while(file, offset, out, consume)
+    }
+
     fn read_model_stream(
         &mut self,
         offset: u64,
@@ -168,6 +184,19 @@ mod tests {
             consume();
             self.read(file, offset, out)
         }
+        fn read_staged_while(
+            &mut self,
+            file: u32,
+            offset: u64,
+            out: &mut [u8],
+            prefix: usize,
+            consume: &mut (dyn FnMut() + Send),
+        ) -> Result<(), Error> {
+            assert_eq!(prefix, 4096);
+            self.phase = c"staged";
+            self.read_while(file, offset, out, consume)
+        }
+
         fn read_model_stream(
             &mut self,
             offset: u64,
@@ -181,6 +210,32 @@ mod tests {
             self.file = file;
             Ok(())
         }
+    }
+
+    #[test]
+    fn staged_reads_only_reach_backing_files_and_join_errors() {
+        let mut source = Stub {
+            ram: 16,
+            file: 99,
+            phase: c"",
+        };
+        let mut io = Scratch::new(&mut source, 8, [8]);
+        io.write(3, 0, &[9]).unwrap();
+        let mut done = 0;
+        let mut out = [0];
+        io.read_staged_while(4, 7, &mut out, 4096, &mut || done += 1)
+            .unwrap();
+        assert_eq!(out, [11]);
+        assert_eq!(io.io.phase, c"staged");
+        io.read_staged_while(3, 0, &mut out, 0, &mut || done += 1)
+            .unwrap();
+        assert_eq!(out, [9]);
+        assert_eq!(
+            io.read_staged_while(3, 1, &mut out, usize::MAX, &mut || done += 1),
+            Err(Error::Io)
+        );
+        assert_eq!(done, 3);
+        assert_eq!(source.file, 4);
     }
 
     #[test]

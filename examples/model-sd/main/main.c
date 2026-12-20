@@ -202,30 +202,6 @@ int32_t model_len(uint32_t id, uint64_t *size) {
     return 0;
 }
 
-int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
-#ifdef NOMI_MODEL_IO_PROFILE
-    int64_t start = esp_timer_get_time();
-#endif
-    FILE *f = position_file(id, offset, READING);
-    if (!f) return -1;
-    if (direct_file(id)) {
-        size_t pos = 0;
-        while (pos < size) {
-            ssize_t n = read(fileno(f), dst + pos, size - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return -1;
-            pos += (size_t)n;
-        }
-    } else if (fread(dst, 1, size, f) != size) return -1;
-    cursor[id].next = offset + size;
-    cursor[id].mode = READING;
-#ifdef NOMI_MODEL_IO_PROFILE
-    read_us[id] += esp_timer_get_time() - start;
-#endif
-    reads[id] += size;
-    return 0;
-}
-
 // Keep the sequential weight cursor independent of small lookups in the
 // same read-only archive. Only the inference task ever accesses the files.
 // A 48 KiB vocabulary tile takes three blocks on S3 and two on P4.
@@ -236,8 +212,77 @@ enum { SD_BLOCK = 24576 };
 #endif
 static FILE *weight_stream;
 static uint8_t *dma_block;
-static uint64_t weight_next = UINT64_MAX;
+
 static bool stream_unavailable;
+static bool ensure_dma(void) {
+    if (!dma_block && !stream_unavailable) {
+        unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+        if (heap_caps_get_largest_free_block(caps) >= SD_BLOCK + 64) {
+            dma_block = heap_caps_aligned_alloc(64, SD_BLOCK, caps);
+#ifdef NOMI_MODEL_IO_PROFILE
+            if (!dma_block) allocation_failed(64, SD_BLOCK);
+#endif
+        }
+        if (!dma_block) stream_unavailable = true;
+    }
+    return dma_block != NULL;
+}
+
+// One caller owns both cursors and the DMA buffer. Reuse the buffer
+// opened by the sequential stream while a worker consumes another tile.
+// Direct reads also cover the whole request if no buffer is available.
+static int read_chunks(int fd, uint64_t offset, uint8_t *dst, size_t size, size_t prefix) {
+    // Complete an unaligned sector before requesting multi-sector DMA.
+    // A short read can leave the next request between sector boundaries.
+    for (size_t pos = 0; pos < size;) {
+        size_t chunk = size - pos;
+        uint8_t *buffer = dst + pos;
+        if (dma_block && pos < prefix) {
+            size_t skip = (offset + pos) & 511;
+            size_t block = skip ? 512 - skip : SD_BLOCK;
+            if (chunk > block) chunk = block;
+            if (chunk > prefix - pos) chunk = prefix - pos;
+            if (chunk >= 1024) buffer = dma_block;
+        }
+        ssize_t n = read(fd, buffer, chunk);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        if (buffer == dma_block) memcpy(dst + pos, buffer, (size_t)n);
+        pos += (size_t)n;
+    }
+    return 0;
+}
+
+static int32_t read_range(uint32_t id, uint64_t offset, uint8_t *dst, size_t size, size_t prefix) {
+#ifdef NOMI_MODEL_IO_PROFILE
+    int64_t start = esp_timer_get_time();
+#endif
+    FILE *f = position_file(id, offset, READING);
+    if (!f) return -1;
+    if (direct_file(id)) {
+        if (read_chunks(fileno(f), offset, dst, size, prefix)) return -1;
+    } else if (fread(dst, 1, size, f) != size) return -1;
+    cursor[id].next = offset + size;
+    cursor[id].mode = READING;
+#ifdef NOMI_MODEL_IO_PROFILE
+    read_us[id] += esp_timer_get_time() - start;
+#endif
+    reads[id] += size;
+    return 0;
+}
+
+int32_t model_read(uint32_t id, uint64_t offset, uint8_t *dst, size_t size) {
+    return read_range(id, offset, dst, size, 0);
+}
+
+#if CONFIG_IDF_TARGET_ESP32S3
+int32_t model_read_staged(uint32_t id, uint64_t offset, uint8_t *dst, size_t size, size_t prefix) {
+    if (prefix && size >= 1024 && id < FILE_COUNT && direct_file(id)) ensure_dma();
+    return read_range(id, offset, dst, size, prefix);
+}
+#endif
+
+static uint64_t weight_next = UINT64_MAX;
 #ifdef NOMI_MODEL_IO_PROFILE
 static uint64_t stream_bytes;
 static uint32_t stream_calls;
@@ -262,14 +307,7 @@ int32_t model_prefetch(uint64_t offset, uint8_t *dst, size_t size) {
     if (!weight_stream) {
         char path[32];
         file_path(0, path);
-        unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
-        if (heap_caps_get_largest_free_block(caps) >= SD_BLOCK + 64) {
-            dma_block = heap_caps_aligned_alloc(64, SD_BLOCK, caps);
-#ifdef NOMI_MODEL_IO_PROFILE
-            if (!dma_block) allocation_failed(64, SD_BLOCK);
-#endif
-        }
-        if (dma_block) weight_stream = fopen(path, "rb");
+        if (ensure_dma()) weight_stream = fopen(path, "rb");
         if (!weight_stream) {
             close_weight_stream();
             stream_unavailable = true;
@@ -288,19 +326,7 @@ int32_t model_prefetch(uint64_t offset, uint8_t *dst, size_t size) {
         seeks[0]++;
 #endif
     }
-    // Complete an unaligned sector before requesting multi-sector DMA.
-    // A short read can leave the next request between sector boundaries.
-    for (size_t pos = 0; pos < size;) {
-        size_t skip = (offset + pos) & 511;
-        size_t chunk = skip ? 512 - skip : SD_BLOCK;
-        if (chunk > size - pos) chunk = size - pos;
-        uint8_t *buffer = chunk < 1024 ? dst + pos : dma_block;
-        ssize_t n = read(fd, buffer, chunk);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        if (buffer == dma_block) memcpy(dst + pos, buffer, (size_t)n);
-        pos += (size_t)n;
-    }
+    if (read_chunks(fd, offset, dst, size, size)) return -1;
     weight_next = offset + size;
 #ifdef NOMI_MODEL_IO_PROFILE
     int64_t elapsed = esp_timer_get_time() - start;

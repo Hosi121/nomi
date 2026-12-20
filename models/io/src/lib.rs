@@ -163,6 +163,21 @@ pub trait ModelIo {
         self.read(file, offset, out)
     }
 
+    /// Like [`Self::read_while`], with a hint for storage that can stage
+    /// part of the read in fast memory. The first `prefix` bytes can overlap
+    /// the preceding tile's computation. Always fill the whole output, even
+    /// when the hint is zero, exceeds the output length or is ignored.
+    fn read_staged_while(
+        &mut self,
+        file: u32,
+        offset: u64,
+        out: &mut [u8],
+        _prefix: usize,
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        self.read_while(file, offset, out, consume)
+    }
+
     /// Read a sequence of model tiles interleaved with random lookups.
     /// An implementation can keep a second cursor for these tiles. The
     /// offset is always absolute. The callback contract is the same as

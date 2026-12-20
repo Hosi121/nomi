@@ -15,6 +15,8 @@ unsafe extern "C" {
     fn model_phase(name: *const core::ffi::c_char);
     fn model_len(file: u32, len: *mut u64) -> i32;
     fn model_read(file: u32, offset: u64, data: *mut u8, len: usize) -> i32;
+    #[cfg(target_arch = "xtensa")]
+    fn model_read_staged(file: u32, offset: u64, data: *mut u8, len: usize, prefix: usize) -> i32;
     fn model_prefetch(offset: u64, data: *mut u8, len: usize) -> i32;
     fn model_write(file: u32, offset: u64, data: *const u8, len: usize) -> i32;
 }
@@ -95,6 +97,23 @@ impl ModelIo for Sd {
     ) -> Result<(), Error> {
         self.0.overlap(consume, || {
             status(unsafe { model_read(id, offset, out.as_mut_ptr(), out.len()) })
+        })
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    fn read_staged_while(
+        &mut self,
+        file: u32,
+        offset: u64,
+        out: &mut [u8],
+        prefix: usize,
+        consume: &mut (dyn FnMut() + Send),
+    ) -> Result<(), Error> {
+        if prefix == 0 || !self.overlap_reads() {
+            return self.read_while(file, offset, out, consume);
+        }
+        self.0.overlap(consume, || {
+            status(unsafe { model_read_staged(file, offset, out.as_mut_ptr(), out.len(), prefix) })
         })
     }
 
