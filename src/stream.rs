@@ -991,12 +991,19 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
         block_dot: impl Fn(&[f32], &[u8]) -> f32 + Sync,
     ) -> Result<(), Error> {
         let row_bytes = mul(r.cols.div_ceil(32) as u64, UNIT as u64)?;
+        // Expose the 32-element dot to the compiler. Only the last block
+        // of a non-multiple can be partial, independent of the row index.
+        let (full, tail) = x.as_chunks::<32>();
         let pending = self.mapped_rows(r, row_bytes, out, |raw| {
-            x.chunks(32)
-                .zip(raw.as_chunks::<UNIT>().0)
-                .fold(0., |sum, (values, block)| {
-                    sum + block_dot(values, &block[2..]) * bf16([block[0], block[1]])
-                })
+            let (blocks, last) = raw.as_chunks::<UNIT>().0.split_at(full.len());
+            let mut sum = 0.;
+            for (values, block) in full.iter().zip(blocks) {
+                sum += block_dot(values, &block[2..]) * bf16([block[0], block[1]]);
+            }
+            if let [block] = last {
+                sum += block_dot(tail, &block[2..]) * bf16([block[0], block[1]]);
+            }
+            sum
         })?;
         if pending == 0 {
             return Ok(());
@@ -1061,7 +1068,7 @@ impl<R: ReadAt, E: PlaneExecutor> StreamWeights<'_, R, E> {
 
 // The ESP compilers otherwise emit a loop branch for every signed byte.
 // Keep the plain fold on hosts, where forcing eight lanes can slow decode.
-#[inline]
+#[inline(always)]
 fn dot_w8<const GROUPED: bool>(values: &[f32], bytes: &[u8]) -> f32 {
     let mut dot = 0.;
     let (values, bytes) = if GROUPED {
@@ -1112,7 +1119,7 @@ fn w4_pair(byte: u8) -> (f32, f32) {
 }
 
 // Apply the block scale only after the ordered FP32 dot product.
-#[inline]
+#[inline(always)]
 fn dot_w4(values: &[f32], bytes: &[u8]) -> f32 {
     #[inline]
     fn add_pair(dot: &mut f32, [a, b]: [f32; 2], byte: u8) {
