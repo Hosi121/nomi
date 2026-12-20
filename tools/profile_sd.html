@@ -450,6 +450,13 @@ function speechCosts(now, before) {
       bar.append(piece);
     }
     line.append(key, bar);
+    if (series.some(([, s]) => s.whisper.batches)) {
+      const counts = "予測 " + format(n) + " 回に対してデコーダーを " + format(w.passes) + " 回実行。";
+      line.append(make("p", counts + (w.batches
+        ? "繰り返しを " + format(w.batches) + " 回まとめて計算し、先読みした " +
+          format(n - w.passes) + " トークンが一致。語彙表を共有した探索は " + format(w.shared) + " 回です。"
+        : "先読みはありません。")));
+    }
     bars.append(line);
     for (const [name, step] of [["デコーダー", w.decoder], ["語彙探索", w.vocabulary]]) {
       const average = k => step[k] == null ? missing : format(step[k] / n);

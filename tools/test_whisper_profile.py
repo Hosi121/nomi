@@ -92,6 +92,9 @@ class WhisperProfile(unittest.TestCase):
             costs,
             {
                 "predictions": 2,
+                "passes": 2,
+                "batches": 0,
+                "shared": 0,
                 "replay": False,
                 "audio_us": 4_000_350,
                 "decoder": {"elapsed_us": 3000},
@@ -222,3 +225,43 @@ class WhisperProfile(unittest.TestCase):
             boot["stages"]["vocabulary"]["visits"] = 224
             boot["stages"]["decoder"]["visits"] = 225
         self.assertEqual(whisper.predictions(self.report, self.path), 224)
+
+    def test_replay_continuations_reject_the_first_wrong_token(self):
+        # One phrase occurs twice. Its first two suggestions win, its
+        # third loses to EOT. Include the losing prediction in the count.
+        ids = (1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 50257)
+        self.assertEqual(whisper.repeat_plan(ids), (11, 1))
+        self.assertEqual(whisper.repeat_plan((*ids[:11], 50257)), (11, 1))
+        self.assertEqual(whisper.repeat_plan((1, 2, 3, 4, 5, 6)), (6, 0))
+        self.store(struct.pack("<8sII14I", b"NWHOUT01", len(ids), 0, *ids))
+        for boot in self.report["samples"]:
+            stages = boot["stages"]
+            stages["decoder"].update(visits=12, elapsed_us=30_000)
+            stages["decoder_repeat"] = {"visits": 1, "elapsed_us": 12_000}
+            stages["vocabulary"].update(visits=14, elapsed_us=32_000)
+            stages["vocabulary_group"] = {"visits": 1, "elapsed_us": 10_000}
+        count = whisper.predictions(self.report, self.path)
+        log = io.StringIO()
+        with redirect_stdout(log):
+            whisper.display(count, self.report["samples"][0], None)
+        output = log.getvalue()
+        self.assertIn("12 decoder passes for 14 predictions", output)
+        self.assertIn("2 proposed inputs matched", output)
+        self.assertIn("3.00 ms decoder + 3.00 ms vocabulary", output)
+        stages["vocabulary_group"]["visits"] = 2
+        with self.assertRaisesRegex(ValueError, "vocabulary group"):
+            whisper.predictions(self.report, self.path)
+        del stages["vocabulary_group"]
+        self.assertEqual(whisper.predictions(self.report, self.path), count)
+        stages["decoder"]["visits"] += 1
+        with self.assertRaisesRegex(ValueError, "decoder batches"):
+            whisper.predictions(self.report, self.path)
+        del stages["decoder_repeat"]
+        with self.assertRaisesRegex(ValueError, "Whisper decoder"):
+            whisper.predictions(self.report, self.path)
+
+    def test_overlapping_phrases_and_the_last_prediction(self):
+        self.assertEqual(whisper.repeat_plan([5] * 224), (8, 54))
+        ids = (0,) * 5 + (1,)
+        self.assertEqual(whisper.repeat_plan(ids), (6, 0))
+        self.assertEqual(whisper.repeat_plan((*range(218), 1, 2, 3, 4, 5, 6)), (222, 1))

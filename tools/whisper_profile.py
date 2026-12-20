@@ -70,6 +70,60 @@ def show_ffn(sample):
     print(f"FFN time saved in this boot {saved / 1e6:+.3f} s, excluding comparisons.")
 
 
+def repeat_plan(tokens):
+    """Replay causal proposals using only preceding, confirmed token IDs."""
+    # A previous four-token phrase can supply up to three additional
+    # queries. The token that disproves a continuation still counts.
+    simple, repeated = 1, 0  # The initial prompt always gives one prediction.
+    pos = 1
+    while pos < len(tokens):
+        history = tokens[:pos]
+        width = min(4, 224 - pos)
+        match = next(
+            (
+                end
+                for end in range(pos + 1 - width, 3, -1)
+                if history[end - 4 : end] == history[-4:]
+            ),
+            None,
+        )
+        if match is None or width == 1:
+            simple += 1
+        else:
+            repeated += 1
+            for proposal in history[match : match + width - 1]:
+                if pos + 1 == len(tokens) or proposal != tokens[pos]:
+                    break
+                pos += 1
+        pos += 1
+    return simple, repeated
+
+
+def check_repeats(stages, tokens):
+    plain = stages.get("decoder", {}).get("visits")
+    if "decoder_repeat" not in stages:
+        if "vocabulary_group" in stages or plain != len(tokens) + 1:
+            raise ValueError("Whisper decoder needs setup and one visit per prediction")
+        return
+    normal, batches = repeat_plan(tokens)
+    repeat = stages["decoder_repeat"]
+    if (
+        not batches
+        or plain != normal + 1
+        or repeat.get("visits") != batches
+        or repeat.get("elapsed_us", 0) <= 0
+    ):
+        raise ValueError("Whisper decoder batches disagree with repeated token spans")
+    # A batch can fall back to one scan per prediction on a tight heap.
+    if "vocabulary_group" in stages:
+        group = stages["vocabulary_group"]
+        if (
+            not 1 <= group.get("visits", 0) <= batches
+            or group.get("elapsed_us", 0) <= 0
+        ):
+            raise ValueError("unexpected Whisper vocabulary group count or timing")
+
+
 def predictions(report, path):
     replay = report["model"] == "whisper-replay"
     if not replay and report["model"] != "whisper":
@@ -87,14 +141,12 @@ def predictions(report, path):
     if not 1 <= count <= 224 or 16 + count * 4 + size != len(raw):
         raise ValueError("invalid Whisper prediction count or text length")
     raw[16 + count * 4 :].decode("utf-8")
+    tokens = struct.unpack_from(f"<{count}I", raw, 16)
     for run in report["samples"]:
         stages = run.get("stages", {})
         if stages.get("vocabulary", {}).get("visits") != count:
             raise ValueError("Whisper token count differs from vocabulary visits")
-        # One visit prepares the decoder. The prompt is processed as part
-        # of the first prediction, even when it contains several tokens.
-        if stages.get("decoder", {}).get("visits") != count + 1:
-            raise ValueError("Whisper decoder needs setup and one visit per prediction")
+        check_repeats(stages, tokens)
         if replay:
             load = stages.get("load_audio", {})
             if (
@@ -132,8 +184,14 @@ def breakdown(count, sample):
     )
     audio_us = sum(stages.get(name, {}).get("elapsed_us", 0) for name in audio)
     steps = {}
-    for name in ("decoder", "vocabulary"):
+    for name, extra in (
+        ("decoder", "decoder_repeat"),
+        ("vocabulary", "vocabulary_group"),
+    ):
+        supplement = stages.get(extra, {})
         p = stages[name]
+        if supplement:
+            p = {k: value + supplement.get(k, 0) for k, value in p.items()}
         step = {"elapsed_us": p["elapsed_us"]}
         if "model_bytes" in p:
             step.update(
@@ -151,6 +209,11 @@ def breakdown(count, sample):
         raise ValueError("Whisper phase times exceed the inference interval")
     return {
         "predictions": count,
+        "passes": stages["decoder"]["visits"]
+        - 1
+        + stages.get("decoder_repeat", {}).get("visits", 0),
+        "batches": stages.get("decoder_repeat", {}).get("visits", 0),
+        "shared": stages.get("vocabulary_group", {}).get("visits", 0),
         "replay": replay,
         "audio_us": audio_us,
         **steps,
@@ -204,6 +267,13 @@ def display(count, sample, baseline, control=None):
         for kind, rate in rates.items():
             print(f"  {kind:<11} {rate:.3f} MMAC/s -> {pairs / rate / 1e6:.3f} s")
     costs = breakdown(count, sample)
+    if costs["batches"]:
+        passes = costs["passes"]
+        print(
+            f"{passes} decoder passes for {count} predictions, including {costs['batches']} "
+            f"repeated-phrase batches and {costs['shared']} shared vocabulary scans. "
+            f"{count - passes} proposed inputs matched the preceding greedy prediction."
+        )
     decode = costs["decoder"]["elapsed_us"] / count / 1000
     select = costs["vocabulary"]["elapsed_us"] / count / 1000
     print(
