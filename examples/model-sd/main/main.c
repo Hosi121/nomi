@@ -34,6 +34,13 @@ static struct {
 #ifdef NOMI_MODEL_IO_PROFILE
 static int64_t read_us[FILE_COUNT], write_us[FILE_COUNT];
 static uint32_t seeks[FILE_COUNT], calls[FILE_COUNT];
+#if CONFIG_IDF_TARGET_ESP32S3
+typedef struct {
+    uint64_t bytes, prefix, us, max_us;
+    uint32_t calls;
+} stage_stats_t;
+static stage_stats_t staged[FILE_COUNT];
+#endif
 static uint64_t written_extent[FILE_COUNT];
 #endif
 
@@ -265,7 +272,20 @@ static int32_t read_range(uint32_t id, uint64_t offset, uint8_t *dst, size_t siz
     cursor[id].next = offset + size;
     cursor[id].mode = READING;
 #ifdef NOMI_MODEL_IO_PROFILE
-    read_us[id] += esp_timer_get_time() - start;
+    int64_t elapsed = esp_timer_get_time() - start;
+    read_us[id] += elapsed;
+#if CONFIG_IDF_TARGET_ESP32S3
+    // Attribute the whole successful request, including an unaligned
+    // sector, a direct tail or fallback when no DMA buffer was available.
+    if (prefix && size) {
+        stage_stats_t *p = &staged[id];
+        p->calls++;
+        p->bytes += size;
+        p->prefix += prefix < size ? prefix : size;
+        p->us += elapsed;
+        if ((uint64_t)elapsed > p->max_us) p->max_us = elapsed;
+    }
+#endif
 #endif
     reads[id] += size;
     return 0;
@@ -441,11 +461,23 @@ void app_main(void) {
                      stream_unavailable ? 0u : (unsigned)SD_BLOCK, stream_bytes, stream_calls,
                      stream_us, stream_max_us);
         }
+#if CONFIG_IDF_TARGET_ESP32S3
+        char stage[192] = "";
+        const stage_stats_t *p = &staged[i];
+        if (p->calls) {
+            snprintf(stage, sizeof(stage),
+                     " staged_calls=%" PRIu32 " staged_bytes=%" PRIu64 " staged_prefix=%" PRIu64
+                     " staged_us=%" PRIu64 " staged_max_us=%" PRIu64,
+                     p->calls, p->bytes, p->prefix, p->us, p->max_us);
+        }
+#else
+        const char *stage = "";
+#endif
         ESP_LOGI(tag, "file=%u read_bytes=%" PRIu64 " write_bytes=%" PRIu64
                  " read_us=%" PRId64 " write_us=%" PRId64 " seeks=%" PRIu32 " calls=%" PRIu32
-                 " written_extent=%" PRIu64 "%s",
+                 " written_extent=%" PRIu64 "%s%s",
                  i, reads[i], writes[i], read_us[i], write_us[i], seeks[i], calls[i],
-                 written_extent[i], stream);
+                 written_extent[i], stream, stage);
 #endif
         if (!files[i]) continue;
         if (fclose(files[i])) rc = -1;

@@ -17,6 +17,7 @@ import profile_latency
 import whisper_profile
 from bench_model_sd import (
     PHASE_IO,
+    STAGED_COUNTERS,
     STREAM_COUNTERS,
     completed,
     fingerprint,
@@ -296,6 +297,18 @@ def phase_rows(sample, other, paired=None):
         yield row
 
 
+def staged_model_peak(report, mode):
+    peaks = []
+    for s in report["samples"]:
+        if s["cores"] != mode:
+            continue
+        model = next((f for f in s.get("files", []) if f["file"] == 0), {})
+        if "staged_max_us" not in model:
+            raise ValueError(f"missing staged model reads for {mode} cores in round {s['round']}")
+        peaks.append((model["staged_max_us"], s["round"]))
+    return max(peaks)
+
+
 def file_rows(sample, other):
     """Match by file ID. Older logs may omit calls, seeks or write extents."""
     current = {f["file"]: f for f in sample.get("files", [])}
@@ -309,7 +322,7 @@ def file_rows(sample, other):
         }
         for key in (
             "read_bytes", "write_bytes", "written_extent", "read_us", "write_us", "calls", "seeks",
-            *STREAM_COUNTERS,
+            *STREAM_COUNTERS, *STAGED_COUNTERS,
         ):
             after = current.get(index, {}).get(key)
             before = old.get(index, {}).get(key)
@@ -538,6 +551,13 @@ def display(report, cores, baseline, paired=None):
             f"2x callbacks with no overlapping compute would give {speedup(total, io):.3f}x overall"
         )
         for file in sample["files"]:
+            if "staged_calls" in file:
+                print(
+                    f"Staged reads within file {file['file']}, {file['staged_calls']:,} calls, "
+                    f"{file['staged_bytes']:,} B ({file['staged_prefix']:,} B requested prefix), "
+                    f"{file['staged_us'] / 1e6:.3f} s, "
+                    f"{file['staged_max_us'] / 1000:.3f} ms max"
+                )
             if "stream_buffer" not in file:
                 continue
             if not file["stream_buffer"]:
@@ -740,6 +760,10 @@ def main():
         help="check total TMP3 to TMP7 read and write traffic in every selected boot",
     )
     parser.add_argument(
+        "--max-staged-model-read-us", type=int,
+        help="bound the longest staged model.bin read in every selected boot (S3)",
+    )
+    parser.add_argument(
         "--max-model-read-bytes", type=int,
         help="limit model.bin bytes read including repeated reads in every selected boot",
     )
@@ -831,6 +855,8 @@ def main():
         parser.error("--fp32-rates needs --depth-input or --whisper-work")
     if args.scratch_bytes is not None and args.scratch_bytes < 0:
         parser.error("expected a nonnegative scratch budget")
+    if args.max_staged_model_read_us is not None and args.max_staged_model_read_us < 0:
+        parser.error("expected a nonnegative staged model read limit")
     if args.max_model_read_bytes is not None and args.max_model_read_bytes < 0:
         parser.error("expected a nonnegative model read budget")
     if args.max_scratch_io_bytes is not None and args.max_scratch_io_bytes < 0:
@@ -926,6 +952,14 @@ def main():
                 if not sample.get("files") or (other and not other.get("files")):
                     raise ValueError(f"missing per-file counters for {mode} cores")
                 files.extend(file_rows(sample, other))
+            if args.max_staged_model_read_us is not None:
+                peak, boot = staged_model_peak(report, mode)
+                print(f"Longest staged model.bin read {peak:,} us in round {boot}")
+                if peak > args.max_staged_model_read_us:
+                    failures.append(
+                        f"{mode} cores staged model.bin read took {peak} us "
+                        f"in round {boot} (limit {args.max_staged_model_read_us} us)"
+                    )
             if args.max_model_read_bytes is not None:
                 busiest = max(
                     (s for s in report["samples"] if s["cores"] == mode),

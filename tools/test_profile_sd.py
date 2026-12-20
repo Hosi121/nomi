@@ -1121,6 +1121,75 @@ class Captures(unittest.TestCase):
         )
         self.assertEqual(bench.measurement(plain, "depth", 2)["elapsed_us"], 1000)
 
+    def test_staged_reads_and_model_stream_are_disjoint(self):
+        counters = (
+            "file=0 calls=6 stream_buffer=8192 stream_bytes=75 stream_calls=3"
+            " stream_us=17 stream_max_us=9 staged_calls=2 staged_bytes=25"
+            " staged_prefix=19 staged_us=15 staged_max_us=8"
+        )
+        log = UART.replace("file=0", counters)
+        staged = bench.measurement(log, "depth", 2)
+        old = bench.measurement(UART, "depth", 2)
+        for sample in (old, staged):
+            sample.update(cores=2, round=1)
+        model = next(profile.file_rows(staged, old))
+        self.assertEqual(model["staged_prefix"], 19)
+        self.assertEqual(model["staged_bytes"], 25)
+        self.assertEqual(model["staged_max_us"], 8)
+        self.assertIsNone(model["baseline_staged_us"])
+        self.assertIsNone(model["delta_staged_us"])
+        for source, bad in [
+            ("calls=6", "calls=4"),
+            ("calls=6", ""),
+            ("staged_calls=2", "staged_calls=0"),
+            ("staged_bytes=25", "staged_bytes=26"),
+            ("staged_prefix=19", "staged_prefix=26"),
+            ("staged_prefix=19", "staged_prefix=1"),
+            ("staged_prefix=19", ""),
+            ("staged_us=15", "staged_us=16"),
+            ("staged_max_us=8", "staged_max_us=7"),
+            ("staged_max_us=8", "staged_max_us=16"),
+            ("staged_max_us=8", "staged_max_us=-1"),
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.measurement(log.replace(source, bad), "depth", 2)
+
+    def test_staged_budget_requires_all_selected_boots_including_slow_outliers(self):
+        report = self.run_bench()
+        candidate = self.root / "candidate.json"
+        for s in report["samples"]:
+            if s["cores"] == 2:
+                s["files"][0].update(
+                    calls=3, staged_calls=2, staged_bytes=50, staged_prefix=33,
+                    staged_us=20, staged_max_us=9 + s["round"],
+                )
+                s["files"].reverse()
+        candidate.write_text(json.dumps(report))
+        cmd = [
+            "profile_sd", str(candidate), "--cores", "2",
+            "--max-staged-model-read-us", "11",
+        ]
+        err, out = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", cmd), redirect_stderr(err), redirect_stdout(out):
+            profile.main()
+            self.assertIn("Staged reads within file 0, 2 calls", out.getvalue())
+            self.assertIn("Longest staged model.bin read 11 us in round 2", out.getvalue())
+            cmd[-1] = "10"
+            with self.assertRaises(SystemExit) as failed:
+                profile.main()
+            self.assertEqual(failed.exception.code, 1)
+            self.assertIn("2 cores staged model.bin read took 11 us", err.getvalue())
+            cmd[-1] = "-1"
+            with self.assertRaises(SystemExit) as invalid:
+                profile.main()
+            self.assertEqual(invalid.exception.code, 2)
+            cmd[-1] = "100"
+            cmd[3] = "1"
+            with self.assertRaises(SystemExit) as missing:
+                profile.main()
+            self.assertEqual(missing.exception.code, 1)
+            self.assertIn("missing staged model reads for 1 cores", err.getvalue())
+
     def test_model_stream_is_a_subset_of_model_reads(self):
         source = "file=0"
         stream = (

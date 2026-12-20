@@ -36,6 +36,29 @@ STREAM_COUNTERS = (
 )
 
 
+STAGED_COUNTERS = (
+    "staged_calls",
+    "staged_bytes",
+    "staged_prefix",
+    "staged_us",
+    "staged_max_us",
+)
+
+
+def _check_staged_reads(f):
+    # The worker consumes the previous tile. The calling task owns this
+    # read, which is disjoint from the separate model stream.
+    calls, total, peak = f["staged_calls"], f["staged_us"], f["staged_max_us"]
+    if (
+        not 0 < calls <= f["staged_prefix"] <= f["staged_bytes"]
+        or calls + f.get("stream_calls", 0) > f["calls"]
+        or f["staged_bytes"] + f.get("stream_bytes", 0) > f["read_bytes"]
+        or total + f.get("stream_us", 0) > f["read_us"]
+        or not peak <= total <= peak * calls
+    ):
+        raise ValueError("invalid staged read counters")
+
+
 def _check_model_stream(f):
     calls, total, peak = f["stream_calls"], f["stream_us"], f["stream_max_us"]
     if (
@@ -109,6 +132,9 @@ def validate_sample(sample):
         if any(k in f for k in STREAM_COUNTERS):
             require(f, " ".join(STREAM_COUNTERS))
             _check_model_stream(f)
+        if any(k in f for k in STAGED_COUNTERS):
+            require(f, "calls " + " ".join(STAGED_COUNTERS))
+            _check_staged_reads(f)
         if f["file"] in traffic:
             raise ValueError("duplicate file counters")
         traffic[f["file"]] = f
