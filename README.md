@@ -147,6 +147,8 @@ An earlier change let both cores use complete rows directly from PSRAM. At fixed
 | S3 | 6 MiB | 6.350 → 4.005 s | 8.910 → 7.745 s |
 | P4 rev3 | 24 MiB | 2.468 → 1.548 s | 2.866 → 2.025 s |
 
+Processing complete 32-weight blocks separately from the final partial block cut [TinyStories W4 decode time per token](docs/llm-profile.ja.md#常駐行の-32-重み単位の処理) from 566 to 516 ms on S3 and from 171 to 163 ms on P4. With the same cache limits, five tokens took 3.755 s and 1.526 s respectively. SmolLM2 W4 improved by less than 1% overall. Its first token on P4 took 7 µs longer.
+
 #### Other language model configurations
 
 SmolLM2-135M W8 ran from SD with one inference task and FP32 KV. Caching 4 MiB of weights on S3 reduced median time per token after the first from 33.64 to 32.96 s. On P4 a 16 MiB cache reduced it from 16.29 to 14.85 s. All logits matched the host. For Qwen2.5-0.5B W4 on P4, batching prompt projections reduced time to the first token on the Japanese capital question from 302.16 to 228.36 s. [Qwen benchmark and expected tokens](tools/bench_llm_qa.py) · [Test prompts](tests/fixtures/qwen_qa.json)
