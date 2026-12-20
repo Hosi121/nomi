@@ -258,8 +258,9 @@ pub fn project_audio(
     })
 }
 
-/// Keep each layer's keys and values together in token order. A layer
-/// writes two complete rows per step. Only the uncached suffix goes to file 5.
+/// Store the entire proposal in token order. Read the committed suffix
+/// once, before appending this batch. A rejected tail is never included
+/// in the read and is overwritten before another query can see it.
 fn self_history<'a>(
     io: &mut impl ModelIo,
     prefix: &'a mut [f32],
@@ -267,29 +268,40 @@ fn self_history<'a>(
     pos: usize,
     key: &[f32],
     value: &[f32],
-    extra: &'a mut Vec<f32>,
+    spill: &'a mut Vec<f32>,
 ) -> Result<&'a [f32], Error> {
     const ROW: usize = 2 * D;
     let capacity = prefix.len() / (ROW * LAYERS);
     let local = &mut prefix[layer * capacity * ROW..][..capacity * ROW];
-    let count = pos + 1;
-    if count <= capacity {
-        local[pos * ROW..][..D].copy_from_slice(key);
-        local[pos * ROW + D..][..D].copy_from_slice(value);
-        return Ok(&local[..count * ROW]);
+    let end = pos + key.len() / D;
+    let append = |target: &mut [f32]| {
+        for ((row, k), v) in target
+            .chunks_exact_mut(ROW)
+            .zip(key.chunks_exact(D))
+            .zip(value.chunks_exact(D))
+        {
+            row[..D].copy_from_slice(k);
+            row[D..].copy_from_slice(v);
+        }
+    };
+    if end <= capacity {
+        append(&mut local[pos * ROW..end * ROW]);
+        return Ok(&local[..end * ROW]);
     }
     let start = (layer * MAX_STEPS * ROW * 4) as u64;
-    let offset = start + ((pos - capacity) * ROW * 4) as u64;
-    extra.resize(count * ROW, 0.);
-    extra[..local.len()].copy_from_slice(local);
-    let (old, row) = extra.split_at_mut(pos * ROW);
-    row[..D].copy_from_slice(key);
-    row[D..].copy_from_slice(value);
-    write_floats(io, 5, offset, row)?;
+    spill.resize(end * ROW, 0.);
+    let (old, new) = spill.split_at_mut(pos * ROW);
+    let resident = old.len().min(local.len());
+    old[..resident].copy_from_slice(&local[..resident]);
     if pos > capacity {
-        read_floats(io, 5, start, &mut old[local.len()..])?;
+        read_floats(io, 5, start, &mut old[resident..])?;
     }
-    Ok(extra)
+    append(new);
+    let cached = local.len() - resident;
+    local[resident..].copy_from_slice(&new[..cached]);
+    let offset = start + (pos.saturating_sub(capacity) * ROW * 4) as u64;
+    write_floats(io, 5, offset, &new[cached..])?;
+    Ok(spill)
 }
 
 fn cached_self(
@@ -300,23 +312,21 @@ fn cached_self(
     [q, key, value]: [&[f32]; 3],
     joined: &mut [f32],
 ) -> Result<(), Error> {
-    let count = pos + 1;
+    let queries = q.len() / D;
+    let keys = pos + queries;
     let mut spill = Vec::new();
     let history = self_history(io, prefix, layer, pos, key, value, &mut spill)?;
-    let mut k = vec![0.; HEAD * count];
-    let mut v = vec![0.; HEAD * count];
-    for h in 0..HEADS {
-        let part = h * HEAD..(h + 1) * HEAD;
-        for (t, row) in history.chunks_exact(2 * D).enumerate() {
-            for c in 0..HEAD {
-                k[c * count + t] = row[part.start + c];
-                v[c * count + t] = row[D + part.start + c];
-            }
-        }
-        let attention = attend(&q[part.clone()], &k, &v, io.planes())?;
-        joined[part].copy_from_slice(&attention);
-    }
-    Ok(())
+    let shape = Shape {
+        heads: HEADS,
+        depth: HEAD,
+        channels: HEAD,
+        queries,
+        keys,
+    };
+    let mut scores = vec![0.; queries * HEADS * keys];
+    shape
+        .run_cached(q, history, joined, &mut scores, 0.125, io.planes())
+        .map_err(|_| Error::Shape)
 }
 
 // Process the preceding plane while reading its successor. The worker
@@ -425,22 +435,14 @@ pub fn decoder_step(
                 let k = state.linear(archive, io, &format!("{base}.key"), [D, D], &input)?;
                 let v = state.linear(archive, io, &format!("{base}.value"), [D, D], &input)?;
                 let mut joined = vec![0.; q.len()];
-                for (t, (((query, key), value), output)) in q
-                    .chunks_exact(D)
-                    .zip(k.chunks_exact(D))
-                    .zip(v.chunks_exact(D))
-                    .zip(joined.chunks_exact_mut(D))
-                    .enumerate()
-                {
-                    cached_self(
-                        io,
-                        &mut state.history,
-                        layer,
-                        pos + t,
-                        [query, key, value],
-                        output,
-                    )?;
-                }
+                cached_self(
+                    io,
+                    &mut state.history,
+                    layer,
+                    pos,
+                    [&q, &k, &v],
+                    &mut joined,
+                )?;
                 joined
             } else {
                 cached_cross(io, layer, &q, audio)?
@@ -458,6 +460,92 @@ pub fn decoder_step(
 mod tests {
     use super::*;
     use crate::{audio, test_io::Memory};
+
+    #[test]
+    fn causal_batches_read_only_the_committed_suffix_once() {
+        struct Trace {
+            data: Memory,
+            reads: Vec<(u64, usize)>,
+            writes: Vec<(u64, usize)>,
+        }
+        impl ModelIo for Trace {
+            fn len(&mut self, id: u32) -> Result<u64, Error> {
+                self.data.len(id)
+            }
+            fn read(&mut self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+                assert_eq!(id, 5);
+                self.reads.push((offset, out.len()));
+                self.data.read(id, offset, out)
+            }
+            fn write(&mut self, id: u32, offset: u64, src: &[u8]) -> Result<(), Error> {
+                assert_eq!(id, 5);
+                self.writes.push((offset, src.len()));
+                self.data.write(id, offset, src)
+            }
+        }
+        let memory = || Memory {
+            files: core::array::from_fn(|_| Vec::new()),
+        };
+        const ROW: usize = 2 * D * 4;
+        for cap in [0, 5, 32] {
+            let mut seq = memory();
+            let mut batched = Trace {
+                data: memory(),
+                reads: Vec::new(),
+                writes: Vec::new(),
+            };
+            let mut prefix = vec![0.; LAYERS * cap * 2 * D];
+            // A proposal at position 3 is rejected after two rows. Replace
+            // its tail with new rows across the RAM / file boundary.
+            for (pos, count, salt) in [(0, 3, 1), (3, 4, 2), (5, 3, 3), (8, 4, 4)] {
+                let generate = |delta| -> Vec<f32> {
+                    (0..count * D)
+                        .map(|i| ((delta + salt * 13 + 113 * i) % 397) as f32 / 127. - 1.)
+                        .collect()
+                };
+                let (q, k, v) = (generate(11usize), generate(7), generate(22));
+                let mut expected = vec![0.; q.len()];
+                let mut got = vec![f32::NAN; q.len()];
+                for i in 0..count {
+                    let row = i * D..(i + 1) * D;
+                    cached_self(
+                        &mut seq,
+                        &mut [],
+                        0,
+                        pos + i,
+                        [&q[row.clone()], &k[row.clone()], &v[row.clone()]],
+                        &mut expected[row],
+                    )
+                    .unwrap();
+                }
+                batched.reads.clear();
+                batched.writes.clear();
+                cached_self(&mut batched, &mut prefix, 0, pos, [&q, &k, &v], &mut got).unwrap();
+                assert!(
+                    expected
+                        .iter()
+                        .zip(&got)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                if pos > cap {
+                    assert_eq!(batched.reads, [(0, (pos - cap) * ROW)]);
+                } else {
+                    assert!(batched.reads.is_empty());
+                }
+                if pos + count > cap {
+                    assert_eq!(
+                        batched.writes,
+                        [(
+                            (pos.saturating_sub(cap) * ROW) as u64,
+                            (pos + count - pos.max(cap)) * ROW
+                        )]
+                    );
+                } else {
+                    assert!(batched.writes.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn self_attention_history_crosses_memory_boundary_without_reordering() {

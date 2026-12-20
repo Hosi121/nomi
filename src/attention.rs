@@ -167,6 +167,10 @@ fn score_query(query: &[f32], keys: &[f32], scores: &mut [f32], scale: f32) {
     } else {
         crate::conv::add_pointwise(scores, query, keys);
     }
+    normalize_query(scores, scale);
+}
+
+fn normalize_query(scores: &mut [f32], scale: f32) {
     #[cfg(all(feature = "esp32s3-fp", target_arch = "xtensa"))]
     projected::normalize_columns::<1>(scores, scores.len(), 1, scale);
     #[cfg(not(all(feature = "esp32s3-fp", target_arch = "xtensa")))]
@@ -326,6 +330,78 @@ impl Shape {
             Plan::Heads { .. } => 0,
             Plan::Tiles(p) => p.scratch,
         })
+    }
+
+    /// Attend to a token-major K/V history without transposing a head.
+    /// Each history row holds all key heads followed by all value heads.
+    /// Query and output rows are token-major too, with heads contiguous.
+    ///
+    /// The queries correspond to the last `queries` positions of the
+    /// history. Each one sees only the rows up to its own position. Pass
+    /// at least `queries * heads * keys` floats of scratch space.
+    pub fn run_cached(
+        self,
+        queries: &[f32],
+        history: &[f32],
+        output: &mut [f32],
+        scratch: &mut [f32],
+        scale: f32,
+        executor: &dyn PlaneExecutor,
+    ) -> Result<(), Error> {
+        self.validate()?;
+        if self.queries > self.keys {
+            return Err(Error::InvalidShape);
+        }
+        let key_width = self.heads * self.depth;
+        let width = key_width
+            .checked_add(self.heads * self.channels)
+            .ok_or(Error::SizeOverflow)?;
+        if history.len() != width.checked_mul(self.keys).ok_or(Error::SizeOverflow)?
+            || queries.len() != self.size(self.depth, self.queries)?
+            || output.len() != self.size(self.channels, self.queries)?
+        {
+            return Err(Error::Length);
+        }
+        let required = self.size(self.queries, self.keys)?;
+        let scores = scratch
+            .get_mut(..required)
+            .ok_or(Error::ScratchTooSmall { required })?;
+        let visible = |i: usize| self.keys - self.queries + i / self.heads + 1;
+        executor.for_each(
+            scores,
+            self.keys,
+            self.keys * self.depth,
+            &mut || {},
+            &|i, weights| {
+                let query = &queries[i * self.depth..][..self.depth];
+                let start = (i % self.heads) * self.depth;
+                let weights = &mut weights[..visible(i)];
+                for (score, row) in weights.iter_mut().zip(history.chunks_exact(width)) {
+                    *score = row[start..][..self.depth]
+                        .iter()
+                        .zip(query)
+                        .fold(0., |sum, (&k, &q)| sum + q * k);
+                }
+                normalize_query(weights, scale);
+            },
+        );
+        executor.for_each(
+            output,
+            self.channels,
+            self.keys * self.channels,
+            &mut || {},
+            &|i, dst| {
+                let start = key_width + (i % self.heads) * self.channels;
+                let weights = &scores[i * self.keys..][..visible(i)];
+                dst.fill(0.);
+                for (&weight, row) in weights.iter().zip(history.chunks_exact(width)) {
+                    for (value, &v) in dst.iter_mut().zip(&row[start..][..self.channels]) {
+                        *value += v * weight;
+                    }
+                }
+            },
+        );
+        Ok(())
     }
 
     pub fn run(

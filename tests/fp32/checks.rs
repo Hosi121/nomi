@@ -53,6 +53,79 @@ fn check(name: &CStr, case: usize, i: usize, expected: f32, actual: f32) {
 #[repr(align(16))]
 struct Aligned<T>(T);
 
+#[inline(never)]
+fn causal() -> usize {
+    use nomi::{
+        attention::{Shape, mix_values, query_weights},
+        conv::SerialPlanes,
+    };
+    const D: usize = 7;
+    const H: usize = 2;
+    const C: usize = 5;
+    const N: usize = 4;
+    const K: usize = 13;
+    const STRIDE: usize = H * (D + C);
+    let data = |i: usize| ((i * 13 % 127) as f32 - 62.) / 47.;
+    let history: [f32; STRIDE * K] = core::array::from_fn(data);
+    let queries: [f32; H * N * D] = core::array::from_fn(|i| data(i * 3 + 7));
+    let mut scratch = [f32::NAN; H * N * K];
+    let mut out = [f32::NAN; H * N * C];
+    let mut total = 0;
+    for keys in N..=K {
+        Shape {
+            heads: H,
+            depth: D,
+            channels: C,
+            queries: N,
+            keys,
+        }
+        .run_cached(
+            &queries,
+            &history[..keys * STRIDE],
+            &mut out,
+            &mut scratch,
+            0.125,
+            &SerialPlanes,
+        )
+        .unwrap();
+        for i in 0..H * N {
+            let n = keys - N + i / H + 1;
+            let h = i % H;
+            let mut weights = [0.; K];
+            let mut key = [0.; K * D];
+            let mut value = [0.; K * C];
+            for t in 0..n {
+                let row = &history[t * STRIDE..];
+                for d in 0..D {
+                    key[d * n + t] = row[h * D + d];
+                }
+                for c in 0..C {
+                    value[c * n + t] = row[H * D + h * C + c];
+                }
+            }
+            query_weights(
+                &queries[i * D..][..D],
+                &key[..n * D],
+                &mut weights[..n],
+                0.125,
+            )
+            .unwrap();
+            let mut expected = [0.; C];
+            mix_values(&weights[..n], &value[..n * C], &mut expected).unwrap();
+            for (j, &y) in expected.iter().enumerate() {
+                check(c"causal", keys, i * C + j, y, out[i * C + j]);
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+#[test]
+fn cached_rows_preserve_each_prefix() {
+    assert_eq!(causal(), 400);
+}
+
 // Cover every four-key transpose tail, with and without physical padding.
 // A final one-query tile catches reads from the preceding tile.
 #[inline(never)]
@@ -376,6 +449,7 @@ pub extern "C" fn run_fp32_checks() {
         fp32_checked(c"relu".as_ptr(), relu::run())
     };
     unsafe { fp32_checked(c"half_prefix".as_ptr(), prefix::run()) };
+    unsafe { fp32_checked(c"causal".as_ptr(), causal()) };
     unsafe { fp32_checked(c"gelu".as_ptr(), gelu::run()) };
     unsafe { fp32_checked(c"spatial".as_ptr(), spatial::run()) };
     unsafe { fp32_checked(c"sparse".as_ptr(), spatial::sparse()) };

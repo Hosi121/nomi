@@ -707,3 +707,135 @@ fn rectified_bands_bound_rounding_and_decline_unsupported_ranges() {
         );
     }
 }
+
+#[test]
+fn cached_attention_matches_each_causal_prefix_without_exposing_future_rows() {
+    use nomi::{
+        Error,
+        attention::{Shape, mix_values, query_weights},
+        conv::SerialPlanes,
+    };
+    let cases = [
+        (1, 1, 1, 1, 1),
+        (3, 3, 5, 2, 5),
+        (6, 64, 64, 4, 4),
+        (6, 64, 64, 1, 32),
+        (6, 64, 64, 4, 227),
+    ];
+    for (heads, depth, channels, n, keys) in cases {
+        let width = heads * (depth + channels);
+        let shape = Shape {
+            heads,
+            depth,
+            channels,
+            queries: n,
+            keys,
+        };
+        let data = |i: usize| ((i * 17989 % 641) as f32 - 322.) / 121.;
+        let query: Vec<_> = (0..n * heads * depth).map(data).collect();
+        let history: Vec<_> = (0..width * keys).map(|i| data(2 * i + 5)).collect();
+        let mut output = vec![f32::NAN; n * heads * channels];
+        let required = n * keys * heads;
+        let mut scratch = vec![f32::NAN; required + 1];
+        let mut expected = Vec::new();
+        for i in 0..n {
+            let active = keys - n + i + 1;
+            for h in 0..heads {
+                let plane = |offset: usize, count: usize| {
+                    let mut packed = Vec::new();
+                    for d in 0..count {
+                        packed.extend((0..active).map(|j| history[j * width + offset + d]));
+                    }
+                    packed
+                };
+                let k = plane(h * depth, depth);
+                let v = plane(heads * depth + h * channels, channels);
+                let mut scores = vec![0.; active];
+                let mut dst = vec![0.; channels];
+                query_weights(
+                    &query[(i * heads + h) * depth..][..depth],
+                    &k,
+                    &mut scores,
+                    0.125,
+                )
+                .unwrap();
+                mix_values(&scores, &v, &mut dst).unwrap();
+                expected.extend(dst);
+            }
+        }
+        assert_eq!(
+            shape.run_cached(
+                &query,
+                &history,
+                &mut output,
+                &mut scratch[..required - 1],
+                0.125,
+                &SerialPlanes
+            ),
+            Err(Error::ScratchTooSmall { required })
+        );
+        assert_eq!(
+            shape.run_cached(
+                &query,
+                &history[1..],
+                &mut output,
+                &mut scratch,
+                0.125,
+                &SerialPlanes
+            ),
+            Err(Error::Length)
+        );
+        assert!(output.iter().all(|x| x.is_nan()));
+        shape
+            .run_cached(
+                &query,
+                &history,
+                &mut output,
+                &mut scratch,
+                0.125,
+                &SerialPlanes,
+            )
+            .unwrap();
+        assert!(scratch[required].is_nan());
+        for (&a, &b) in output.iter().zip(&expected) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        if n > 1 {
+            let mut poisoned = history;
+            poisoned[(keys - 1) * width..].fill(f32::NAN);
+            shape
+                .run_cached(
+                    &query,
+                    &poisoned,
+                    &mut output,
+                    &mut scratch,
+                    0.125,
+                    &SerialPlanes,
+                )
+                .unwrap();
+            let before = (n - 1) * heads * channels;
+            assert_eq!(output[..before], expected[..before]);
+            assert!(output[before..].iter().all(|v| v.is_nan()));
+        }
+    }
+    let shape = Shape {
+        heads: 1,
+        depth: 1,
+        channels: 1,
+        queries: 2,
+        keys: 1,
+    };
+    assert_eq!(
+        shape.run_cached(&[], &[], &mut [], &mut [], 1., &SerialPlanes),
+        Err(Error::InvalidShape)
+    );
+    let huge = Shape {
+        queries: 1,
+        depth: usize::MAX,
+        ..shape
+    };
+    assert_eq!(
+        huge.run_cached(&[], &[], &mut [], &mut [], 1., &SerialPlanes),
+        Err(Error::SizeOverflow)
+    );
+}
