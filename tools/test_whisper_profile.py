@@ -242,8 +242,11 @@ class WhisperProfile(unittest.TestCase):
             self.assertTrue(whisper.verify_audio(self.report))
         self.assertEqual(whisper.breakdown(2, sample)["verified_planes"], 36)
         for key, value in [
-            ("visits", 35), ("elapsed_us", 0), ("model_bytes", 1),
-            ("write_bytes", 384000), ("read_bytes", 336384 * 35),
+            ("visits", 35),
+            ("elapsed_us", 0),
+            ("model_bytes", 1),
+            ("write_bytes", 384000),
+            ("read_bytes", 336384 * 35),
             ("read_bytes", 0),
         ]:
             stages["kv_verify"] = {**check, key: value}
@@ -292,3 +295,60 @@ class WhisperProfile(unittest.TestCase):
         ids = (0,) * 5 + (1,)
         self.assertEqual(whisper.repeat_plan(ids), (6, 0))
         self.assertEqual(whisper.repeat_plan((*range(218), 1, 2, 3, 4, 5, 6)), (222, 1))
+
+    def test_long_batches_stop_at_the_first_wrong_token_on_each_chip(self):
+        # Confirm four inputs at the start of a repeated phrase, then
+        # reject a later proposal at EOT. Only P4 opens a second long pass.
+        ids = (*range(30), *range(21), 50256)
+        self.store(struct.pack("<8sII52I", b"NWHOUT01", 52, 0, *ids))
+        for chip, wide in (("esp32s3", 1), ("esp32p4", 2)):
+            self.report["chip"] = chip
+            for boot in self.report["samples"]:
+                stages = boot["stages"]
+                stages["decoder"].update(visits=35)
+                stages["decoder_repeat"] = {"visits": 1, "elapsed_us": 5000}
+                stages["decoder_repeat_wide"] = {"visits": wide, "elapsed_us": 12000}
+                stages["vocabulary"].update(visits=52)
+                stages["vocabulary_group"] = {"visits": 5, "elapsed_us": 7000}
+            count = whisper.predictions(self.report, self.path)
+            self.assertEqual(count, 52)
+            work = whisper.breakdown(count, self.report["samples"][0])
+            self.assertEqual(work["passes"], 35 + wide)
+            self.assertEqual(work["batches"], 1 + wide)
+            self.assertEqual(work["decoder"]["elapsed_us"], 20000)
+            self.assertEqual(work["vocabulary"]["elapsed_us"], 11000)
+            stages["decoder_repeat_wide"]["visits"] += 1
+            with self.assertRaisesRegex(ValueError, "decoder batches"):
+                whisper.predictions(self.report, self.path)
+            stages["decoder_repeat_wide"]["visits"] = wide
+            stages["vocabulary_group"]["visits"] = 6
+            with self.assertRaisesRegex(ValueError, "vocabulary group"):
+                whisper.predictions(self.report, self.path)
+            # Each schedule is valid on its own. A capture has one firmware.
+            del stages["decoder_repeat_wide"]
+            stages["decoder_repeat"]["visits"] = 5
+            stages["vocabulary_group"]["visits"] = 5
+            with self.assertRaisesRegex(ValueError, "inconsistent Whisper decoder"):
+                whisper.predictions(self.report, self.path)
+
+    def test_cycle_replay_covers_short_tail_and_ends_early(self):
+        self.assertEqual(whisper._repeat_trace([5] * 224, 16), (8, 2, 9, 54))
+        self.assertEqual(whisper._repeat_trace([5] * 224, 12), (8, 3, 9, 54))
+        self.assertEqual(whisper._repeat_trace([5] * 20 + [50257], 12), (7, 2, 1, 4))
+        stages = {
+            "decoder": {"visits": 8},
+            "decoder_repeat": {"visits": 2, "elapsed_us": 5000},
+            "decoder_repeat_wide": {"visits": 1, "elapsed_us": 5000},
+            "vocabulary_group": {"visits": 3, "elapsed_us": 5000},
+        }
+        ids = [5] * 20 + [50257]
+        whisper.check_repeats(stages, ids, "esp32p4")
+        with self.assertRaisesRegex(ValueError, "decoder target"):
+            whisper.check_repeats(stages, ids, "unrecorded")
+        stages["decoder_repeat_other"] = {"visits": 1, "elapsed_us": 2}
+        with self.assertRaisesRegex(ValueError, "decoder batches"):
+            whisper.check_repeats(stages, ids, "esp32p4")
+        del stages["decoder_repeat_other"]
+        stages["decoder_repeat_wide"]["elapsed_us"] = 0
+        with self.assertRaisesRegex(ValueError, "decoder batches"):
+            whisper.check_repeats(stages, ids, "esp32p4")
