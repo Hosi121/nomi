@@ -1,5 +1,8 @@
 use alloc::{format, vec, vec::Vec};
-use nomi::{attention::Shape, conv::PlaneExecutor};
+use nomi::{
+    attention::{ProjectedHead, Shape},
+    conv::{self, PlaneExecutor},
+};
 use nomi_model_io::{Error, FeatureValues, ModelIo};
 
 use crate::{
@@ -344,6 +347,14 @@ fn stream_cross(
     let mut v = FeatureValues::zeros(HEAD * POSITIONS)?;
     let mut scores = FeatureValues::zeros(count * POSITIONS)?;
     let mut joined = vec![0.; q.len()];
+    // A single row of scratch can pack the probabilities by key, then
+    // hold all projected channels. Preserve the single-query path when
+    // the scratch does not fit or pointwise convolution uses fused MACs.
+    let mut work = if count >= 8 && !conv::POINTWISE_FMA {
+        FeatureValues::zeros(POSITIONS.max(HEAD * count)).unwrap_or_default()
+    } else {
+        FeatureValues::default()
+    };
     let key = |h| plan.head(3, layer, h);
     let value = |h| plan.head(4, layer, h);
     key(0).read(io, &mut k)?;
@@ -352,6 +363,19 @@ fn stream_cross(
         let mut status = Ok(());
         value(h).read_while(io, &mut v, key(h), count, &mut || {
             key(h).expand(&mut k);
+            if !work.is_empty() {
+                let weights = &mut work[..POSITIONS];
+                for (i, row) in q.chunks_exact(D).enumerate() {
+                    status = query_weights(&row[part.clone()], &k, weights, 0.125);
+                    if status.is_err() {
+                        return;
+                    }
+                    for (&p, dst) in weights.iter().zip(scores.chunks_exact_mut(count)) {
+                        dst[i] = p;
+                    }
+                }
+                return;
+            }
             for (row, weights) in q.chunks_exact(D).zip(scores.chunks_exact_mut(POSITIONS)) {
                 if let Err(err) = query_weights(&row[part.clone()], &k, weights, 0.125) {
                     status = Err(err);
@@ -362,6 +386,19 @@ fn stream_cross(
         status.map_err(|_| Error::Shape)?;
         let mut consume = || {
             value(h).expand(&mut v);
+            if !work.is_empty() {
+                let out = &mut work[..HEAD * count];
+                out.fill(0.);
+                // The reader owns the other core until this callback returns.
+                status = conv::accumulate_pointwise(&scores, &v, out, count, &conv::SerialPlanes);
+                for (i, row) in joined.chunks_exact_mut(D).enumerate() {
+                    for (dst, channel) in row[part.clone()].iter_mut().zip(out.chunks_exact(count))
+                    {
+                        *dst = channel[i];
+                    }
+                }
+                return;
+            }
             for (weights, row) in scores
                 .chunks_exact(POSITIONS)
                 .zip(joined.chunks_exact_mut(D))
@@ -409,7 +446,36 @@ fn cached_cross(
         if count == 1 {
             return attend_heads(HEADS, q, k, v, io.planes());
         }
-        let query = crate::layers::transpose(q, D);
+        let mut query = crate::layers::transpose(q, D);
+        if count >= 8 && !conv::POINTWISE_FMA {
+            let shape = ProjectedHead {
+                queries: count,
+                keys: POSITIONS,
+                depth: HEAD,
+                channels: HEAD,
+                q_stride: count,
+                k_stride: POSITIONS,
+                out_stride: count,
+                tile: if cfg!(target_arch = "xtensa") {
+                    8
+                } else {
+                    count
+                },
+            };
+            let words = shape.scratch_elements().map_err(|_| Error::Shape)?;
+            if let Ok(mut scratch) = FeatureValues::zeros(words) {
+                for ((queries, keys), values) in query
+                    .chunks_exact_mut(HEAD * count)
+                    .zip(k.chunks_exact(HEAD * POSITIONS))
+                    .zip(v.chunks_exact(HEAD * POSITIONS))
+                {
+                    shape
+                        .run_in_place([keys, values], queries, &mut scratch, 0.125, io.planes())
+                        .map_err(|_| Error::Shape)?;
+                }
+                return Ok(crate::layers::transpose(&query, count));
+            }
+        }
         let out = attend_heads(HEADS, &query, k, v, io.planes())?;
         return Ok(crate::layers::transpose(&out, count));
     }
@@ -434,19 +500,14 @@ pub fn decoder_step(
             let attended = if kind == "attn" {
                 let k = state.linear(archive, io, &format!("{base}.key"), [D, D], &input)?;
                 let v = state.linear(archive, io, &format!("{base}.value"), [D, D], &input)?;
-                let mut joined = vec![0.; q.len()];
-                cached_self(
-                    io,
-                    &mut state.history,
-                    layer,
-                    pos,
-                    [&q, &k, &v],
-                    &mut joined,
-                )?;
-                joined
+                // Q, K and V have consumed the normalized rows.
+                cached_self(io, &mut state.history, layer, pos, [&q, &k, &v], &mut input)?;
+                input
             } else {
+                drop(input);
                 cached_cross(io, layer, &q, audio)?
             };
+            drop(q);
             let out = state.linear(archive, io, &format!("{base}.out"), [D, D], &attended)?;
             add(&mut x, &out);
         }
@@ -460,6 +521,44 @@ pub fn decoder_step(
 mod tests {
     use super::*;
     use crate::{audio, test_io::Memory};
+
+    #[test]
+    fn wide_cross_attention_matches_single_queries_in_ram_and_on_disk() {
+        let mut io = Memory {
+            files: core::array::from_fn(|_| Vec::new()),
+        };
+        let mut state = 337u32;
+        let mut features = |n| {
+            let mut values = FeatureValues::zeros(n).unwrap();
+            for v in values.iter_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = ((state >> 8) as f32 - 8_388_608.) / 4_194_304.;
+            }
+            values
+        };
+        let audio = Audio {
+            last: [features(D * POSITIONS), features(D * POSITIONS)],
+            plan: storage::Plan::default(),
+        };
+        let [k, v] = &audio.last;
+        io.files[3] = bytemuck::cast_slice(k).to_vec();
+        io.files[4] = bytemuck::cast_slice(v).to_vec();
+        let q = features(24 * D);
+        let mut expected = Vec::new();
+        for row in q.chunks_exact(D) {
+            expected.extend(attend_heads(HEADS, row, k, v, io.planes()).unwrap());
+        }
+        for count in [4, 12, 16, 24] {
+            let end = count * D;
+            for layer in [0, LAYERS - 1] {
+                let actual = cached_cross(&mut io, layer, &q[..end], &audio).unwrap();
+                assert_eq!(actual.len(), end);
+                for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{layer} {count} at {i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn causal_batches_read_only_the_committed_suffix_once() {
