@@ -22,17 +22,11 @@ fn project_cross(
     Ok(matrix)
 }
 
-fn read_head(
-    io: &mut impl ModelIo,
-    file: u32,
-    base: u64,
-    head: usize,
-    stride: usize,
-) -> Result<FeatureValues, Error> {
-    let offset = base + (head * HEAD * stride * 4) as u64;
-    let mut values = FeatureValues::zeros(HEAD * stride)?;
-    read_floats(io, file, offset, &mut values)?;
-    Ok(values)
+mod storage;
+
+pub struct Audio {
+    last: [FeatureValues; 2],
+    plan: storage::Plan,
 }
 
 /// All inputs are feature-major for one head. A single query needs one
@@ -226,7 +220,7 @@ pub fn project_audio(
     archive: &Archive,
     io: &mut impl ModelIo,
     source: FeatureValues,
-) -> Result<[FeatureValues; 2], Error> {
+) -> Result<Audio, Error> {
     let project = |layer: usize, name: &str, io: &mut _| {
         project_cross(
             archive,
@@ -237,16 +231,31 @@ pub fn project_audio(
     };
     // Earlier decoder layers can spill to files. Keep the final K/V pair
     // once the encoder has released its workspace.
+    let mut plan = storage::Plan::default();
     for layer in 0..LAYERS - 1 {
         for (name, file) in [("key", 3), ("value", 4)] {
-            let matrix = project(layer, name, io)?;
-            write_floats(io, file, layer as u64 * LAYER_BYTES, &matrix)?;
+            let mut matrix = project(layer, name, io)?;
+            #[cfg(feature = "verify-audio")]
+            let expected = {
+                let mut copy = FeatureValues::zeros(matrix.len())?;
+                copy.copy_from_slice(&matrix);
+                copy
+            };
+            plan.store(io, file, layer, &mut matrix)?;
+            #[cfg(feature = "verify-audio")]
+            {
+                plan.check(io, file, layer, &expected)?;
+                io.phase(c"cross_projections");
+            }
         }
     }
-    Ok([
-        project(LAYERS - 1, "key", io)?,
-        project(LAYERS - 1, "value", io)?,
-    ])
+    Ok(Audio {
+        plan,
+        last: [
+            project(LAYERS - 1, "key", io)?,
+            project(LAYERS - 1, "value", io)?,
+        ],
+    })
 }
 
 /// Keep each layer's keys and values together in token order. A layer
@@ -310,58 +319,59 @@ fn cached_self(
     Ok(())
 }
 
-// Stream the two input planes independently. Only the caller accesses
-// files. The worker always finishes the previous projection before its
-// source is overwritten, so two head buffers serve the entire layer.
-fn stream_cross(io: &mut impl ModelIo, layer: usize, q: &[f32]) -> Result<Vec<f32>, Error> {
+// Process the preceding plane while reading its successor. The worker
+// owns only the previous plane and the score or output rows. The first
+// key and the last value have no predecessor or successor respectively.
+fn stream_cross(
+    io: &mut impl ModelIo,
+    layer: usize,
+    q: &[f32],
+    plan: &storage::Plan,
+) -> Result<Vec<f32>, Error> {
     use nomi::attention::{mix_values, query_weights};
-    const ELEMENTS: usize = HEAD * POSITIONS;
-    let start = layer as u64 * LAYER_BYTES;
-    let mut k = FeatureValues::zeros(ELEMENTS)?;
-    let mut v = FeatureValues::zeros(ELEMENTS)?;
-    let mut scores = FeatureValues::zeros(POSITIONS)?;
-    let mut joined = vec![0.; D];
-    read_floats(io, 3, start, &mut k)?;
-    for (h, (query, dst)) in q
-        .chunks_exact(HEAD)
-        .zip(joined.chunks_exact_mut(HEAD))
-        .enumerate()
-    {
-        let offset = start + (h * ELEMENTS * 4) as u64;
+    let count = q.len() / D;
+    let mut k = FeatureValues::zeros(HEAD * POSITIONS)?;
+    let mut v = FeatureValues::zeros(HEAD * POSITIONS)?;
+    let mut scores = FeatureValues::zeros(count * POSITIONS)?;
+    let mut joined = vec![0.; q.len()];
+    let key = |h| plan.head(3, layer, h);
+    let value = |h| plan.head(4, layer, h);
+    key(0).read(io, &mut k)?;
+    for h in 0..HEADS {
+        let part = h * HEAD..(h + 1) * HEAD;
         let mut status = Ok(());
-        // Both reductions consume one head. Stage only the prefix that
-        // can be transferred while the worker is computing that reduction.
-        const HEAD_PREFIX: usize = 32 * 1024;
-        io.read_staged_while(
-            4,
-            offset,
-            bytemuck::cast_slice_mut(&mut v),
-            HEAD_PREFIX,
-            &mut || {
-                status = query_weights(query, &k, &mut scores, 0.125);
-            },
-        )?;
+        value(h).read_while(io, &mut v, key(h), count, &mut || {
+            key(h).expand(&mut k);
+            for (row, weights) in q.chunks_exact(D).zip(scores.chunks_exact_mut(POSITIONS)) {
+                if let Err(err) = query_weights(&row[part.clone()], &k, weights, 0.125) {
+                    status = Err(err);
+                    break;
+                }
+            }
+        })?;
         status.map_err(|_| Error::Shape)?;
+        let mut consume = || {
+            value(h).expand(&mut v);
+            for (weights, row) in scores
+                .chunks_exact(POSITIONS)
+                .zip(joined.chunks_exact_mut(D))
+            {
+                if let Err(err) = mix_values(weights, &v, &mut row[part.clone()]) {
+                    status = Err(err);
+                    break;
+                }
+            }
+        };
         if h + 1 < HEADS {
-            io.read_staged_while(
-                3,
-                offset + (ELEMENTS * 4) as u64,
-                bytemuck::cast_slice_mut(&mut k),
-                HEAD_PREFIX,
-                &mut || {
-                    status = mix_values(&scores, &v, dst);
-                },
-            )?;
+            key(h + 1).read_while(io, &mut k, value(h), count, &mut consume)?;
         } else {
-            status = mix_values(&scores, &v, dst);
+            consume();
         }
         status.map_err(|_| Error::Shape)?;
     }
     Ok(joined)
 }
 
-// Keep the PSRAM file borrowed through the projection. A buffered file
-// or byte slice without FP32 alignment instead takes the ordinary read path.
 fn resident_audio(io: &impl ModelIo, layer: usize) -> Option<[&[f32]; 2]> {
     let start = layer * LAYER_BYTES as usize;
     let matrix = |file| {
@@ -377,11 +387,11 @@ fn cached_cross(
     io: &mut impl ModelIo,
     layer: usize,
     q: &[f32],
-    last: &[FeatureValues; 2],
+    audio: &Audio,
 ) -> Result<Vec<f32>, Error> {
     let count = q.len() / D;
     let pair = if layer + 1 == LAYERS {
-        Some(last.each_ref().map(|x| &x[..]))
+        Some(audio.last.each_ref().map(|x| &x[..]))
     } else {
         resident_audio(io, layer)
     };
@@ -393,31 +403,7 @@ fn cached_cross(
         let out = attend_heads(HEADS, &query, k, v, io.planes())?;
         return Ok(crate::layers::transpose(&out, count));
     }
-    if count == 1 {
-        return stream_cross(io, layer, q);
-    }
-    let mut joined = vec![0.; q.len()];
-    let start = layer as u64 * LAYER_BYTES;
-    for h in 0..HEADS {
-        let k = read_head(io, 3, start, h, POSITIONS)?;
-        let v = read_head(io, 4, start, h, POSITIONS)?;
-        let part = h * HEAD..(h + 1) * HEAD;
-        // The known prompt queries all attend to exactly the same audio.
-        // Channel-major packing lets each head read its K/V only once.
-        let mut queries = vec![0.; count * HEAD];
-        for (t, row) in q.chunks_exact(D).enumerate() {
-            for (d, &val) in row[part.clone()].iter().enumerate() {
-                queries[d * count + t] = val;
-            }
-        }
-        let result = attend(&queries, &k, &v, io.planes())?;
-        for (t, row) in joined.chunks_exact_mut(D).enumerate() {
-            for (d, val) in row[part.clone()].iter_mut().enumerate() {
-                *val = result[d * count + t];
-            }
-        }
-    }
-    Ok(joined)
+    stream_cross(io, layer, q, &audio.plan)
 }
 
 pub fn decoder_step(
@@ -425,7 +411,7 @@ pub fn decoder_step(
     io: &mut impl ModelIo,
     mut x: Vec<f32>,
     pos: usize,
-    last: &[FeatureValues; 2],
+    audio: &Audio,
     state: &mut crate::decoder::State,
 ) -> Result<Vec<f32>, Error> {
     for layer in 0..LAYERS {
@@ -457,7 +443,7 @@ pub fn decoder_step(
                 }
                 joined
             } else {
-                cached_cross(io, layer, &q, last)?
+                cached_cross(io, layer, &q, audio)?
             };
             let out = state.linear(archive, io, &format!("{base}.out"), [D, D], &attended)?;
             add(&mut x, &out);

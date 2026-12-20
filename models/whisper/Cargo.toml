@@ -8,6 +8,7 @@ publish = false
 classifier-bench = []
 replay = []
 verify-ffn = []
+verify-audio = []
 
 [dependencies]
 bytemuck = { version = "1", default-features = false }

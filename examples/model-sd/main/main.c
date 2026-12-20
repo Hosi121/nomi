@@ -48,7 +48,7 @@ typedef struct {
     int64_t elapsed, reading, writing, model_us;
     uint64_t read_bytes, write_bytes, model_bytes;
 } phase_stats_t;
-static phase_stats_t phases[18], *current;
+static phase_stats_t phases[20], *current;
 static int64_t phase_start, phase_reads, phase_writes, phase_model_us;
 static uint64_t phase_read_bytes, phase_write_bytes, phase_model_bytes;
 
