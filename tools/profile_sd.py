@@ -39,6 +39,15 @@ def capture_paths(path):
         raise ValueError("invalid paired firmware digest")
     if any(record.get("paired_firmware") != pins for record in records.values()):
         raise ValueError("paired firmware does not match baseline and candidate")
+    if any("paired_models" in record for record in records.values()):
+        # Only the two pinned model archives may differ. Leave the input,
+        # reference, cache, build settings and complete schedule intact.
+        models = {
+            side: {key: record[key].pop("model.bin") for key in ("bytes", "sha256")}
+            for side, record in records.items()
+        }
+        if any(record.get("paired_models") != models for record in records.values()):
+            raise ValueError("paired model archives do not match baseline and candidate")
     if fingerprint(records["baseline"]) != fingerprint(records["candidate"]):
         raise ValueError("paired capture manifests disagree")
     return list(sides.values())
@@ -806,7 +815,7 @@ def main():
         parser.exit(1, f"{parser.prog}: {exc}\n")
     args.report = paths[-1]
     if len(paths) == 2:
-        if args.baseline or args.allow_model_change or args.prompt_inputs:
+        if args.baseline or args.prompt_inputs:
             parser.error("a paired capture already specifies the comparison and inputs")
         args.baseline = paths[0]
     if args.pc_top is not None and (not args.report.is_dir() or args.pc_top <= 0):

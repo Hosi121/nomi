@@ -162,13 +162,29 @@ For [decoder profiling](../docs/profile-sd.ja.md#whisper-のデコーダーを�
 
 In a sparse encoder MLP, an integer upper bound can prove that eight consecutive GELU results are exactly negative zero. Uncertain groups use the ordered FP32 projection. The following projection can skip an input channel when every position in its tile is zero. The [Whisper verifier](../docs/profile-sd.ja.md#whisper-の-ffn-をビット単位で照合する) recomputes both projections and compares every GELU value and residual against the dense path.
 
-The decoder keeps the last layer’s audio keys and values in RAM (4,608,000 bytes). Temporary files 3 and 4 hold the other three layers’ keys and values (6,912,000 bytes each). A file can stay in PSRAM if the remaining budget covers it. On the small plan the decoder can score a query while it reads the corresponding values from SD.
+The decoder keeps the last layer’s audio keys and values in RAM (4,608,000 bytes). Each of temporary files 3 and 4 holds 18 head planes from the first three layers. Files that fit in PSRAM stay in their original layout (6,912,000 bytes each). With at least 8 MiB left in the plan, the decoder can shrink each SD-backed plane from 384,000 to 336,384 bytes. It preserves all FP32 bits, keeping exceptional high bytes in RAM. A plane stays unpacked if its exception list exceeds 512 entries or cannot be allocated. The worker restores one plane while the caller reads the next. The [verification build](../docs/profile-sd.ja.md#whisper-の-ffn-をビット単位で照合する) rereads every plane and checks it against the original projection.
 
 When memory permits, the decoder caches the first 32 positions of self-attention history across all four layers (393,216 bytes). File 5 holds the remaining history, or the entire history if the prefix allocation fails. The decoder also keeps frequently reused binary16 weights in their original representation and streams uncached matrices in tiles. Its optional 256 KiB table widens binary16 values to FP32 before multiplication.
 
 With split embeddings, the classifier scans the high bytes of the vocabulary and fetches low bytes only for candidates that could win. The two-core SD runner can open a second read-only cursor on the same archive so those lookups leave the sequential scan in place. It uses an optional internal DMA buffer of 16 KiB on S3 or 24 KiB on P4, outside the Rust heap. Ordinary reads still work with one core, a single cursor or limited internal RAM. Both paths use the same packed weights, FP32 addition order and token tie-breaking.
 
 Use `--psram-mib 8` or `--psram-mib 32` with `--profile-io` before the directory argument in the host command to compare file traffic. The [SD verifier](../docs/profile-sd.ja.md#一時ファイルを-ram-に置く候補を調べる) also measures time spent on each temporary file in ESP-EMU.
+
+### Repack a Whisper vocabulary
+
+The default `--split-embedding` archive (`NWHISP03`) works as before. To reduce sequential vocabulary reads, convert it once on the host. The following example uses a fresh directory and leaves the source intact.
+
+```sh
+src=target/whisper-en
+dst=target/whisper-en-intervals
+mkdir "$dst"
+python3 models/whisper/intervals.py "$src/model.bin" "$dst/model.bin"
+cp "$src/input.bin" "$src/reference.bin" "$dst/"
+cargo run --release --locked --manifest-path models/runner/Cargo.toml --features whisper -- "$dst"
+cmp "$dst/reference.bin" "$dst/output.bin"
+```
+
+The converter checks every binary16 encoding and every other archive member before writing `NWHISP04`. Add `--verify` to check an existing conversion. The embedding must have magnitudes below two. A six-bit code specifies the sign and one of 32 intervals chosen from the weight histogram. The ten remaining bits recover the exact magnitude. Each vocabulary scan reads 288 bytes per token, down from 384, then reads 480 bytes for each candidate that still has a chance to win. The directory and interval boundaries add 138 bytes to the model. Use [paired archive profiling](../docs/profile-sd.ja.md#重みの格納形式を交互に比較する) to measure the effect on total latency.
 
 ## ViLT-B/32
 

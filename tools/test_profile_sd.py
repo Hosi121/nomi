@@ -232,6 +232,64 @@ class Captures(unittest.TestCase):
             self.run_bench(extra=extra)
         self.assertEqual(len(self.calls), 8)
 
+    def test_pair_model_archives_in_one_firmware_with_a_common_reference(self):
+        original = self.root / "old.bin"
+        extra = ["--baseline-model", original, "--cores", "2"]
+        with self.assertRaises(SystemExit):
+            self.run_bench(extra=extra)
+        original.write_bytes(b"original")
+        read = []
+
+        def run(args, **kwargs):
+            work = Path(args[3])
+            read.append((work / "model.bin").read_bytes())
+            self.assertEqual((work / "input.bin").resolve(), self.root / "input.bin")
+            return self.emulate(args, **kwargs)
+
+        result = self.run_bench(run, extra)
+        self.assertEqual(read, [b"original", b"model."] * 2)
+        before, after = profile.capture_paths(self.capture)
+        baseline = bench.load_capture(before)
+        self.assertEqual(baseline["firmware_sha256"], result["firmware_sha256"])
+        self.assertEqual(baseline["paired_models"], result["paired_models"])
+        self.assertEqual(baseline["bytes"]["model.bin"], 8)
+        self.assertEqual(result["bytes"]["model.bin"], 6)
+        cmd = ["profile_sd.py", str(self.capture)]
+        with (
+            patch.object(sys, "argv", cmd),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            with self.assertRaises(SystemExit):
+                profile.main()
+            self.assertIn("--allow-model-change", err.getvalue())
+            cmd.append("--allow-model-change")
+            profile.main()
+            self.assertIn("paired rounds", out.getvalue())
+            self.assertIn("model archives differ", out.getvalue())
+        self.run_bench(run, extra)
+        original.write_bytes(b"replaced")
+        with self.assertRaises(SystemExit):
+            self.run_bench(run, extra)
+        self.assertEqual(len(read), 4)
+        info = bench.read_manifest(after)
+        info["paired_models"] = {}
+        (after / "manifest.json").write_text(json.dumps(info))
+        with self.assertRaisesRegex(ValueError, "paired model"):
+            profile.capture_paths(self.capture)
+
+    def test_pair_rejects_archive_mutation_during_baseline(self):
+        original = self.root / "old.bin"
+        original.write_bytes(b"original")
+
+        def change(args, **kwargs):
+            original.write_bytes(b"replaced")
+            return self.emulate(args, **kwargs)
+
+        with self.assertRaisesRegex(ValueError, "fixture changed"):
+            self.run_bench(change, ["--baseline-model", original])
+        self.assertEqual(len(self.calls), 1)
+
     def make_pair(self, emulate=None):
         baseline = self.root / "original"
         baseline.mkdir()

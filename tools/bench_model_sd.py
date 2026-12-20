@@ -347,7 +347,12 @@ def run_boot(args, info, work, emulator, number, cores, base):
         or digest(work / "merged-binary.bin") != info["firmware_sha256"]
     ):
         raise ValueError("emulator or firmware changed during inference")
-    if any(digest(args.fixture / f) != sha for f, sha in info["sha256"].items()):
+    # Each side may link its own model. The expected output is always the
+    # host reference in the common fixture, never the freshly produced file.
+    if any(
+        digest((args.fixture if f == "output.bin" else work) / f) != sha
+        for f, sha in info["sha256"].items()
+    ):
         raise ValueError("fixture changed during inference")
     return sample_from(base, info, cores, number)
 
@@ -437,7 +442,15 @@ def main():
         "--baseline-build", type=Path,
         help="boot this build before the candidate for each sample, saving both under --capture",
     )
+    p.add_argument(
+        "--baseline-model", type=Path, metavar="FILE",
+        help="alternate with this model.bin, keeping the fixture input, cache and reference fixed",
+    )
     args = p.parse_args()
+    if args.baseline_model:
+        if not args.capture or not args.baseline_model.is_file():
+            p.error("--baseline-model needs an existing file and --capture")
+        args.baseline_build = args.baseline_build or args.build
     if args.baseline_build and not args.capture:
         p.error("--baseline-build needs --capture")
     if args.pc_elf and (not args.capture or not args.pc_elf.is_file()):
@@ -477,11 +490,17 @@ def main():
         for label, build in builds.items():
             work = Path(temp) / label
             work.mkdir()
+            record = info.copy()
+            model = fixture / "model.bin"
+            if label == "baseline" and args.baseline_model:
+                model = args.baseline_model.resolve()
+                record["bytes"] = {**info["bytes"], "model.bin": model.stat().st_size}
+                record["sha256"] = {**info["sha256"], "model.bin": digest(model)}
             for name in inputs:
-                (work / name).symlink_to(fixture / name)
+                (work / name).symlink_to(model if name == "model.bin" else fixture / name)
             fw = work / "merged-binary.bin"
             shutil.copyfile(build / fw.name, fw)
-            variants[label] = {**info, "firmware_sha256": digest(fw)}
+            variants[label] = {**record, "firmware_sha256": digest(fw)}
         captures = {}
         for label, record in variants.items():
             capture = args.capture
@@ -491,6 +510,11 @@ def main():
                 record["paired_firmware"] = {
                     side: v["firmware_sha256"] for side, v in variants.items()
                 }
+                if args.baseline_model:
+                    record["paired_models"] = {
+                        side: {key: v[key]["model.bin"] for key in ("bytes", "sha256")}
+                        for side, v in variants.items()
+                    }
             captures[label] = capture
             if capture:
                 manifest = capture / "manifest.json"

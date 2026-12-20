@@ -73,6 +73,21 @@ python3 tools/profile_sd.py "$pair" --cores 2 --depth-input target/depth/input.b
 
 短縮が何度再現したかは、同じコア数の同じ回で変更後から変更前を引いた時間差で読む。端末と HTML には短縮した組数と時間差の最小値・中央値・最大値を表示する。工程ごとの CSV の `paired_rounds` は両側にその工程がある組数、`paired_faster` は短縮した組数、`paired_min_us`、`paired_median_us`、`paired_max_us` はその時間差を表す。これらは代表回どうしの差 `delta_wall_us` と異なる場合がある。`--max-regression-pct` は従来どおり、変更前後それぞれの処理時間の中央値で判定する。
 
+### 重みの格納形式を交互に比較する
+
+同じファームで [Whisper の語彙表を可逆変換](../models/README.md#repack-a-whisper-vocabulary) した効果を調べるには、変換後のディレクトリと変換前の `model.bin` を指定する。以下は `chip` と `build` に測定対象とビルド先を設定した場合の例。
+
+```sh
+pair="target/whisper-$chip-layout"
+python3 tools/bench_model_sd.py whisper target/whisper-en-intervals "$chip" "$build" \
+  --baseline-model target/whisper-en/model.bin --cores 2 --rounds 3 --timeout 43200 \
+  --capture "$pair" > "$pair.json"
+python3 tools/profile_sd.py "$pair" --allow-model-change --whisper-work \
+  --reject-allocation-failures --html "$pair.html"
+```
+
+`--baseline-model` は各組の最初の起動だけに使う。入力、キャッシュ、期待出力は全起動で共通。両方の記録に新旧のモデルのサイズと SHA-256 を保存し、どちらかが変われば再開を拒否する。集計では `--allow-model-change` が必要になる。同時にファームも変えたい場合は `--baseline-build` を併用できる。格納形式の違いだけに時間差を帰属できるのは、同じファームで比較した場合に限る。
+
 ## 工程別にヒープのピークを調べる
 
 `NOMI_MODEL_IO_PROFILE=ON` でビルドすると、工程ごとに使用中の Rust ヒープの最大値を記録する。工程の開始時に残っているバッファも含め、同じ工程を何度も通る場合は一番大きい値を残す。工程間で使用期間が重なるため合計はできない。スタックやアロケータの管理領域、断片化による空きの損失は含まない。
