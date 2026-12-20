@@ -51,12 +51,50 @@ def verify_ffn(report):
     return enabled
 
 
+def verify_audio(report):
+    """Check that every boot reloaded all earlier decoder K/V planes."""
+    if report["model"] != "whisper":
+        return False
+    runs = [s.get("stages", {}) for s in report["samples"]]
+    if not any("kv_verify" in stages for stages in runs):
+        return False
+    # Three layers, two files, six heads. PSRAM-backed heads generate no
+    # file callbacks. SD holds either 750 raw or 657 packed sectors per head.
+    sizes = {
+        512 * (657 * packed + 750 * (total - packed))
+        for total in (0, 18, 36)
+        for packed in range(total + 1)
+    }
+    for stages in runs:
+        check = stages.get("kv_verify", {})
+        if (
+            check.get("visits") != 36
+            or check.get("elapsed_us", 0) <= 0
+            or stages.get("cross_projections", {}).get("visits") != 7
+            or "ffn_verify" not in stages
+        ):
+            raise ValueError("incomplete Whisper audio K/V verification")
+        if (
+            check.get("model_bytes")
+            or check.get("write_bytes")
+            or check.get("read_bytes") not in sizes
+            or check["read_bytes"] != stages["cross_projections"].get("write_bytes")
+        ):
+            raise ValueError("unexpected Whisper I/O at kv_verify")
+    return True
+
+
 def show_ffn(sample):
     stages = sample["stages"]
     print(
         f"Whisper FFN verification, {stages['ffn_up']['visits']} tiles per boot. "
         "Compared 9,216,000 GELU and 2,304,000 residual FP32 bit patterns."
     )
+    if "kv_verify" in stages:
+        print(
+            "Whisper audio K/V verification, 36 head planes, "
+            "3,456,000 reloaded FP32 bit patterns per boot."
+        )
     print("Projection           Dense ms    Trial ms    Change")
     saved = 0
     for label, suffix in (("Up and GELU", "up"), ("Down and add", "down")):
@@ -171,6 +209,7 @@ def breakdown(count, sample):
     if "ffn_verify" in stages:
         return {
             "verified_tiles": stages["ffn_up"]["visits"],
+            "verified_planes": stages.get("kv_verify", {}).get("visits", 0),
             "ffn_us": {
                 name: stages[f"ffn_{name}"]["elapsed_us"]
                 for name in ("dense_up", "up", "dense_down", "down")

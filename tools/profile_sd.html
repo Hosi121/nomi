@@ -409,9 +409,10 @@ function speechCosts(now, before) {
   const bars = byId("speechBars");
   bars.replaceChildren();
   if (work.verified_tiles) {
-    show("speechTitle", "Whisper FFN のビット照合");
+    show("speechTitle", work.verified_planes ? "Whisper FFN と音声 K/V のビット照合" : "Whisper FFN のビット照合");
     show("speechNote", "起動ごとに " + format(work.verified_tiles) +
       " タイルで、GELU の 9,216,000 個と残差の 2,304,000 個の FP32 値が一致しました。" +
+      (work.verified_planes ? "さらに音声 K/V の 36 面を読み戻し、3,456,000 個の FP32 値が保存前と一致しました。" : "") +
       "全体時間には密行列での再計算と照合も含みます。");
     const ffn = work.ffn_us;
     const rows = [["上り射影と GELU", ffn.dense_up, ffn.up], ["下り射影と残差加算", ffn.dense_down, ffn.down]];

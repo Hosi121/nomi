@@ -715,6 +715,10 @@ def main():
         help="check Whisper PCM or decoder replay captures and report MACs and time per prediction",
     )
     parser.add_argument(
+        "--require-whisper-kv-check", action="store_true",
+        help="require bitwise verification of all reloaded Whisper audio K/V planes on every boot",
+    )
+    parser.add_argument(
         "--fp32-rates", type=Path, metavar="LOG",
         help="estimate dense work from a tests/fp32 rate log with --depth-input or --whisper-work",
     )
@@ -807,6 +811,8 @@ def main():
         args.baseline = paths[0]
     if args.pc_top is not None and (not args.report.is_dir() or args.pc_top <= 0):
         parser.error("--pc-top needs a capture directory and a positive count")
+    if args.require_whisper_kv_check:
+        args.whisper_work = True
     if args.whisper_work:
         if args.depth_input:
             parser.error("--whisper-work and --depth-input select different models")
@@ -861,6 +867,11 @@ def main():
             )
         baseline = load(args.baseline) if args.baseline else None
         verification = whisper_profile.verify_ffn(report)
+        checked_audio = whisper_profile.verify_audio(report)
+        if args.require_whisper_kv_check and not checked_audio:
+            raise ValueError("expected Whisper audio K/V verification on every boot")
+        if baseline and checked_audio != whisper_profile.verify_audio(baseline):
+            raise ValueError("cannot compare different Whisper audio verification modes")
         if baseline and verification != whisper_profile.verify_ffn(baseline):
             raise ValueError("cannot compare Whisper verification with ordinary inference")
         if verification:

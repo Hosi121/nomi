@@ -226,6 +226,33 @@ class WhisperProfile(unittest.TestCase):
             boot["stages"]["decoder"]["visits"] = 225
         self.assertEqual(whisper.predictions(self.report, self.path), 224)
 
+    def test_reloaded_audio_requires_every_layer_file_and_head(self):
+        self.assertFalse(whisper.verify_audio(self.report))
+        for sample in self.report["samples"]:
+            stages = sample["stages"]
+            stages["cross_projections"].update(visits=7, write_bytes=0)
+            stages["ffn_verify"] = {"visits": 304}
+            for phase in ("up", "down", "dense_up", "dense_down"):
+                stages["ffn_" + phase] = {"visits": 152, "elapsed_us": 10}
+            stages["kv_verify"] = {"visits": 36, "elapsed_us": 10, "read_bytes": 0}
+        check = stages["kv_verify"]
+        for size in [0, 384_000 * 18, 336_384 * 36, 336_384 * 35 + 384_000]:
+            stages["cross_projections"]["write_bytes"] = size
+            check["read_bytes"] = size
+            self.assertTrue(whisper.verify_audio(self.report))
+        self.assertEqual(whisper.breakdown(2, sample)["verified_planes"], 36)
+        for key, value in [
+            ("visits", 35), ("elapsed_us", 0), ("model_bytes", 1),
+            ("write_bytes", 384000), ("read_bytes", 336384 * 35),
+            ("read_bytes", 0),
+        ]:
+            stages["kv_verify"] = {**check, key: value}
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                whisper.verify_audio(self.report)
+        del stages["kv_verify"]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            whisper.verify_audio(self.report)
+
     def test_replay_continuations_reject_the_first_wrong_token(self):
         # One phrase occurs twice. Its first two suggestions win, its
         # third loses to EOT. Include the losing prediction in the count.
